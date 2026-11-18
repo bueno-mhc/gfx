@@ -1335,6 +1335,23 @@ Original hard requirements (from the user's initial specification):
   Box3D falls behind from size 12 (73 % vs GPU 99 %). **Found**: GPU pyramid kept awake sags after ~45 s with every solver setting
   (Box3D stands) — follow-up 6. Gotcha: a running comparison window locks its .exe — rename it aside (Move-Item) to relink without closing
   the user's window.
+- **Animation A0 as built (2026-11-17)** — docs/animation-design.md §10 "A0 as built" (6 deviations). Core: **`gfx.core.jobs`**
+  (JobScheduler/InlineJobScheduler/ThreadJobScheduler(threads, WorkerStartFunction)/for_each_range/JobTicket, moved from
+  gfx.physics.tasks, which export-imports it and keeps aliases; physics ThreadTaskScheduler = derived class naming workers
+  "physics task N"), **`gfx.core.binary`** (load/store_little_endian incl. signed, align_up, xxhash64 moved from
+  gfx.ui.atlas_format, which says `using gfx::xxhash64;`), **`gfx.core.log`** (LogSeverity in core enums, LOG_MESSAGE_CAPACITY
+  480, DEFAULT_LOG_SEVERITY WARNING; StandardErrorLogSink default, MemoryLogSink ring; `log_message()` formats with
+  format_to_n, `complete_characters()` keeps UTF-8 whole). Target **`gfx::animation`** (source/animation, option
+  GFX_BUILD_ANIMATION; decoupled from graphics/platform/UI/physics): enums (AnimationSubsystem "gfx::animation",
+  AnimationAssetSection NAMES 0/SKELETONS 1 stored, AssetVerification, AssetProblem), handles (7 kinds + 5 identifiers,
+  literals `_joint` etc., explicit instantiations), errors (AnimationError lists every problem), runtime partitions
+  :transform (JointTransform TRS 48 B, AffineMatrix 3 rows 48 B, SoaJointTransform 160 B, constexpr to_affine/multiply in the
+  kernels' op order), :skeleton (SkeletonView over spans, Skeleton checks all problems, data in vectors so views survive moves,
+  skeleton_hash FNV-1a 64), :pose (LocalPoseBuffer, local_to_model via SIMDe kernels = constexpr bits, JointMask), format
+  (`.gfxanim`: docs/animation-format.md; constexpr AnimationAssetView::parse, in-place typed spans via
+  `std::start_lifetime_as_array<T>(const void*, n)` — `<const T>` fails in libstdc++ 16's asm; AnimationAssetWriter).
+  Tests gfx_animation_tests (18; hand-written constexpr blob = writer output byte for byte; 25 damages), gfx_animation_allocation_tests
+  (1), AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation, core JobSchedulerTest/BinaryTest/LogTest.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1738,7 +1755,13 @@ gfx/
 │           physics-sandbox-design.md (interactive sandbox: answers, plan S1–S6, "Sx as built"; architecture.md §9 since G10),
 │           gpu-xpbd-design.md (GPU XPBD backend: decisions, phases G0–G10, "Gx as built"; architecture.md §8 since G10),
 │           profiler-performance-design.md (profiler + performance: decisions, PF0–PF6 "as built"; architecture.md §10 since PF6,
-│           build §11), PERFORMANCE.md (measurements, flags, comparison matrix, follow-ups)
+│           build §11), PERFORMANCE.md (measurements, flags, comparison matrix, follow-ups),
+│           animation-design.md (animation system: architecture, questions, phases A0–A11, "Ax as built"), animation-format.md
+│           (`.gfxanim`)
+├── source/animation/ gfx.animation (A0): CMakeLists, enums/handles/errors .cppm, animation.cppm, runtime/ (runtime.cppm +
+│                  transform/skeleton/pose partitions, skeleton.cpp, pose.cpp, pose_kernels.hpp/.cpp SIMDe plain TU),
+│                  format/ (format.cppm, format.cpp); tests/animation (support module, foundations/skeleton/pose/format tests,
+│                  allocation_test.cpp)
 ├── examples/windowed/  gfx_windowed_example (P6)
 ├── examples/ui_editor/ gfx_ui_editor_example (U10: render thread, docking editor, allocation check)
 ├── examples/physics/   gfx_physics_example (PH8: headless scene on Box3D or the reference backend, two cameras, checks)
@@ -1749,7 +1772,8 @@ gfx/
 │   ├── core/      gfx.core: core.cppm, enums.cppm, errors.cppm/.cpp, handles.cppm, types.cppm,
 │   │              native_window.cppm, slot_table.cppm, handle_table.cppm, include/gfx/windows_headers.hpp,
 │   │              math.cppm (gfx.core.math, PH0) + math_kernels.hpp/.cpp (SIMDe plain TU),
-│   │              shared_mutex.cppm (gfx.core.shared_mutex, PF6) + shared_mutex_native.hpp/.cpp (SRW lock plain TU)
+│   │              shared_mutex.cppm (gfx.core.shared_mutex, PF6) + shared_mutex_native.hpp/.cpp (SRW lock plain TU),
+│   │              jobs.cppm/.cpp (gfx.core.jobs), binary.cppm (gfx.core.binary), log.cppm/.cpp (gfx.core.log) — A0
 │   ├── graphics/  gfx: gfx.cppm, enums.cppm, errors.cppm/.cpp, handles.cppm, backend_factory.cppm/.cpp,
 │   │              interface/ (gfx.interface partitions), shaders/ (shader_tools.cppm,
 │   │              spirv_reflection.cpp, shader_compiler.cpp), backends/{vulkan, null, d3d12, metal}/
@@ -1893,10 +1917,12 @@ read-back regression found that way and fixed) committed at the user's request (
 performance sections, architecture.md §10, the physics comparison `gfx_physics_comparison` + launch configuration, `gfx::SharedMutex`,
 `StepStatistics::wall_seconds`) accepted with its 5 deviations and committed at the user's request (2026-11-14)**. Every phase of
 the profiler plan is built and accepted. |
+| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1611**, 2026-11-15 (contacts reported only when wanted: + 1 WorldsReportingNoContactsPublishNone, + 6
+Test count at last report: **1642**, 2026-11-17 (animation A0: + 18 gfx_animation_tests, + 1 allocation test, + 1
+AnimationDecoupling, + 11 core (jobs 3, binary 2, log 6); Debug 1642/1642, Release 1642/1642). Before: **1611**, 2026-11-15 (contacts reported only when wanted: + 1 WorldsReportingNoContactsPublishNone, + 6
 conformance runs; Debug 1611/1611 (596 s), Release 1611/1611 (596 s)). Before: **1604**, 2026-11-15 (follow-up after PF6, small worlds' passes and a large scene alone: + 4
 IslandRoundsFollowWhatTheLastStepUsed, + 1 PhysicsComparison.SingleWorld; Debug 1604/1604 (785 s); Release 1604/1604 (524 s; a first
 Release run, stopped at 982/1604, had slowed the user's run of the launch configuration to 15 fps)). **Never run the full suites while the user
@@ -2136,6 +2162,17 @@ After a gap analysis against Unreal RHI / NVRHI / Diligent / The Forge / Dawn, t
    6 CI (MSVC/Clang/GCC, Linux), packaging, Doxygen, architecture document.
 
 ## 10. Open questions (asked, not answered yet)
+
+000000. ~~**Animation system (2026-11-17)**~~ ANSWERED 2026-11-17: docs/animation-design.md §9, **every question as
+    recommended** (22 questions). Proposed and accepted:
+    four targets (`gfx::animation` core+profiler only; `gfx::animation_import` cgltf + ufbx + own BVH; `gfx::animation_gpu`;
+    `gfx::animation_physics`), build-time import into in-place `.gfxanim`, own runtime (not ozz/ACL), core additions
+    `gfx.core.jobs` (physics TaskScheduler moved, aliases kept), `gfx.core.hash`, `gfx.core.log`; stable-PD muscle torques.
+    Facts found: physics has **no character controller**, **no joint drive toward an orientation** (motors are velocity-only;
+    CONE_TWIST circular cone, no motor; Box3D refuses SIX_DEGREES_OF_FREEDOM); core `Transform` has **no scale**; no logging
+    facility anywhere; MSYS2 has fastgltf 0.9.0, assimp 6.0.5, meshoptimizer 1.1, simdjson (none installed), no cgltf/ufbx
+    packages; gcov installed, gcovr not; Blender not installed. Mermaid check page in this session's scratchpad
+    (mermaid_check/index.html, `?version=&file=`).
 
 00000. ~~**Profiler + performance (2026-11-08)**~~ ANSWERED 2026-11-08: docs/profiler-performance-design.md §D, **every
     question as recommended**. **Baseline measured** (temporary program, Release, factory worlds, GPU = RTX 5060, Box3D on 16 scheduler

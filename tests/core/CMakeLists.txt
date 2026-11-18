@@ -7,6 +7,9 @@ gfx_add_test(gfx_core_tests
         native_window_test.cpp
         math_test.cpp
         shared_mutex_test.cpp
+        jobs_test.cpp
+        binary_test.cpp
+        log_test.cpp
     LIBRARIES gfx::core)
 
 add_subdirectory(slot_table)

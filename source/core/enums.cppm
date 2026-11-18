@@ -42,6 +42,16 @@ enum class MemoryDomain : std::uint8_t
     DEVICE, ///< GPU memory.
 };
 
+/// @brief How much a log record matters (gfx.core.log). Severities are ordered: a sink's minimum keeps the records of
+///        that severity and above.
+enum class LogSeverity : std::uint8_t
+{
+    VERBOSE,     ///< Diagnostic chatter.
+    INFORMATION, ///< State changes worth knowing (a path switched, an asset reloaded).
+    WARNING,     ///< Something was substituted or dropped (a fallback, a refusal noted, a queue full).
+    CRITICAL,    ///< Something failed and the library carries on in a degraded way.
+};
+
 /// @brief Windowing system of a NativeWindowHandle: which alternative it holds.
 enum class NativeWindowKind : std::uint8_t
 {
@@ -476,6 +486,13 @@ inline constexpr ValidationLevel DEFAULT_VALIDATION_LEVEL = DEBUG_BUILD ? Valida
 /// @brief Timeout that never expires.
 inline constexpr std::chrono::nanoseconds WAIT_INDEFINITELY = std::chrono::nanoseconds::max();
 
+/// @brief Bytes of a log record's text (gfx.core.log): longer texts are cut there (records are formatted into fixed
+///        storage, so logging allocates nothing).
+inline constexpr std::size_t LOG_MESSAGE_CAPACITY = 480;
+
+/// @brief Severity from which the log keeps records until the application chooses (set_log_severity()): warnings and above.
+inline constexpr LogSeverity DEFAULT_LOG_SEVERITY = LogSeverity::WARNING;
+
 /// @brief Bit set in the KeyCode of every non-printable key, above its HID usage.
 inline constexpr std::uint32_t KEY_CODE_NON_PRINTABLE_FLAG = 0x40000000U;
 
@@ -547,6 +564,18 @@ struct EnumerationTraits<ValidationLevel>
         EnumeratorName{ValidationLevel::NONE, "NONE"},
         EnumeratorName{ValidationLevel::CREATION, "CREATION"},
         EnumeratorName{ValidationLevel::COMMANDS, "COMMANDS"},
+    };
+};
+
+template<>
+struct EnumerationTraits<LogSeverity>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{LogSeverity::VERBOSE, "VERBOSE"},
+        EnumeratorName{LogSeverity::INFORMATION, "INFORMATION"},
+        EnumeratorName{LogSeverity::WARNING, "WARNING"},
+        EnumeratorName{LogSeverity::CRITICAL, "CRITICAL"},
     };
 };
 
@@ -1445,6 +1474,7 @@ verify() -> bool
 
 static_assert(verify<ValidationLevel>(), "EnumerationTraits<ValidationLevel>::NAMES is out of sync with the enumeration");
 static_assert(verify<MemoryDomain>(), "EnumerationTraits<MemoryDomain>::NAMES is out of sync with the enumeration");
+static_assert(verify<LogSeverity>(), "EnumerationTraits<LogSeverity>::NAMES is out of sync with the enumeration");
 static_assert(verify<NativeWindowKind>(), "EnumerationTraits<NativeWindowKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<Key>(), "EnumerationTraits<Key>::NAMES is out of sync with the enumeration");
 static_assert(verify<KeyCode>(), "EnumerationTraits<KeyCode>::NAMES is out of sync with the enumeration");

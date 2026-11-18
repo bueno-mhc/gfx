@@ -14,4 +14,7 @@ endif()
 if(GFX_BUILD_PHYSICS)
     add_subdirectory(physics)   # the physics and camera libraries (decoupled from graphics, platform and UI)
 endif()
+if(GFX_BUILD_ANIMATION)
+    add_subdirectory(animation) # the animation libraries (the runtime decoupled from graphics and physics)
+endif()
 add_subdirectory(compilation)  # code that must not compile, and naming checks

@@ -333,7 +333,7 @@
             "type": "pickString",
             "description": "Test executable to debug",
             "options": [
-                { "label": "core       - EnumerationTest.*, IdentifierTest.*, BackendIdentityTest.*, NativeWindowHandleTest.*, MathTest.*", "value": "core/gfx_core_tests.exe" },
+                { "label": "core       - EnumerationTest.*, IdentifierTest.*, BackendIdentityTest.*, NativeWindowHandleTest.*, MathTest.*, JobSchedulerTest.*, BinaryTest.*, LogTest.*", "value": "core/gfx_core_tests.exe" },
                 { "label": "slot table - SlotTableTest.*", "value": "core/slot_table/gfx_slot_table_tests.exe" },
                 { "label": "profiler   - ProfilerTest.*, ProfilerSessionTest.*, ProfilerGpuSourceTest.*, ProfilerReportTest.*, ProfilerExporterTest.*, ProfilerDeterminismTest.*, ProfilerOverheadTest.*", "value": "profiler/gfx_profiler_tests.exe" },
                 { "label": "profiler GPU - Gpu/GpuTimerTest.* (every GPU), GpuTimerFakeDeviceTest.*", "value": "profiler/gfx_profiler_graphics_tests.exe" },
@@ -373,6 +373,8 @@
                 { "label": "physics GPU - GpuXpbdTest.*, Gpu/GpuPrimitivesTest.*, Gpu/GpuBvhTest.*, Gpu/GpuNarrowPhaseTest.*, Gpu/GpuXpbdRigidTest.*, Gpu/GpuXpbdJointTest.*, Gpu/GpuXpbdSoftBodyTest.*, Gpu/GpuXpbdEventTest.*, Gpu/GpuXpbdProfilingTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_tests.exe" },
                 { "label": "physics GPU allocations - Gpu/GpuXpbdAllocationTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_allocation_tests.exe" },
                 { "label": "physics conformance - Backends/RigidConformanceTest.*, Backends/JointConformanceTest.*, Backends/EventConformanceTest.*, Backends/SoftBodyConformanceTest.* (every backend)", "value": "physics/gfx_physics_conformance_tests.exe" },
+                { "label": "animation  - AnimationFoundationsTest.*, SkeletonTest.*, PoseTest.*, AnimationFormatTest.*", "value": "animation/gfx_animation_tests.exe" },
+                { "label": "animation allocations - AnimationAllocationTest.*", "value": "animation/gfx_animation_allocation_tests.exe" },
                 { "label": "toolchain  - ToolchainTest.*", "value": "toolchain/gfx_toolchain_tests.exe" }
             ],
             "default": "graphics/handles/gfx_handles_tests.exe"

@@ -1,0 +1,1380 @@
+# gfx animation: skeletal animation on the CPU and the GPU, IK, adaptive movement and ragdolls — architecture, decisions and plan
+
+Status: **answers given 2026-11-17: every question of §9 as recommended.** The user then asked (2026-11-17) to commit each
+phase and go on to the next without waiting for validation, every recommendation and deviation taken as accepted. **A0
+committed** (§10 "A0 as built"; Debug and Release 1642/1642).
+
+The request (2026-11-17, five prompts): a production animation system over the existing graphics library and physics system —
+(1) the architecture: hybrid CPU/GPU resolution switched per character and per frame, a format-agnostic import pipeline
+(glTF 2.0, FBX through an open importer, BVH, plugins for commercial formats; OBJ static meshes) into a versioned runtime
+format, skeletons up to 256 joints, several skins, morph targets, texture-based animation (bone matrix textures, vertex
+animation textures, morph-target textures) including characters driven by textures alone, two-bone / FABRIK / full-body IK,
+adaptive movement (feet on terrain, stairs, slopes, balance), blend trees, state machines, layers, masks, additive layers,
+root motion, events, passive and active ("Euphoria-like") ragdolls with seamless blending, zero allocations per frame and
+budgets; (2) the CPU/GPU resolver; (3) IK and adaptive movement; (4) ragdolls and active ragdolls; (5) performance
+validation, testing and production hardening with a validation report.
+
+This document answers prompt 1 with the headings it asks for (Overview, Modules, Data Flow, API, Integration, Performance,
+Testing, Risks, Open Questions) and adds the plan (§10) that prompts 2–5 become, phase by phase, following the project's
+rule: each phase built, tested in Debug and Release on both GPUs, reported and validated before the next.
+
+| Prompt | Where it lands |
+|---|---|
+| 1 Architecture | this document |
+| 2 CPU/GPU resolver | phases A0–A5 (§10) |
+| 3 IK and adaptive movement | phases A6–A7 |
+| 4 Ragdolls and active ragdolls | phases A8–A9 |
+| 5 Performance, testing, hardening | phases A10–A11; the validation report in the prompt's format at the end of A11 |
+
+---
+
+## 1. Overview
+
+### 1.1 What is proposed
+
+Four libraries, each in its own CMake target, so that what does not need the GPU or physics does not link them:
+
+- **`gfx::animation`** — the runtime: skeletons, clips, poses, sampling and blending (SIMD), the animation graph (blend
+  trees, layers, masks, additive layers, state machines, sync groups, events, root motion), the CPU resolver, the execution
+  policy, IK solvers, the procedural pose pipeline and the adaptive-movement layers (collision reached through a narrow
+  adapter interface), the ragdoll blend controller (pure pose blending), the runtime asset format reader. Depends on core
+  and the profiler only.
+- **`gfx::animation_import`** — importers (glTF 2.0, FBX, OBJ, BVH, plugins) into one intermediate representation, the
+  asset compiler (joint ordering, influence limits, keyframe reduction, quantization, root-motion extraction, texture
+  baking) and the writer of the runtime format; the build-time tool `gfx_animation_importer` and the CMake function
+  `gfx_add_animation_assets()`. Linked by tools, by the build, and by Debug applications for hot reload.
+- **`gfx::animation_gpu`** — the GPU resolver on the graphics interface: mesh upload, per-frame bone palettes, one
+  morph-and-skinning compute pass for every GPU-skinned character, GLSL includes for skinning in the application's vertex
+  shaders, bone matrix / vertex animation / morph-target textures, and characters played entirely from textures.
+- **`gfx::animation_physics`** — the physics side: ground probes and collision checks on a `gfx::physics::PhysicsWorld`,
+  ragdoll construction, passive and active ragdoll controllers.
+
+Assets are imported **at build time** (as UI font atlases are) into `.gfxanim` files that the runtime reads **in place**
+(views, no parsing work, no copies; embedded assets verified at compile time). Every per-frame path — evaluation, IK,
+probes, ragdoll control, palette writing, GPU recording — allocates nothing after warm-up and is checked by allocation
+tests as the UI, Vulkan and GPU-physics paths are.
+
+### 1.2 Where the request meets the existing project
+
+| # | Request | Situation in the code | Recommendation |
+|---|---|---|---|
+| 1 | C++20 | The project is C++23: modules, `import std`, concepts, consteval, `std::expected` | C++23 modules, as everywhere. |
+| 2 | `IAnimationExecutionPolicy::ChoosePath`, `ICPUAnimationResolver`, `RagdollDesc`, `IIKSolver`, `Animation`/`BlendingToRagdoll` states | Conventions (CLAUDE.md §3): snake_case functions, PascalCase types without an `I` prefix, full words, enumerators in `SCREAMING_SNAKE_CASE` in one `enums.cppm` per library | The names of §4.11 (`AnimationExecutionPolicy::choose_path`, `CpuAnimationResolver`, `RagdollDescription`, `InverseKinematicsSolver`, `RagdollBlendState::BLENDING_TO_RAGDOLL`, …). |
+| 3 | "Public API headers" | Module interface units; `.hpp` only where a module cannot serve (macros: the profiler's header) | `.cppm` modules for C++, and GLSL include files (`gfx/animation/*.glsl`) for the application's shaders. |
+| 4 | The RHI: devices, queues, command buffers, buffers, textures, samplers, compute and graphics pipelines, reflection, barriers | All exist (`gfx.interface`), plus bindless by default (`StorageBufferIndex`, `SampledImageIndex`), `TransientBufferAllocator` (lock-free per-frame regions of persistently mapped memory), `Uploader`, `FrameTimeline`, `gfx_add_shaders()` (build-time SPIR-V, reflection), `ResourceState` tables, `DeviceLostError` | Used directly. **No adapter over graphics**: the graphics interface already is the abstraction over Vulkan, Direct3D 12 and Metal; the GPU code lives in its own target instead. |
+| 5 | Physics "character controllers" | **None**: rigid bodies, colliders, joints, triggers, soft bodies, user constraints, queries | `CharacterMotion` (velocity, acceleration, grounded, ground normal) filled by the application; the sample's kinematic capsule controller is example code on `shape_cast` (Q8). |
+| 6 | Hinge, ball-socket, 6-DOF constraints for ragdolls | `HINGE` (limits, velocity motor, spring), `BALL_AND_SOCKET` (no limits), `CONE_TWIST` (circular swing cone, twist range, **no motor**), `SIX_DEGREES_OF_FREEDOM` (per-axis limits, velocity motors; **Box3D refuses it**); **no joint drives toward a target orientation** | Ragdoll joints are `CONE_TWIST` (spine, neck, shoulders, hips) and `HINGE` (elbows, knees); six-DOF only when a profile asks for it and the backend has it, else a cone-twist substitute with a note (as the sandbox does). Muscles are torques (§2.12, Q9). |
+| 7 | "Fixed-step simulation" | The application steps the world (`step()`, or `begin_step()` on the world's thread then `wait_step()`); forces and poses are **edits applied at the next step**; queries during a step answer `STEP_IN_PROGRESS` | Animation's physics work runs **between steps**: probes, ragdoll reads and muscle torques (§3.1). |
+| 8 | Raycasts, shape casts, overlaps | `ray_cast`, `ray_cast_all`, `shape_cast`, `overlap` (shape or box), `closest_point`: noexcept, allocation-free, concurrent between steps, `QueryEngine::BACKEND` or `ABSTRACTION`; the GPU XPBD backend's `BACKEND` queries cost ~0.14 ms each (a submission and a wait), the abstraction's ~1 µs | Probes batched per frame, **`ABSTRACTION` by default** (configurable) (Q11). |
+| 9 | A job system | `gfx::physics::TaskScheduler` (`parallel_for`, `start`/`finish`, inline and thread schedulers, `for_each_range`) lives in `gfx.physics.tasks`; graphics' `gfx::TaskScheduler` is an unrelated alias (pipeline compilation); core has none | Move the scheduler to core as `gfx.core.jobs`, physics keeping its names as aliases (Q6). |
+| 10 | SIMD | Core math: `Vector3`, `Quaternion`, `Matrix4`, `Transform` (position + orientation, **no scale**), cglm + SIMDe batches, `-ffp-contract=off`, `GFX_SIMD_INSTRUCTION_SET` SSE2/AVX2/NATIVE | Animation's own TRS `JointTransform` (glTF's non-uniform scale) and SoA kernels on SIMDe (groups of 4 joints; 8 with AVX2). |
+| 11 | Logging and telemetry | No logging facility; errors are exceptions; telemetry is the profiler's counters; libraries report per-frame problems in reports (`UiFrameReport`) | Frame reports + profiler counters + a small core log (Q15). |
+| 12 | Profiling hooks | `gfx::profiler` (scopes, counters, Chrome traces, compile-out), `GpuTimer` in `gfx::profiler_graphics` | "Animation: …" scopes and counters; GPU scopes on the skinning passes. |
+| 13 | GPU→CPU fallback on device loss | `DeviceLostError` carries breadcrumbs; drawing anything needs a device | Evaluation never depends on the GPU, so it continues; the application re-creates its device and the GPU resolver; meanwhile characters keep their poses, events and root motion (§2.7). |
+| 14 | A vertex-shader path "where compute is unavailable" | Every graphics queue of Vulkan, Direct3D 12 and Metal supports compute | Kept as a real path (no pre-skinned buffer, cheaper for characters drawn in one pass) with a **bone-texture** variant for targets without storage buffers in vertex shaders (WebGPU compatibility, GLES-class devices). |
+| 15 | Importers | No glTF or FBX code; MSYS2 offers fastgltf 0.9.0 and assimp 6.0.5 (neither installed); cgltf and ufbx are not packaged | cgltf (glTF), ufbx (FBX, OBJ), own BVH reader; fetched and pinned (Q4). |
+| 16 | Fuzz testing | GCC 16 on MinGW has neither libFuzzer nor sanitizers | An own deterministic mutation fuzzer under CTest with libstdc++ assertions (Q17). |
+| 17 | A coverage report | `gcov` installed, `gcovr` not | A `coverage` preset and a stdlib script over `gcov --json-format` (Q17). |
+| 18 | Hot reload | Shader hot reload is Debug only (`SHADER_HOT_RELOAD`) | The same model for assets and tuning (Q18). |
+| 19 | Debug visualization "via RHI debug lines" | Graphics has no line renderer; `DebugLines` is in `gfx.physics.debug_draw`; the sandbox draws lines in example code | Animation writes `DebugLine`s (core types) to a sink the application draws (§2.13). |
+| 20 | Budgets on "a modern CPU", "a mid-range CPU" | Here: i9-14900HX (24 cores, 32 threads), RTX 5060 Laptop GPU, Intel UHD | Definitions in Q12. |
+| 21 | Prompt 1: CPU < 2 ms for 500 characters, GPU skinning < 0.5 ms; prompt 2: CPU < 1 ms for 100 characters, GPU < 0.2 ms for 500 characters | The GPU budgets name no vertex count, and skinning cost is proportional to it | Q12. |
+| 22 | Order "evaluation → root motion → IK → adaptive movement → ragdoll blend", but adaptive movement "adjusts foot IK targets" | A stage that makes IK's targets must run before IK solves | Adaptive movement before IK by default, every stage reorderable (Q10). |
+| 23 | "Euphoria-like" | NaturalMotion's proprietary product | Published techniques: PD muscles (stable PD, Tan et al. 2011), centre of mass and capture point over the support polygon (Pratt et al. 2006), SIMBICON-style balance feedback (Yin et al. 2007), impact weakening and recovery. |
+| 24 | Headers, shaders, tests and benchmarks "as deliverables" at once | Project rule: step by step, each step compiled, tested, reported, validated; the user commits | Phases A0–A11 (§10). |
+
+### 1.3 Scope
+
+**In**: everything §1.1 lists. **Out** unless asked later (Q21): retargeting clips between different skeletons, dual-quaternion
+skinning, motion matching, animation authoring tools (debug panels only), networked replication, commercial importers
+themselves (the plugin interface is built and tested with a test plugin; no FBX SDK), animated OBJ.
+
+---
+
+## 2. Modules
+
+### 2.1 Targets, dependencies, layout
+
+```mermaid
+flowchart LR
+    subgraph existing ["Existing libraries"]
+        direction TB
+        core["gfx::core<br/>math, handles, errors, jobs"]
+        profiler["gfx::profiler"]
+        graphics["gfx (graphics)"]
+        physics["gfx::physics"]
+    end
+    subgraph animation_libraries ["Animation"]
+        direction TB
+        runtime["gfx::animation<br/>runtime, CPU resolver, IK, procedural"]
+        importer["gfx::animation_import<br/>glTF, FBX, OBJ, BVH, plugins"]
+        gpu_side["gfx::animation_gpu<br/>GPU resolver, texture animation"]
+        physics_side["gfx::animation_physics<br/>probes, ragdolls"]
+    end
+    runtime --> core
+    runtime --> profiler
+    importer --> runtime
+    gpu_side --> runtime
+    gpu_side --> graphics
+    physics_side --> runtime
+    physics_side --> physics
+```
+
+| Target | Depends on | Must not depend on (`gfx_require_decoupled` + import scan) | Option |
+|---|---|---|---|
+| `gfx::animation` | core, profiler | graphics, physics, platform, UI | `GFX_BUILD_ANIMATION` (ON) |
+| `gfx::animation_import` | animation, cgltf, ufbx (private) | graphics, physics | `GFX_BUILD_ANIMATION_IMPORT` (ON) |
+| `gfx::animation_gpu` | animation, graphics | physics | with `GFX_BUILD_ANIMATION` |
+| `gfx::animation_physics` | animation, physics | graphics | `GFX_BUILD_PHYSICS` and `GFX_BUILD_ANIMATION` |
+
+Plugins: cache variable `GFX_ANIMATION_IMPORTER_PLUGIN_TARGETS` (static libraries registering importers, as
+`GFX_PHYSICS_CUSTOM_BACKEND_TARGET` names a custom physics backend) plus run-time registration.
+
+```
+source/animation/
+├── CMakeLists.txt         the four targets, decoupling checks
+├── enums.cppm             gfx.animation.enums: every enumeration and constant of the four targets
+├── handles.cppm           gfx.animation.handles (explicit instantiations at the end: §6 defect 13)
+├── errors.cppm/.cpp       gfx.animation.errors
+├── animation.cppm         gfx.animation (umbrella)
+├── format/                gfx.animation.format: container layout, AnimationAssetView, constexpr verification
+├── runtime/               gfx.animation.runtime: :transform (JointTransform, AffineMatrix, SoA), :skeleton, :clip,
+│                          :pose, :sampling, :blending, :skinning, :events, :library + SIMD kernels (plain TU)
+├── rig/                   gfx.animation.rig: RigProfile (chains, limits, feet, masses, ragdoll parts, muscles) + JSON
+├── graph/                 gfx.animation.graph: :description, :schema (consteval checks), :graph, :instance
+├── resolver/              gfx.animation.resolver: :policy, :character, :system, :cpu_resolver, :report
+├── inverse_kinematics/    gfx.animation.inverse_kinematics: :limits, :two_bone, :fabrik, :full_body, :targets
+├── procedural/            gfx.animation.procedural: :pipeline, :probes, :foot_placement, :slopes, :stairs, :balance,
+│                          :ragdoll_blend
+├── import/                gfx.animation.import (+ tools/importer/ = gfx_animation_importer; plain TUs for cgltf/ufbx)
+├── gpu/                   gfx.animation.gpu + shaders/ + include/gfx/animation/{skinning,bone_texture,
+│                          vertex_animation,morph_targets}.glsl
+└── physics/               gfx.animation.physics
+```
+
+### 2.2 Data model
+
+- **Joints**: at most `MAXIMUM_JOINTS` 256 per skeleton; `JointIndex` 16 bits, `NO_PARENT_JOINT` 0xFFFF; the compiler orders
+  joints so that **every parent precedes its children** (one forward pass computes model space). Names are
+  `JointName = Identifier<JointTag>` (core's FNV-1a identifiers; literals `"foot_l"_joint`).
+- **`JointTransform`** {translation, rotation, scale}: glTF's TRS with non-uniform scale. Model space is an
+  **`AffineMatrix`** (3×4, 48 bytes), so a scaled parent under rotation gives glTF's matrix result (shear included). Poses
+  are stored **SoA in groups of 4 joints** (`SoaJointTransform`) for sampling and blending; model matrices AoS.
+- **`Skeleton`**: parents, rest pose, names, flags (joints with scale), immutable and shared.
+- **`AnimationClip`**: duration, loop mode, per animated joint up to three tracks (translation, rotation, scale; constant
+  tracks folded to one value; joints without tracks take the rest pose), morph-weight tracks, named float **curves** (IK
+  weights, foot contacts, gameplay), **events** (time, `EventName`, a 32-bit payload), an extracted **root-motion track**,
+  interpolation per track: `STEP`, `LINEAR`, `CUBIC_SPLINE` (glTF's Hermite with in and out tangents).
+- **Key storage**: rotations quantized "smallest three" (3 × 16 bits + 2 bits, ≈ 0.003°), translations and scales 16 bits
+  per component over the track's range, times 16-bit ratios of the duration; an **exact mode** stores floats (tests, the
+  CPU/GPU equivalence, assets that want it). Keys are ordered for forward playback so a cursor advances in O(1) amortized
+  (ozz-animation's layout); seeks are binary searches.
+- **Skins and meshes**: a `Skin` maps its palette (≤ 256 entries) to skeleton joints and holds inverse bind matrices; several
+  skins may share a skeleton (body, armour). A `SkinnedMesh` primitive has streams laid out for upload as is: position
+  (float3), normal and tangent (octahedral 2 × snorm16 each + sign), UVs, joints (uint8 × 4 or × 8, palette indices),
+  weights (unorm16 × 4 or × 8, summing to exactly 65535), indices (16 or 32 bits), its skin, and **morph targets** stored
+  per vertex as a compressed list of (target, delta) — CSR — so one invocation per vertex accumulates them in a fixed order.
+  Static meshes (OBJ, unskinned glTF) are meshes without a skin.
+- **`RigProfile`** (C++ description or JSON; tuning, hot reloadable): IK chains (legs, arms, spine), joint limits
+  (swing ellipse + twist, hinge axis + range), feet (ankle height, sole rectangle, contact curves), segment masses (de Leva
+  fractions by default), ragdoll parts (§2.12) and muscle gains. Imported formats do not carry these.
+
+### 2.3 The runtime format (`.gfxanim`)
+
+The `.uiatlas` pattern (docs/ui-atlas-format.md): a 64-byte header (magic `GFXANIMA`, major and minor version, endianness
+tag, section count, total size, xxhash64 of the payload, hash of the sources and settings), a section table (kind, offset,
+size, count), sections aligned to `ANIMATION_ASSET_ALIGNMENT` 16: names, skeletons, clips, skins, meshes, morph targets,
+baked bone textures, vertex animation textures, morph textures, metadata (source paths, importer version, settings).
+Little-endian; section kinds have **stable values** in `enums.cppm`.
+
+- **`AnimationAssetView::parse(blob, verification)` → `std::expected<AnimationAssetView, AssetReadError>`**: validates every
+  offset, size, count and index (parents before children, palette indices below the skin size, weights summing to 65535,
+  key times ordered, CSR lists in range) and is usable in constant expressions, so an `#embed`ed asset is checked by a
+  `static_assert` (as atlases are). Views point into the blob: no copies, no allocation for asset data; GPU streams are
+  uploaded straight from it.
+- **Versions**: a different major version is refused with both versions and the re-import command in the message; a newer
+  minor version's unknown sections are skipped. Assets are build products: no migration code (Q5).
+- The format gets its own document (docs/animation-format.md), as the atlas format has.
+
+### 2.4 Import
+
+```mermaid
+flowchart LR
+    sources["glTF 2.0, FBX, OBJ, BVH,<br/>plugin formats"] --> readers["importers"]
+    readers --> scene["ImportedScene<br/>(intermediate representation)"]
+    settings["asset settings JSON<br/>events, root motion, tolerance"] --> compiler
+    scene --> compiler["AssetCompiler<br/>joint order, influences,<br/>reduction, quantization, baking"]
+    compiler --> asset[".gfxanim (versioned)"]
+    asset --> library["AnimationLibrary<br/>views in place"]
+    library --> gpu_upload["GpuAnimationResolver<br/>meshes, baked textures"]
+```
+
+- **`ImportedScene`**: nodes (name, parent, local TRS, mesh, skin), skins, meshes and morph targets, clips (channels: node,
+  path, interpolation, times, values), the source's units and axes. Every importer fills it; the compiler never sees a
+  source format.
+- **glTF 2.0** through **cgltf** (MIT, one C header, no dependency; plain TU): `.gltf`/`.glb`, sparse accessors,
+  `KHR_mesh_quantization`, every interpolation, morph targets, several skins; Draco/meshopt-compressed buffers refused with
+  a message naming the extension.
+- **FBX** (binary and ASCII, 6100–7700) and **OBJ** through **ufbx** (MIT or public domain, one C file): unit and axis
+  conversion to the engine's (right-handed, Y up, meters), blend shapes, skin clusters, animation curves baked to keys
+  (`ufbx_bake_anim`).
+- **BVH**: own reader (HIERARCHY + MOTION, every Euler channel order, unit scale setting); skeleton and clips only.
+- **Plugins**: `ImporterPlugin` {name, extensions, `probe(bytes)`, `import(source, settings)` → `ImportedScene` or
+  `ImportError`} in an `ImporterRegistry`; the built-ins register by default; a test plugin proves the interface.
+- **`AssetCompiler`**: choose the skeleton(s) (a skin's joints and their ancestors, ≤ 256 or an error naming the skin and its
+  count), order joints, rest pose, map skins onto the skeleton, keep the N largest influences and renormalize exactly,
+  quantize streams, compile morph targets to per-vertex CSR, resample or keep cubic keys, insert keys where rotation steps
+  exceed what normalized lerp reproduces (§2.5), **keyframe reduction with a skeleton-aware error** (a key goes only if every
+  descendant's model-space position stays within tolerance at a reference distance, as ACL measures), extract root motion,
+  attach events and curves from the settings file, bake textures on request (§2.9), write the asset.
+- **Tool and build**: `gfx_animation_importer` (options table, depfile for Ninja, `--embed-module` as the atlas builder);
+  `gfx_add_animation_assets(<target> NAME <name> SOURCES … SETTINGS <json> [EMBED | FILES])`.
+- **Errors** are values (`std::expected<…, ImportError>`: file, path inside the file, problem, suggestion): a bad file is
+  a normal outcome for an importer.
+
+### 2.5 Sampling and blending on the CPU
+
+- **Sampling**: a `SamplingCursor` per clip node keeps each track's current key; `STEP`, `LINEAR` (translations and scales
+  lerped, rotations **normalized lerp after the hemisphere fix**; the compiler inserted keys where that would differ from
+  the source's slerp by more than the tolerance), `CUBIC_SPLINE` (Hermite, rotations normalized).
+- **Blending**: layers {pose, weight, per-joint mask weights, `OVERRIDE` or `ADDITIVE`}; override layers accumulate weighted
+  components (rotations sign-aligned to the first), normalized; joints whose total weight is below ε keep the rest pose;
+  additive layers apply `delta = pose × reference⁻¹` (additive clips precomputed at import against a reference pose)
+  scaled by weight.
+- **Local to model**: one forward pass (parents first) into `AffineMatrix`; partial passes from a joint for IK.
+- **Skinning matrices**: model × inverse bind per palette entry, written **straight into the frame's GPU upload region**
+  (each character's range reserved before the jobs: no atomics, no copies) or into a CPU buffer.
+- **CPU skinning** (the reference, and the `CPU` skinning path): morph deltas then linear blend skinning over 4 vertices at a
+  time, in the order the GPU shader uses.
+- **Root motion**: the root track's delta between the cursor's previous and current times (loop wraps add the end-to-start
+  difference), blended with the layer weights; the root joint is made in-place per clip settings
+  (`RootMotionMode::TRANSLATION`, `TRANSLATION_AND_YAW`, `FULL`).
+- **Events**: fired when a cursor passes an event time (wraps and reverse playback included), carrying the clip's effective
+  weight, into the character's fixed buffer; merged per frame in character order (§3.4).
+- **Memory**: per character one block sized at creation from its skeleton and graph (pose buffers for the graph's deepest
+  blend, cursors, model matrices, palettes, event buffer); nothing allocated per frame.
+
+### 2.6 The animation graph
+
+- **Nodes**: `CLIP`, `BLEND` (two inputs by a parameter), `BLEND_SPACE_1D`, `BLEND_SPACE_2D` (freeform cartesian or
+  directional, gradient-band weights), `LAYERS` (base + layers with masks, override or additive), `ADDITIVE`,
+  `STATE_MACHINE`, `POSE_SNAPSHOT` (a frozen pose: ragdoll get-up).
+- **State machines**: states are sub-graphs; transitions with conditions (parameter comparisons, triggers, clip end, events),
+  duration, blend curve, interruption rules; blending by **crossfade** (both states evaluated) or **inertialization**
+  (only the target evaluated, the source's offset decays; Bollo 2016/2018) chosen per transition.
+- **Sync groups**: followers match the leader's normalized phase or its markers (foot-down markers keep walk and run
+  cycles in step while blending).
+- **Parameters**: float, integer, boolean, trigger, named by `ParameterName` identifiers; the game writes them before
+  `update()`.
+- **Clip slots**: graphs name slots (`"walk"_clip_slot`) bound to clips per character, so one graph serves many characters
+  and clip sets; binding is checked against the skeleton at character creation.
+- **Definition and checks**: `AnimationGraphDescription` aggregates; **`make_animation_graph()` is consteval** for graphs
+  written in code (unknown parameters, cycles, unreachable states, slot names, mask sizes become compile errors, as
+  `make_input_schema()` does for input schemas); run-time descriptions go through the same checks and throw
+  `AnimationError` with every problem.
+- **Evaluation**: per frame the graph is flattened into a short program of sample/blend operations with weights; branches
+  under ε are skipped (cheap LOD); pose buffers come from the character's block (the stack depth is known at creation).
+
+### 2.7 Execution paths and the policy
+
+Each frame the policy chooses, for each character, an **`ExecutionChoice`**:
+
+| Field | Values |
+|---|---|
+| `joints` | `CPU_EVALUATION` (graph + procedural pipeline), `TEXTURE_PLAYBACK` (the GPU samples a baked bone matrix texture: no CPU joint work), `PREVIOUS_POSE` (update-rate LOD: last palette kept), `SKIPPED` (culled: times advance, optionally events, nothing produced) |
+| `skinning` | `GPU_COMPUTE` (pre-skinned vertex buffer, reused by every pass: depth, shadows, motion vectors), `GPU_VERTEX` (skinned in the application's vertex shader), `CPU` (skinned vertices into the upload region), `NONE` |
+| `update_interval` | evaluate every N frames (1 = every frame) |
+
+- **`AnimationExecutionPolicy::choose_path(const CharacterView&, const FrameContext&) const noexcept`** runs inside the jobs
+  (a pure function, no allocation). **`DefaultExecutionPolicy`**: screen coverage and distance bands, a per-frame budget of
+  CPU-evaluated characters (the excess demoted by priority in a deterministic order), the device's capabilities, and
+  requirements that force `CPU_EVALUATION` (ragdoll active, IK targets set, events wanted).
+- **Overrides**: per character (`ExecutionOverride`), then global (e.g. "everything on the CPU" for debugging), then the
+  policy. A choice that cannot be honored (texture playback without baked clips) falls back and sets a frame-report flag.
+- **Switching** keeps continuity: texture → CPU evaluation starts the graph at the playback's clip and time; CPU → texture
+  only from a single-clip state with baked data; the previous palette stays for motion vectors.
+- **Fallbacks**: no GPU resolver, or its creation refused (`BackendCapabilityError`: storage buffer range, texture size) →
+  `CPU` skinning; `DeviceLostError` from the application's submission → `AnimationSystem::detach_gpu_resolver()`, evaluation
+  continues, a new `GpuAnimationResolver` on the new device is attached when the application has one.
+
+### 2.8 The GPU resolver
+
+- **Static data** (device-local, uploaded once through `Uploader`): vertex streams, skin streams, morph CSR lists and
+  deltas, baked textures.
+- **Per frame** (`TransientBufferAllocator` regions, `frames_in_flight` deep: CPU writes never wait and never meet a region
+  the GPU reads): palettes (3×4 floats per joint, written by the CPU jobs), the work list (per character: palette offset,
+  mesh, first vertex, vertex count, output offset, morph weights offset), morph weights.
+- **Outputs**: pre-skinned vertices (position, octahedral normal and tangent: 20 bytes) sub-allocated per character in a
+  pool, **two per character** (this frame and the previous: motion vectors, and no write-after-read across frames);
+  exposed as bindless indices + offsets for the application's draws.
+- **One fused pass**: `skinning.comp`, one invocation per vertex, base + Σ weight × delta over the vertex's CSR list (fixed
+  order, no atomics), then linear blend skinning with 4 or 8 influences; workgroups mapped to characters by a table the CPU
+  writes (prefix sums of vertex counts), one dispatch for every `GPU_COMPUTE` character.
+- **Barriers**: host writes become visible at submission; one barrier from compute writes to vertex input / vertex-shader
+  reads (`ResourceState` table) before the draws; the resolver reports its outputs' states for a render graph.
+- **Vertex path**: `gfx/animation/skinning.glsl` (`gfx_skin_vertex()` reading palettes by bindless storage-buffer index) and
+  `gfx/animation/bone_texture.glsl` (palettes from a texture, `texelFetch`), compiled into the application's shaders by
+  `gfx_add_shaders()`.
+- **Recording**: `GpuAnimationResolver::record(Recorder<Q>&)` for a graphics or compute recorder: the application submits
+  (graphics or asynchronous compute queue), as it does for `UiRenderer::prepare()`; the resolver never submits (Q22).
+- **Equivalence**: the shader computes in the CPU reference's order with `precise`; the CPU side is built with
+  `-ffp-contract=off`. Goal: GPU = CPU **bit for bit** (the GPU physics reached it for its trees); where a driver prevents
+  it, the tolerance is measured and documented (Q20).
+
+### 2.9 Texture-based animation
+
+- **Bone matrix textures**: per clip, per frame at a fixed sample rate, per joint a skinning matrix as 3 texels (RGBA32F
+  exact, or RGBA16F: ≈ 1 mm at 2 m from the origin) — width 3 × joints (≤ 768), height frames; clips stacked in a 2D
+  texture or array layers; two frames fetched and lerped in the shader. Baked at build time (tool option) or at run time
+  (`bake_bone_texture()`: CPU sampling, then upload).
+- **Vertex animation textures (VAT)**: per vertex per frame a position (and octahedral normal) — RGBA16 UNORM relative to the
+  clip's bounds, or RGBA16F; width vertices (rows wrapped past the device's maximum), height frames; for rigid pieces,
+  morph-only animation, baked simulations. Baked from CPU skinning of a clip or from a plugin's source.
+- **Morph-target textures**: deltas per target per vertex in an array (layer = target), instance weights in a buffer; the
+  vertex shader accumulates the K largest weights.
+- **Texture-driven characters** (`TEXTURE_PLAYBACK`): per instance {clip, start time, rate, next clip, crossfade start} in a
+  GPU buffer; the shader computes time = (now − start) × rate on its own, so a character costs **no CPU work per frame**
+  until the game changes its clip. Root motion for such characters, when wanted, is the baked root track sampled on the
+  CPU (a few floats). Shaders: `gfx/animation/vertex_animation.glsl`, `bone_texture.glsl`, `morph_targets.glsl`.
+- Texture sizes and formats are checked against the device at bake/upload time (`BackendCapabilityError` naming the limit).
+
+### 2.10 Inverse kinematics
+
+All solvers work in the character's model space on `AffineMatrix` + local transforms, take targets converted from world
+space, are noexcept, use fixed-size storage, and **project every result onto the joint limits** (an invariant the tests
+check on random targets).
+
+- **`TwoBoneSolver`**: chain root–middle–end (thigh–knee–ankle, upper arm–elbow–hand); law of cosines; pole vector (a point)
+  or swivel angle; the middle joint's hinge axis from the rest pose and bend limits [minimum, maximum]; **soft IK** (the
+  last few centimetres of reach eased so knees do not snap straight); optional end orientation (foot, hand); optional
+  stretch (off by default).
+- **`FabrikSolver`**: chains of at most `MAXIMUM_FABRIK_JOINTS` 16; backward/forward passes until tolerance or the iteration
+  limit; per-joint cone + twist or hinge constraints after each pass; rotations rebuilt from positions keeping each joint's
+  twist from the input pose.
+- **`FullBodySolver`**: up to `MAXIMUM_FULL_BODY_EFFECTORS` 8 effectors (hands, feet, head, pelvis, custom) with position and
+  optional orientation targets and weights; unknowns are the rotations of up to `MAXIMUM_FULL_BODY_JOINTS` 32 joints (3 each,
+  as rotation vectors about the current pose) plus the pelvis translation; **damped weighted least squares**
+  (Levenberg–Marquardt with adaptive damping) solving the smaller of the two normal systems, with a stiffness term pulling
+  toward the authored pose (`(JᵀWJ + λ²I + Ψ) Δθ = JᵀW e − Ψ (θ − θ_authored)`), limits projected after each iteration and
+  DOFs at a limit pushing outward removed, a fixed iteration count with early exit; Cholesky on fixed-size matrices.
+- **Blending**: per-effector weights and a global weight; weights eased by critically damped springs so effectors fade in
+  and out without pops.
+- **Targets**: `TargetProvider` implementations — clip curves (`CurveTargets`), gameplay (`GameplayTargets`, written by the
+  game before `update()`), physics (`BodyTargets` in `gfx::animation_physics`: a rigid body's pose read between steps),
+  and the adaptive layers.
+- **Self-intersection**: an optional `CollisionCheck` adapter (limb capsules from the rig profile against the body's; the
+  physics side implements it with the narrow phase's capsule distances): a solution that intersects is pushed out over the
+  remaining iterations or its weight reduced, reported in the frame report.
+
+### 2.11 Adaptive movement and the procedural pose pipeline
+
+**`ProceduralPosePipeline`**: an ordered list of stages, each with an enable flag and a weight —
+`ROOT_MOTION`, `ADAPTIVE_MOVEMENT` (its layers), `INVERSE_KINEMATICS`, `RAGDOLL_BLEND`, and `CUSTOM` stages of the
+application. Default order (Q10): evaluation → root motion → adaptive movement (targets, pelvis) → IK → ragdoll blend →
+model space and palettes.
+
+- **Probes**: each adaptive layer asks for probes in `gather_probes()` (`ProbeRequest` {ray, sphere or capsule cast,
+  origin, direction, length, radius, filter}) into the character's `MAXIMUM_PROBES_PER_CHARACTER` 8 slots; the system runs
+  them in one batch through the `GroundProbe` adapter, in parallel ranges, **between physics steps**; each slot keeps its
+  last hit with its origin: when the new origin is within the reuse distance and the cached sweep covers the new range the
+  hit is reused (within a frame and across frames), and layers share a foot's probe.
+- **Timing** (Q11): probes are placed from the feet **predicted** for this frame (last pose advanced by root motion and
+  `CharacterMotion` velocity), and each foot keeps a **local ground plane** (hit point + normal), so IK uses the current pose
+  against that plane even if the foot moved a few centimetres since the probe.
+- **`FootPlacement`**: per foot a probe from hip height down past the maximum step-down; target ankle = ground point +
+  normal × ankle height; planted feet (clip contact curve, or foot speed under a threshold) **locked in world space** until
+  released, with blending; pelvis lowered by the largest drop the feet need (limited, smoothed by a critically damped
+  spring); legs solved by `TwoBoneSolver`.
+- **`SlopeAlignment`**: foot rotation to the ground normal (limited tilt), pelvis and spine lean along the slope (additive
+  rotation proportional to the slope, limited).
+- **`StairAdaptation`**: a sphere cast at knee height along the velocity finds risers; a ray down at the next predicted
+  foot plant finds the tread; a height difference within [minimum, maximum step] over consecutive steps classifies
+  `StairState::UP`/`DOWN`; outputs: the swing foot's lift over the edge (an arc on its target), pelvis height following the
+  stair's average slope instead of each step, and graph parameters (`stairs_up_weight`, `stairs_down_weight`,
+  `step_height`) so authored stair clips blend in on the next frame.
+- **`BalanceAdjustment`**: centre of mass from the rig's segment masses; support polygon = convex hull of the planted feet's
+  sole rectangles on the ground plane; when moving, the **capture point** (x + v / ω₀, ω₀ = √(g / h)) replaces the centre of
+  mass; outside the polygon shrunk by a margin, the pelvis shifts toward it (limited, smoothed); `CharacterMotion`
+  (velocity, acceleration, grounded, ground normal) feeds it.
+- Every layer has a bounded cost: fixed probes, fixed iterations.
+
+### 2.12 Ragdolls and active ragdolls
+
+- **Ragdoll parts** (in the `RigProfile`): a body per joint or per group of joints (two spine joints → one body; fingers
+  follow the hand), a shape (capsule from the joint to its child by default, box, sphere), a mass (total mass × de Leva
+  fraction by default), the joint to its parent (`CONE_TWIST` from the limits, `HINGE` with axis and range; six-DOF only if
+  asked and supported, else a substitute and a note), joint friction (hinges: a motor at speed 0 with the friction torque
+  as maximum; cone-twists: a damping torque from the controller).
+- **Collision filtering**: a ragdoll's parts collide with each other except joined pairs (`collide_connected = false`), or
+  never (a negative group per ragdoll, a profile option); categories and masks from the profile against the world.
+- **`RagdollBuilder::build(world, profile, pose, character transform)`** creates the bodies at the current pose (dynamic, or
+  **kinematic while the character is animated**, following the animation with `move_kinematic` so projectiles hit them) and
+  the joints at the joint positions; returns a **`RagdollInstance`** (RAII: joints destroyed before bodies). Physics refusals
+  (`BackendCapabilityError`) are caught, substituted and reported; `PhysicsError` from bad data propagates.
+- **Mapping back**: a simulated joint's model transform = body pose × the joint's offset in the body; joints without a body
+  keep their animated local transform relative to their simulated parent.
+- **Passive** (`PassiveRagdollController`): `activate(blend time)` switches the bodies to dynamic with velocities from the
+  last two animated poses, so physics starts where the animation was; the output pose blends animation → physics over the
+  blend time. `deactivate()` when the ragdoll rests (speeds under thresholds for a time, or asleep): the get-up clip is chosen
+  by the pelvis orientation (face up or down), the character's root is placed under the pelvis with its yaw, the ragdoll
+  pose is snapshotted (`POSE_SNAPSHOT`), and the graph blends from it into the get-up clip (inertialization by default); the
+  bodies return to kinematic.
+- **Impacts**: `apply_hit(part, point, impulse)` → `apply_linear_impulse_at`; contact `HIT` events attributed through the
+  colliders' `user_data` (ragdoll + part), when the world reports contacts.
+- **Active** (`ActiveRagdollController`): per part with a parent, the target **relative** orientation q_rel* = q_p*⁻¹ q_i*
+  from the animated pose (joint-space muscles, independent of global posture) and its angular velocity from the animated
+  poses; error e = 2 log(q_rel* q_rel⁻¹) as a world vector, relative angular velocity ω_rel = ω_i − ω_p;
+  **stable PD** torque τ = (k_p (e − Δt ω_rel) − k_d (ω_rel − ω*)) / (1 + Δt k_d / I_eff), with k_p = I_eff (2π f)²,
+  k_d = 2 ζ I_eff (2π f) from a frequency f and damping ratio ζ per part and the effective inertia about the error axis;
+  |τ| ≤ strength × impact multiplier; **τ on the child and −τ on the parent** (internal torques: momentum kept). An optional
+  root assist (a torque/force on the pelvis toward its target, strength 0 by default) is labelled as such.
+- **Balance**: centre of mass of the bodies; support polygon from the feet's contacts (`contacts_of`) or foot probes; capture
+  point; inside the polygon, SIMBICON-style feedback on the stance and swing hip targets (θ* = θ*₀ + c_d d + c_v v);
+  past a threshold, a **step**: the swing foot's target at the capture point, its leg's targets from `TwoBoneSolver` on the
+  target pose; a fall (centre of mass too low, pelvis tilt beyond a limit, no step possible) hands over to passive.
+- **Impact response**: a hit sets the hit part's multiplier to `impact_strength` (e.g. 0.2), neighbours by joint distance with
+  a falloff, recovering to 1 over `recovery_time` with an ease curve; the game gets a hit event (direction, part) to start a
+  stagger clip that the muscles then follow — the request's "hit, stagger, recover".
+- **Blending** (`RagdollBlendController`, in `gfx::animation`: physics-free, poses in and out) with a weight per part
+  (partial ragdolls: an arm hit alone):
+
+```mermaid
+stateDiagram-v2
+    [*] --> ANIMATION
+    ANIMATION --> BLENDING_TO_RAGDOLL: activate (hit, fall, script)
+    BLENDING_TO_RAGDOLL --> RAGDOLL: blend time elapsed
+    RAGDOLL --> BLENDING_TO_ANIMATION: at rest or recovered
+    BLENDING_TO_ANIMATION --> ANIMATION: blend time elapsed
+    BLENDING_TO_ANIMATION --> BLENDING_TO_RAGDOLL: hit again
+```
+
+  `RagdollMode` `ACTIVE` keeps the muscles driving toward the animation in `RAGDOLL`; `PASSIVE` fades the strengths to 0.
+- **Stability**: torques clamped; angular speeds above a limit clamped through `set_angular_velocity`; non-finite states
+  detected; **joint separation** (anchor distance beyond a limit for N steps) and the others lead to **`reset()`**: bodies
+  teleported to the animated pose with its velocities, or passive then get-up, reported.
+- **LOD**: controller update every step near the camera, every 2nd or 4th step farther (torques held), passive beyond a
+  distance, nothing while the bodies sleep; inactive ragdolls are kinematic and asleep, or have no bodies at all.
+- **Timing**: `RagdollSystem::before_step(seconds)` between `wait_step()` and `begin_step()`: one state read per body, muscle
+  torques recorded for the next step; torques computed in parallel per ragdoll into fixed arrays, then recorded in ragdoll
+  order (deterministic edit order).
+- **Tuning** (documented in A9 and the tuning guide): strength (N·m), frequency (Hz), damping ratio per part, impact strength
+  and recovery time, balance gains, step and fall thresholds, blend times; defaults from the literature, in JSON profiles.
+
+### 2.13 Errors, logging, profiling, debug drawing
+
+- **Exceptions** for misuse and bad descriptions, as the rest of the project: `AnimationError` (graph, profile, character
+  descriptions; every problem listed), `BackendCapabilityError` through `throw_unsupported(AnimationSubsystem, …)`
+  ("[gfx::animation::GPU_RESOLVER] …"), `InvalidHandleError`, graphics' `DeviceLostError` passing through.
+- **Values** for normal outcomes: `std::expected` for asset reads and imports (`AssetReadError`, `ImportError`).
+- **The hot path never throws**: `update()`, the policy, IK, probes and controllers are noexcept; what goes wrong in a frame
+  is a flag and a count in **`AnimationFrameReport`** (`AnimationFrameProblem` bitmask: event queue full, probes unanswered,
+  policy demotions, GPU unavailable, texture playback missing, IK unreachable, ragdoll reset), as `UiFrameReport` does.
+- **Missing content in shipped data**: a clip slot bound to nothing plays the rest pose and is reported once (a production
+  build should not crash on content); creating a character with an invalid skeleton/mesh pairing throws.
+- **Logging** (Q15): warnings and state changes (path switches, ragdoll transitions, fallbacks, reloads) as log records.
+- **Profiling**: scopes "Animation: probes", "…: evaluate", "…: IK", "…: ragdoll controllers", "…: palettes", GPU scope
+  "Animation: skinning" on a `GpuTimer`; counters: characters per joint source and skinning path, joints sampled, vertices
+  skinned, probes issued and reused, IK iterations, ragdolls per state, events, demotions; a `stage_coverage()` list as the
+  GPU physics backend has.
+- **Debug drawing**: skeletons, IK targets and chains, probes and hits, support polygons, centre of mass, ragdoll bodies,
+  written as `DebugLine`s into an `AnimationDebugSink` the application draws (the examples with their line pipelines).
+
+### 2.14 Hot reload (Q18)
+
+Debug builds: `AnimationLibrary::poll_changes()` (once per frame, outside `update()`) reloads changed `.gfxanim` files, or
+re-imports the sources named in an asset's metadata when the importer is linked; clips, skeletons and meshes are replaced
+**behind the same handles** when compatible (same skeleton hash; otherwise refused with the reason); affected cursors reset;
+GPU meshes re-uploaded, the old ones released through the device's deleter. `RigProfile` JSON files (IK, adaptive,
+ragdoll tuning) are reloaded and applied at the next update. Release builds do not poll (as shaders).
+
+### 2.15 Naming
+
+Types and functions follow §4.11. Literals: `_joint`, `_parameter`, `_clip_slot`, `_event`, `_curve`. Enumerators avoid the
+Windows macros (`NEAR`, `FAR`, `TEXT`, …). Acronyms kept: CPU, GPU, GLSL, glTF, FBX, OBJ, BVH, FABRIK (the algorithm's
+name), VAT only inside prose (types say `VertexAnimationTexture`).
+
+---
+
+## 3. Data Flow
+
+### 3.1 One frame
+
+```mermaid
+sequenceDiagram
+    participant Game as Game (main thread)
+    participant World as Physics world
+    participant Animation as AnimationSystem (jobs)
+    participant Ragdolls as RagdollSystem
+    participant Render as Render thread
+    Game->>World: wait_step() (step N done)
+    Game->>Animation: run_probes(frame)
+    Animation->>World: ray and shape casts
+    Game->>Ragdolls: before_step(seconds)
+    Ragdolls->>World: state(), apply_torque()
+    Game->>World: begin_step() (step N+1)
+    Game->>Animation: update(frame)
+    Note over Animation: per character: policy, graph, root motion,<br/>adaptive movement, IK, ragdoll blend, palettes
+    Animation-->>Game: events, root motion, report
+    Game->>Render: frame packet (palette region, work list)
+    Render->>Render: GpuAnimationResolver::record(), draws
+```
+
+```mermaid
+flowchart TB
+    policy["policy: choose_path()"] --> joints{"joint source"}
+    joints -->|CPU_EVALUATION| evaluate["graph: sample, blend,<br/>layers, masks, additive"]
+    joints -->|TEXTURE_PLAYBACK| texture["GPU samples the<br/>bone matrix texture"]
+    joints -->|PREVIOUS_POSE| previous["last palette kept"]
+    evaluate --> root_motion["root motion"]
+    root_motion --> adaptive["adaptive movement<br/>targets, pelvis"]
+    adaptive --> solvers["IK solvers"]
+    solvers --> ragdoll_blend["ragdoll blend"]
+    ragdoll_blend --> palettes["model space,<br/>skinning matrices"]
+    palettes --> skinning{"skinning path"}
+    skinning -->|GPU_COMPUTE| compute_pass["compute: morph + skin<br/>into the vertex pool"]
+    skinning -->|GPU_VERTEX| vertex_pass["application vertex shader"]
+    skinning -->|CPU| cpu_pass["CPU skinning<br/>into the upload region"]
+```
+
+With synchronous physics (`step()` on the main thread) the same calls run in the same order; with asynchronous stepping
+the heavy part — `update()` — overlaps the physics step, and only the probes and the ragdoll controllers (budgeted at
+well under a millisecond together) sit between steps.
+
+**Latencies, documented**: probes use the feet predicted for this frame (§2.11); ragdoll poses come from the last finished
+step, interpolated between the last two steps as the sandbox interpolates bodies; muscle torques computed from step N act in
+step N+1 (one step of control latency, the norm for controllers outside the solver).
+
+### 3.2 Threading model
+
+- **`AnimationSystem` belongs to one thread** (the game's main thread); `update()` splits characters over the job scheduler
+  (`for_each_range`): each character's whole pipeline runs in one job, so no stage needs a barrier across characters except
+  the probe batch (its own phase) and the event merge (after the jobs).
+- **Shared data is immutable during `update()`**: assets, compiled graphs, profiles. Per-character state is written only by
+  its job. Parameters and gameplay targets are written before `update()` (a plain handoff on the same thread); probe results
+  are written by the probe phase before it.
+- **No locks in the hot path**: palette ranges are reserved by prefix sums before the jobs; per-frame GPU regions come from
+  `TransientBufferAllocator` (lock-free); event buffers are per character.
+- **The render thread** reads only a published frame packet (palette region, work list, outputs), immutable once
+  published; regions return to the CPU when `FrameTimeline` reports the GPU finished with them. The ragdoll and probe phases
+  touch the physics world only between steps.
+
+### 3.3 CPU–GPU synchronization
+
+| Data | Written by | Read by | Guarded by |
+|---|---|---|---|
+| Palettes, work list, morph weights | CPU jobs, frame f | skinning pass or vertex shaders of frame f | region f mod `frames_in_flight`; `FrameTimeline` waits for frame f − frames_in_flight before reuse; host-coherent memory made visible by the submission |
+| Pre-skinned vertices | skinning pass, frame f | draws of frame f; motion vectors of frame f + 1 | a compute→vertex barrier; two buffers per character alternate |
+| Texture playback instances | CPU when the game changes a clip | vertex shaders | a per-frame region, or the static buffer updated through `Uploader` with its barriers |
+| Meshes, baked textures | `Uploader` at load / reload | every pass | upload barriers; old resources released through the device deleter |
+
+The CPU path never reads anything the GPU produced; there is no GPU→CPU readback in the frame.
+
+### 3.4 Determinism (Q20)
+
+- **CPU**: per-character work is sequential inside one job and independent of other characters, so results are bit-identical
+  across runs and thread counts on one build; events are merged in character order; probes are issued and answered in a
+  fixed order; ragdoll torques are recorded in ragdoll order.
+- **GPU**: one invocation per vertex, fixed morph order, no floating-point atomics: identical bits on one device and driver;
+  equal to the CPU's where the compiler keeps the order (`precise`), measured otherwise.
+- **Physics-coupled behavior** (feet on physics geometry, ragdolls) is as deterministic as the physics backend (Box3D, the
+  GPU backend on one device and variant set) given the same time steps.
+- **Not deterministic**: variable frame times fed by the application, and anything timed by wall clocks (the policy's
+  budget may use measured costs only if asked; by default it counts characters, not milliseconds).
+
+---
+
+## 4. API (as proposed, for validation; not final code)
+
+### 4.1 `source/animation/enums.cppm` (excerpt)
+
+```cpp
+export namespace gfx::animation
+{
+enum class AnimationSubsystem : std::uint8_t // BACKEND_LIBRARY "gfx::animation"
+{
+    ASSETS, IMPORT, SAMPLING, GRAPH, CPU_RESOLVER, GPU_RESOLVER, TEXTURE_ANIMATION, INVERSE_KINEMATICS, ADAPTIVE_MOVEMENT, RAGDOLL,
+};
+enum class Interpolation : std::uint8_t { STEP, LINEAR, CUBIC_SPLINE };
+enum class LoopMode : std::uint8_t { ONCE, LOOP };
+enum class RootMotionMode : std::uint8_t { NONE, TRANSLATION, TRANSLATION_AND_YAW, FULL };
+enum class LayerBlendMode : std::uint8_t { OVERRIDE, ADDITIVE };
+enum class JointSource : std::uint8_t { CPU_EVALUATION, TEXTURE_PLAYBACK, PREVIOUS_POSE, SKIPPED };
+enum class SkinningPath : std::uint8_t { GPU_COMPUTE, GPU_VERTEX, CPU, NONE };
+enum class GraphNodeKind : std::uint8_t { CLIP, BLEND, BLEND_SPACE_1D, BLEND_SPACE_2D, LAYERS, ADDITIVE, STATE_MACHINE, POSE_SNAPSHOT };
+enum class ParameterType : std::uint8_t { FLOAT, INTEGER, BOOLEAN, TRIGGER };
+enum class TransitionBlend : std::uint8_t { CROSSFADE, INERTIALIZATION };
+enum class ProceduralStageKind : std::uint8_t { ROOT_MOTION, ADAPTIVE_MOVEMENT, INVERSE_KINEMATICS, RAGDOLL_BLEND, CUSTOM };
+enum class ProbeShape : std::uint8_t { RAY, SPHERE, CAPSULE };
+enum class StairState : std::uint8_t { NONE, UP, DOWN };
+enum class RagdollBlendState : std::uint8_t { ANIMATION, BLENDING_TO_RAGDOLL, RAGDOLL, BLENDING_TO_ANIMATION };
+enum class RagdollMode : std::uint8_t { PASSIVE, ACTIVE };
+enum class RagdollJointKind : std::uint8_t { CONE_TWIST, HINGE, FIXED, SIX_DEGREES_OF_FREEDOM };
+enum class AnimationAssetSection : std::uint32_t // values stored in files: stable
+{
+    NAMES, SKELETONS, CLIPS, SKINS, MESHES, MORPH_TARGETS, BONE_TEXTURES, VERTEX_ANIMATION_TEXTURES, MORPH_TEXTURES, METADATA,
+};
+enum class AnimationFrameProblem : std::uint32_t // bitmask
+{
+    NONE = 0, EVENT_QUEUE_FULL = 1U << 0, PROBES_UNANSWERED = 1U << 1, POLICY_DEMOTED = 1U << 2, GPU_UNAVAILABLE = 1U << 3,
+    TEXTURE_PLAYBACK_MISSING = 1U << 4, TARGET_UNREACHABLE = 1U << 5, SELF_INTERSECTION = 1U << 6, RAGDOLL_RESET = 1U << 7,
+    MISSING_CLIP = 1U << 8,
+};
+
+inline constexpr std::uint32_t MAXIMUM_JOINTS = 256;
+inline constexpr std::uint32_t MAXIMUM_SKIN_INFLUENCES = 8;
+inline constexpr std::uint32_t MAXIMUM_FABRIK_JOINTS = 16;
+inline constexpr std::uint32_t MAXIMUM_FULL_BODY_EFFECTORS = 8;
+inline constexpr std::uint32_t MAXIMUM_FULL_BODY_JOINTS = 32;
+inline constexpr std::uint32_t MAXIMUM_PROBES_PER_CHARACTER = 8;
+inline constexpr std::uint32_t MAXIMUM_RAGDOLL_PARTS = 32;
+inline constexpr std::uint16_t NO_PARENT_JOINT = 0xFFFF;
+inline constexpr std::uint32_t ANIMATION_ASSET_VERSION_MAJOR = 1;
+inline constexpr std::uint32_t ANIMATION_ASSET_VERSION_MINOR = 0;
+inline constexpr std::uint32_t ANIMATION_ASSET_ALIGNMENT = 16;
+} // namespace gfx::animation
+```
+
+### 4.2 Skeleton, clips, poses (`gfx.animation.runtime`)
+
+```cpp
+struct JointTransform
+{
+    Vector3 translation{};
+    Quaternion rotation{};
+    Vector3 scale{1.0F, 1.0F, 1.0F};
+};
+
+struct AffineMatrix // 3 rows of a 4x4 affine matrix: 48 bytes, the GPU palette layout
+{
+    std::array<Vector4, 3> rows{};
+};
+
+class Skeleton
+{
+public:
+    [[nodiscard]] auto joint_count() const noexcept -> std::uint32_t;
+    [[nodiscard]] auto parents() const noexcept -> std::span<const JointIndex>;      ///< Parents precede children.
+    [[nodiscard]] auto rest_pose() const noexcept -> std::span<const JointTransform>;
+    [[nodiscard]] auto find_joint(JointName name) const noexcept -> std::optional<JointIndex>;
+    [[nodiscard]] auto name_of(JointIndex joint) const noexcept -> std::string_view;
+};
+
+class AnimationClip
+{
+public:
+    [[nodiscard]] auto duration() const noexcept -> float;
+    [[nodiscard]] auto loop_mode() const noexcept -> LoopMode;
+    [[nodiscard]] auto root_motion() const noexcept -> RootMotionMode;
+    [[nodiscard]] auto events() const noexcept -> std::span<const AnimationEvent>;
+    [[nodiscard]] auto find_curve(CurveName name) const noexcept -> std::optional<CurveIndex>;
+};
+
+/// Local pose in SoA groups of four joints; storage owned by the caller (a character's block).
+class LocalPose { /* span<SoaJointTransform>, joint_count */ };
+
+void sample(const AnimationClip& clip, SamplingCursor& cursor, float time, LocalPose& output) noexcept;
+void blend(std::span<const BlendLayer> layers, const Skeleton& skeleton, LocalPose& output) noexcept;
+void local_to_model(const Skeleton& skeleton, const LocalPose& pose, std::span<AffineMatrix> model) noexcept;
+void skinning_matrices(std::span<const AffineMatrix> model, const Skin& skin, std::span<AffineMatrix> palette) noexcept;
+void skin_vertices(const SkinnedMeshView& mesh, std::span<const AffineMatrix> palette, std::span<const float> morph_weights,
+                   std::span<SkinnedVertex> output) noexcept; // the CPU path and the reference of the GPU's
+
+class AnimationEventQueue // fixed capacity, set at creation; overflow counted, never allocated
+{
+public:
+    [[nodiscard]] auto events() const noexcept -> std::span<const FiredEvent>; ///< {character, clip, event, time, weight, payload}
+    [[nodiscard]] auto dropped() const noexcept -> std::uint32_t;
+};
+
+class AnimationLibrary // assets by handle; views into the loaded blobs
+{
+public:
+    auto load(std::span<const std::byte> asset) -> std::expected<AssetHandles, AssetReadError>;        ///< In place: the blob outlives it.
+    auto load(std::vector<std::byte>&& asset) -> std::expected<AssetHandles, AssetReadError>;          ///< Owned.
+    auto load_file(const std::filesystem::path& path) -> std::expected<AssetHandles, AssetReadError>;
+    auto load_rig_profile(const std::filesystem::path& path) -> std::expected<RigProfileHandle, AssetReadError>;
+    [[nodiscard]] auto skeleton(SkeletonHandle handle) const -> const Skeleton&;  ///< InvalidHandleError if dead.
+    [[nodiscard]] auto clip(ClipHandle handle) const -> const AnimationClip&;
+    auto poll_changes() -> std::vector<AssetReload>; ///< Debug builds; Release returns {} at once.
+};
+```
+
+### 4.3 Graph (`gfx.animation.graph`)
+
+```cpp
+// A graph written in code is checked at compile time.
+constexpr auto locomotion = make_animation_graph(
+    parameters(float_parameter("speed"), float_parameter("direction"), trigger_parameter("jump"),
+               float_parameter("stairs_up_weight")),
+    state_machine("root",
+        state("move", layers(blend_space_1d("speed", {{0.0F, clip("idle"_clip_slot)}, {1.5F, clip("walk"_clip_slot)},
+                                                      {4.0F, clip("run"_clip_slot, sync("feet"))}}),
+                             layer(clip("stairs_up"_clip_slot), "stairs_up_weight", mask("legs"), LayerBlendMode::OVERRIDE))),
+        state("jump", clip("jump"_clip_slot, LoopMode::ONCE)),
+        transition("move", "jump", when_triggered("jump"), 0.15F, TransitionBlend::INERTIALIZATION),
+        transition("jump", "move", when_clip_ends(), 0.2F)));
+// An unknown parameter, a cycle, an unreachable state or a duplicate name is a compile error naming the problem.
+
+class AnimationGraph;          // compiled, immutable, shared by characters
+class CharacterParameters      // written by the game before update(); read by the character's job
+{
+public:
+    void set(ParameterName name, float value);       ///< InvalidUsageError for an unknown name or a wrong type.
+    void set(ParameterIndex index, float value) noexcept; ///< Looked up once.
+    void fire(ParameterName trigger);
+};
+```
+
+### 4.4 Resolvers and the policy (`gfx.animation.resolver`)
+
+```cpp
+struct FrameContext
+{
+    double time = 0.0;               ///< Seconds since the application's epoch.
+    float delta_seconds = 0.0F;
+    std::uint64_t frame = 0;
+    std::uint32_t frame_in_flight = 0;
+    Vector3 camera_position{};
+    float projection_scale = 1.0F;   ///< Viewport height / (2 tan(fov / 2)): screen coverage from bounds.
+};
+
+struct CharacterView                 ///< What a policy may look at; no pointers into the character.
+{
+    CharacterHandle character{};
+    float screen_coverage = 0.0F;
+    float distance = 0.0F;
+    bool visible = true;
+    bool needs_cpu_pose = false;     ///< Active ragdoll, IK targets set, events wanted, root motion read.
+    bool has_texture_playback = false;
+    std::uint32_t joint_count = 0;
+    std::uint32_t vertex_count = 0;
+    std::uint32_t priority = 0;
+};
+
+struct ExecutionChoice
+{
+    JointSource joints = JointSource::CPU_EVALUATION;
+    SkinningPath skinning = SkinningPath::GPU_COMPUTE;
+    std::uint8_t update_interval = 1;
+};
+
+class AnimationExecutionPolicy
+{
+public:
+    virtual ~AnimationExecutionPolicy() = default;
+    [[nodiscard]] virtual auto choose_path(const CharacterView& character,
+                                           const FrameContext& frame) const noexcept -> ExecutionChoice = 0;
+};
+
+class DefaultExecutionPolicy final : public AnimationExecutionPolicy { /* bands, budgets, capabilities */ };
+
+class AnimationResolver               ///< What both resolvers share: turning chosen characters into skinning data.
+{
+public:
+    virtual ~AnimationResolver() = default;
+    virtual void resolve(std::span<const ResolveItem> characters, const FrameContext& frame) noexcept = 0;
+};
+
+class CpuAnimationResolver final : public AnimationResolver { /* graphs → poses → palettes (→ CPU skinning) */ };
+
+class AnimationSystem
+{
+public:
+    AnimationSystem(AnimationLibrary& library, const AnimationSystemDescription& description); ///< jobs, capacities, policy
+    [[nodiscard]] auto create_character(const CharacterDescription& description) -> Character; ///< RAII; may allocate.
+    void set_policy(const AnimationExecutionPolicy* policy) noexcept;      ///< Null: DefaultExecutionPolicy.
+    void set_global_override(std::optional<ExecutionOverride> choice) noexcept;
+    void set_ground_probe(GroundProbe* probe) noexcept;
+    void attach_gpu_resolver(GpuResolverConnection& resolver);            ///< From gfx.animation.gpu.
+    void detach_gpu_resolver() noexcept;                                    ///< Device lost: CPU paths only.
+    void run_probes(const FrameContext& frame) noexcept;                   ///< Between physics steps.
+    auto update(const FrameContext& frame) noexcept -> const AnimationFrameReport&;
+    [[nodiscard]] auto events() const noexcept -> const AnimationEventQueue&;
+    [[nodiscard]] auto frame_packet() const noexcept -> AnimationFramePacket; ///< For the render thread.
+};
+
+class Character // move-only; destroying it frees its block at the next update
+{
+public:
+    [[nodiscard]] auto handle() const noexcept -> CharacterHandle;
+    [[nodiscard]] auto parameters() noexcept -> CharacterParameters&;
+    [[nodiscard]] auto targets() noexcept -> GameplayTargets&;
+    void set_world_transform(const Transform& transform) noexcept;
+    void set_motion(const CharacterMotion& motion) noexcept;
+    void set_override(std::optional<ExecutionOverride> choice) noexcept;
+    [[nodiscard]] auto root_motion() const noexcept -> Transform;           ///< Delta of the last update.
+    [[nodiscard]] auto model_pose() const noexcept -> std::span<const AffineMatrix>;
+    [[nodiscard]] auto last_choice() const noexcept -> ExecutionChoice;
+};
+```
+
+### 4.5 GPU (`gfx.animation.gpu`)
+
+```cpp
+class GpuAnimationResolver final : public AnimationResolver
+{
+public:
+    /// @throws BackendCapabilityError naming the limit when the device cannot hold the description's capacities.
+    GpuAnimationResolver(Device& device, AnimationLibrary& library, const GpuAnimationResolverDescription& description);
+    void resolve(std::span<const ResolveItem> characters, const FrameContext& frame) noexcept override; ///< Work list.
+    template<QueueType Q> void record(Recorder<Q>& recorder, const AnimationFramePacket& packet);  ///< Morph + skin, barriers.
+    [[nodiscard]] auto output_of(CharacterHandle character) const noexcept -> SkinnedOutput; ///< Bindless index, offsets, previous.
+    [[nodiscard]] auto output_state() const noexcept -> ResourceState;                         ///< For a render graph.
+    [[nodiscard]] auto statistics() const noexcept -> GpuAnimationStatistics;
+};
+
+auto bake_bone_texture(Device& device, Uploader& uploader, const AnimationClip& clip, const Skeleton& skeleton, const Skin& skin,
+                       const BoneTextureDescription& description) -> BoneTexture;          ///< Run-time baking.
+auto bake_vertex_animation_texture(Device& device, Uploader& uploader, const SkinnedMeshView& mesh, const AnimationClip& clip,
+                                   const VertexAnimationTextureDescription& description) -> VertexAnimationTexture;
+class TexturePlayback { /* instances {clip, start, rate, next clip, crossfade}; changed by the game, sampled by shaders */ };
+```
+
+GLSL for the application's vertex shaders:
+
+```glsl
+#include "gfx/animation/skinning.glsl"   // gfx_skin_vertex(palette, first_joint, joints, weights, position, normal, tangent)
+#include "gfx/animation/bone_texture.glsl" // gfx_bone_texture_matrix(texture, clip_row, frame, joint)
+#include "gfx/animation/vertex_animation.glsl"
+#include "gfx/animation/morph_targets.glsl"
+```
+
+### 4.6 Import (`gfx.animation.import`)
+
+```cpp
+class ImporterPlugin
+{
+public:
+    virtual ~ImporterPlugin() = default;
+    [[nodiscard]] virtual auto name() const noexcept -> std::string_view = 0;
+    [[nodiscard]] virtual auto extensions() const noexcept -> std::span<const std::string_view> = 0;
+    [[nodiscard]] virtual auto probe(std::span<const std::byte> head) const noexcept -> bool = 0;
+    [[nodiscard]] virtual auto import(const ImportSource& source, const ImportSettings& settings) const
+        -> std::expected<ImportedScene, ImportError> = 0;
+};
+
+class ImporterRegistry { /* register_plugin(std::unique_ptr<ImporterPlugin>), find(path, head) */ };
+auto import_scene(const ImporterRegistry& registry, const std::filesystem::path& path, const ImportSettings& settings)
+    -> std::expected<ImportedScene, ImportError>;
+auto compile_asset(const ImportedScene& scene, const AssetSettings& settings) -> std::expected<CompiledAsset, ImportError>;
+auto write_animation_asset(const CompiledAsset& asset) -> std::vector<std::byte>;
+```
+
+```cmake
+gfx_add_animation_assets(my_game NAME hero
+    SOURCES assets/hero.glb assets/hero_stairs.fbx assets/hero_mocap.bvh
+    SETTINGS assets/hero.animation.json      # events, root motion, tolerance, influences, bakes
+    EMBED)                                   # module hero.animation exporting `inline constexpr std::array<std::byte, N> HERO`
+```
+
+### 4.7 IK (`gfx.animation.inverse_kinematics`)
+
+```cpp
+struct EffectorTarget
+{
+    Vector3 position{};
+    std::optional<Quaternion> orientation{};
+    float position_weight = 1.0F;
+    float orientation_weight = 0.0F;
+};
+
+class InverseKinematicsSolver
+{
+public:
+    virtual ~InverseKinematicsSolver() = default;
+    /// Solves in model space; the pose's local and model transforms are both updated; limits always respected.
+    virtual auto solve(const Skeleton& skeleton, PoseView pose, std::span<const EffectorTarget> targets,
+                       float weight) const noexcept -> SolveResult = 0; ///< {reached, error, iterations, limited}
+};
+
+class TwoBoneSolver final : public InverseKinematicsSolver { /* TwoBoneChain{root, middle, end}, pole, bend limits, softness */ };
+class FabrikSolver final : public InverseKinematicsSolver { /* chain ≤ 16, tolerance, iterations, per-joint constraints */ };
+class FullBodySolver final : public InverseKinematicsSolver { /* joints ≤ 32, effectors ≤ 8, damping, stiffness, iterations */ };
+
+class TargetProvider
+{
+public:
+    virtual ~TargetProvider() = default;
+    [[nodiscard]] virtual auto target(const TargetContext& context) const noexcept -> std::optional<EffectorTarget> = 0;
+};
+```
+
+### 4.8 Adaptive movement and the pipeline (`gfx.animation.procedural`)
+
+```cpp
+class GroundProbe // the adapter: implemented over a physics world by gfx::animation_physics, or by the game's collision
+{
+public:
+    virtual ~GroundProbe() = default;
+    /// Answers @p requests into @p results (same size); noexcept, allocation-free, callable from several threads at once.
+    virtual void cast(std::span<const ProbeRequest> requests, std::span<ProbeResult> results) const noexcept = 0;
+};
+
+struct CharacterMotion
+{
+    Vector3 velocity{};
+    Vector3 acceleration{};
+    bool grounded = true;
+    Vector3 ground_normal{.y = 1.0F};
+};
+
+class AdaptiveMovementLayer
+{
+public:
+    virtual ~AdaptiveMovementLayer() = default;
+    virtual void gather_probes(const ProceduralContext& context, ProbeSlots& slots) const noexcept = 0;
+    virtual void apply(ProceduralContext& context) const noexcept = 0; ///< Writes targets, pelvis offset, graph parameters.
+};
+
+class FootPlacement final : public AdaptiveMovementLayer { /* FootPlacementSettings */ };
+class StairAdaptation final : public AdaptiveMovementLayer { /* StairSettings */ };
+class SlopeAlignment final : public AdaptiveMovementLayer { /* SlopeSettings */ };
+class BalanceAdjustment final : public AdaptiveMovementLayer { /* BalanceSettings */ };
+
+class ProceduralPosePipeline
+{
+public:
+    explicit ProceduralPosePipeline(std::span<const ProceduralStageDescription> stages); ///< Order, enable flags, weights.
+    void set_enabled(ProceduralStageKind stage, bool enabled) noexcept;
+    void set_weight(ProceduralStageKind stage, float weight) noexcept;
+};
+```
+
+### 4.9 Ragdolls (`gfx.animation.physics`, and the blend controller in `gfx.animation.procedural`)
+
+```cpp
+struct RagdollPartDescription
+{
+    JointName joint{};                         ///< The body's joint; joints listed in `follows` move with it.
+    std::span<const JointName> follows{};
+    RagdollShape shape{};                      ///< Capsule to the child by default, box, sphere.
+    float mass_fraction = 0.0F;                ///< 0: de Leva's table.
+    RagdollJointKind joint_kind = RagdollJointKind::CONE_TWIST;
+    JointLimitDescription limits{};            ///< Swing ellipse (cone-twist uses the larger half angle) and twist, or hinge range.
+    MuscleDescription muscle{};                ///< Strength, frequency, damping ratio, impact sensitivity.
+};
+
+struct RagdollDescription
+{
+    std::span<const RagdollPartDescription> parts{};
+    float total_mass = 75.0F;
+    physics::CollisionFilter filter{};
+    bool parts_collide = true;                 ///< Except joined pairs.
+    RagdollTuning tuning{};                    ///< Blend times, thresholds, balance gains, recovery.
+};
+
+class RagdollBuilder
+{
+public:
+    [[nodiscard]] static auto build(physics::PhysicsWorld& world, const RagdollDescription& description, const Skeleton& skeleton,
+                                    std::span<const AffineMatrix> model_pose, const Transform& character) -> RagdollInstance;
+};
+
+class RagdollInstance // owns its bodies and joints (unique_ptrs), joints released first
+{
+public:
+    void read_pose(std::span<AffineMatrix> model_pose, const Transform& character) const; ///< Between steps.
+    void follow_animation(std::span<const AffineMatrix> model_pose, const Transform& character, float seconds); ///< Kinematic.
+    void apply_hit(JointName part, Vector3 point, Vector3 impulse);
+    void reset(std::span<const AffineMatrix> model_pose, const Transform& character);
+};
+
+class PassiveRagdollController { public: void activate(float blend_seconds); void deactivate(GetUpChoice clips); /* … */ };
+class ActiveRagdollController  { public: void set_targets(std::span<const AffineMatrix> model_pose); void before_step(float seconds); /* … */ };
+
+class RagdollBlendController // gfx::animation: physics-free
+{
+public:
+    [[nodiscard]] auto state() const noexcept -> RagdollBlendState;
+    void activate(float blend_seconds) noexcept;
+    void deactivate(float blend_seconds) noexcept;
+    void set_part_weight(std::uint32_t part, float weight) noexcept;
+    void blend(const LocalPose& animated, const LocalPose& simulated, LocalPose& output) const noexcept;
+};
+
+class RagdollSystem // every ragdoll of a world: LOD, update rates, before_step() between steps
+{
+public:
+    RagdollSystem(physics::PhysicsWorld& world, const RagdollSystemDescription& description);
+    [[nodiscard]] auto create(Character& character, RigProfileHandle profile, RagdollMode mode) -> Ragdoll;
+    void before_step(float seconds) noexcept;
+};
+```
+
+### 4.10 Usage (application code)
+
+```cpp
+import gfx;
+import gfx.physics;
+import gfx.animation;
+import gfx.animation.gpu;
+import gfx.animation.physics;
+import hero.animation;                                   // generated by gfx_add_animation_assets(... EMBED)
+
+static_assert(gfx::animation::AnimationAssetView::parse(hero::HERO).has_value()); // the asset is valid, checked by the compiler
+
+gfx::animation::AnimationLibrary library;
+const auto hero = library.load(hero::HERO).value();
+const auto rig = library.load_rig_profile("hero.rig.json").value();
+
+gfx::animation::AnimationSystem animation{library, {.jobs = &jobs, .maximum_characters = 1024}};
+gfx::animation::GpuAnimationResolver gpu{device, library, {.frames_in_flight = 2, .maximum_skinned_vertices = 4'000'000}};
+animation.attach_gpu_resolver(gpu);
+gfx::animation::PhysicsGroundProbe ground{world, {.engine = gfx::physics::QueryEngine::ABSTRACTION}};
+animation.set_ground_probe(&ground);
+gfx::animation::RagdollSystem ragdolls{world, {}};
+
+auto character = animation.create_character({
+    .skeleton = hero.skeleton, .graph = locomotion_graph, .meshes = hero.meshes, .rig = rig,
+    .clips = {{"idle"_clip_slot, hero.clip("idle")}, {"walk"_clip_slot, hero.clip("walk")}, {"run"_clip_slot, hero.clip("run")}},
+});
+auto ragdoll = ragdolls.create(character, rig, gfx::animation::RagdollMode::ACTIVE);
+
+while (running)                                           // one frame; the world steps on its own thread
+{
+    world.wait_step();
+    animation.run_probes(frame);                          // feet against the world, between steps
+    ragdolls.before_step(STEP);                           // muscles: states read, torques recorded
+    world.begin_step(STEP);
+    character.parameters().set("speed"_parameter, speed);
+    animation.update(frame);                              // graphs, IK, feet, balance, ragdoll blend, palettes (jobs)
+    for (const auto& event : animation.events().events()) { /* footsteps, sounds */ }
+    render_thread.publish(animation.frame_packet());      // the render thread records gpu.record(recorder, packet), then draws
+}
+```
+
+### 4.11 Names of the prompts and the names proposed
+
+| Prompts | Proposed | Why |
+|---|---|---|
+| `AnimationClip`, `Skeleton`, `SkeletonPose`, `SkinningData` | `AnimationClip`, `Skeleton`, `LocalPose` + `ModelPose` (`PoseView`), `SkinnedMesh` + palettes | a pose has two spaces with different layouts |
+| `ICPUAnimationResolver`, `IGPUAnimationResolver`, `IAnimationResolver` | `CpuAnimationResolver`, `GpuAnimationResolver`, `AnimationResolver` | no `I` prefix; the project writes `Gpu`/`Cpu` in type names (`GpuTimer`) |
+| `IAnimationExecutionPolicy::ChoosePath` | `AnimationExecutionPolicy::choose_path` | snake_case |
+| `AnimationEventQueue` | `AnimationEventQueue` | — |
+| `IIKSolver`, `TwoBoneIKSolver`, `FABRIKIKSolver`, `FullBodyIKSolver` | `InverseKinematicsSolver`, `TwoBoneSolver`, `FabrikSolver`, `FullBodySolver` (module `gfx.animation.inverse_kinematics`) | full words; the module names the domain |
+| `IIKTargetProvider` | `TargetProvider` | — |
+| `IAdaptiveMovementLayer`, `FootPlacement`, `StairAdaptation`, `SlopeAlignment`, `BalanceAdjustment` | `AdaptiveMovementLayer` + the same four | — |
+| `ProceduralPosePipeline` | `ProceduralPosePipeline` | — |
+| `RagdollDesc`, `RagdollInstance`, `RagdollBuilder` | `RagdollDescription`, `RagdollInstance`, `RagdollBuilder` | no abbreviations |
+| `IPassiveRagdollController`, `IActiveRagdollController` | `PassiveRagdollController`, `ActiveRagdollController` (concrete; the physics interface is the abstraction) | — |
+| `RagdollBlendController` (`Animation`, `BlendingToRagdoll`, `Ragdoll`, `BlendingToAnimation`) | `RagdollBlendController`, `RagdollBlendState::ANIMATION`, `BLENDING_TO_RAGDOLL`, `RAGDOLL`, `BLENDING_TO_ANIMATION` | enumerators in SCREAMING_SNAKE_CASE |
+| `IRagdollPhysicsAdapter` | none: `gfx::physics::PhysicsWorld` is already the abstraction over Box3D, the reference backend and the GPU backend; the narrow adapters are `GroundProbe` and `CollisionCheck` (Q7) | — |
+
+---
+
+## 5. Integration
+
+### 5.1 Graphics
+
+Buffers, images, samplers, compute pipelines and `Recorder<Q>` as built; bindless indices for palettes, outputs and
+textures; `TransientBufferAllocator` for per-frame regions, `Uploader` for static data, `FrameTimeline` for reuse;
+`gfx_add_shaders()` builds the passes and gives their reflected layouts (checked at pipeline creation); pipelines may share
+a `PipelineCache`. Capabilities checked at creation: storage buffer range for the vertex pool, 2D texture size and array
+layers for baked textures, `SHADER_FLOAT16` for half-float bakes (optional). Device loss: §2.7.
+
+### 5.2 Physics
+
+`PhysicsGroundProbe : GroundProbe` turns probes into `ray_cast` / `shape_cast` (sphere, capsule shapes made once) with
+`QueryOptions{filter, engine}`; `STEP_IN_PROGRESS` answers count as unanswered (frame-report flag), never block.
+`PhysicsCollisionCheck : CollisionCheck` uses `gfx.physics.narrow_phase` distances between limb capsules. Ragdolls use
+`create_rigid_body`, `add_collider`, `create_joint` (`ConeTwistJointDescription`, `HingeJointDescription`), `state()`,
+`apply_torque`, `apply_linear_impulse_at`, `move_kinematic`, `set_kind`, `set_angular_velocity`, `contacts_of`, contact
+events with `user_data`. Tests run on **every backend** (Box3D, reference, GPU XPBD per GPU) as the physics conformance
+suite does; refusals are expected per backend (six-DOF on Box3D).
+
+### 5.3 Job system
+
+`for_each_range(jobs, characters, minimum range, …)` over the scheduler moved to core (Q6); the physics world and the
+animation system can share one `ThreadJobScheduler`.
+
+### 5.4 Profiler
+
+`PROFILE_SCOPE` / `PROFILE_COUNTER` with category `GFX_PROFILE_CATEGORY` "animation"; GPU scopes on a `GpuTimer` (from
+`gfx::profiler_graphics`, linked by `gfx::animation_gpu` only); all compiled out when `GFX_PROFILER` is OFF.
+
+### 5.5 Platform and UI (examples only)
+
+The sample (A10) uses the platform library (window, input actions), the UI library (panel: policy overrides, counts, timings,
+ragdoll states) and the profiler; the libraries themselves do not.
+
+### 5.6 Build
+
+Options of §2.1; dependencies through `GfxDependencies.cmake` (`gfx_require_cgltf()`, `gfx_require_ufbx()`: URL + SHA-256,
+static, private to `gfx::animation_import`); `gfx_require_decoupled()` and the import scan for each target;
+THIRD_PARTY_LICENSES.md updated; presets unchanged (a `coverage` preset per Q17).
+
+---
+
+## 6. Performance
+
+### 6.1 Budgets and how they are measured (Q12)
+
+| Budget (prompts) | Measured as |
+|---|---|
+| CPU animation < 2 ms, 500 characters (1) | `update()` wall time, 500 characters × 100 joints, a locomotion graph of 3 sampled clips + 1 additive layer, palettes written; job scheduler on **6 threads** (the "mid-range" stand-in), also reported on 1 and 32 |
+| CPU resolver < 1 ms, 100 characters × 100 joints (2) | the same, 100 characters, 6 threads |
+| GPU skinning < 0.5 ms (1) | GPU timestamps of the skinning pass: 500 characters × 5 000 vertices × 4 influences on the RTX 5060 (Intel reported, not gated) |
+| GPU resolver < 0.2 ms, 500 × 100 joints (2) | the resolver's GPU work besides vertex skinning: palette reads, texture-playback evaluation, work-list setup; plus its CPU-side record time reported |
+| IK + adaptive < 1.5 ms, 100 characters (3) | `run_probes()` + the procedural stages inside `update()`: 2 feet (two-bone + placement + slopes + stairs), balance, 20 % of the characters with full-body IK; 6 threads |
+| Active ragdolls < 1 ms, 50 (1, 4) | `RagdollSystem::before_step()` with 50 active ragdolls of 15 parts, excluding the physics step; 1 thread |
+| No per-frame allocation (1, 2, 5) | global `operator new` counted over 60 frames after warm-up (as the UI, Vulkan and GPU-physics allocation tests) |
+
+### 6.2 Cost model (estimates to be replaced by measurements phase by phase)
+
+| Stage | Per unit (one thread) | Total | Notes |
+|---|---|---|---|
+| Sampling (quantized, 100 joints × 3 clips) | 2–4 µs | 500 chars: 1–2 ms single | SoA SIMD, cursors O(1) |
+| Blending + additive | ~1 µs | 0.5 ms | |
+| Local→model + palettes (100 joints) | ~1 µs | 0.5 ms | written into mapped memory |
+| Graph logic | ~0.5 µs | 0.25 ms | |
+| **CPU total, 500 characters** | **≈ 5–7 µs** | **≈ 3 ms on 1 thread → ≈ 0.6 ms on 6** | budget 2 ms |
+| GPU skinning (RTX 5060, ~380 GB/s) | ~52 bytes per vertex (28 in, 20 out, palettes cached) | 2.5 M vertices ≈ 130 MB ≈ **0.35–0.45 ms** | memory-bound; Intel UHD ≈ 5× slower |
+| Two-bone IK + feet + balance | ~2–3 µs (4 probes ~1 µs each with the abstraction's queries) | 100 chars ≈ 0.3 ms | probes cached across frames |
+| Full-body IK (≤ 32 joints, ≤ 5 effectors, 8 iterations) | ~30–60 µs | 20 chars ≈ 1 ms single → ≈ 0.2 ms on 6 | the budget's risk (§8) |
+| Active ragdoll controller (15 parts) | ~3–5 µs (state reads ~60 ns, torques ~2 × 30 ns, PD ~50 ns per part, balance ~1 µs) | 50 ≈ 0.25 ms | edits recorded under the world's mutex |
+
+### 6.3 Memory
+
+Per character ≈ 30–60 KB (pose buffers for the graph's depth, cursors, model matrices, palettes, probes, events) allocated
+at creation from size-class pools; clips ≈ 6–10 bytes per key after quantization; GPU: static streams (32–40 bytes per
+vertex), two output copies (40 bytes per vertex), per-frame palettes (500 × 100 × 48 bytes = 2.4 MB per frame in flight);
+bone textures 3 × 16 bytes × joints × frames (RGBA32F; half with RGBA16F).
+
+### 6.4 LOD and culling
+
+Evaluation: graph branches under ε skipped; update interval by distance; `PREVIOUS_POSE` and `SKIPPED` for far and culled
+characters; texture playback for crowds. IK and adaptive layers: per-layer distance limits (feet beyond 30 m off, full-body
+beyond 10 m off), probes reused. Ragdolls: §2.12 LOD. GPU: one dispatch whatever the count; culled characters are not in the
+work list.
+
+---
+
+## 7. Testing
+
+- **Unit (CPU)**: sampling against a double-precision reference (every interpolation, quantized and exact modes, loops,
+  reverse play, seeks); blending, masks, additive; local→model with non-uniform scale against glTF's matrix definition;
+  root motion over loop wraps; events (wraps, reverse, weights, overflow); graph checks (consteval failures as
+  compile-failure tests), state machines, crossfade and inertialization continuity, sync groups; the policy (bands,
+  budgets, overrides, fallbacks); IK invariants on random targets (limits respected, reach when reachable, the pole side,
+  FABRIK convergence, full-body effector errors, stiffness toward the authored pose); adaptive layers on a fake
+  `GroundProbe` (stairs, slopes, steps, gaps); the ragdoll blend controller's states and continuity.
+- **Format and import**: write/parse round trips, every corruption check (truncation, wrong offsets, counts, versions),
+  constexpr parse of an embedded asset; importers on **synthetic assets generated by the tests** (glTF + bin, ASCII FBX,
+  BVH, OBJ) with known answers (256 joints, 8 influences, several skins, sparse accessors, morph targets, cubic keys, every
+  BVH channel order), plus pinned Khronos sample models (Q16); a test importer plugin.
+- **GPU**: CPU skinning = GPU compute skinning = vertex-path skinning (read back) on both GPUs with validation layers, 4 and 8
+  influences, morphs; bone/VAT/morph textures sampled on the GPU against the CPU evaluation within the format's precision;
+  texture-playback characters; capability refusals and device-loss fallback on the fake device.
+- **Physics integration**: feet on stairs, slopes and steps made of physics colliders; ragdoll construction (bodies, joints,
+  limits, filters as profiled); passive activation continuity, rest, get-up; active ragdoll holding a pose under gravity
+  (angle errors bounded), a push recovered by stepping, the hit–stagger–recover scenario, stability under random hits and
+  resets — **on every physics backend and GPU**, refusals expected per backend.
+- **Allocation tests**: update, probes, IK, controllers, palette writing and GPU recording: 0 allocations in 60 frames after
+  warm-up.
+- **Determinism**: identical bits across runs and across 1, 6 and 32 threads; GPU runs repeated.
+- **Fuzzing** (Q17): each importer and `AnimationAssetView::parse` under a deterministic mutation fuzzer (seed corpus = the
+  synthetic assets; bit flips, splices, length changes, numeric extremes) in a build with libstdc++ assertions; CTest label
+  `fuzz` with short runs in the suites and long campaigns on demand.
+- **Coverage**: the `coverage` preset and a report per library (Q17).
+- **Benchmarks**: `gfx_animation_benchmark` from A1 on, scenes added per phase, baselines and the 5 % gate of the physics
+  benchmark (A10).
+- Each mechanism's test is checked to fail with the mechanism broken (as in the physics phases).
+
+---
+
+## 8. Risks
+
+1. **Full-body IK cost**: a Jacobian solve per character per frame is the most expensive stage; the budget assumes it on a
+   fifth of the characters, with the rest on two-bone IK. Mitigation: fewer joints and iterations by LOD, measured in A6.
+2. **Muscle stability**: torques are explicit and act one step late; stiff gains at 60 Hz can oscillate. Mitigation: stable
+   PD, clamps, the world's substeps, angular speed limits, the reset path; hinge motors (implicit in the solver) measured as
+   an alternative (Q9).
+3. **Joint model limits**: cone-twist cones are circular (a shoulder's elliptical range is approximated by its larger half
+   angle, IK keeps the ellipse); six-DOF unavailable on Box3D; no orientation drives. Changing physics is out of scope
+   (prompt 4).
+4. **Asynchronous physics**: probes and ragdolls between steps add a phase to the frame's critical path, and one frame of
+   latency (predicted feet, one-step-late torques).
+5. **Budgets on other hardware**: the "mid-range CPU" is emulated by thread count; Intel UHD skinning will miss 0.5 ms for
+   2.5 M vertices (reported, not gated).
+6. **Importer robustness**: FBX files vary widely; without sanitizers, fuzzing finds crashes and assertion failures, not
+   silent out-of-bounds reads. Mitigation: every reader bounds-checked, ufbx's own hardening, libstdc++ assertions.
+7. **GCC 16 module defects**: handles across modules (defects 10, 13, 16) — explicit instantiations, lookups in
+   implementation units, as elsewhere.
+8. **Assets**: a humanoid with locomotion, stairs and get-up clips under a license the repository can fetch (Q16).
+9. **CPU = GPU bit for bit**: reachable for linear blend skinning (multiply-adds only) if the driver honours `precise`;
+   otherwise a measured tolerance.
+10. **Scope**: twelve phases; the graph (sync markers, inertialization) and active ragdolls can grow — each phase's
+    content is fixed when it starts, extras go to follow-ups.
+11. **"Euphoria-like" is subjective**: acceptance is defined by measurable scenarios (stays standing under a 40 N·s push to
+    the chest; takes at least one step; recovers within 2 s; falls past a threshold and gets up), fixed in A9.
+12. **Edits per step**: two torques per part per step through the world's edit log — checked allocation-free and cheap in A9.
+
+---
+
+## 9. Open Questions
+
+Each has a recommendation; "as recommended" answers them all.
+
+**Answers (2026-11-17)**: "as recommended" — every question below as recommended.
+
+1. **Plan**: phases A0–A11 (§10) in order, each built, tested in Debug and Release on both GPUs, reported and validated?
+   *Recommended: yes.*
+2. **Form and names**: C++23 modules, the project's conventions and the names of §4.11 instead of the prompts' (`I` prefixes,
+   PascalCase methods, `Desc`)? *Recommended: yes.*
+3. **Own runtime**: formats, sampling, blending, graph, IK and skinning written here, rather than wrapping ozz-animation
+   (MIT; SoA sampling and blending jobs) or ACL (MIT; compression)? Reasons: allocation-free blocks, compile-time-verified
+   assets, a CPU reference that matches the GPU shaders operation for operation, one format for CPU, GPU and textures;
+   ozz's layout and ACL's error metric are followed. *Recommended: own runtime.*
+4. **Importers**: cgltf (glTF 2.0), ufbx (FBX + OBJ), an own BVH reader, fetched and pinned (tag + SHA-256), private to
+   `gfx::animation_import`; fastgltf (needs simdjson) and assimp (MSYS2) not used? *Recommended: yes (approves the two
+   downloads).*
+5. **Asset pipeline**: import at build time (tool + `gfx_add_animation_assets()`, embedded or files); the runtime reads only
+   `.gfxanim`, in place, verified (at compile time when embedded); the importer at run time only in tools and Debug hot
+   reload; another major version refused, no migration (assets are rebuilt)? *Recommended: yes.*
+6. **Core additions**: the job scheduler moved from `gfx.physics.tasks` to **`gfx.core.jobs`** (`JobScheduler`,
+   `InlineJobScheduler`, `ThreadJobScheduler`, `for_each_range`; physics keeps `TaskScheduler` and the others as aliases, so
+   its code and API do not change), and `xxhash64` moved from `gfx.ui.atlas_format` to `gfx.core.hash`? Alternative: the
+   animation library defines its own scheduler interface and the application bridges both. *Recommended: move both to core.*
+7. **Physics boundary**: `gfx::animation` physics-free; probes and IK collision checks through the `GroundProbe` and
+   `CollisionCheck` adapters; ragdolls in `gfx::animation_physics` on the physics interface directly (no
+   `RagdollPhysicsAdapter`: the physics interface already abstracts three backends)? *Recommended: yes.*
+8. **Character controller**: none exists; `CharacterMotion` filled by the application, the sample's kinematic capsule
+   controller as example code? (A physics character controller would be its own request.) *Recommended: yes.*
+9. **Muscles**: stable-PD torques on child and parent through `apply_torque()`, portable to every backend, no physics change;
+   hinge motors measured as an alternative in A9? *Recommended: yes.*
+10. **Pipeline order**: default evaluation → root motion → adaptive movement (targets, pelvis) → IK → ragdoll blend →
+    palettes, every stage reorderable and switchable (the prompts' literal order puts IK before the stage that makes its
+    targets)? *Recommended: yes.*
+11. **Probes and asynchronous physics**: probes between steps from predicted feet, a ground plane per foot for the current
+    pose, the `ABSTRACTION` query engine by default (the GPU backend's own queries cost ~0.14 ms each)? *Recommended: yes.*
+12. **Budgets**: as §6.1 — CPU budgets on 6 threads (also reported on 1 and all), GPU skinning for 500 characters × 5 000
+    vertices × 4 influences on the RTX 5060 (Intel reported, not gated), prompt 2's 0.2 ms as the resolver's GPU work
+    besides vertex skinning? Or give the vertex counts and thread count you have in mind. *Recommended: as §6.1.*
+13. **Execution choice**: joint source × skinning path × update interval per character per frame, the vertex path with a
+    storage-buffer and a bone-texture variant (§2.7)? *Recommended: yes.*
+14. **Graphs**: written in C++ (consteval-checked when constant, checked at run time otherwise), crossfade and
+    inertialization, sync groups; tuning in JSON `RigProfile`s; JSON graph files only if you want them later?
+    *Recommended: yes.*
+15. **Logging**: a small **`gfx.core.log`** (severity, `LogSink` interface, records formatted into a bounded ring without
+    allocation, a stderr sink in Debug), used by the animation libraries only for now; or no text log: frame reports and
+    profiler counters only? *Recommended: the small core log.*
+16. **Test and sample assets**: synthetic assets generated by the tests (glTF, ASCII FBX, BVH, OBJ) for unit and integration
+    tests; Khronos glTF sample models fetched at a pinned commit for import tests (licenses CC0/CC-BY 4.0 recorded); for the
+    sample until A9 a generated mannequin with procedural clips; in A10 a CC0 humanoid with locomotion, stair and get-up
+    clips chosen with you and fetched pinned; binary FBX files only if you have a source you can share? *Recommended: yes.*
+17. **Fuzzing and coverage**: an own deterministic mutation fuzzer under CTest (label `fuzz`, libstdc++ assertions), since
+    MinGW GCC has neither libFuzzer nor sanitizers; coverage by a `coverage` preset (`--coverage`) and a stdlib Python
+    summary of `gcov --json-format` (no gcovr download)? *Recommended: yes.*
+18. **Hot reload**: Debug builds only, for assets and `RigProfile` tuning (as shaders); Release loads what was built?
+    *Recommended: yes.*
+19. **Compression**: quantized keys (rotations 48 bits, 16-bit ranges, 16-bit times), skeleton-aware keyframe reduction
+    (default 0.1 mm at 1 m), an exact float mode, normalized lerp with inserted keys standing in for slerp?
+    *Recommended: yes.*
+20. **Determinism**: CPU results bit-identical across runs and thread counts on one build; GPU skinning equal to the CPU's bit
+    for bit as the goal (`precise`, same order), a measured tolerance where a driver prevents it; physics-coupled behavior as
+    deterministic as the backend? *Recommended: yes.*
+21. **Out of scope for now**: retargeting between skeletons, dual-quaternion skinning, motion matching, authoring tools,
+    commercial importers themselves (only the plugin interface and a test plugin)? *Recommended: yes; each later on request.*
+22. **GPU recording**: the resolver records into the application's command buffer (graphics or compute recorder), reports its
+    outputs' states for a render graph and never submits (as `UiRenderer::prepare()`)? *Recommended: yes.*
+
+---
+
+## 10. Plan
+
+Each phase is built, tested in Debug and Release on both GPUs (NVIDIA and Intel) where it touches the GPU, measured against
+its budgets where it has one, reported and validated before the next. The user commits.
+
+| Phase | Content | Checked by |
+|---|---|---|
+| **A0 Foundations** | targets, options, decoupling checks; enums, handles, errors; core additions (jobs, hash, log per Q6/Q15); `JointTransform`, `AffineMatrix`, SoA kernels on SIMDe; `Skeleton`, poses, masks; the `.gfxanim` container (layout, writer, constexpr parse) and docs/animation-format.md; allocation-test harness | unit tests, format round trips and corruption checks, decoupling CTests, physics suites unchanged after the scheduler move |
+| **A1 CPU sampling and blending** | clips (tracks, quantization, exact mode), cursors, STEP/LINEAR/CUBIC_SPLINE, blending (masks, additive), local→model, palettes, CPU skinning with morphs, root motion, events, `AnimationEventQueue`; `gfx_animation_benchmark` started | double-precision reference, allocation test, first measurements (100/500 characters) |
+| **A2 Import** | `ImportedScene`, glTF (cgltf), FBX/OBJ (ufbx), BVH, plugin registry + test plugin, compiler (ordering, influences, morph CSR, reduction, root motion, settings JSON), `gfx_animation_importer`, `gfx_add_animation_assets()` with EMBED + `static_assert`, the fuzzer | synthetic assets with known answers, pinned Khronos models, fuzz runs |
+| **A3 Graph and CPU resolver** | graph descriptions + consteval checks, every node, state machines (crossfade, inertialization), sync groups, parameters, events filtering, root-motion blending; `Character`, `AnimationSystem`, `CpuAnimationResolver`, the policy (CPU paths), jobs, frame reports | graph tests, compile-failure tests, determinism across thread counts, budgets 1 ms / 100 and 2 ms / 500 |
+| **A4 GPU resolver** | `GpuAnimationResolver`: mesh upload, per-frame palettes, fused morph + skinning compute (4/8 influences), vertex-shader includes (buffer and bone-texture variants), outputs and states, hybrid switching, capability and device-loss fallbacks | CPU = GPU on both GPUs with validation, fallback tests on the fake device, budget 0.5 ms, allocation test |
+| **A5 Texture animation** | bone matrix textures, VAT, morph-target textures (build-time and run-time bakes), texture-playback characters, switching CPU ↔ texture | textures sampled on the GPU against CPU evaluation, a 10 000-instance crowd measured, budget 0.2 ms |
+| **A6 IK** | two-bone, FABRIK, full-body (damped least squares), swing-twist and hinge limits, soft IK, target providers, weights and easing, `CollisionCheck`, debug lines | invariants on random targets, convergence, cost per solve |
+| **A7 Adaptive movement** | `ProceduralPosePipeline`, `GroundProbe` + `PhysicsGroundProbe`, probe batching and cache, foot placement, slopes, stairs, balance (capture point), `CharacterMotion` | fake ground and real worlds on every physics backend (stairs, slopes, steps), budget 1.5 ms / 100, allocation test |
+| **A8 Ragdolls** | ragdoll parts in `RigProfile`, `RagdollBuilder`, `RagdollInstance`, kinematic following, passive controller, `RagdollBlendController`, hits, get-up, filters, refusals substituted | construction and continuity on every backend, rest and get-up |
+| **A9 Active ragdolls** | stable-PD muscles, balance and stepping, impact weakening and recovery, stability guards and reset, LOD and update rates, `RagdollSystem`; the hit–stagger–recover scenario | scenario checks on every backend, random-hit stability, budget 1 ms / 50, allocation test |
+| **A10 Sample and benchmark** | `examples/animation`: a crowd on stairs and slopes, paths and LOD shown, projectiles, ragdolls, a UI panel, a scripted CTest run, launch.json entries; `gfx_animation_benchmark` with every budget, baselines and the gate; the stress scene | every budget reported against its target, the scripted run |
+| **A11 Hardening and documentation** | hot reload (assets, tuning), logging and telemetry, coverage report, long fuzz campaigns, README section, architecture.md section with diagrams, integration guide, active-ragdoll tuning guide, production checklist and known limitations, **the validation report** (prompt 5's format) | coverage numbers, snippets compiled, diagrams rendered, the report |
+
+### A0 as built (2026-11-17)
+
+**Core additions** (Q6, Q15):
+
+- **`gfx.core.jobs`** (source/core/jobs.cppm/.cpp): `JobScheduler` (`parallel_for`, `concurrency`, `start`/`finish`
+  with `JobTicket`), `InlineJobScheduler`, `ThreadJobScheduler(threads, WorkerStartFunction)`, `for_each_range()` — the
+  physics library's schedulers moved unchanged in behavior. `gfx.physics.tasks` now `export import`s it and keeps its names
+  as aliases (`TaskScheduler = JobScheduler`, `TaskFunction`, `StartedTask`, `TaskTicket`, `InlineTaskScheduler`,
+  `using gfx::for_each_range`); its `ThreadTaskScheduler` is core's pool with a start hook naming the workers "physics task
+  N" in profiler traces (core cannot import the profiler). No other physics source changed.
+- **`gfx.core.binary`** (source/core/binary.cppm): `StoredValue`, `load_little_endian`, `store_little_endian` (8 to 64-bit
+  integers, signed too, floats), `align_up`, and `xxhash64` moved from `gfx.ui.atlas_format`, which re-exports it
+  (`using gfx::xxhash64;`: the UI's code and tests unchanged).
+- **`gfx.core.log`** (source/core/log.cppm/.cpp): `LogSeverity` {VERBOSE, INFORMATION, WARNING, CRITICAL} and the constants
+  `LOG_MESSAGE_CAPACITY` (480) and `DEFAULT_LOG_SEVERITY` (WARNING) in core's enums.cppm; `LogRecord`, `LogSink`,
+  `StandardErrorLogSink` (the default), `MemoryLogSink` (a ring of fixed slots: writes allocate nothing), `set_log_sink`,
+  `log_sink`, `set_log_severity`, `log_severity`, `log_enabled`, `write_log`, `complete_characters()` and the template
+  `log_message(severity, origin, format, arguments...)` formatting into a stack buffer with `std::format_to_n` (a cut
+  never splits a UTF-8 character).
+
+**The runtime** (`gfx::animation`, source/animation/, option `GFX_BUILD_ANIMATION` ON; links gfx::core and gfx::profiler,
+SIMDe privately; `gfx_require_decoupled` forbids graphics, platform, UI and physics):
+
+- `gfx.animation.enums`: `AnimationSubsystem` (BACKEND_LIBRARY "gfx::animation"), `AnimationAssetSection` (NAMES = 0,
+  SKELETONS = 1, stored values), `AssetVerification`, `AssetProblem` (13); constants `MAXIMUM_JOINTS` 256,
+  `NO_PARENT_JOINT`, `SOA_JOINTS` 4, `ROTATION_LENGTH_TOLERANCE` 10⁻³, `ANIMATION_ASSET_MAGIC` "GFXANIMA", version 1.0,
+  endianness tag, alignment 16, header size 64.
+- `gfx.animation.handles`: 7 handle kinds (Skeleton, AnimationClip, Skin, SkinnedMesh, AnimationGraph, Character,
+  RigProfile) and 5 identifier kinds (`JointName`, `ParameterName`, `ClipSlotName`, `EventName`, `CurveName`) with literals
+  `_joint`, `_parameter`, `_clip_slot`, `_event`, `_curve`; every handle and identifier explicitly instantiated at the end
+  of the module (§6 defect 13).
+- `gfx.animation.errors`: `AnimationError` (subsystem, operation, every problem, suggestion: "the description has N
+  problems:" then one indented line each) and `throw_unsupported()` → core `BackendCapabilityError`.
+- `gfx.animation.runtime`: `:transform` — `JointIndex`, `JointTransform` (TRS, 48 bytes), `AffineMatrix` (3 rows, 48
+  bytes, the palette layout), `SoaJointTransform` (ten lanes of four, 160 bytes), constexpr `to_affine`, `multiply`,
+  `transform_point/vector`, `translation_of`, `determinant`, `inverse`, `to_matrix4`, `is_finite`,
+  `is_valid_joint_transform`, `soa_group_count`, `soa_joint`/`set_soa_joint`; `:skeleton` — `JointDescription`,
+  `JointNameRecord`, `NameTable`, `SkeletonView` (spans; `find_joint` by identifier or text, `is_ancestor`, `hash`),
+  `skeleton_hash()` (FNV-1a 64), `Skeleton` (checks a description and reports **every** problem at once; all its data in
+  vectors so views survive a move; copy from a view); `:pose` — `LocalPoseBuffer`, `pose_joint`/`set_pose_joint`,
+  `copy_rest_pose`, `local_to_model()` and `JointMask` (fixed 256 weights; `from_joints` with descendants). Per-frame
+  functions are noexcept; a broken precondition (spans too small) logs a CRITICAL record and terminates.
+- SIMD kernels (runtime/pose_kernels.hpp/.cpp, plain TU on SIMDe): `compose_matrices` (four joints per iteration, 4×4
+  transposes) and `multiply_hierarchy`; each operation the constexpr reference's, in its order — **the kernels give the
+  constexpr functions' bits** (tested for 1 to 13 joints; the test fails when the diagonal's formula is reordered: checked).
+- `gfx.animation.format` (docs/animation-format.md, new): `asset_layout` (Header, SectionEntry, Names, Skeletons,
+  SkeletonRecord, JointNameEntry), `AssetHeader`, `AssetSection`, `AssetReadError` + `describe_asset_error()`,
+  **`AnimationAssetView::parse()` constexpr** (header, alignment in memory at run time, table, checksums, duplicates,
+  NAMES bounds, every skeleton check of the format document), run-time `name()`, `skeleton()` (typed spans in place),
+  `find_skeleton()`; `AnimationAssetWriter` (deduplicated names, skeletons, write()).
+- `gfx.animation` umbrella (re-exports gfx.core, gfx.core.math, gfx.core.jobs, gfx.core.log and the above).
+
+**Tests**: gfx_animation_tests (18: foundations 4, skeletons 4, poses 5, format 5 — a blob written by hand from the layout
+in a constant expression parses under `static_assert` and equals the writer's output byte for byte; 25 kinds of damage
+each found and named), gfx_animation_allocation_tests (1: 60 frames of parse, in-place skeleton, rest pose, two
+local_to_model, masks and lookups: 0 allocations), `AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation`;
+gfx_core_tests + JobSchedulerTest (3), BinaryTest (2), LogTest (5), LogDefaultsTest (1). launch.json lists both new
+executables.
+
+**Deviations** (for validation):
+
+1. **Only the runtime target exists**: `gfx::animation_import`, `gfx::animation_gpu` and `gfx::animation_physics` are created
+   by the phases that give them content (A2, A4, A7), and `GFX_BUILD_ANIMATION_IMPORT` with A2, rather than empty targets
+   now.
+2. **`gfx.core.binary`** instead of `gfx.core.hash`: xxHash64 needs little-endian loads, which the animation format uses
+   too, so both live in one module. The UI's own `atlas_layout::load/store` were left as they are.
+3. **The container writer is in the runtime** (`gfx.animation.format`), not in the import target: the tests need it now and
+   the importers' compiler will call it.
+4. **Physics' `ThreadTaskScheduler` stays a class** (derived from `ThreadJobScheduler`) to keep its worker names in traces;
+   the other physics names are aliases.
+5. **Log defaults**: WARNING and above in every build, to standard error (the design said "everything in Debug": test and
+   example output would fill with chatter); the entry point is `log_message()` (`log` is `std::log`'s name).
+6. **Skeleton hash is FNV-1a 64**, computed value by value (constexpr, allocation-free in `parse()`), rather than xxHash64
+   over a serialized buffer.
+
+**Found on the way**: libstdc++ 16's `std::start_lifetime_as_array<const T>` does not compile (its `asm` writes the
+storage); `start_lifetime_as_array<T>(const void*, n)` does. A local `constexpr` named in a lambda must be `static
+constexpr` (known gotcha, met again in a test).

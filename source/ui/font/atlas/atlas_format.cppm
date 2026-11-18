@@ -6,6 +6,7 @@
 export module gfx.ui.atlas_format;
 
 import std;
+import gfx.core.binary;
 import gfx.ui.enums;
 import gfx.ui.handles;
 import gfx.ui.unicode;
@@ -261,83 +262,8 @@ texel_format_fits(SdfKind kind,
 // xxHash64
 // =================================================================================================
 
-/// @brief XXH64 of @p bytes with @p seed (the xxHash algorithm by Yann Collet), the checksum of the
-///        format: computed at run time by the writer and readers, and in constant expressions.
-[[nodiscard]] constexpr auto
-xxhash64(std::span<const std::byte> bytes,
-         std::uint64_t seed = 0) noexcept -> std::uint64_t
-{
-    constexpr std::uint64_t PRIME_1 = 0x9E3779B185EBCA87ULL;
-    constexpr std::uint64_t PRIME_2 = 0xC2B2AE3D27D4EB4FULL;
-    constexpr std::uint64_t PRIME_3 = 0x165667B19E3779F9ULL;
-    constexpr std::uint64_t PRIME_4 = 0x85EBCA77C2B2AE63ULL;
-    constexpr std::uint64_t PRIME_5 = 0x27D4EB2F165667C5ULL;
-    const auto round = [](std::uint64_t accumulator, std::uint64_t input) constexpr
-    {
-        accumulator += input * PRIME_2;
-        return std::rotl(accumulator, 31) * PRIME_1;
-    };
-    const auto merge = [&](std::uint64_t accumulator, std::uint64_t value) constexpr
-    {
-        accumulator ^= round(0, value);
-        return accumulator * PRIME_1 + PRIME_4;
-    };
-    const std::size_t size = bytes.size();
-    std::size_t offset = 0;
-    std::uint64_t hash = 0;
-
-    // Stripes of 32 bytes into four lanes.
-    if (size >= 32)
-    {
-        std::uint64_t lane_1 = seed + PRIME_1 + PRIME_2;
-        std::uint64_t lane_2 = seed + PRIME_2;
-        std::uint64_t lane_3 = seed;
-        std::uint64_t lane_4 = seed - PRIME_1;
-        for (; offset + 32 <= size; offset += 32)
-        {
-            lane_1 = round(lane_1, atlas_layout::load<std::uint64_t>(bytes, offset));
-            lane_2 = round(lane_2, atlas_layout::load<std::uint64_t>(bytes, offset + 8));
-            lane_3 = round(lane_3, atlas_layout::load<std::uint64_t>(bytes, offset + 16));
-            lane_4 = round(lane_4, atlas_layout::load<std::uint64_t>(bytes, offset + 24));
-        }
-        hash = std::rotl(lane_1, 1) + std::rotl(lane_2, 7) + std::rotl(lane_3, 12) + std::rotl(lane_4, 18);
-        hash = merge(hash, lane_1);
-        hash = merge(hash, lane_2);
-        hash = merge(hash, lane_3);
-        hash = merge(hash, lane_4);
-    }
-    else
-    {
-        hash = seed + PRIME_5;
-    }
-    hash += size;
-
-    // The remaining bytes: 8, then 4, then 1 at a time.
-    for (; offset + 8 <= size; offset += 8)
-    {
-        hash ^= round(0, atlas_layout::load<std::uint64_t>(bytes, offset));
-        hash = std::rotl(hash, 27) * PRIME_1 + PRIME_4;
-    }
-    if (offset + 4 <= size)
-    {
-        hash ^= static_cast<std::uint64_t>(atlas_layout::load<std::uint32_t>(bytes, offset)) * PRIME_1;
-        hash = std::rotl(hash, 23) * PRIME_2 + PRIME_3;
-        offset += 4;
-    }
-    for (; offset < size; ++offset)
-    {
-        hash ^= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(bytes[offset])) * PRIME_5;
-        hash = std::rotl(hash, 11) * PRIME_1;
-    }
-
-    // Avalanche.
-    hash ^= hash >> 33;
-    hash *= PRIME_2;
-    hash ^= hash >> 29;
-    hash *= PRIME_3;
-    hash ^= hash >> 32;
-    return hash;
-}
+/// @brief XXH64 of a byte span (gfx.core.binary's; the checksum of the format, usable in constant expressions).
+using gfx::xxhash64;
 
 // =================================================================================================
 // Records

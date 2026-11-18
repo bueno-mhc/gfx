@@ -1,7 +1,8 @@
 # ==============================================================================
 # The gfx libraries: core (shared), the profiler (`import gfx.profiler;`, on core only), graphics (`import gfx;`),
 # platform (`import gfx.platform;`), the bridge between platform windows and graphics swapchains
-# (`import gfx.platform.graphics;`), the UI (`import gfx.ui;`) and physics (`import gfx.physics;`).
+# (`import gfx.platform.graphics;`), the UI (`import gfx.ui;`), physics (`import gfx.physics;`) and animation
+# (`import gfx.animation;`).
 # ==============================================================================
 add_subdirectory(core)
 add_subdirectory(profiler)
@@ -16,4 +17,7 @@ if(GFX_BUILD_UI)
 endif()
 if(GFX_BUILD_PHYSICS)
     add_subdirectory(physics)
+endif()
+if(GFX_BUILD_ANIMATION)
+    add_subdirectory(animation)
 endif()

@@ -28,8 +28,16 @@ target_sources(gfx_core
             math.cppm
             # A reader-writer lock that is fast on every platform (MinGW's std::shared_mutex is not); imported on its own.
             shared_mutex.cppm
+            # The job scheduler the libraries split work over (physics, animation); imported on its own.
+            jobs.cppm
+            # Little-endian loads and stores and xxHash64 of the binary formats (constexpr); imported on its own.
+            binary.cppm
+            # A small process-wide log (severity, origin, text) with replaceable sinks; imported on its own.
+            log.cppm
     PRIVATE
         errors.cpp
+        jobs.cpp
+        log.cpp
         math_kernels.cpp        # plain translation unit: SIMDe's headers cannot share one with import std
         shared_mutex_native.cpp) # plain translation unit: <windows.h> cannot share one with modules
 
