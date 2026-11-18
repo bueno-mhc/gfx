@@ -1,0 +1,772 @@
+// AnimationLibrary (aligned asset copies, objects built in code, graphs), the default policy, the CPU resolver, characters
+// and the AnimationSystem's update: releases, choices (overrides, the policy, intervals, the CPU budget), the characters'
+// work on the job scheduler, events merged in slot order, the frame report. Profiler scopes "Animation: ...".
+module;
+
+#define GFX_PROFILE_CATEGORY ::gfx::profiler::ProfilerCategory::ANIMATION
+#include <gfx/profiler.hpp>
+
+module gfx.animation.system;
+
+import std;
+import gfx.core.handles;
+import gfx.core.jobs;
+import gfx.core.math;
+import gfx.profiler;
+import gfx.animation.enums;
+import gfx.animation.handles;
+import gfx.animation.errors;
+import gfx.animation.runtime;
+import gfx.animation.format;
+import gfx.animation.graph;
+
+namespace gfx::animation
+{
+
+namespace
+{
+
+/// Releases storage allocated with ANIMATION_ASSET_ALIGNMENT.
+struct AlignedDelete
+{
+    void operator()(std::byte* bytes) const noexcept
+    {
+        ::operator delete(bytes, std::align_val_t{ANIMATION_ASSET_ALIGNMENT});
+    }
+};
+
+/// An asset's bytes, aligned for reading in place.
+struct AlignedBlob
+{
+    std::unique_ptr<std::byte, AlignedDelete> bytes{};
+    std::size_t size = 0;
+};
+
+[[noreturn]] void
+throw_bad_handle(std::string_view operation,
+                 std::string_view kind)
+{
+    throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
+                          .operation = std::string{operation},
+                          .problems = {std::format("the handle names no {} of this library", kind)},
+                          .suggestion = "use handles the library returned when the object was added"});
+}
+
+} // namespace
+
+// ================================================================================================= AnimationLibrary
+
+struct AnimationLibrary::Storage
+{
+    std::vector<AlignedBlob> blobs{};
+    std::vector<std::unique_ptr<Skeleton>> owned_skeletons{};
+    std::vector<std::unique_ptr<AnimationClip>> owned_clips{};
+    std::vector<std::unique_ptr<Skin>> owned_skins{};
+    std::vector<std::unique_ptr<SkinnedMesh>> owned_meshes{};
+    std::vector<SkeletonView> skeletons{};
+    std::vector<ClipView> clips{};
+    std::vector<SkinView> skins{};
+    std::vector<SkinnedMeshView> meshes{};
+    std::vector<SkinHandle> mesh_skins{};
+    std::vector<std::unique_ptr<AnimationGraph>> graphs{};
+};
+
+AnimationLibrary::AnimationLibrary()
+    : m_storage{std::make_unique<Storage>()}
+{
+}
+
+AnimationLibrary::~AnimationLibrary() = default;
+
+auto
+load_asset_file(const std::filesystem::path& path) -> std::vector<std::byte>
+{
+    std::ifstream file{path, std::ios::binary};
+    if (!file)
+    {
+        throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
+                              .operation = "load_asset_file",
+                              .problems = {std::format("'{}' cannot be opened", path.string())},
+                              .suggestion = "check the path (assets are made by gfx_add_animation_assets() or gfx_animation_importer)"});
+    }
+    std::vector<char> characters{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    std::vector<std::byte> bytes(characters.size());
+    std::ranges::transform(characters, bytes.begin(), [](char character) { return static_cast<std::byte>(character); });
+    return bytes;
+}
+
+auto
+AnimationLibrary::add_asset(std::span<const std::byte> blob) -> AssetContents
+{
+    // An aligned copy, validated, its contents registered.
+    AlignedBlob copy{.bytes = std::unique_ptr<std::byte, AlignedDelete>{static_cast<std::byte*>(::operator new(std::max<std::size_t>(blob.size(), 1),
+                                                                                                              std::align_val_t{ANIMATION_ASSET_ALIGNMENT}))},
+                     .size = blob.size()};
+    std::ranges::copy(blob, copy.bytes.get());
+    const std::span<const std::byte> bytes{copy.bytes.get(), copy.size};
+    const std::expected<AnimationAssetView, AssetReadError> view = AnimationAssetView::parse(bytes);
+    if (!view)
+    {
+        throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
+                              .operation = "AnimationLibrary::add_asset",
+                              .problems = {describe_asset_error(view.error())},
+                              .suggestion = "import the sources again (gfx_animation_importer)"});
+    }
+    Storage& storage = *m_storage;
+    AssetContents contents;
+    const std::size_t first_skin = storage.skins.size();
+    for (std::uint32_t index = 0; index < view->skeleton_count(); ++index)
+    {
+        contents.skeletons.push_back(SkeletonHandle::create(handle_key(), static_cast<std::uint32_t>(storage.skeletons.size()), 1));
+        storage.skeletons.push_back(view->skeleton(index));
+    }
+    for (std::uint32_t index = 0; index < view->clip_count(); ++index)
+    {
+        contents.clips.push_back(ClipHandle::create(handle_key(), static_cast<std::uint32_t>(storage.clips.size()), 1));
+        storage.clips.push_back(view->clip(index));
+    }
+    for (std::uint32_t index = 0; index < view->skin_count(); ++index)
+    {
+        contents.skins.push_back(SkinHandle::create(handle_key(), static_cast<std::uint32_t>(storage.skins.size()), 1));
+        storage.skins.push_back(view->skin(index));
+    }
+    for (std::uint32_t index = 0; index < view->mesh_count(); ++index)
+    {
+        contents.meshes.push_back(SkinnedMeshHandle::create(handle_key(), static_cast<std::uint32_t>(storage.meshes.size()), 1));
+        storage.meshes.push_back(view->mesh(index));
+        const std::uint32_t skin = view->mesh_skin(index);
+        storage.mesh_skins.push_back(skin == NO_SKIN ? SkinHandle{} : SkinHandle::create(handle_key(), static_cast<std::uint32_t>(first_skin + skin), 1));
+    }
+    storage.blobs.push_back(std::move(copy));
+    return contents;
+}
+
+auto
+AnimationLibrary::add_skeleton(Skeleton skeleton) -> SkeletonHandle
+{
+    Storage& storage = *m_storage;
+    storage.owned_skeletons.push_back(std::make_unique<Skeleton>(std::move(skeleton)));
+    storage.skeletons.push_back(storage.owned_skeletons.back()->view());
+    return SkeletonHandle::create(handle_key(), static_cast<std::uint32_t>(storage.skeletons.size() - 1), 1);
+}
+
+auto
+AnimationLibrary::add_clip(AnimationClip clip) -> ClipHandle
+{
+    Storage& storage = *m_storage;
+    storage.owned_clips.push_back(std::make_unique<AnimationClip>(std::move(clip)));
+    storage.clips.push_back(storage.owned_clips.back()->view());
+    return ClipHandle::create(handle_key(), static_cast<std::uint32_t>(storage.clips.size() - 1), 1);
+}
+
+auto
+AnimationLibrary::add_skin(Skin skin) -> SkinHandle
+{
+    Storage& storage = *m_storage;
+    storage.owned_skins.push_back(std::make_unique<Skin>(std::move(skin)));
+    storage.skins.push_back(storage.owned_skins.back()->view());
+    return SkinHandle::create(handle_key(), static_cast<std::uint32_t>(storage.skins.size() - 1), 1);
+}
+
+auto
+AnimationLibrary::add_mesh(SkinnedMesh mesh,
+                           SkinHandle skin) -> SkinnedMeshHandle
+{
+    Storage& storage = *m_storage;
+    if (skin.is_valid())
+    {
+        static_cast<void>(this->skin(skin));
+    }
+    storage.owned_meshes.push_back(std::make_unique<SkinnedMesh>(std::move(mesh)));
+    storage.meshes.push_back(storage.owned_meshes.back()->view());
+    storage.mesh_skins.push_back(skin);
+    return SkinnedMeshHandle::create(handle_key(), static_cast<std::uint32_t>(storage.meshes.size() - 1), 1);
+}
+
+auto
+AnimationLibrary::add_graph(AnimationGraph graph) -> AnimationGraphHandle
+{
+    Storage& storage = *m_storage;
+    storage.graphs.push_back(std::make_unique<AnimationGraph>(std::move(graph)));
+    return AnimationGraphHandle::create(handle_key(), static_cast<std::uint32_t>(storage.graphs.size() - 1), 1);
+}
+
+auto
+AnimationLibrary::skeleton(SkeletonHandle handle) const -> SkeletonView
+{
+    if (!handle.is_valid() || handle.index(handle_key()) >= m_storage->skeletons.size())
+    {
+        throw_bad_handle("AnimationLibrary::skeleton", "skeleton");
+    }
+    return m_storage->skeletons[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::clip(ClipHandle handle) const -> ClipView
+{
+    if (!handle.is_valid() || handle.index(handle_key()) >= m_storage->clips.size())
+    {
+        throw_bad_handle("AnimationLibrary::clip", "clip");
+    }
+    return m_storage->clips[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::skin(SkinHandle handle) const -> SkinView
+{
+    if (!handle.is_valid() || handle.index(handle_key()) >= m_storage->skins.size())
+    {
+        throw_bad_handle("AnimationLibrary::skin", "skin");
+    }
+    return m_storage->skins[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::mesh(SkinnedMeshHandle handle) const -> SkinnedMeshView
+{
+    if (!handle.is_valid() || handle.index(handle_key()) >= m_storage->meshes.size())
+    {
+        throw_bad_handle("AnimationLibrary::mesh", "mesh");
+    }
+    return m_storage->meshes[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::mesh_skin(SkinnedMeshHandle handle) const -> SkinHandle
+{
+    static_cast<void>(mesh(handle));
+    return m_storage->mesh_skins[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::graph(AnimationGraphHandle handle) const -> const AnimationGraph&
+{
+    if (!handle.is_valid() || handle.index(handle_key()) >= m_storage->graphs.size())
+    {
+        throw_bad_handle("AnimationLibrary::graph", "graph");
+    }
+    return *m_storage->graphs[handle.index(handle_key())];
+}
+
+auto
+AnimationLibrary::find_clip(std::string_view name) const noexcept -> std::optional<ClipHandle>
+{
+    for (std::size_t index = 0; index < m_storage->clips.size(); ++index)
+    {
+        if (m_storage->clips[index].name() == name)
+        {
+            return ClipHandle::create(handle_key(), static_cast<std::uint32_t>(index), 1);
+        }
+    }
+    return std::nullopt;
+}
+
+auto
+AnimationLibrary::find_skeleton(std::string_view name) const noexcept -> std::optional<SkeletonHandle>
+{
+    for (std::size_t index = 0; index < m_storage->skeletons.size(); ++index)
+    {
+        if (m_storage->skeletons[index].name() == name)
+        {
+            return SkeletonHandle::create(handle_key(), static_cast<std::uint32_t>(index), 1);
+        }
+    }
+    return std::nullopt;
+}
+
+// ================================================================================================= Policy and resolver
+
+auto
+DefaultExecutionPolicy::choose_path(const CharacterView& character,
+                                    const FrameContext&) const noexcept -> ExecutionChoice
+{
+    const SkinningPath skinning = character.has_mesh ? m_description.skinning : SkinningPath::NONE;
+    if (character.needs_cpu_pose || character.screen_coverage >= m_description.full_rate_coverage)
+    {
+        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 1};
+    }
+    if (character.screen_coverage >= m_description.half_rate_coverage)
+    {
+        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 2};
+    }
+    if (character.screen_coverage >= m_description.quarter_rate_coverage)
+    {
+        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 4};
+    }
+    return {.joints = JointSource::SKIPPED, .skinning = SkinningPath::NONE, .update_interval = 1};
+}
+
+void
+CpuAnimationResolver::resolve(std::span<const ResolveItem> items,
+                              const FrameContext&) noexcept
+{
+    for (const ResolveItem& item : items)
+    {
+        local_to_model(item.skeleton, item.local_pose, item.model_pose);
+        if (item.skin.size() > 0)
+        {
+            skinning_matrices(item.model_pose, item.skin, item.palette);
+        }
+        if (item.skinning == SkinningPath::CPU && item.mesh.vertex_count() > 0)
+        {
+            skin_vertices(item.mesh, item.palette, item.morph_weights, 0, item.vertices);
+        }
+    }
+}
+
+// ================================================================================================= AnimationSystem
+
+struct AnimationSystem::CharacterState
+{
+    explicit CharacterState(std::uint32_t event_capacity)
+        : events{event_capacity}
+    {
+    }
+
+    std::uint32_t generation = 0;
+    bool alive = false;
+    bool ever_evaluated = false;
+    std::unique_ptr<AnimationGraphInstance> instance{};
+    SkeletonView skeleton{};
+    SkinView skin{};
+    SkinnedMeshView mesh{};
+    std::vector<AffineMatrix> model{};
+    std::vector<AffineMatrix> palette{};
+    std::vector<SkinnedVertex> vertices{};
+    std::vector<float> morph_weights{};
+    AnimationEventQueue events;
+    Transform world{};
+    float bounding_radius = 1.0F;
+    std::uint32_t priority = 0;
+    bool wants_events = true;
+    std::optional<ExecutionChoice> override_choice{};
+    ExecutionChoice choice{};
+    Transform root_motion{};
+    GraphUpdateResult result{};
+    bool cpu_skinned = false;
+};
+
+struct AnimationSystem::State
+{
+    const AnimationLibrary* library = nullptr;
+    AnimationSystemDescription description{};
+    DefaultExecutionPolicy default_policy{};
+    const AnimationExecutionPolicy* policy = nullptr;
+    std::optional<ExecutionChoice> global_override{};
+    std::vector<std::unique_ptr<CharacterState>> slots{};
+    std::vector<std::uint32_t> free_slots{};
+    std::vector<std::uint32_t> releases{};
+    std::vector<std::uint32_t> active{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> budget_order{};
+    AnimationEventQueue events;
+    AnimationFrameReport report{};
+    CpuAnimationResolver resolver{};
+    std::uint32_t alive = 0;
+
+    explicit State(std::uint32_t event_capacity)
+        : events{event_capacity}
+    {
+    }
+};
+
+AnimationSystem::AnimationSystem(const AnimationLibrary& library,
+                                 AnimationSystemDescription description)
+    : m_state{std::make_unique<State>(description.event_capacity)}
+{
+    m_state->library = &library;
+    m_state->description = description;
+    m_state->description.characters_per_job = std::max(1U, description.characters_per_job);
+}
+
+AnimationSystem::~AnimationSystem() = default;
+
+auto
+AnimationSystem::create_character(const CharacterDescription& description) -> Character
+{
+    // What it plays, checked: the library's handles, a clip for every slot, a skin of its skeleton.
+    State& state = *m_state;
+    const AnimationLibrary& library = *state.library;
+    const AnimationGraph& graph = library.graph(description.graph);
+    const SkeletonView skeleton = library.skeleton(description.skeleton);
+    std::vector<ClipBinding> bindings;
+    for (const ClipSlotBinding& binding : description.clips)
+    {
+        bindings.push_back({.slot = binding.slot, .clip = library.clip(binding.clip)});
+    }
+    auto character = std::make_unique<CharacterState>(state.description.events_per_character);
+    character->instance = std::make_unique<AnimationGraphInstance>(graph, skeleton, bindings);
+    character->skeleton = skeleton;
+    character->model.assign(skeleton.joint_count(), AffineMatrix{});
+    if (description.mesh.is_valid())
+    {
+        const SkinHandle skin = library.mesh_skin(description.mesh);
+        if (!skin.is_valid() || library.skin(skin).parts().skeleton_hash != skeleton.hash())
+        {
+            throw AnimationError({.subsystem = AnimationSubsystem::CPU_RESOLVER,
+                                  .operation = "AnimationSystem::create_character",
+                                  .problems = {std::format("the mesh is {} skeleton '{}'", skin.is_valid() ? "skinned to another skeleton than" : "static, not skinned to",
+                                                           skeleton.name())},
+                                  .suggestion = "give characters meshes bound with a skin of their skeleton"});
+        }
+        character->skin = library.skin(skin);
+        character->mesh = library.mesh(description.mesh);
+        character->palette.assign(character->skin.size(), AffineMatrix{});
+        character->vertices.assign(character->mesh.vertex_count(), SkinnedVertex{});
+        character->morph_weights.assign(character->mesh.parts().morph_target_count, 0.0F);
+    }
+    character->world = description.world;
+    character->bounding_radius = description.bounding_radius;
+    character->priority = description.priority;
+    character->wants_events = description.wants_events;
+    character->alive = true;
+
+    // A slot, reused or new; the per-update lists reserved for every slot.
+    std::uint32_t slot = 0;
+    if (!state.free_slots.empty())
+    {
+        slot = state.free_slots.back();
+        state.free_slots.pop_back();
+        character->generation = state.slots[slot]->generation % 255U + 1U;
+        state.slots[slot] = std::move(character);
+    }
+    else
+    {
+        slot = static_cast<std::uint32_t>(state.slots.size());
+        character->generation = 1;
+        state.slots.push_back(std::move(character));
+    }
+    state.releases.reserve(state.slots.size());
+    state.free_slots.reserve(state.slots.size());
+    state.active.reserve(state.slots.size());
+    state.budget_order.reserve(state.slots.size());
+    ++state.alive;
+    return Character{*this, CharacterHandle::create(handle_key(), slot, state.slots[slot]->generation)};
+}
+
+void
+AnimationSystem::set_policy(const AnimationExecutionPolicy* policy) noexcept
+{
+    m_state->policy = policy;
+}
+
+void
+AnimationSystem::set_global_override(std::optional<ExecutionChoice> choice) noexcept
+{
+    m_state->global_override = choice;
+}
+
+auto
+AnimationSystem::events() const noexcept -> const AnimationEventQueue&
+{
+    return m_state->events;
+}
+
+auto
+AnimationSystem::character_count() const noexcept -> std::uint32_t
+{
+    return m_state->alive;
+}
+
+auto
+AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFrameReport&
+{
+    PROFILE_SCOPE("Animation: update");
+    const auto start = std::chrono::steady_clock::now();
+    State& state = *m_state;
+    AnimationFrameReport& report = state.report;
+    report = {.frame = frame.frame};
+
+    // Characters destroyed since the last update are released; the others listed in slot order.
+    for (const std::uint32_t slot : state.releases)
+    {
+        CharacterState& character = *state.slots[slot];
+        character.alive = false;
+        character.instance.reset();
+        state.free_slots.push_back(slot);
+        --state.alive;
+    }
+    state.releases.clear();
+    state.active.clear();
+    for (std::uint32_t slot = 0; slot < state.slots.size(); ++slot)
+    {
+        if (state.slots[slot]->alive)
+        {
+            state.active.push_back(slot);
+        }
+    }
+    report.characters = static_cast<std::uint32_t>(state.active.size());
+
+    // Choices: the character's override, the global one, else the policy; what cannot be honored falls back; intervals; the
+    // budget demotes the lowest priorities (the highest slots first among equals).
+    {
+        PROFILE_SCOPE("Animation: choose paths");
+        const AnimationExecutionPolicy& policy = state.policy != nullptr ? *state.policy : state.default_policy;
+        std::uint32_t evaluating = 0;
+        for (const std::uint32_t slot : state.active)
+        {
+            CharacterState& character = *state.slots[slot];
+            const float distance = length(character.world.position - frame.camera_position);
+            const CharacterView view{.character = CharacterHandle::create(handle_key(), slot, character.generation),
+                                     .screen_coverage = distance > 1.0e-4F ? character.bounding_radius * frame.projection_scale / distance
+                                                                           : std::numeric_limits<float>::max(),
+                                     .distance = distance,
+                                     .needs_cpu_pose = false,
+                                     .has_mesh = character.mesh.vertex_count() > 0,
+                                     .joint_count = character.skeleton.joint_count(),
+                                     .vertex_count = character.mesh.vertex_count(),
+                                     .priority = character.priority};
+            ExecutionChoice choice = character.override_choice ? *character.override_choice
+                                     : state.global_override ? *state.global_override
+                                                             : policy.choose_path(view, frame);
+            if (choice.joints == JointSource::TEXTURE_PLAYBACK)
+            {
+                choice.joints = JointSource::CPU_EVALUATION;
+                ++report.fallbacks;
+            }
+            if (choice.skinning == SkinningPath::GPU_COMPUTE || choice.skinning == SkinningPath::GPU_VERTEX)
+            {
+                // No GPU resolver here yet: palettes are made; vertices are skinned on the CPU.
+                choice.skinning = view.has_mesh ? SkinningPath::CPU : SkinningPath::NONE;
+                report.fallbacks += view.has_mesh ? 1U : 0U;
+            }
+            if (!view.has_mesh)
+            {
+                choice.skinning = SkinningPath::NONE;
+            }
+            const std::uint32_t interval = std::max<std::uint32_t>(1, choice.update_interval);
+            if (choice.joints == JointSource::CPU_EVALUATION && character.ever_evaluated && (frame.frame + slot) % interval != 0)
+            {
+                choice.joints = JointSource::PREVIOUS_POSE;
+            }
+            if (choice.joints == JointSource::CPU_EVALUATION)
+            {
+                ++evaluating;
+            }
+            character.choice = choice;
+        }
+        const std::uint32_t budget = state.description.cpu_evaluation_budget;
+        if (budget > 0 && evaluating > budget)
+        {
+            state.budget_order.clear();
+            for (const std::uint32_t slot : state.active)
+            {
+                const CharacterState& character = *state.slots[slot];
+                if (character.choice.joints == JointSource::CPU_EVALUATION && character.ever_evaluated)
+                {
+                    state.budget_order.emplace_back(character.priority, slot);
+                }
+            }
+            std::ranges::sort(state.budget_order, [](const auto& first, const auto& second) {
+                return first.first != second.first ? first.first < second.first : first.second > second.second;
+            });
+            const std::size_t demote = std::min<std::size_t>(evaluating - budget, state.budget_order.size());
+            for (std::size_t index = 0; index < demote; ++index)
+            {
+                state.slots[state.budget_order[index].second]->choice.joints = JointSource::PREVIOUS_POSE;
+            }
+            report.demoted = static_cast<std::uint32_t>(demote);
+        }
+    }
+
+    // The characters' work, in ranges on the scheduler: each touches its own state only.
+    {
+        PROFILE_SCOPE("Animation: characters");
+        const auto work = [&](std::uint32_t begin, std::uint32_t end) {
+            for (std::uint32_t index = begin; index < end; ++index)
+            {
+                const std::uint32_t slot = state.active[index];
+                CharacterState& character = *state.slots[slot];
+                character.events.clear();
+                character.cpu_skinned = false;
+                AnimationEventQueue* events = character.wants_events ? &character.events : nullptr;
+                const bool evaluate = character.choice.joints == JointSource::CPU_EVALUATION;
+                character.result = character.instance->update(frame.delta_seconds, events, slot, evaluate);
+                character.root_motion = character.result.root_motion;
+                if (!evaluate)
+                {
+                    continue;
+                }
+                character.ever_evaluated = true;
+                const ResolveItem item{.skeleton = character.skeleton,
+                                       .local_pose = character.instance->pose(),
+                                       .model_pose = character.model,
+                                       .skin = character.skin,
+                                       .palette = character.palette,
+                                       .mesh = character.mesh,
+                                       .morph_weights = character.morph_weights,
+                                       .vertices = character.vertices,
+                                       .skinning = character.choice.skinning};
+                state.resolver.resolve(std::span{&item, 1}, frame);
+                character.cpu_skinned = character.choice.skinning == SkinningPath::CPU;
+            }
+        };
+        for_each_range(state.description.scheduler, state.active.size(), state.description.characters_per_job, work);
+    }
+
+    // Events in slot order; counts.
+    {
+        PROFILE_SCOPE("Animation: events");
+        state.events.clear();
+        for (const std::uint32_t slot : state.active)
+        {
+            CharacterState& character = *state.slots[slot];
+            for (const FiredEvent& event : character.events.events())
+            {
+                state.events.push(event);
+            }
+            report.events_dropped += character.events.dropped();
+            report.transitions += character.result.transitions_started;
+            report.clips_sampled += character.result.clips_sampled;
+            switch (character.choice.joints)
+            {
+                case JointSource::CPU_EVALUATION: ++report.evaluated; break;
+                case JointSource::PREVIOUS_POSE: ++report.previous_pose; break;
+                case JointSource::SKIPPED: ++report.skipped; break;
+                case JointSource::TEXTURE_PLAYBACK: break;
+            }
+            report.cpu_skinned += character.cpu_skinned ? 1U : 0U;
+        }
+        report.events = static_cast<std::uint32_t>(state.events.events().size());
+        report.events_dropped += state.events.dropped();
+    }
+    report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    PROFILE_COUNTER("Animation: characters evaluated", report.evaluated);
+    return report;
+}
+
+// ================================================================================================= Character
+
+namespace
+{
+
+/// The state of @p handle's slot in @p state's slots.
+template<class State>
+auto
+slot_of(State& state,
+        std::uint32_t index) -> decltype(*state.slots[index])
+{
+    return *state.slots[index];
+}
+
+} // namespace
+
+Character::Character(Character&& other) noexcept
+    : m_system{std::exchange(other.m_system, nullptr)}
+    , m_handle{std::exchange(other.m_handle, CharacterHandle{})}
+{
+}
+
+auto
+Character::operator=(Character&& other) noexcept -> Character&
+{
+    if (this != &other)
+    {
+        Character released{std::move(*this)};
+        m_system = std::exchange(other.m_system, nullptr);
+        m_handle = std::exchange(other.m_handle, CharacterHandle{});
+    }
+    return *this;
+}
+
+Character::~Character()
+{
+    if (m_system != nullptr)
+    {
+        m_system->m_state->releases.push_back(m_handle.index(AnimationSystem::handle_key()));
+    }
+}
+
+auto
+Character::find_parameter(ParameterName name) const noexcept -> std::optional<GraphIndex>
+{
+    return graph_instance().graph().find_parameter(name);
+}
+
+void
+Character::set_parameter(GraphIndex parameter,
+                         float value) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->set_parameter(parameter, value);
+}
+
+void
+Character::set_parameter(ParameterName name,
+                         float value)
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->set_parameter(name, value);
+}
+
+void
+Character::fire(ParameterName name)
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->fire(name);
+}
+
+void
+Character::set_world_transform(const Transform& world) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).world = world;
+}
+
+auto
+Character::world_transform() const noexcept -> Transform
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).world;
+}
+
+void
+Character::set_override(std::optional<ExecutionChoice> choice) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).override_choice = choice;
+}
+
+void
+Character::store_pose_snapshot(std::span<const SoaJointTransform> pose) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->store_pose_snapshot(pose);
+}
+
+auto
+Character::root_motion() const noexcept -> Transform
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).root_motion;
+}
+
+auto
+Character::local_pose() const noexcept -> std::span<const SoaJointTransform>
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->pose();
+}
+
+auto
+Character::model_pose() const noexcept -> std::span<const AffineMatrix>
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).model;
+}
+
+auto
+Character::palette() const noexcept -> std::span<const AffineMatrix>
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).palette;
+}
+
+auto
+Character::skinned_vertices() const noexcept -> std::span<const SkinnedVertex>
+{
+    const auto& character = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key()));
+    return character.cpu_skinned ? std::span<const SkinnedVertex>{character.vertices} : std::span<const SkinnedVertex>{};
+}
+
+auto
+Character::last_choice() const noexcept -> ExecutionChoice
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).choice;
+}
+
+auto
+Character::graph_instance() const noexcept -> const AnimationGraphInstance&
+{
+    return *slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance;
+}
+
+} // namespace gfx::animation

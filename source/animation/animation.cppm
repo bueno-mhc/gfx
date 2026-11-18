@@ -14,3 +14,5 @@ export import gfx.animation.handles;
 export import gfx.animation.errors;
 export import gfx.animation.runtime;
 export import gfx.animation.format;
+export import gfx.animation.graph;
+export import gfx.animation.system;

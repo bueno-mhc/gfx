@@ -4,7 +4,8 @@ Status: **answers given 2026-11-17: every question of §9 as recommended.** The 
 phase and go on to the next without waiting for validation, every recommendation and deviation taken as accepted. **A0
 committed** (§10 "A0 as built"; Debug and Release 1642/1642). **A1 committed** (§10 "A1 as built"; Debug 1667/1667). **A2 committed** (§10 "A2 as built": importers through cgltf,
 ufbx and assimp — the user asked on 2026-11-18 for commercially usable MIT-like packages such as assimp —, the clip, skin and
-mesh sections, the build-time tool and embedding).
+mesh sections, the build-time tool and embedding). **A3 committed** (§10 "A3 as built": graphs checked at compile time, state machines with
+crossfades and inertialization, sync groups, the library, characters, the policy, the CPU resolver).
 
 The request (2026-11-17, five prompts): a production animation system over the existing graphics library and physics system —
 (1) the architecture: hybrid CPU/GPU resolution switched per character and per frame, a format-agnostic import pipeline
@@ -1521,3 +1522,84 @@ time).
 write them); an OBJ from ufbx has no mesh name (the compiler names it after the node or index); a keyframe-reduction test
 comparing quantized clips measured the quantization of a 60-unit range (16 bits: up to 4.6·10⁻⁴), not the reduction (now both
 clips exact).
+
+### A3 as built (2026-11-18)
+
+**Enumerations and constants** (gfx.animation.enums): `GraphNodeKind` {CLIP, BLEND, BLEND_SPACE_1D, BLEND_SPACE_2D, LAYERS,
+ADDITIVE, STATE_MACHINE, POSE_SNAPSHOT}, `ParameterKind` {FLOAT, INTEGER, BOOLEAN, TRIGGER}, `ConditionKind` {TRIGGERED, GREATER,
+LESS, EQUAL, IS_TRUE, IS_FALSE, STATE_ENDS, STATE_TIME}, `TransitionBlend` {CROSSFADE, INERTIALIZATION}, `BlendCurve` {LINEAR,
+SMOOTH}, `GraphProblem` (20 kinds), `JointSource`, `SkinningPath`; `MAXIMUM_GRAPH_NODES` 128, `…_PARAMETERS` 64, `…_STATES` 64,
+`…_TRANSITIONS` 128, `…_CONDITIONS` 256, `…_INPUTS` 256, `…_VALUES` 512, `…_MASKS` 16, `…_MASK_JOINTS` 128, `…_DEPTH` 16,
+`NO_GRAPH_NODE`, `DEFAULT_EVENT_WEIGHT_THRESHOLD` 0.5. The profiler gained `ProfilerCategory::ANIMATION` (bit 7).
+
+**Module `gfx.animation.graph`** (in gfx::animation): `:definition` — `AnimationGraphDefinition` (fixed arrays: parameters,
+nodes, inputs, blend-space values, states, transitions, conditions, masks, mask joints; names as string views), `GraphBuilder`
+(constexpr: `float/integer/boolean/trigger_parameter()`, `mask()`, `clip()`, `blend()`, `blend_space_1d/2d()`, `layers()`,
+`additive()`, `pose_snapshot()`, `state_machine(name, states, transitions)` with states by name, `set_event_weight_threshold()`),
+condition helpers `when_triggered/greater/less/equal/true/false/state_ends/state_time()`, `graph_problems()` (constexpr, every
+problem: names, duplicates, unknown nodes/parameters/states/masks, kinds, a node used twice or not under the root, input
+counts, blend-space positions, empty machines, **unreachable states**, values, depth, empty masks), **`make_animation_graph()`
+consteval** (a problem calls a non-constexpr `animation_graph_error_<problem>()`: the compiler names it) and
+`build_animation_graph()` (run time, unchecked); `:graph` — **`AnimationGraph`** (checked, every problem listed in its
+AnimationError; owns its names; clip slots without repeats, sync groups, pose buffers an evaluation needs, each state's clips,
+pre-order subtrees), `describe_graph_problems()`, `ClipBinding`, `GraphUpdateResult`, **`AnimationGraphInstance`** (per
+character: parameters, CLIP playbacks with cursors, state machines, inertialization offsets and the last two poses per machine,
+resolved masks (later mask entries win, descendants included), pose buffers, snapshot; everything allocated when made),
+constexpr **`inertialize()`** (Bollo's quintic: the offset at 0, nothing after the duration, the start velocity kept when it
+points to 0, the end brought forward when it would overshoot).
+
+**An update**: transitions (top-down through the active states only: a transition in progress ends after its duration; the
+first transition in order whose conditions hold starts unless the current one is not interruptible; the triggers it tested are
+consumed; any-state transitions never restart their own target; the target's sub-graph is reset), weights (blend t; 1D: the two
+neighbours; 2D: gradient bands, Johansen 2009; layers: the layer's parameter or constant; additive: the parameter; crossfade:
+the curve of elapsed/duration; inertialization: the target alone), clip times (sync groups: the heaviest clip leads, the others
+take its phase and wraps; clips that weigh nothing do not advance; a CLIP node's loop mode, not the clip's, decides), root motion
+(every non-additive clip's `root_motion_delta()` blended by weight, rotations in one hemisphere), events (clips weighing at least
+the graph's threshold), then the pose (inputs lighter than BLEND_WEIGHT_EPSILON not evaluated; override layers lerp joint by
+joint by weight × mask; additive inputs through `blend_poses()`; crossfades blend both states; inertialization adds the decayed
+offset of the last pose shown — translation, rotation as a rotation vector, scale — at the time since that pose), triggers
+cleared. An update without the pose keeps everything else going (times, transitions, root motion, events).
+
+**Module `gfx.animation.system`** (in gfx::animation): `AnimationLibrary` (assets copied to 16-byte-aligned storage and read in
+place, skeletons/clips/skins/meshes/graphs built in code; handles; `find_clip/find_skeleton`; `load_asset_file()`),
+`FrameContext`, `ExecutionChoice`, `CharacterView`, `AnimationExecutionPolicy`, **`DefaultExecutionPolicy`** (screen coverage
+bands → update interval 1/2/4, below the last band SKIPPED; a pose read on the CPU forces every frame), `ResolveItem`,
+`AnimationResolver`, **`CpuAnimationResolver`** (model pose, palette, CPU skinning), `ClipSlotBinding`, `CharacterDescription`,
+`AnimationFrameReport`, `AnimationSystemDescription`, **`Character`** (move-only; released at the next update; parameters,
+triggers, world transform, override, pose snapshot, root motion, local/model pose, palette, CPU-skinned vertices, last choice,
+graph state) and **`AnimationSystem`** (`create_character()` checks the library's handles, every slot bound, a mesh skinned to
+the character's skeleton, and allocates every buffer; `update()`: releases, the characters in slot order, choices — the
+character's override, the global override, the policy; TEXTURE_PLAYBACK and GPU skinning fall back (counted) until A5/A4; an
+interval not due keeps the previous pose; the CPU budget demotes the lowest priorities, the highest slots first among equals —,
+the characters' work in ranges on the job scheduler (each touches its own state: graph update, then the resolver), events merged
+in slot order, the report). Profiler scopes "Animation: update / choose paths / characters / events".
+
+**Benchmark**: `gfx_animation_benchmark --modes raw,system`: the system mode runs an AnimationSystem playing a state machine (a
+1D blend space of two synchronized clips under an additive layer masked to the upper body; a ONCE jump entered by
+inertialization and left by a crossfade, fired every 120 frames per character), every character evaluated every frame.
+**Release, this machine (median per frame): the system mode 100 characters 0.88 ms on 1 thread, 0.21 ms on 6, 0.22 ms on 32;
+500 characters 4.43 / 0.98 / 0.53 ms — within prompt 2's 1 ms / 100 and prompt 1's 2 ms / 500 on 6 threads**, graph and
+transitions included (the raw mode, three clips and three layers per character: 0.29 / 1.25 ms on 6 threads).
+
+**Tests**: gfx_animation_tests + 12 (AnimationGraphTest 9: a compile-time graph with static_asserts, every problem listed at run
+time, blends and both blend spaces, layers with a mask and an additive input, state machines (crossfade, consumed trigger, ONCE
+state ending, any-state transition), inertialization (the curve's properties; continuity at the switch, no turning back, no
+overshoot, the target reached), sync groups (the leader changes with the weights), events filtered by weight and root motion
+blended, pose snapshots, refused bindings; AnimationSystemTest 3: evaluation, palette = skinning_matrices(), CPU skinning =
+skin_vertices() bit for bit, release and slot reuse, refused names and bindings; policy bands and intervals, budget demotion,
+overrides; **48 characters for 90 frames on 1 and 8 threads: the same model poses and palettes bit for bit and the same events in
+the same order**), gfx_animation_allocation_tests + 1 (12 characters on 4 threads, a state machine with inertialization and a
+crossfade, sync groups, CPU skinning, events: 120 frames after 30, 0 allocations), compile-failure tests
+`AnimationGraphRejects{UnknownStates, UnreachableStates, TriggersUsedAsWeights}`, the profiler's enumeration test (ANIMATION).
+Mutation checked: without the inertialization offset, or with followers advancing on their own, the corresponding test fails.
+
+**Deviations** (taken as accepted):
+
+1. **Graphs are built through a `GraphBuilder` in a lambda** (`make_animation_graph([](GraphBuilder& graph) { … })`), nodes
+   referred to by index, instead of nested free functions: fixed-capacity storage the compiler can hold, the same checks.
+2. **Graphs are trees**: a node has one parent (NODE_USED_TWICE otherwise); a sub-graph used twice is written twice.
+3. **Event filtering by weight keeps a layered base's weight** (override layers do not lower it).
+4. **PREVIOUS_POSE and SKIPPED characters still update their graph without the pose** (times, transitions, root motion and
+   events go on every frame; only the pose and the palette are kept or skipped): root motion stays continuous at reduced rates.
+5. **Without a GPU resolver, GPU skinning paths fall back to CPU skinning** (reported as fallbacks); TEXTURE_PLAYBACK falls back
+   to evaluation until A5.

@@ -1384,6 +1384,24 @@ Original hard requirements (from the user's initial specification):
   derives the bind from `TransformLink` — consistent files only (the test FBX was fixed); ufbx OBJ meshes have no name;
   quantized 60-unit ranges err up to 4.6e-4. Bash heredocs with apostrophes still fail: patch scripts in the scratchpad via Write
   (patch_tool.py keeps line endings).
+- **Animation A3 as built (2026-11-18)** — docs/animation-design.md §10 "A3 as built" (5 deviations). Enums GraphNodeKind,
+  ParameterKind, ConditionKind, TransitionBlend, BlendCurve, GraphProblem (20), JointSource, SkinningPath; MAXIMUM_GRAPH_* capacities,
+  NO_GRAPH_NODE, DEFAULT_EVENT_WEIGHT_THRESHOLD 0.5 (generator scratchpad animation_enums.py `<phase>`; profiler gained
+  `ProfilerCategory::ANIMATION`, ALL_PROFILER_CATEGORIES 8 bits). Module **gfx.animation.graph** (source/animation/graph:
+  :definition = AnimationGraphDefinition fixed arrays + constexpr GraphBuilder in a lambda (`make_animation_graph([](GraphBuilder&
+  graph) {...})` consteval → non-constexpr `animation_graph_error_<problem>()`; `build_animation_graph()` run time) +
+  graph_problems(); :graph = AnimationGraph (checked, owns names, slots, sync groups, pose buffers, state clip lists, subtrees),
+  AnimationGraphInstance (update: transitions top-down through active states, triggers consumed, weights (1D neighbours, 2D gradient
+  bands), clip advance by the NODE's loop mode, sync followers take the leader's phase, root motion blended, events ≥ threshold,
+  pose; crossfade blends; **inertialization** = Bollo quintic `inertialize()` on offsets from the machine's last two poses), graphs
+  are trees). Module **gfx.animation.system** (source/animation/system): AnimationLibrary (aligned asset copies, objects in code),
+  DefaultExecutionPolicy (coverage bands → interval 1/2/4/SKIPPED), CpuAnimationResolver, Character (move-only, released at next
+  update), AnimationSystem (choices: overrides, policy, intervals, budget demotion by priority; for_each_range jobs; events merged by
+  slot; PREVIOUS_POSE/SKIPPED still update the graph without the pose). Benchmark `--modes raw,system`: Release system 100 chars
+  0.21 ms, 500 chars 0.98 ms on 6 threads. Tests: AnimationGraphTest 9, AnimationSystemTest 3 (1 vs 8 threads bit-identical),
+  allocation (system updates 0), compile-failure AnimationGraphRejects{UnknownStates, UnreachableStates, TriggersUsedAsWeights}.
+  Gotcha: the import scan of source/animation catches any draft directory (gpu/ excluded with -DEXCLUDE=gpu); a benchmark struct
+  named `Character` collided with gfx::animation::Character.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1794,7 +1812,8 @@ gfx/
 │                  transform/skeleton/pose partitions, skeleton.cpp, pose.cpp, pose_kernels.hpp/.cpp SIMDe plain TU),
 │                  format/ (format.cppm, format.cpp); A1 runtime clip/blending/events/skinning; A2 import/ (gfx.animation.import:
 │                  import/scene/settings/registry/compiler .cppm, gltf/fbx/assimp importers, assimp_scene.hpp/.cpp and
-│                  settings_json.hpp/.cpp plain TUs, tools/importer_tool.cpp); cmake/GfxAnimationAssets.cmake; tests/animation
+│                  settings_json.hpp/.cpp plain TUs, tools/importer_tool.cpp); A3 graph/ (graph.cppm, definition.cppm,
+│                  animation_graph.cppm/.cpp), system/ (system.cppm/.cpp); cmake/GfxAnimationAssets.cmake; tests/animation
 │                  (support modules, foundations/skeleton/pose/format/clip/blend/skinning/event/asset_sections tests,
 │                  allocation_test.cpp, import_test.cpp + import_test_support.cppm, embed_test.cpp + assets/capture.bvh/.json)
 ├── examples/windowed/  gfx_windowed_example (P6)
@@ -1952,11 +1971,12 @@ read-back regression found that way and fixed) committed at the user's request (
 performance sections, architecture.md §10, the physics comparison `gfx_physics_comparison` + launch configuration, `gfx::SharedMutex`,
 `StepStatistics::wall_seconds`) accepted with its 5 deviations and committed at the user's request (2026-11-14)**. Every phase of
 the profiler plan is built and accepted. |
-| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed** |
+| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed (1f0499e)**; **A3 (graphs checked at compile time, state machines with crossfade and inertialization, sync groups, library, characters, policy, CPU resolver) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1685**, 2026-11-18 (animation A2: + 14 gfx_animation_import_tests, + 3 AnimationAssetSectionsTest,
+Test count at last report: **1701**, 2026-11-18 (animation A3: + 12 gfx_animation_tests, + 1 allocation, + 3 compile-failure;
+Debug 1701/1701, Release 1701/1701 (541 s, 46 skips)). Before: **1685**, 2026-11-18 (animation A2: + 14 gfx_animation_import_tests, + 3 AnimationAssetSectionsTest,
 + 1 gfx_animation_embed_tests; Debug 1685/1685 (586 s), Release 1685/1685 (547 s, 46 skips); ctest from Bash this time: the
 linker-diagnostic detector passed). Before: **1667**, 2026-11-17 (animation A1: + 23 gfx_animation_tests, + 1 allocation, + 1
 AnimationBenchmark.Smoke; Debug 1667/1667; Release: the animation executables only, the full Release suite runs at the end of A2).

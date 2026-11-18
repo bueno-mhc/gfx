@@ -1,5 +1,5 @@
-# The animation benchmark: gfx_animation_benchmark [--characters 100,500] [--threads 1,6,0] [--frames 200] [--warm-up 20]
-# [--vertices 0] (benchmark.cpp tells what each does). A10 adds every budget of docs/animation-design.md §6, baselines and
+# The animation benchmark: gfx_animation_benchmark [--modes raw,system] [--characters 100,500] [--threads 1,6,0] [--frames 200]
+# [--warm-up 20] [--vertices 0] (benchmark.cpp tells what each does). A10 adds every budget of docs/animation-design.md §6, baselines and
 # a gate.
 add_executable(gfx_animation_benchmark benchmark.cpp)
 target_link_libraries(gfx_animation_benchmark PRIVATE gfx::animation gfx::project_options)

@@ -189,6 +189,24 @@ if(GFX_BUILD_UI)
     endif()
 endif()
 
+# ------------------------------------------------------------------------------ animation
+if(GFX_BUILD_ANIMATION)
+    gfx_add_compilation_failure_test(AnimationGraphRejectsUnknownStates
+        SOURCES animation/animation_graph_rejects_unknown_states.cpp
+        EXPECTED_DIAGNOSTIC "animation_graph_error_a_transition_names_an_unknown_state"
+        LIBRARIES gfx::animation)
+
+    gfx_add_compilation_failure_test(AnimationGraphRejectsUnreachableStates
+        SOURCES animation/animation_graph_rejects_unreachable_states.cpp
+        EXPECTED_DIAGNOSTIC "animation_graph_error_a_state_is_unreachable"
+        LIBRARIES gfx::animation)
+
+    gfx_add_compilation_failure_test(AnimationGraphRejectsTriggersUsedAsWeights
+        SOURCES animation/animation_graph_rejects_triggers_used_as_weights.cpp
+        EXPECTED_DIAGNOSTIC "animation_graph_error_a_parameter_is_used_as_another_kind"
+        LIBRARIES gfx::animation)
+endif()
+
 # ------------------------------------------------------------------------------ physics
 if(GFX_BUILD_PHYSICS)
     gfx_add_compilation_failure_test(PhysicsHandlesOfDifferentKindsDoNotCompare

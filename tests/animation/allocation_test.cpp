@@ -192,4 +192,90 @@ TEST(AnimationAllocationTest, SamplingBlendingSkinningEventsAndRootMotionAllocat
     EXPECT_GT(queue.capacity(), 0U);
 }
 
+TEST(AnimationAllocationTest, SystemUpdatesAllocateNothing)
+{
+    // Twelve characters on four threads playing a state machine (blend space with a sync group, a ONCE state entered by
+    // inertialization and left by a crossfade), skinned on the CPU, with events: 120 frames counted after 30.
+    constexpr AnimationGraphDefinition GRAPH = make_animation_graph([](GraphBuilder& graph) {
+        const GraphIndex speed = graph.float_parameter("speed");
+        const GraphIndex hop = graph.trigger_parameter("hop");
+        const GraphIndex move = graph.blend_space_1d(speed, {{0.0F, graph.clip("slow", {.sync_group = "feet"})}, {2.0F, graph.clip("fast", {.sync_group = "feet"})}});
+        const std::array to_hop{when_triggered(hop)};
+        const std::array back{when_state_ends()};
+        return graph.state_machine("root", {{"move", move}, {"hop", graph.clip("hop", {.loop = LoopMode::ONCE})}},
+                                   {{.from = "move", .to = "hop", .conditions = to_hop, .duration = 0.2F, .blend = TransitionBlend::INERTIALIZATION},
+                                    {.from = "hop", .to = "move", .conditions = back, .duration = 0.2F}});
+    });
+    const Skeleton humanoid = gfx::tests::humanoid();
+    const SkeletonView view = humanoid.view();
+    AnimationLibrary library;
+    std::vector<ClipSlotBinding> bindings;
+    const std::array<std::pair<std::string_view, float>, 3> clips{{{"slow", 1.2F}, {"fast", 0.7F}, {"hop", 0.5F}}};
+    for (const auto& [name, duration] : clips)
+    {
+        // Three joints swinging about +x over the clip (five keys each).
+        std::vector<float> times;
+        std::vector<float> rotations;
+        for (int key = 0; key <= 4; ++key)
+        {
+            times.push_back(duration * static_cast<float>(key) / 4.0F);
+            const Quaternion rotation = Quaternion::from_axis_angle({.x = 1.0F}, 0.4F * std::sin(static_cast<float>(key) * 1.5707963F));
+            rotations.insert(rotations.end(), {rotation.x, rotation.y, rotation.z, rotation.w});
+        }
+        const std::array tracks{ClipTrackDescription{.target = TrackTarget::ROTATION, .target_index = 3, .times = times, .values = rotations},
+                                ClipTrackDescription{.target = TrackTarget::ROTATION, .target_index = 7, .times = times, .values = rotations},
+                                ClipTrackDescription{.target = TrackTarget::ROTATION, .target_index = 14, .times = times, .values = rotations}};
+        const std::array events{ClipEventDescription{.time = duration * 0.5F, .name = name}};
+        bindings.push_back({.slot = ClipSlotName::from_name(name),
+                            .clip = library.add_clip(AnimationClip{view, {.name = name, .duration = duration, .tracks = tracks, .events = events}})});
+    }
+    std::vector<SkinJoint> joints;
+    for (std::uint32_t joint = 0; joint < view.joint_count(); ++joint)
+    {
+        joints.push_back({.joint = static_cast<JointIndex>(joint)});
+    }
+    const SkinHandle skin = library.add_skin(Skin{view, "body", joints});
+    std::vector<Vector3> positions(200, Vector3{.y = 1.0F});
+    std::vector<Vector3> normals(200, Vector3{.z = 1.0F});
+    std::vector<std::uint8_t> vertex_joints(200 * 4);
+    std::vector<float> weights(200 * 4, 0.25F);
+    for (std::size_t slot = 0; slot < vertex_joints.size(); ++slot)
+    {
+        vertex_joints[slot] = static_cast<std::uint8_t>(slot % view.joint_count());
+    }
+    const SkinnedMeshHandle mesh = library.add_mesh(SkinnedMesh{{.name = "body", .palette_size = view.joint_count(), .positions = positions, .normals = normals,
+                                                                 .joints = vertex_joints, .weights = weights}},
+                                                    skin);
+    const SkeletonHandle skeleton = library.add_skeleton(gfx::tests::humanoid());
+    const AnimationGraphHandle graph = library.add_graph(AnimationGraph{GRAPH});
+    ThreadJobScheduler threads{4};
+    AnimationSystem system{library, {.scheduler = &threads, .characters_per_job = 2}};
+    std::vector<Character> crowd;
+    for (int index = 0; index < 12; ++index)
+    {
+        crowd.push_back(system.create_character({.graph = graph, .skeleton = skeleton, .clips = bindings, .mesh = mesh,
+                                                 .world = {.position = {.z = 2.0F + static_cast<float>(index)}}}));
+        crowd.back().set_parameter("speed"_parameter, 0.15F * static_cast<float>(index));
+    }
+    const auto frame = [&](std::uint64_t number) {
+        if (number % 11 == 0)
+        {
+            crowd[number % crowd.size()].fire("hop"_parameter);
+        }
+        system.update({.delta_seconds = 1.0F / 60.0F, .frame = number});
+    };
+    for (std::uint64_t number = 0; number < 30; ++number)
+    {
+        frame(number);
+    }
+    const std::uint64_t allocations = allocations_of([&] {
+        for (std::uint64_t number = 30; number < 150; ++number)
+        {
+            frame(number);
+        }
+    });
+    EXPECT_EQ(allocations, 0U);
+    EXPECT_GT(system.events().capacity(), 0U);
+}
+
 } // namespace

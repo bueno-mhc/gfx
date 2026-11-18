@@ -1,11 +1,15 @@
-// The animation benchmark (docs/animation-design.md §6): characters of 100 joints, each frame sampling three quantized clips
-// of every joint, blending two override layers and an additive one masked to the upper body, computing model space and a
-// palette (and, when asked, skinning vertices on the CPU), split over a job scheduler. Prints the mean and median frame
-// times and the time per character for each character count and thread count. Later phases add their stages (graphs, GPU
-// skinning, IK, probes, ragdolls) and A10 adds baselines and a gate.
+// The animation benchmark (docs/animation-design.md §6): characters of 100 joints, split over a job scheduler, in two modes.
+// "raw": each frame samples three quantized clips of every joint, blends two override layers and an additive one masked to
+// the upper body, computes model space and a palette (and, when asked, skins vertices on the CPU) with the runtime's
+// functions. "system": the same characters made by an AnimationSystem playing a graph — a state machine whose locomotion
+// state is a 1D blend space of two synchronized clips under an additive layer masked to the upper body, and a ONCE jump
+// entered by inertialization and left by a crossfade, a jump fired every 120 frames per character — every character
+// evaluated every frame (the policy overridden). Prints the mean and median frame times and the time per character for
+// each mode, character count and thread count. Later phases add their stages (GPU skinning, IK, probes, ragdolls) and A10
+// adds baselines and a gate.
 //
-//   gfx_animation_benchmark [--characters 100,500] [--threads 1,6,0] [--frames 200] [--warm-up 20] [--vertices 0]
-//   (--threads 0: every hardware thread)
+//   gfx_animation_benchmark [--modes raw,system] [--characters 100,500] [--threads 1,6,0] [--frames 200] [--warm-up 20]
+//                           [--vertices 0]   (--threads 0: every hardware thread)
 import std;
 import gfx.animation;
 
@@ -14,6 +18,7 @@ namespace
 
 using namespace gfx;
 using namespace gfx::animation;
+using namespace gfx::animation::literals;
 
 /// Options of the command line.
 struct Options
@@ -23,7 +28,24 @@ struct Options
     std::uint32_t frames = 200;
     std::uint32_t warm_up = 20;
     std::uint32_t vertices = 0;
+    bool raw = true;
+    bool system = true;
 };
+
+/// The graph of the "system" mode.
+constexpr AnimationGraphDefinition BENCHMARK_GRAPH = make_animation_graph([](GraphBuilder& graph) {
+    const GraphIndex speed = graph.float_parameter("speed");
+    const GraphIndex lean = graph.float_parameter("lean", 0.5F);
+    const GraphIndex jump = graph.trigger_parameter("jump");
+    const GraphIndex upper = graph.mask("upper", {{.joint = "joint_10"}, {.joint = "joint_20"}, {.joint = "joint_30"}, {.joint = "joint_40"}});
+    const GraphIndex move = graph.blend_space_1d(speed, {{0.0F, graph.clip("first", {.sync_group = "feet"})}, {1.0F, graph.clip("second", {.sync_group = "feet"})}});
+    const GraphIndex layered = graph.layers(move, {{.node = graph.clip("additive"), .parameter = lean, .mask = upper, .mode = LayerBlendMode::ADDITIVE}});
+    const std::array to_jump{when_triggered(jump)};
+    const std::array back{when_state_ends()};
+    return graph.state_machine("root", {{"move", layered}, {"jump", graph.clip("jump", {.loop = LoopMode::ONCE})}},
+                               {{.from = "move", .to = "jump", .conditions = to_jump, .duration = 0.15F, .blend = TransitionBlend::INERTIALIZATION},
+                                {.from = "jump", .to = "move", .conditions = back, .duration = 0.25F}});
+});
 
 auto
 parse_list(std::string_view text) -> std::vector<std::uint32_t>
@@ -56,7 +78,13 @@ parse(std::span<char*> arguments) -> Options
             }
             return arguments[++index];
         };
-        if (argument == "--characters")
+        if (argument == "--modes")
+        {
+            const std::string_view modes = value();
+            options.raw = modes.contains("raw");
+            options.system = modes.contains("system");
+        }
+        else if (argument == "--characters")
         {
             options.characters = parse_list(value());
         }
@@ -142,7 +170,7 @@ make_clip(const SkeletonView& skeleton,
 }
 
 /// One character's storage.
-struct Character
+struct RawCharacter
 {
     std::array<std::vector<std::uint32_t>, 3> cursors{};
     std::array<std::vector<SoaJointTransform>, 3> sampled{};
@@ -205,12 +233,12 @@ main(int count,
         std::println("gfx_animation_benchmark: {} joints, 3 clips sampled (quantized), 2 override layers + 1 additive masked, model space, palette{}",
                      skeleton.joint_count(), options.vertices > 0 ? std::format(", {} vertices skinned on the CPU", options.vertices) : std::string{});
         std::println("{:>10} {:>8} {:>12} {:>12} {:>16}", "characters", "threads", "mean (ms)", "median (ms)", "per character (µs)");
-        for (const std::uint32_t character_count : options.characters)
+        for (const std::uint32_t character_count : options.raw ? options.characters : std::vector<std::uint32_t>{})
         {
-            std::vector<Character> characters(character_count);
+            std::vector<RawCharacter> characters(character_count);
             for (std::uint32_t index = 0; index < character_count; ++index)
             {
-                Character& character = characters[index];
+                RawCharacter& character = characters[index];
                 for (std::size_t clip = 0; clip < 3; ++clip)
                 {
                     character.cursors[clip].resize(views[clip].track_count());
@@ -233,7 +261,7 @@ main(int count,
                     for_each_range(&scheduler, characters.size(), 4, [&](std::uint32_t begin, std::uint32_t end) {
                         for (std::uint32_t index = begin; index < end; ++index)
                         {
-                            Character& character = characters[index];
+                            RawCharacter& character = characters[index];
                             for (std::size_t clip = 0; clip < 3; ++clip)
                             {
                                 character.times[clip] = advance_time(views[clip], character.times[clip], 1.0F / 60.0F).time;
@@ -259,6 +287,71 @@ main(int count,
                 const Summary summary = summarize(frame_times);
                 std::println("{:>10} {:>8} {:>12.3f} {:>12.3f} {:>16.2f}", character_count, threads, summary.mean, summary.median,
                              summary.median * 1000.0 / character_count);
+            }
+        }
+
+        // The system: a library of the same assets and the graph; every character evaluated every frame.
+        if (options.system)
+        {
+            AnimationLibrary library;
+            const SkeletonHandle skeleton_handle = library.add_skeleton(make_skeleton());
+            const SkeletonView system_skeleton = library.skeleton(skeleton_handle);
+            const std::array<std::string_view, 4> slots{"first", "second", "additive", "jump"};
+            std::vector<ClipSlotBinding> bindings;
+            for (std::size_t index = 0; index < slots.size(); ++index)
+            {
+                AnimationClip clip = make_clip(system_skeleton, static_cast<float>(index));
+                if (slots[index] == "additive")
+                {
+                    clip = make_additive_clip(clip, system_skeleton, system_skeleton.rest_pose());
+                }
+                bindings.push_back({.slot = ClipSlotName::from_name(slots[index]), .clip = library.add_clip(std::move(clip))});
+            }
+            const SkinHandle skin_handle = library.add_skin(Skin{system_skeleton, "benchmark", skin_joints});
+            const SkinnedMeshHandle mesh_handle = library.add_mesh(SkinnedMesh{{.name = "benchmark", .palette_size = 100, .positions = positions, .normals = normals,
+                                                                                .joints = vertex_joints, .weights = weights}},
+                                                                   skin_handle);
+            const AnimationGraphHandle graph = library.add_graph(AnimationGraph{BENCHMARK_GRAPH});
+            std::println("\nsystem: a state machine (a 1D blend space of 2 synchronized clips + an additive layer masked to the upper body; a jump "
+                         "by inertialization, back by crossfade), model space, palette{}",
+                         options.vertices > 0 ? std::format(", {} vertices skinned on the CPU", options.vertices) : std::string{});
+            std::println("{:>10} {:>8} {:>12} {:>12} {:>16}", "characters", "threads", "mean (ms)", "median (ms)", "per character (µs)");
+            for (const std::uint32_t character_count : options.characters)
+            {
+                for (const std::uint32_t thread_option : options.threads)
+                {
+                    const std::uint32_t threads = thread_option == 0 ? std::max(1U, std::thread::hardware_concurrency()) : thread_option;
+                    ThreadJobScheduler scheduler{threads};
+                    AnimationSystem system{library, {.scheduler = &scheduler, .characters_per_job = 4}};
+                    system.set_global_override(ExecutionChoice{.joints = JointSource::CPU_EVALUATION,
+                                                               .skinning = options.vertices > 0 ? SkinningPath::CPU : SkinningPath::NONE});
+                    std::vector<Character> characters;
+                    for (std::uint32_t index = 0; index < character_count; ++index)
+                    {
+                        characters.push_back(system.create_character({.graph = graph, .skeleton = skeleton_handle, .clips = bindings,
+                                                                      .mesh = options.vertices > 0 ? mesh_handle : SkinnedMeshHandle{},
+                                                                      .world = {.position = {.z = 2.0F}}}));
+                        characters.back().set_parameter("speed"_parameter, static_cast<float>(index % 11) / 10.0F);
+                    }
+                    std::vector<double> frame_times;
+                    for (std::uint32_t frame = 0; frame < options.warm_up + options.frames; ++frame)
+                    {
+                        for (std::uint32_t index = frame % 120; index < character_count; index += 120)
+                        {
+                            characters[index].fire("jump"_parameter);
+                        }
+                        const auto start = std::chrono::steady_clock::now();
+                        system.update({.delta_seconds = 1.0F / 60.0F, .frame = frame});
+                        const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+                        if (frame >= options.warm_up)
+                        {
+                            frame_times.push_back(elapsed.count());
+                        }
+                    }
+                    const Summary summary = summarize(frame_times);
+                    std::println("{:>10} {:>8} {:>12.3f} {:>12.3f} {:>16.2f}", character_count, threads, summary.mean, summary.median,
+                                 summary.median * 1000.0 / character_count);
+                }
             }
         }
         return 0;

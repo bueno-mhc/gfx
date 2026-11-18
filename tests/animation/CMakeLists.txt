@@ -10,6 +10,8 @@ gfx_add_test(gfx_animation_tests
         skinning_test.cpp
         event_test.cpp
         asset_sections_test.cpp
+        graph_test.cpp
+        system_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
 
@@ -44,5 +46,5 @@ endif()
 # gfx_require_decoupled in source/animation/CMakeLists.txt).
 set(_gfx_import_check ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 add_test(NAME AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation
-         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation"
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" -DEXCLUDE=gpu
                  -P ${_gfx_import_check})

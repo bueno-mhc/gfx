@@ -1,7 +1,8 @@
 # ==============================================================================
 # The animation libraries (docs/animation-design.md). A0 builds the runtime:
 #   gfx::animation   enumerations, handles, errors, joint transforms, skeletons, poses, masks, clips and their sampling,
-#                    root motion, blending, events, skins, meshes, CPU skinning, the `.gfxanim` format
+#                    root motion, blending, events, skins, meshes, CPU skinning, the `.gfxanim` format, animation graphs
+#                    (A3), the library, characters, the execution policy and the CPU resolver (A3)
 #                    (`import gfx.animation;`), on gfx::core (and the profiler) only: no graphics, no physics, which the
 #                    build checks (gfx_require_decoupled) along with the modules its sources import (tests/animation).
 #   gfx::animation_import  (A2, option GFX_BUILD_ANIMATION_IMPORT) the importers and asset compiler: glTF 2.0 through
@@ -38,6 +39,10 @@ target_sources(gfx_animation
             runtime/events.cppm
             runtime/skinning.cppm
             format/format.cppm
+            graph/graph.cppm
+            graph/definition.cppm
+            graph/animation_graph.cppm
+            system/system.cppm
     PRIVATE
         errors.cpp
         runtime/skeleton.cpp
@@ -47,7 +52,9 @@ target_sources(gfx_animation
         runtime/events.cpp
         runtime/skinning.cpp
         runtime/pose_kernels.cpp   # plain translation unit: SIMDe's headers cannot share one with import std
-        format/format.cpp)
+        format/format.cpp
+        graph/animation_graph.cpp
+        system/system.cpp)
 
 target_compile_features(gfx_animation PUBLIC cxx_std_23)
 target_link_libraries(gfx_animation

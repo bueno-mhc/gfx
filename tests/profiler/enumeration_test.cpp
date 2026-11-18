@@ -31,7 +31,8 @@ TEST(ProfilerEnumerationsTest, EveryEnumeratorIsSpelledAndParsed)
     EXPECT_EQ(gfx::to_string(ProfilerCategory::PHYSICS | ProfilerCategory::GPU), "PHYSICS | GPU");
     EXPECT_TRUE(has_all(ALL_PROFILER_CATEGORIES, ProfilerCategory::GENERAL | ProfilerCategory::APPLICATION));
     EXPECT_EQ(ALL_PROFILER_CATEGORIES & ~(ProfilerCategory::GENERAL | ProfilerCategory::PHYSICS | ProfilerCategory::GRAPHICS | ProfilerCategory::GPU
-                                          | ProfilerCategory::UI | ProfilerCategory::PLATFORM | ProfilerCategory::APPLICATION),
+                                          | ProfilerCategory::UI | ProfilerCategory::PLATFORM | ProfilerCategory::APPLICATION
+                                          | ProfilerCategory::ANIMATION),
               ProfilerCategory::NONE);
     EXPECT_EQ(PROFILER_TRACE_MAGIC.size(), 8U);
     EXPECT_TRUE(std::has_single_bit(DEFAULT_PROFILER_RING_CAPACITY));

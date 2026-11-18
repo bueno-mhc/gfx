@@ -58,6 +58,7 @@ enum class ProfilerCategory : std::uint32_t
     UI          = 1U << 4, ///< The UI library.
     PLATFORM    = 1U << 5, ///< Windows, events and input.
     APPLICATION = 1U << 6, ///< The application's own code.
+    ANIMATION   = 1U << 7, ///< The animation libraries (graphs, characters, resolvers).
 };
 
 /// @brief What a record says.
@@ -129,8 +130,8 @@ enum class SessionState : std::uint8_t
 ///        recording functions return at once.
 inline constexpr bool PROFILER_ENABLED = GFX_PROFILER_ENABLED != 0;
 
-/// @brief Every category (the seven bits of ProfilerCategory).
-inline constexpr ProfilerCategory ALL_PROFILER_CATEGORIES = static_cast<ProfilerCategory>((1U << 7U) - 1U);
+/// @brief Every category (the eight bits of ProfilerCategory).
+inline constexpr ProfilerCategory ALL_PROFILER_CATEGORIES = static_cast<ProfilerCategory>((1U << 8U) - 1U);
 
 /// @brief Bytes of one record in a thread's ring (half a cache line).
 inline constexpr std::size_t PROFILER_RECORD_SIZE = 32;
@@ -187,6 +188,7 @@ struct EnumerationTraits<profiler::ProfilerCategory>
         EnumeratorName{profiler::ProfilerCategory::UI, "UI"},
         EnumeratorName{profiler::ProfilerCategory::PLATFORM, "PLATFORM"},
         EnumeratorName{profiler::ProfilerCategory::APPLICATION, "APPLICATION"},
+        EnumeratorName{profiler::ProfilerCategory::ANIMATION, "ANIMATION"},
     };
 };
 

@@ -141,6 +141,98 @@ enum class ClipFlag : std::uint32_t
     ADDITIVE = 1U << 0, ///< Its values are deltas from a reference pose.
 };
 
+/// @brief A node of an animation graph.
+enum class GraphNodeKind : std::uint8_t
+{
+    CLIP,           ///< Samples the clip bound to a clip slot (its own time, speed, loop mode, sync group).
+    BLEND,          ///< Two inputs blended by a float parameter in [0, 1].
+    BLEND_SPACE_1D, ///< Inputs placed along a line, blended by a float parameter between the two nearest.
+    BLEND_SPACE_2D, ///< Inputs placed in a plane, blended by two float parameters (gradient-band weights).
+    LAYERS,         ///< A base and layers on top, each weighted by a parameter and masked, overriding or adding.
+    ADDITIVE,       ///< A base and an additive input (deltas) applied with a weight parameter.
+    STATE_MACHINE,  ///< States (sub-graphs) and transitions between them (crossfade or inertialization).
+    POSE_SNAPSHOT,  ///< A pose the application stored on the character (a ragdoll's last pose to get up from).
+};
+
+/// @brief The type of a graph parameter.
+enum class ParameterKind : std::uint8_t
+{
+    FLOAT,   ///< A real number (blend weights, blend-space coordinates, comparisons).
+    INTEGER, ///< A whole number (comparisons).
+    BOOLEAN, ///< True or false.
+    TRIGGER, ///< Set by fire(), cleared by the transition it lets through (or at the end of the update).
+};
+
+/// @brief What a transition condition tests.
+enum class ConditionKind : std::uint8_t
+{
+    TRIGGERED,  ///< A TRIGGER parameter was fired (and is consumed by the transition taken).
+    GREATER,    ///< A FLOAT or INTEGER parameter is greater than the value.
+    LESS,       ///< A FLOAT or INTEGER parameter is less than the value.
+    EQUAL,      ///< An INTEGER parameter equals the value.
+    IS_TRUE,    ///< A BOOLEAN parameter is true.
+    IS_FALSE,   ///< A BOOLEAN parameter is false.
+    STATE_ENDS, ///< The source state's clips reached their end (ONCE) or the value's fraction of their duration (LOOP).
+    STATE_TIME, ///< The source state has been active for at least the value in seconds.
+};
+
+/// @brief How a transition blends its source state into its target.
+enum class TransitionBlend : std::uint8_t
+{
+    CROSSFADE,       ///< Both states evaluated and blended over the duration.
+    INERTIALIZATION, ///< Only the target evaluated; the source's offset and velocity decay over the duration (quintic, Bollo).
+};
+
+/// @brief The shape of a crossfade's weight over its duration.
+enum class BlendCurve : std::uint8_t
+{
+    LINEAR, ///< Proportional to the elapsed fraction.
+    SMOOTH, ///< Smoothstep: 3t² − 2t³ (no jump in speed at either end).
+};
+
+/// @brief Why an animation graph is refused (compile errors name these; run-time checks list them).
+enum class GraphProblem : std::uint8_t
+{
+    CAPACITY_EXCEEDED,       ///< More nodes, parameters, states, transitions, conditions, values or masks than a graph holds.
+    MISSING_ROOT,            ///< The graph has no root node.
+    MISSING_NAME,            ///< A parameter, clip slot, state, mask or state machine has no name.
+    DUPLICATE_PARAMETER,     ///< Two parameters have the same name.
+    DUPLICATE_STATE,         ///< Two states of a state machine have the same name.
+    DUPLICATE_MASK,          ///< Two masks have the same name.
+    UNKNOWN_NODE,            ///< A node refers to a node that does not exist.
+    UNKNOWN_PARAMETER,       ///< A node or condition refers to a parameter that does not exist.
+    UNKNOWN_STATE,           ///< A transition names a state its state machine lacks.
+    UNKNOWN_MASK,            ///< A layer names a mask the graph lacks.
+    PARAMETER_KIND_MISMATCH, ///< A parameter is used as another kind (a trigger compared, a boolean blended).
+    NODE_USED_TWICE,         ///< A node has two parents (graphs are trees).
+    UNUSED_NODE,             ///< A node is neither the root nor under it.
+    WRONG_INPUT_COUNT,       ///< A node has a number of inputs its kind does not take.
+    BLEND_SPACE_POSITIONS,   ///< A blend space's positions are not increasing (1D) or two coincide (2D).
+    EMPTY_STATE_MACHINE,     ///< A state machine has no state.
+    UNREACHABLE_STATE,       ///< No transition leads to a state other than the initial one.
+    INVALID_VALUE,           ///< A duration, speed, weight or threshold is not finite or out of range.
+    TOO_DEEP,                ///< Nodes nest deeper than MAXIMUM_GRAPH_DEPTH.
+    EMPTY_MASK,              ///< A mask names no joint.
+};
+
+/// @brief Where a character's joints come from this frame.
+enum class JointSource : std::uint8_t
+{
+    CPU_EVALUATION,   ///< The graph evaluated on the CPU (and the procedural pipeline after it).
+    TEXTURE_PLAYBACK, ///< The GPU samples a baked bone matrix texture: no joint work on the CPU.
+    PREVIOUS_POSE,    ///< The last pose kept (update-rate level of detail).
+    SKIPPED,          ///< Culled: times advance (and events, when wanted), nothing is produced.
+};
+
+/// @brief Where a character's vertices are skinned this frame.
+enum class SkinningPath : std::uint8_t
+{
+    GPU_COMPUTE, ///< A compute pass writes skinned vertices every later pass reuses.
+    GPU_VERTEX,  ///< The application's vertex shader skins from the palette.
+    CPU,         ///< Skinned on the CPU into the character's vertices.
+    NONE,        ///< Not skinned (no mesh, or joints only).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -187,6 +279,42 @@ inline constexpr std::uint32_t ANIMATION_ASSET_ALIGNMENT = 16;
 
 /// @brief Bytes of the header at the start of a blob.
 inline constexpr std::uint32_t ANIMATION_ASSET_HEADER_SIZE = 64;
+
+/// @brief Nodes of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_NODES = 128;
+
+/// @brief Parameters of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_PARAMETERS = 64;
+
+/// @brief States of an animation graph (all its state machines), at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_STATES = 64;
+
+/// @brief Transitions of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_TRANSITIONS = 128;
+
+/// @brief Transition conditions of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_CONDITIONS = 256;
+
+/// @brief Inputs of the nodes of an animation graph (children and layers), at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_INPUTS = 256;
+
+/// @brief Blend-space coordinates of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_VALUES = 512;
+
+/// @brief Masks of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_MASKS = 16;
+
+/// @brief Joints named by the masks of an animation graph, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_MASK_JOINTS = 128;
+
+/// @brief How deep the nodes of an animation graph nest, at most.
+inline constexpr std::uint32_t MAXIMUM_GRAPH_DEPTH = 16;
+
+/// @brief "No node", "no parameter", "no mask", "any state" in graph definitions.
+inline constexpr std::uint16_t NO_GRAPH_NODE = 0xFFFF;
+
+/// @brief Events of clips contributing less than this weight are not reported (graphs may change it).
+inline constexpr float DEFAULT_EVENT_WEIGHT_THRESHOLD = 0.5F;
 
 } // namespace gfx::animation
 
@@ -336,6 +464,122 @@ struct EnumerationTraits<animation::ClipFlag>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::GraphNodeKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::GraphNodeKind::CLIP, "CLIP"},
+        EnumeratorName{animation::GraphNodeKind::BLEND, "BLEND"},
+        EnumeratorName{animation::GraphNodeKind::BLEND_SPACE_1D, "BLEND_SPACE_1D"},
+        EnumeratorName{animation::GraphNodeKind::BLEND_SPACE_2D, "BLEND_SPACE_2D"},
+        EnumeratorName{animation::GraphNodeKind::LAYERS, "LAYERS"},
+        EnumeratorName{animation::GraphNodeKind::ADDITIVE, "ADDITIVE"},
+        EnumeratorName{animation::GraphNodeKind::STATE_MACHINE, "STATE_MACHINE"},
+        EnumeratorName{animation::GraphNodeKind::POSE_SNAPSHOT, "POSE_SNAPSHOT"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::ParameterKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::ParameterKind::FLOAT, "FLOAT"},
+        EnumeratorName{animation::ParameterKind::INTEGER, "INTEGER"},
+        EnumeratorName{animation::ParameterKind::BOOLEAN, "BOOLEAN"},
+        EnumeratorName{animation::ParameterKind::TRIGGER, "TRIGGER"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::ConditionKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::ConditionKind::TRIGGERED, "TRIGGERED"},
+        EnumeratorName{animation::ConditionKind::GREATER, "GREATER"},
+        EnumeratorName{animation::ConditionKind::LESS, "LESS"},
+        EnumeratorName{animation::ConditionKind::EQUAL, "EQUAL"},
+        EnumeratorName{animation::ConditionKind::IS_TRUE, "IS_TRUE"},
+        EnumeratorName{animation::ConditionKind::IS_FALSE, "IS_FALSE"},
+        EnumeratorName{animation::ConditionKind::STATE_ENDS, "STATE_ENDS"},
+        EnumeratorName{animation::ConditionKind::STATE_TIME, "STATE_TIME"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::TransitionBlend>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::TransitionBlend::CROSSFADE, "CROSSFADE"},
+        EnumeratorName{animation::TransitionBlend::INERTIALIZATION, "INERTIALIZATION"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::BlendCurve>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::BlendCurve::LINEAR, "LINEAR"},
+        EnumeratorName{animation::BlendCurve::SMOOTH, "SMOOTH"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::GraphProblem>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::GraphProblem::CAPACITY_EXCEEDED, "CAPACITY_EXCEEDED"},
+        EnumeratorName{animation::GraphProblem::MISSING_ROOT, "MISSING_ROOT"},
+        EnumeratorName{animation::GraphProblem::MISSING_NAME, "MISSING_NAME"},
+        EnumeratorName{animation::GraphProblem::DUPLICATE_PARAMETER, "DUPLICATE_PARAMETER"},
+        EnumeratorName{animation::GraphProblem::DUPLICATE_STATE, "DUPLICATE_STATE"},
+        EnumeratorName{animation::GraphProblem::DUPLICATE_MASK, "DUPLICATE_MASK"},
+        EnumeratorName{animation::GraphProblem::UNKNOWN_NODE, "UNKNOWN_NODE"},
+        EnumeratorName{animation::GraphProblem::UNKNOWN_PARAMETER, "UNKNOWN_PARAMETER"},
+        EnumeratorName{animation::GraphProblem::UNKNOWN_STATE, "UNKNOWN_STATE"},
+        EnumeratorName{animation::GraphProblem::UNKNOWN_MASK, "UNKNOWN_MASK"},
+        EnumeratorName{animation::GraphProblem::PARAMETER_KIND_MISMATCH, "PARAMETER_KIND_MISMATCH"},
+        EnumeratorName{animation::GraphProblem::NODE_USED_TWICE, "NODE_USED_TWICE"},
+        EnumeratorName{animation::GraphProblem::UNUSED_NODE, "UNUSED_NODE"},
+        EnumeratorName{animation::GraphProblem::WRONG_INPUT_COUNT, "WRONG_INPUT_COUNT"},
+        EnumeratorName{animation::GraphProblem::BLEND_SPACE_POSITIONS, "BLEND_SPACE_POSITIONS"},
+        EnumeratorName{animation::GraphProblem::EMPTY_STATE_MACHINE, "EMPTY_STATE_MACHINE"},
+        EnumeratorName{animation::GraphProblem::UNREACHABLE_STATE, "UNREACHABLE_STATE"},
+        EnumeratorName{animation::GraphProblem::INVALID_VALUE, "INVALID_VALUE"},
+        EnumeratorName{animation::GraphProblem::TOO_DEEP, "TOO_DEEP"},
+        EnumeratorName{animation::GraphProblem::EMPTY_MASK, "EMPTY_MASK"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::JointSource>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::JointSource::CPU_EVALUATION, "CPU_EVALUATION"},
+        EnumeratorName{animation::JointSource::TEXTURE_PLAYBACK, "TEXTURE_PLAYBACK"},
+        EnumeratorName{animation::JointSource::PREVIOUS_POSE, "PREVIOUS_POSE"},
+        EnumeratorName{animation::JointSource::SKIPPED, "SKIPPED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::SkinningPath>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::SkinningPath::GPU_COMPUTE, "GPU_COMPUTE"},
+        EnumeratorName{animation::SkinningPath::GPU_VERTEX, "GPU_VERTEX"},
+        EnumeratorName{animation::SkinningPath::CPU, "CPU"},
+        EnumeratorName{animation::SkinningPath::NONE, "NONE"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -353,4 +597,12 @@ static_assert(verify<animation::LayerBlendMode>(), "EnumerationTraits<animation:
 static_assert(verify<animation::TrackTarget>(), "EnumerationTraits<animation::TrackTarget>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::KeyEncoding>(), "EnumerationTraits<animation::KeyEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::ClipFlag>(), "EnumerationTraits<animation::ClipFlag>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::GraphNodeKind>(), "EnumerationTraits<animation::GraphNodeKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::ParameterKind>(), "EnumerationTraits<animation::ParameterKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::ConditionKind>(), "EnumerationTraits<animation::ConditionKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::TransitionBlend>(), "EnumerationTraits<animation::TransitionBlend>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::BlendCurve>(), "EnumerationTraits<animation::BlendCurve>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::GraphProblem>(), "EnumerationTraits<animation::GraphProblem>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::JointSource>(), "EnumerationTraits<animation::JointSource>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::SkinningPath>(), "EnumerationTraits<animation::SkinningPath>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification
