@@ -108,12 +108,101 @@ FNV-1a hash, and no two joints with the same hash; the stored hierarchy hash equ
 transform finite with a rotation whose squared length is within `ROTATION_LENGTH_TOLERANCE` (10⁻³) of 1; the padding
 lanes exactly the identity.
 
+## `CLIPS` (kind 2), `SKINS` (kind 3), `MESHES` (kind 4)
+
+Each starts like `SKELETONS`: a uint32 count, a reserved uint32 (0), the records, then each record's arrays, every array
+16-byte aligned, after the records and within the section; offsets in records are from the start of the section. A
+section that refers to another needs it (`MISSING_SECTION` otherwise): clips need `NAMES` and `SKELETONS`, skins `NAMES`
+and `SKELETONS`, meshes `NAMES` (and `SKINS` for skinned meshes). Every record's reserved bytes are 0. The arrays hold the
+runtime's records byte for byte, so `clip()`, `skin()` and `mesh()` hand out typed spans into the blob.
+
+A **clip record** (112 bytes; `ClipView::Parts`):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | uint32 | the clip's name (index in `NAMES`) |
+| 4 | uint32 | the skeleton it animates (index in `SKELETONS`) |
+| 8 | float | duration in seconds (positive) |
+| 12 | uint8 | `LoopMode` |
+| 13 | uint8 | `RootMotionMode` |
+| 14 | uint16 | reserved (0) |
+| 16 | uint32 | `ClipFlag` (bit 0: additive) |
+| 20 | uint32 | the skeleton's joint count |
+| 24 | uint64 | the skeleton's `skeleton_hash()` |
+| 32 | uint32 | morph target count (weights its `MORPH_WEIGHT` tracks animate) |
+| 36 | uint32 | its `ROOT_TRANSLATION` track, or `NO_TRACK` (0xFFFFFFFF) |
+| 40 | uint32 | its `ROOT_ROTATION` track, or `NO_TRACK` |
+| 44 | uint32 | reserved (0) |
+| 48, 52 | uint32, uint32 | tracks: offset, count (24 bytes each, below) |
+| 56, 60 | uint32, uint32 | key times: offset, count (floats) |
+| 64, 68 | uint32, uint32 | `EXACT` key values: offset, count (floats) |
+| 72, 76 | uint32, uint32 | `QUANTIZED` key words: offset, count (uint16) |
+| 80, 84 | uint32, uint32 | ranges of quantized translations and scales: offset, count (six floats: minimum x, y, z, extent x, y, z) |
+| 88, 92 | uint32, uint32 | events: offset, count (16 bytes each: float time, uint32 name hash, uint32 name index, uint32 payload) |
+| 96, 100 | uint32, uint32 | curves: offset, count (8 bytes each: uint32 name hash, uint32 name index) |
+| 104 | 8 bytes | reserved (0) |
+
+A **track** (24 bytes; `ClipTrack`): uint32 target index (joint, morph target or curve; 0 for root motion), uint8
+`TrackTarget`, uint8 `Interpolation`, uint8 `KeyEncoding`, uint8 reserved (0), uint32 key count (at least 1), uint32 index
+of its first time, uint32 index of its first float (`EXACT`) or word (`QUANTIZED`), uint32 its range (quantized
+translations and scales). An `EXACT` key takes the target's components (3, rotations 4, weights and curves 1), three
+times that for `CUBIC_SPLINE` (in-tangent, value, out-tangent). A `QUANTIZED` key takes three words (translations and
+scales: each component over the track's range, minimum + word / 65535 × extent) or four (rotations: the three smaller
+components × √2 in [−1, 1], then the largest one's index); only joint tracks without tangents are quantized.
+
+Checked for every clip: name and skeleton present, the stored hash and joint count the skeleton's; duration finite and
+positive, loop and root-motion modes and flags known; every array in place; values finite, range extents not negative;
+for every track a known target, interpolation and encoding, at least one key, a target index in range (joints below the
+joint count, morph weights below the morph target count, curves below the curve count), **tracks ordered** — joints by
+joint (translation, rotation, scale), then morph weights, curves, root motion — with no target twice, keys within the
+arrays, a quantized rotation's largest-component index at most 3, **times strictly increasing within [0, duration]**; the
+root-motion tracks exactly the clip's `ROOT_*` tracks and present if and only if its root-motion mode is not `NONE`;
+events by time within the clip, named, their hashes their names'; curves named, hashed likewise.
+
+A **skin record** (32 bytes; `SkinView::Parts`): uint32 name, uint32 skeleton (index in `SKELETONS`), uint64 that
+skeleton's hash, uint32 palette size (1 to 256), uint32 offset of the palette's joints (uint16 each), uint32 offset of the
+inverse bind matrices (12 floats each: three rows of an affine matrix), 4 reserved bytes. Checked: name, skeleton and hash,
+palette size, every joint a joint of the skeleton, every matrix finite.
+
+A **mesh record** (80 bytes; `SkinnedMeshView::Parts`):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | uint32 | the mesh's name |
+| 4 | uint32 | its skin (index in `SKINS`), or `NO_SKIN` (0xFFFFFFFF) for a static mesh |
+| 8 | uint32 | vertex count |
+| 12 | uint32 | influences per vertex: 0 (static), 4 or 8 |
+| 16 | uint32 | palette size (at most its skin's, at most 256) |
+| 20 | uint32 | morph target count |
+| 24 | uint32 | index count (whole triangles) |
+| 28 | uint32 | morph delta count |
+| 32 | uint32 | flags: bit 0, the mesh has UVs |
+| 36 | uint32 | positions: vertex count × three floats |
+| 40 | uint32 | normals: vertex count × uint32 (`encode_direction()`: octahedral, 16 bits per coordinate) |
+| 44 | uint32 | tangents: vertex count × uint32 (`encode_tangent()`: octahedral, the sign in the last bit) |
+| 48 | uint32 | UVs: vertex count × two floats (with the flag) |
+| 52 | uint32 | joints: vertex count × influences bytes (palette indices) |
+| 56 | uint32 | weights: vertex count × influences uint16, each vertex's summing to exactly 65535 |
+| 60 | uint32 | indices: index count × uint32 |
+| 64 | uint32 | morph offsets: vertex count + 1 uint32 into the deltas (with morph targets) |
+| 68 | uint32 | morph deltas: 40 bytes each (uint32 target, position, normal, tangent deltas as three floats each) |
+| 72 | 8 bytes | reserved (0) |
+
+Checked: name and flags; a static mesh has no skin and no palette, a skinned one 4 or 8 influences, a skin of the asset
+and a palette within it; whole triangles; morph targets and deltas both present or both absent; every array in place;
+positions and UVs finite; every joint within the palette and every vertex's weights summing to 65535; every index naming a
+vertex; morph offsets from 0 to the delta count, never decreasing, each vertex's deltas in increasing target order, below
+the target count, finite.
+
 ## Reading and writing
 
 ```cpp
 gfx::animation::AnimationAssetWriter writer;
-writer.add_skeleton(skeleton);                        // a Skeleton built in code, or any SkeletonView
-const std::vector<std::byte> blob = writer.write();   // header, table, NAMES, SKELETONS, checksums
+const std::uint32_t body = writer.add_skeleton(skeleton);   // a Skeleton built in code, or any SkeletonView
+writer.add_clip(body, walk);                                  // an AnimationClip (or ClipView) of that skeleton
+const std::uint32_t skin = writer.add_skin(body, body_skin);  // a Skin of that skeleton
+writer.add_mesh(skin, body_mesh);                             // a SkinnedMesh bound with it (NO_SKIN: a static mesh)
+const std::vector<std::byte> blob = writer.write();           // header, table, sections with content, checksums
 
 const auto asset = gfx::animation::AnimationAssetView::parse(blob);   // std::expected<AnimationAssetView, AssetReadError>
 if (!asset)
@@ -121,9 +210,13 @@ if (!asset)
     throw std::runtime_error{gfx::animation::describe_asset_error(asset.error())};
 }
 const gfx::animation::SkeletonView skeleton = asset->skeleton(0);      // spans into the blob, which must outlive them
+const gfx::animation::ClipView walk = asset->clip(*asset->find_clip("walk"));
+const gfx::animation::SkinnedMeshView mesh = asset->mesh(0);           // bound with asset->skin(asset->mesh_skin(0))
 ```
 
-An embedded asset is checked by the compiler:
+Assets are usually made by the build: `gfx_add_animation_assets()` (`cmake/GfxAnimationAssets.cmake`) runs
+`gfx_animation_importer` on the sources with their settings and can embed the result in a C++ module. An embedded asset
+is checked by the compiler:
 
 ```cpp
 alignas(gfx::animation::ANIMATION_ASSET_ALIGNMENT) constexpr std::array<std::byte, N> HERO = { /* #embed "hero.gfxanim" */ };
@@ -137,7 +230,5 @@ expected and what was found, and what the check was; `describe_asset_error()` pr
 
 ## Sections planned
 
-Later phases add (values to be confirmed when each is built, appended after `SKELETONS`): clips (tracks, quantized keys,
-events, curves, root motion), skins (palettes and inverse bind matrices), meshes (vertex, skin and index streams laid out
-for upload), morph targets (per-vertex lists), bone matrix textures, vertex animation textures, morph-target textures and
-metadata (source paths, settings).
+Later phases add (values to be confirmed when each is built, appended after `MESHES`): bone matrix textures, vertex
+animation textures, morph-target textures and metadata (source paths, settings).

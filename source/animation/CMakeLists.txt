@@ -4,7 +4,11 @@
 #                    root motion, blending, events, skins, meshes, CPU skinning, the `.gfxanim` format
 #                    (`import gfx.animation;`), on gfx::core (and the profiler) only: no graphics, no physics, which the
 #                    build checks (gfx_require_decoupled) along with the modules its sources import (tests/animation).
-# Later phases add gfx::animation_import (A2), gfx::animation_gpu (A4) and gfx::animation_physics (A7).
+#   gfx::animation_import  (A2, option GFX_BUILD_ANIMATION_IMPORT) the importers and asset compiler: glTF 2.0 through
+#                    cgltf, FBX and OBJ through ufbx, BVH, Collada and the other formats of assimp, settings, keyframe
+#                    reduction, the `.gfxanim` writer's front end (`import gfx.animation.import;`), and the build-time tool
+#                    gfx_animation_importer behind gfx_add_animation_assets() (cmake/GfxAnimationAssets.cmake).
+# Later phases add gfx::animation_gpu (A4) and gfx::animation_physics (A7).
 # ==============================================================================
 include(GfxDependencies)
 include(GfxDecoupling)
@@ -50,3 +54,43 @@ target_link_libraries(gfx_animation
     PUBLIC gfx::core gfx::profiler
     PRIVATE gfx::project_options gfx::simde)
 gfx_require_decoupled(gfx_animation FORBIDDEN ${GFX_ANIMATION_FORBIDDEN_DEPENDENCIES})
+
+if(GFX_BUILD_ANIMATION_IMPORT)
+    # The importers: three readers fetched and pinned (cgltf, ufbx, assimp), JSON settings through nlohmann.
+    gfx_require_cgltf()
+    gfx_require_ufbx()
+    gfx_require_assimp()
+    gfx_require_nlohmann_json()
+    add_library(gfx_animation_import)
+    add_library(gfx::animation_import ALIAS gfx_animation_import)
+    target_sources(gfx_animation_import
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES
+                import/import.cppm
+                import/scene.cppm
+                import/settings.cppm
+                import/registry.cppm
+                import/compiler.cppm
+        PRIVATE
+            import/settings.cpp
+            import/settings_json.cpp    # plain translation unit: nlohmann's headers cannot share one with import std
+            import/registry.cpp
+            import/gltf_importer.cpp
+            import/fbx_importer.cpp
+            import/assimp_importer.cpp
+            import/assimp_scene.cpp     # plain translation unit: assimp's C++ headers cannot share one with import std
+            import/compiler.cpp)
+    target_compile_features(gfx_animation_import PUBLIC cxx_std_23)
+    target_link_libraries(gfx_animation_import
+        PUBLIC gfx::animation
+        PRIVATE gfx::project_options gfx::cgltf gfx::ufbx gfx::assimp gfx::nlohmann_json)
+    gfx_require_decoupled(gfx_animation_import FORBIDDEN ${GFX_ANIMATION_FORBIDDEN_DEPENDENCIES})
+
+    # The build-time tool.
+    add_executable(gfx_animation_importer import/tools/importer_tool.cpp)
+    target_link_libraries(gfx_animation_importer PRIVATE gfx::animation_import gfx::project_options)
+    include(GfxRuntimeDeployment)
+    gfx_deploy_runtime_dependencies(gfx_animation_importer)
+endif()

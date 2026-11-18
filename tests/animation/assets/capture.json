@@ -1,0 +1,12 @@
+{
+  "scale": 0.01,
+  "encoding": "QUANTIZED",
+  "clips": {
+    "capture": {
+      "name": "stride",
+      "root_motion": "TRANSLATION",
+      "root_joint": "Hips",
+      "events": [ { "time": 0.1666, "name": "footstep", "payload": 1 } ]
+    }
+  }
+}

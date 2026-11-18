@@ -16,7 +16,7 @@ TEST(AnimationFoundationsTest, EnumerationsAreSpelledAndParsed)
 {
     EXPECT_EQ(gfx::to_string(AnimationSubsystem::INVERSE_KINEMATICS), "INVERSE_KINEMATICS");
     EXPECT_EQ(gfx::from_string<AssetProblem>("MALFORMED_SECTION"), AssetProblem::MALFORMED_SECTION);
-    EXPECT_EQ(gfx::ENUMERATOR_COUNT<AnimationAssetSection>, 2U);
+    EXPECT_EQ(gfx::ENUMERATOR_COUNT<AnimationAssetSection>, 5U);
     EXPECT_EQ(std::to_underlying(AnimationAssetSection::SKELETONS), 1U) << "values stored in files never change";
     EXPECT_EQ(std::format("{}", AssetVerification::CHECKSUMS), "CHECKSUMS");
 }

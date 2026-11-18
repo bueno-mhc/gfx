@@ -9,6 +9,7 @@ gfx_add_test(gfx_animation_tests
         blend_test.cpp
         skinning_test.cpp
         event_test.cpp
+        asset_sections_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
 
@@ -17,6 +18,27 @@ gfx_add_test(gfx_animation_allocation_tests
     SOURCES allocation_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
+
+# The importers and the asset compiler on sources the tests write (glTF, FBX, OBJ, BVH and Collada; assimp against cgltf
+# and ufbx on the same scenes).
+if(GFX_BUILD_ANIMATION_IMPORT)
+    gfx_add_test(gfx_animation_import_tests
+        SOURCES import_test.cpp
+        MODULES import_test_support.cppm
+        LIBRARIES gfx::animation_import)
+
+    # An asset imported by the build (assets/capture.bvh through assimp, with its settings) and embedded in the program:
+    # verified by a static_assert, read at run time. The program itself links the runtime only.
+    include(GfxAnimationAssets)
+    gfx_add_test(gfx_animation_embed_tests
+        SOURCES embed_test.cpp
+        LIBRARIES gfx::animation)
+    gfx_add_animation_assets(gfx_animation_embed_tests
+        NAME capture
+        SOURCES assets/capture.bvh
+        SETTINGS assets/capture.json
+        EMBED MODULE gfx.tests.capture_asset NAMESPACE gfx::tests)
+endif()
 
 # The runtime's sources import only core, the profiler and the animation modules (the link check is
 # gfx_require_decoupled in source/animation/CMakeLists.txt).

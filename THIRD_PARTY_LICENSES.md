@@ -101,6 +101,27 @@ The FreeType License asks products that use FreeType to credit it in their docum
 
 > Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.
 
+The animation importer (`gfx_animation_importer`, the library `gfx::animation_import`, run by
+`gfx_add_animation_assets()`; option `GFX_BUILD_ANIMATION_IMPORT`) turns glTF, FBX, OBJ, BVH, Collada and the other
+formats below into `.gfxanim` files at build time. Programs contain the assets it writes, not its code, unless they link
+`gfx::animation_import` themselves (an editor, or a Debug build that imports at run time).
+
+| Component | Version | License | Copyright | Notes |
+|---|---|---|---|---|
+| [cgltf](https://github.com/jkuhlmann/cgltf) | 1.15 (commit 360db1a9) | MIT | 2018-2021 Johannes Kuhlmann; its JSON tokenizer jsmn: 2010 Serge A. Zaitsev (MIT) | glTF 2.0 (.gltf, .glb) |
+| [ufbx](https://github.com/ufbx/ufbx) | 0.23.1 (commit 26a482ae) | MIT OR Unlicense (public domain) | 2020 Samuli Raivio | FBX (binary and ASCII) and OBJ |
+| [assimp](https://github.com/assimp/assimp) (Open Asset Import Library) | 6.0.6 | BSD-3-Clause | 2006-2026 the assimp team | BVH, Collada, DirectX X, MD5, SMD, IQM, 3DS, PLY, STL (and glTF, FBX, OBJ on request); built without exporters |
+| zlib (in assimp) | 1.3 | Zlib | 1995-2022 Jean-loup Gailly and Mark Adler | assimp's own copy (compressed FBX, X) |
+| minizip (in assimp) | 1.1 | Zlib | 1998-2010 Gilles Vollant | Archives |
+| [pugixml](https://pugixml.org) (in assimp) | 1.15 | MIT | 2006-2026 Arseny Kapoulkine | Collada's XML |
+| [RapidJSON](https://rapidjson.org) (in assimp) | 1.1 | MIT | 2015 THL A29 Limited, a Tencent company, and Milo Yip | Header only: assimp's glTF reader |
+| [utfcpp](https://github.com/nemtrif/utfcpp) (in assimp) | 3.2 | BSL-1.0 | 2006 Nemanja Trifunovic | Header only |
+| [stb_image](https://github.com/nothings/stb) (in assimp) | 2.x | MIT OR Unlicense (public domain) | 2017 Sean Barrett | Header only: embedded textures |
+| OpenDDL-Parser (in assimp) | 0.5 | MIT | 2014 Kim Kulling | Compiled with assimp, unused by the formats built |
+| poly2tri (in assimp) | 0.3 | BSD-3-Clause | 2009-2018 the Poly2Tri contributors | Compiled with assimp (polygon triangulation) |
+| Clipper (in assimp) | 6.4 | BSL-1.0 | 2010-2017 Angus Johnson | Compiled with assimp, unused by the formats built |
+| Open3DGC (in assimp) | — | MIT | 2013 Khaled Mammou, Advanced Micro Devices, Inc. | Compiled with assimp (compressed glTF 1 meshes) |
+
 ## Tests
 
 | Component | Version | License | Copyright |

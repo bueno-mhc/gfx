@@ -52,8 +52,11 @@ enum class AnimationSubsystem : std::uint8_t
 ///        appended, never renumbered; readers skip kinds they do not know.
 enum class AnimationAssetSection : std::uint32_t
 {
-    NAMES = 0,     ///< UTF-8 names (joints, skeletons, later clips and events) referred to by index.
+    NAMES = 0,     ///< UTF-8 names (joints, skeletons, clips, events, curves, skins, meshes) referred to by index.
     SKELETONS = 1, ///< Skeletons: parents, rest poses (SoA groups), joint names.
+    CLIPS = 2,     ///< Clips: tracks, key times and values (exact or quantized), ranges, events, curves, root motion.
+    SKINS = 3,     ///< Skins: palettes of joints and inverse bind matrices.
+    MESHES = 4,    ///< Meshes: vertex, skin, index streams and per-vertex morph lists, laid out for upload.
 };
 
 /// @brief How much AnimationAssetView::parse() reads.
@@ -145,6 +148,9 @@ enum class ClipFlag : std::uint32_t
 /// @brief "No track": a clip without root motion has NO_TRACK as its root-motion tracks.
 inline constexpr std::uint32_t NO_TRACK = 0xFFFFFFFFU;
 
+/// @brief "No skin": a static mesh's skin in `.gfxanim` assets.
+inline constexpr std::uint32_t NO_SKIN = 0xFFFFFFFFU;
+
 /// @brief Joint influences of a vertex, at most (4 or 8 per mesh).
 inline constexpr std::uint32_t MAXIMUM_SKIN_INFLUENCES = 8;
 
@@ -216,6 +222,9 @@ struct EnumerationTraits<animation::AnimationAssetSection>
     static constexpr std::array NAMES{
         EnumeratorName{animation::AnimationAssetSection::NAMES, "NAMES"},
         EnumeratorName{animation::AnimationAssetSection::SKELETONS, "SKELETONS"},
+        EnumeratorName{animation::AnimationAssetSection::CLIPS, "CLIPS"},
+        EnumeratorName{animation::AnimationAssetSection::SKINS, "SKINS"},
+        EnumeratorName{animation::AnimationAssetSection::MESHES, "MESHES"},
     };
 };
 

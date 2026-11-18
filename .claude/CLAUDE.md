@@ -1362,6 +1362,28 @@ Original hard requirements (from the user's initial specification):
   skin_vertices in the GPU's order, SkinnedVertex 20 B). Benchmark gfx_animation_benchmark (benchmarks/animation; CTest
   AnimationBenchmark.Smoke): Release 100 chars 0.27 ms / 500 chars 1.23 ms on 6 threads. Tests: angles via 2·atan2(|v|,|w|) in
   double (acos of float dots cannot resolve < 3e-4 rad); allocation tests need noinline operator new in Release.
+- **Animation A2 as built (2026-11-18)** — docs/animation-design.md §10 "A2 as built" (5 deviations). **User (2026-11-18): "use
+  commercial available packages, as long as they are MIT or equivalent licensed, such as assimp"** → the own BVH reader was
+  replaced by **assimp 6.0.6** (BSD-3-Clause; `gfx_require_assimp()`: v6.0.6 archive 153 MB SHA-256 5f7ed412…7204c, static,
+  own zlib, importers BVH COLLADA X MD5 SMD IQM 3DS PLY STL GLTF FBX OBJ only, warnings not errors); cgltf 1.15 (360db1a9,
+  `gfx_require_cgltf()`, CGLTF_IMPLEMENTATION in a generated .c) and ufbx 0.23.1 (26a482ae, `gfx_require_ufbx()`) kept first for
+  glTF/FBX/OBJ. Target **`gfx::animation_import`** (option `GFX_BUILD_ANIMATION_IMPORT`; source/animation/import/): partitions
+  :scene (ImportedScene IR), :settings (JSON via nlohmann plain TU settings_json.cpp), :registry (ImporterPlugin, ImporterRegistry
+  content probe then extension, find_named, exported make_gltf/fbx/assimp_importer), :compiler (compile_asset); units
+  gltf_importer, fbx_importer (empty file refused), **assimp_importer.cpp + plain TU assimp_scene.cpp behind std-free
+  assimp_scene.hpp (Visitor of plain arrays; IOSystem serving the source from memory, other files from disk)**; post-process
+  Triangulate|JoinIdenticalVertices|SortByPType|FlipUVs (**no ValidateDataStructure: it refuses mesh-less scenes = every BVH**),
+  no skeleton dummy mesh, FBX pivots off, cm→m; BVH: assimp's semantics (six channels = translation replacing the offset),
+  EndSite_ leaves + synthesized constant channels dropped, clip "Motion" named after the file. Tool `gfx_animation_importer`
+  (+ `--importer glTF|FBX|assimp`), `gfx_add_animation_assets()` (+ IMPORTER). Format: sections **CLIPS 2 / SKINS 3 / MESHES 4**
+  (records byte for byte the runtime's; clip 112 B, track 24, mesh 80, skin 32; constexpr checks of everything), view
+  clip/skin/mesh accessors + find_clip/find_mesh, writer add_clip/add_skin/add_mesh, `NO_SKIN`. Tests: gfx_animation_import_tests
+  (14, incl. assimp vs cgltf on the same glTF, assimp vs ufbx on the same FBX, Collada, damaged sources × 3 importers),
+  AnimationAssetSectionsTest (3: round trip, 16 damages, 1000 random damages), **gfx_animation_embed_tests** (tests/animation/
+  assets/capture.bvh + capture.json embedded at build time, static_asserts). Facts: ufbx trusts a cluster's `Transform`, assimp
+  derives the bind from `TransformLink` — consistent files only (the test FBX was fixed); ufbx OBJ meshes have no name;
+  quantized 60-unit ranges err up to 4.6e-4. Bash heredocs with apostrophes still fail: patch scripts in the scratchpad via Write
+  (patch_tool.py keeps line endings).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1770,8 +1792,11 @@ gfx/
 │           (`.gfxanim`)
 ├── source/animation/ gfx.animation (A0): CMakeLists, enums/handles/errors .cppm, animation.cppm, runtime/ (runtime.cppm +
 │                  transform/skeleton/pose partitions, skeleton.cpp, pose.cpp, pose_kernels.hpp/.cpp SIMDe plain TU),
-│                  format/ (format.cppm, format.cpp); tests/animation (support module, foundations/skeleton/pose/format tests,
-│                  allocation_test.cpp)
+│                  format/ (format.cppm, format.cpp); A1 runtime clip/blending/events/skinning; A2 import/ (gfx.animation.import:
+│                  import/scene/settings/registry/compiler .cppm, gltf/fbx/assimp importers, assimp_scene.hpp/.cpp and
+│                  settings_json.hpp/.cpp plain TUs, tools/importer_tool.cpp); cmake/GfxAnimationAssets.cmake; tests/animation
+│                  (support modules, foundations/skeleton/pose/format/clip/blend/skinning/event/asset_sections tests,
+│                  allocation_test.cpp, import_test.cpp + import_test_support.cppm, embed_test.cpp + assets/capture.bvh/.json)
 ├── examples/windowed/  gfx_windowed_example (P6)
 ├── examples/ui_editor/ gfx_ui_editor_example (U10: render thread, docking editor, allocation check)
 ├── examples/physics/   gfx_physics_example (PH8: headless scene on Box3D or the reference backend, two cameras, checks)
@@ -1927,11 +1952,13 @@ read-back regression found that way and fixed) committed at the user's request (
 performance sections, architecture.md §10, the physics comparison `gfx_physics_comparison` + launch configuration, `gfx::SharedMutex`,
 `StepStatistics::wall_seconds`) accepted with its 5 deviations and committed at the user's request (2026-11-14)**. Every phase of
 the profiler plan is built and accepted. |
-| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")** |
+| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1667**, 2026-11-17 (animation A1: + 23 gfx_animation_tests, + 1 allocation, + 1
+Test count at last report: **1685**, 2026-11-18 (animation A2: + 14 gfx_animation_import_tests, + 3 AnimationAssetSectionsTest,
++ 1 gfx_animation_embed_tests; Debug 1685/1685 (586 s), Release 1685/1685 (547 s, 46 skips); ctest from Bash this time: the
+linker-diagnostic detector passed). Before: **1667**, 2026-11-17 (animation A1: + 23 gfx_animation_tests, + 1 allocation, + 1
 AnimationBenchmark.Smoke; Debug 1667/1667; Release: the animation executables only, the full Release suite runs at the end of A2).
 Before: **1642**, 2026-11-17 (animation A0: + 18 gfx_animation_tests, + 1 allocation test, + 1
 AnimationDecoupling, + 11 core (jobs 3, binary 2, log 6); Debug 1642/1642, Release 1642/1642). Before: **1611**, 2026-11-15 (contacts reported only when wanted: + 1 WorldsReportingNoContactsPublishNone, + 6

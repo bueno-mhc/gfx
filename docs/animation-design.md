@@ -2,7 +2,9 @@
 
 Status: **answers given 2026-11-17: every question of §9 as recommended.** The user then asked (2026-11-17) to commit each
 phase and go on to the next without waiting for validation, every recommendation and deviation taken as accepted. **A0
-committed** (§10 "A0 as built"; Debug and Release 1642/1642). **A1 committed** (§10 "A1 as built"; Debug 1667/1667).
+committed** (§10 "A0 as built"; Debug and Release 1642/1642). **A1 committed** (§10 "A1 as built"; Debug 1667/1667). **A2 committed** (§10 "A2 as built": importers through cgltf,
+ufbx and assimp — the user asked on 2026-11-18 for commercially usable MIT-like packages such as assimp —, the clip, skin and
+mesh sections, the build-time tool and embedding).
 
 The request (2026-11-17, five prompts): a production animation system over the existing graphics library and physics system —
 (1) the architecture: hybrid CPU/GPU resolution switched per character and per frame, a format-agnostic import pipeline
@@ -1289,7 +1291,7 @@ its budgets where it has one, reported and validated before the next. The user c
 |---|---|---|
 | **A0 Foundations** | targets, options, decoupling checks; enums, handles, errors; core additions (jobs, hash, log per Q6/Q15); `JointTransform`, `AffineMatrix`, SoA kernels on SIMDe; `Skeleton`, poses, masks; the `.gfxanim` container (layout, writer, constexpr parse) and docs/animation-format.md; allocation-test harness | unit tests, format round trips and corruption checks, decoupling CTests, physics suites unchanged after the scheduler move |
 | **A1 CPU sampling and blending** | clips (tracks, quantization, exact mode), cursors, STEP/LINEAR/CUBIC_SPLINE, blending (masks, additive), local→model, palettes, CPU skinning with morphs, root motion, events, `AnimationEventQueue`; `gfx_animation_benchmark` started | double-precision reference, allocation test, first measurements (100/500 characters) |
-| **A2 Import** | `ImportedScene`, glTF (cgltf), FBX/OBJ (ufbx), BVH, plugin registry + test plugin, compiler (ordering, influences, morph CSR, reduction, root motion, settings JSON), `gfx_animation_importer`, `gfx_add_animation_assets()` with EMBED + `static_assert`, the fuzzer | synthetic assets with known answers, pinned Khronos models, fuzz runs |
+| **A2 Import** | `ImportedScene`, glTF (cgltf), FBX/OBJ (ufbx), BVH and more (assimp, as built), plugin registry + test plugin, compiler (ordering, influences, morph CSR, reduction, root motion, settings JSON), `gfx_animation_importer`, `gfx_add_animation_assets()` with EMBED + `static_assert`, the fuzzer | synthetic assets with known answers, pinned Khronos models, fuzz runs |
 | **A3 Graph and CPU resolver** | graph descriptions + consteval checks, every node, state machines (crossfade, inertialization), sync groups, parameters, events filtering, root-motion blending; `Character`, `AnimationSystem`, `CpuAnimationResolver`, the policy (CPU paths), jobs, frame reports | graph tests, compile-failure tests, determinism across thread counts, budgets 1 ms / 100 and 2 ms / 500 |
 | **A4 GPU resolver** | `GpuAnimationResolver`: mesh upload, per-frame palettes, fused morph + skinning compute (4/8 influences), vertex-shader includes (buffer and bone-texture variants), outputs and states, hybrid switching, capability and device-loss fallbacks | CPU = GPU on both GPUs with validation, fallback tests on the fake device, budget 0.5 ms, allocation test |
 | **A5 Texture animation** | bone matrix textures, VAT, morph-target textures (build-time and run-time bakes), texture-playback characters, switching CPU ↔ texture | textures sampled on the GPU against CPU evaluation, a 10 000-instance crowd measured, budget 0.2 ms |
@@ -1438,3 +1440,84 @@ SkinningTest 6; EventTest 3), gfx_animation_allocation_tests + 1 (60 frames of a
 **Found on the way**: angles measured as `acos` of a float dot product cannot resolve less than ~3·10⁻⁴ rad (two separately
 normalized floats differ in their last bits); the tests measure `2 atan2(|v|, |w|)` of the relative rotation in double. Release
 builds need the replaced `operator new` `[[gnu::noinline]]` too (else `-Wmismatched-new-delete`).
+
+### A2 as built (2026-11-18)
+
+**User direction (2026-11-18)**: "For importing meshes and animations, use commercial available packages, as long as they are
+MIT or equivalent licensed, such as assimp." The hand-written BVH reader was replaced by **assimp 6.0.6** (BSD-3-Clause), which
+now reads BVH, Collada, DirectX X, MD5, SMD, IQM, 3DS, PLY and STL; cgltf (MIT) and ufbx (MIT or public domain) stay the
+first choice for glTF, FBX and OBJ (they keep cubic-spline tangents, ufbx's FBX axis/unit conversion and baking), and assimp
+reads those three too when asked.
+
+**Dependencies** (cmake/GfxDependencies.cmake, fetched and pinned): `gfx_require_cgltf()` (cgltf.h at 360db1a9, SHA-256,
+compiled once into `gfx::cgltf`), `gfx_require_ufbx()` (ufbx.h + ufbx.c at 26a482ae → `gfx::ufbx`), `gfx_require_assimp()`
+(GitHub archive of v6.0.6, 153 MB, SHA-256 5f7ed412…7204c; static, single precision, its own zlib, the twelve importers listed
+in the function only, no exporter/tool/test, warnings not errors; `_gfx_exclude_from_modules(assimp zlibstatic)`).
+
+**Target `gfx::animation_import`** (option `GFX_BUILD_ANIMATION_IMPORT`, dependent on `GFX_BUILD_ANIMATION`; decoupled like the
+runtime) — module `gfx.animation.import`:
+
+- `:scene` — the intermediate representation (`ImportedScene`: nodes, skins, meshes of primitives with any number of
+  influences, morph targets, clips of channels).
+- `:settings` — `AssetSettings`/`ClipSettings`/`EventSettings`/`CurveSettings`, `ImportError` (+ `describe_import_error()`),
+  `read_asset_settings()` (JSON through nlohmann in the plain unit settings_json.cpp; every problem with its path).
+- `:registry` — `ImporterPlugin`, `ImporterRegistry` (`with_builtins()`, `register_plugin()`, `find()` by content then
+  extension, `find_named()`), **exported factories** `make_gltf_importer()`, `make_fbx_importer()`, `make_assimp_importer()`,
+  `import_scene()`, `import_file()`.
+- `:compiler` — `compile_asset()` (skeleton = skins' joints and ancestors or every node; skins, meshes with influences limited
+  and normals computed, static meshes baked at rest and named after their mesh, node or index; clips mapped by node or by name;
+  rotation keys inserted where nlerp strays from slerp; skeleton-aware reduction; root motion, events, curves; quantized as
+  asked), `CompileReport`, `ANIMATION_IMPORTER_VERSION` 1.
+- Units: gltf_importer.cpp (cgltf), fbx_importer.cpp (ufbx; an empty file refused — ufbx reads an empty OBJ as an empty
+  scene), **assimp_importer.cpp + the plain unit assimp_scene.cpp behind the std-free assimp_scene.hpp** (a Visitor of plain
+  arrays, as settings_json): the source served from memory by an `IOSystem`, the files it names from the disk next to it;
+  triangulated, identical vertices joined, points and lines dropped, UVs top-left, no dummy skeleton mesh, FBX pivots folded,
+  centimeters converted; a node's meshes become the primitives of one mesh and the union of their bones its skin (bones name
+  nodes, offset matrices are the inverse binds); morph targets as deltas; morph-weight channels made dense; 25 ticks a second
+  when a source says nothing (assimp's convention). **BVH as assimp reads it**: rotations the product of the rotation channels
+  in the order listed; a joint with six channels takes its translation from them (the offset replaced, as captures expect);
+  the "EndSite_" leaves and the constant channels assimp synthesizes (one translation key at the offset, one scale key of 1)
+  dropped, so a capture played on another skeleton keeps that skeleton's bone lengths; its clip ("Motion") named after the file.
+- Tool `gfx_animation_importer` (`--output --settings --depfile --quiet --importer glTF|FBX|assimp --embed-module
+  --module-name --constant --namespace --embedding`) and **`gfx_add_animation_assets()`** (cmake/GfxAnimationAssets.cmake:
+  NAME, SOURCES, SETTINGS, IMPORTER, OUTPUT_VARIABLE, EMBED [MODULE, NAMESPACE, EMBEDDING, PUBLIC]; configure-time checks,
+  depfile; EMBED writes a module exporting `alignas(16) inline constexpr std::array<std::byte, N>` through `#embed`).
+
+**Format** (docs/animation-format.md): sections **CLIPS** (2), **SKINS** (3), **MESHES** (4) — the runtime's records byte for
+byte (clip record 112 bytes, track 24, range 24, event 16, curve 8; skin record 32 with uint16 joints and 48-byte matrices;
+mesh record 80 with every stream), each checked in constant expressions as fully as skeletons (references, ordering, times,
+values, weights summing to 65535, indices, morph lists); `AnimationAssetView::clip_count/clip_skeleton/clip/find_clip`,
+`skin_count/skin_skeleton/skin`, `mesh_count/mesh_skin/mesh/find_mesh`; `AnimationAssetWriter::add_clip/add_skin/add_mesh`
+(names re-indexed; a clip, skin or mesh that does not fit what the asset holds is refused). `AnimationAssetSection` gained
+CLIPS, SKINS, MESHES; constant `NO_SKIN`.
+
+**Tests**: gfx_animation_import_tests (14: glTF nodes/skins/meshes/morphs/animations, a compiled glTF skinned back onto its
+bind pose, BVH channels and units, OBJ static, FBX skeleton/skin/baked animation, reduction within the tolerance, settings,
+settings problems with paths, the registry, clips of other sources mapped by name, **assimp reading the glTF as cgltf does**
+(joints in model space at rest and at every key, the skinned quad, morph weights), **assimp reading the FBX as ufbx does**,
+**Collada joints and matrix animations**, **damaged sources** — each test source cut at six lengths and overwritten in its
+middle, given to all three importers: a scene or an ImportError, never an exception), gfx_animation_tests + 3
+(AnimationAssetSectionsTest: clips, skins and meshes read back in place equal to the originals with the same sampling and
+skinning bits; 16 kinds of damage each found and named; 1000 random damages refused or leaving assets that sample, collect
+events and skin safely), **gfx_animation_embed_tests** (1: tests/animation/assets/capture.bvh with capture.json imported by the
+build through assimp and embedded; `static_assert`s on the whole asset; the settings' rename, event and root motion at run
+time).
+
+**Deviations** (taken as accepted):
+
+1. **assimp instead of the own BVH reader** (the user's direction above); the plan's "BVH" importer is assimp's, and
+   assimp's BVH reading of position channels (translation = the channels, not offset + channels) is the rule now.
+2. **The fuzzer (Q17) is two deterministic mutation tests in the existing executables**, not an executable of its own: the
+   damaged-source test (all importers) and the random-damage test (the format, 1000 mutations, fixed seed); libstdc++
+   assertions are not turned on for them (Debug's bounds come from the format's own checks being exercised).
+3. **No pinned Khronos sample models**: the tests write their sources (glTF with an embedded buffer, ASCII FBX, BVH, OBJ,
+   Collada) so every expected value is known; the build-time test commits a 37-line BVH and its settings.
+4. **assimp's `aiProcess_ValidateDataStructure` is not used**: it refuses scenes without meshes, such as every BVH capture.
+5. **The test FBX was inconsistent and was fixed**: its tip cluster's `Transform` (identity) disagreed with its
+   `TransformLink`; ufbx trusts `Transform` (mesh to bone), assimp derives it from `TransformLink`. With a consistent file both
+   give the same inverse bind.
+
+**Found on the way**: ufbx and assimp read real FBX clusters alike only when `Transform` = TransformLink⁻¹ × mesh (as exporters
+write them); an OBJ from ufbx has no mesh name (the compiler names it after the node or index); a keyframe-reduction test
+comparing quantized clips measured the quantization of a 60-unit range (16 bits: up to 4.6·10⁻⁴), not the reduction (now both
+clips exact).

@@ -52,6 +52,9 @@ cmake_dependent_option(GFX_PHYSICS_BACKEND_GPU_XPBD "Build the GPU physics backe
 
 # The animation libraries (docs/animation-design.md): the runtime depends on gfx::core only.
 option(GFX_BUILD_ANIMATION "Build the animation libraries (skeletal animation on the CPU and the GPU, IK, ragdolls)" ON)
+cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
+                       "Build the animation importers and asset compiler (cgltf, ufbx and assimp; gfx_animation_importer)" ON
+                       "GFX_BUILD_ANIMATION" OFF)
 
 # The profiler (docs/profiler-performance-design.md): its PROFILE_* macros and recording functions record only with
 # GFX_PROFILER on (GFX_PROFILER_ENABLED 1); off, they produce no code. On by default in Debug builds; the `profile`
