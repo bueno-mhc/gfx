@@ -373,7 +373,7 @@
                 { "label": "physics GPU - GpuXpbdTest.*, Gpu/GpuPrimitivesTest.*, Gpu/GpuBvhTest.*, Gpu/GpuNarrowPhaseTest.*, Gpu/GpuXpbdRigidTest.*, Gpu/GpuXpbdJointTest.*, Gpu/GpuXpbdSoftBodyTest.*, Gpu/GpuXpbdEventTest.*, Gpu/GpuXpbdProfilingTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_tests.exe" },
                 { "label": "physics GPU allocations - Gpu/GpuXpbdAllocationTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_allocation_tests.exe" },
                 { "label": "physics conformance - Backends/RigidConformanceTest.*, Backends/JointConformanceTest.*, Backends/EventConformanceTest.*, Backends/SoftBodyConformanceTest.* (every backend)", "value": "physics/gfx_physics_conformance_tests.exe" },
-                { "label": "animation  - AnimationFoundationsTest.*, SkeletonTest.*, PoseTest.*, AnimationFormatTest.*", "value": "animation/gfx_animation_tests.exe" },
+                { "label": "animation  - AnimationFoundationsTest.*, SkeletonTest.*, PoseTest.*, AnimationFormatTest.*, ClipTest.*, BlendTest.*, SkinningTest.*, EventTest.*", "value": "animation/gfx_animation_tests.exe" },
                 { "label": "animation allocations - AnimationAllocationTest.*", "value": "animation/gfx_animation_allocation_tests.exe" },
                 { "label": "toolchain  - ToolchainTest.*", "value": "toolchain/gfx_toolchain_tests.exe" }
             ],

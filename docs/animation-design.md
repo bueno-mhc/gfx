@@ -2,7 +2,7 @@
 
 Status: **answers given 2026-11-17: every question of §9 as recommended.** The user then asked (2026-11-17) to commit each
 phase and go on to the next without waiting for validation, every recommendation and deviation taken as accepted. **A0
-committed** (§10 "A0 as built"; Debug and Release 1642/1642).
+committed** (§10 "A0 as built"; Debug and Release 1642/1642). **A1 committed** (§10 "A1 as built"; Debug 1667/1667).
 
 The request (2026-11-17, five prompts): a production animation system over the existing graphics library and physics system —
 (1) the architecture: hybrid CPU/GPU resolution switched per character and per frame, a format-agnostic import pipeline
@@ -1378,3 +1378,63 @@ executables.
 **Found on the way**: libstdc++ 16's `std::start_lifetime_as_array<const T>` does not compile (its `asm` writes the
 storage); `start_lifetime_as_array<T>(const void*, n)` does. A local `constexpr` named in a lambda must be `static
 constexpr` (known gotcha, met again in a test).
+
+### A1 as built (2026-11-17)
+
+**Core**: `Identifier::from_value(std::uint32_t)` (an identifier from a stored hash: events and assets keep hashes).
+
+**Enumerations** (gfx.animation.enums): `Interpolation` {STEP, LINEAR, CUBIC_SPLINE}, `LoopMode` {ONCE, LOOP}, `RootMotionMode`
+{NONE, TRANSLATION, TRANSLATION_AND_YAW, FULL}, `LayerBlendMode` {OVERRIDE, ADDITIVE}, `TrackTarget` {TRANSLATION, ROTATION,
+SCALE, MORPH_WEIGHT, CURVE, ROOT_TRANSLATION, ROOT_ROTATION}, `KeyEncoding` {EXACT, QUANTIZED}, `ClipFlag` (bitmask: ADDITIVE);
+constants `NO_TRACK`, `MAXIMUM_SKIN_INFLUENCES` 8, `BLEND_WEIGHT_EPSILON` 10⁻⁵.
+
+**Runtime partitions** (gfx.animation.runtime):
+
+- `:clip` — stored records read in place (`ClipTrack` 24 bytes, `TrackRange` 24, `ClipEventRecord` 16, `CurveRecord` 8),
+  constexpr quantization (`quantize_signed/unit`, smallest-three `quantize_rotation`/`dequantize_rotation` in four words),
+  `ClipView` (parts as spans; events, curves, root-motion track indices), `ClipTrackDescription`, `ClipEventDescription`,
+  `ClipDescription`, **`AnimationClip`** (every problem at once; rotations normalized; root motion extracted per mode so that
+  **M(t) ∘ J′(t) = J(t) at every key** — the root's translation and rotation keys merged on the union of their times; joint
+  tracks first by joint, then morph weights, curves, root motion; STEP and LINEAR joint tracks of two keys or more quantized
+  when asked, cubic and single keys exact; copy from a view), `make_additive_clip()` (keys and tangents mapped to deltas: the
+  maps are linear in the key), `ClipTime` + `advance_time()` (wraps counted, ONCE clamps), `sample_clip()` (per-track cursor:
+  the same key, the next one, or a binary search — **the same bits whatever the order of the times**), `sample_morph_weights()`,
+  `sample_curve()`, `sample_root_motion()`, `root_motion_delta()` (M(from)⁻¹ ∘ M(to), composed across wraps both ways).
+- `:blending` — `BlendLayer`, constexpr `additive_delta()`/`apply_additive()`, `blend_poses()` (override layers averaged with
+  rotations aligned to the running sum, uncovered joints at rest, additive layers in order, masks per joint; the output may be
+  a layer).
+- `:events` — `FiredEvent`, `AnimationEventQueue` (fixed capacity, drops counted), `collect_events()` (forward [from, to) per
+  segment across wraps, a ONCE clip's end included; backward (to, from] downward).
+- `:skinning` — constexpr octahedral directions (`encode/decode_direction`: 2 × 16 bits) and tangents (`encode/decode_tangent`:
+  x 16 bits, y 15, handedness in the top bit), `SkinJoint`, `SkinView`, `Skin`, `skinning_matrices()`, `MorphDelta` (40 bytes),
+  `SkinnedVertex` (20 bytes: position + two encoded directions, the GPU output layout), `SkinnedMeshView`, `SkinnedMesh`
+  (streams encoded; weights quantized to sum exactly 65535; morph targets compiled to per-vertex lists without zero deltas),
+  `quantize_weights()`, `skin_vertices()` (morph deltas in list order, then linear blend skinning in influence order with
+  weight = word × (1 / 65535): the order the GPU shader will follow).
+
+**Benchmark**: `gfx_animation_benchmark` (benchmarks/animation, `--characters`, `--threads`, `--frames`, `--warm-up`,
+`--vertices`; CTest `AnimationBenchmark.Smoke`, label example): characters of 100 joints sampling three quantized clips of
+every joint, two override layers and an additive one masked to the upper body, model space and a palette. **Release, this
+machine: 100 characters 1.24 ms on 1 thread, 0.27 ms on 6, 0.23 ms on 32; 500 characters 6.1 / 1.23 / 0.63 ms** — within
+prompt 2's 1 ms / 100 and prompt 1's 2 ms / 500 on 6 threads before the graph's own cost (A3). About 12 µs per character on
+one thread (the estimate was 5–7: sampling and blending are scalar so far; SIMD sampling is an A10 option if the graph's cost
+needs room).
+
+**Tests**: gfx_animation_tests + 23 (ClipTest 9: every interpolation against a double-precision evaluation, quantized keys
+within 2/65535 and 10⁻⁴ rad, cursors in any order, morph weights and curves, every problem at once, wraps, root motion
+rebuilt for the three modes on a root 0.3 m off the axis, deltas composed across wraps, additive clips; BlendTest 4;
+SkinningTest 6; EventTest 3), gfx_animation_allocation_tests + 1 (60 frames of a whole character: 0 allocations),
+`AnimationBenchmark.Smoke`. Mutation checked: without the shorter-way flip of LINEAR rotations two clip tests fail.
+
+**Deviations** (taken as accepted):
+
+1. **Key times are floats** (the design said 16-bit ratios of the duration): exact for every source frame rate; quantizing
+   them is left to the asset compiler's reduction if memory needs it.
+2. **Format sections for clips, skins and meshes come with the importers (A2)**: A1 builds the runtime types and their views
+   (laid out for in-place reading), A2 writes and reads them in `.gfxanim`.
+3. **Normals use the matrices' linear part** (no inverse transpose): exact for rotations and uniform scales, the usual
+   approximation of linear blend skinning under non-uniform scale.
+
+**Found on the way**: angles measured as `acos` of a float dot product cannot resolve less than ~3·10⁻⁴ rad (two separately
+normalized floats differ in their last bits); the tests measure `2 atan2(|v|, |w|)` of the relative rotation in double. Release
+builds need the replaced `operator new` `[[gnu::noinline]]` too (else `-Wmismatched-new-delete`).

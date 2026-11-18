@@ -1352,6 +1352,16 @@ Original hard requirements (from the user's initial specification):
   `std::start_lifetime_as_array<T>(const void*, n)` — `<const T>` fails in libstdc++ 16's asm; AnimationAssetWriter).
   Tests gfx_animation_tests (18; hand-written constexpr blob = writer output byte for byte; 25 damages), gfx_animation_allocation_tests
   (1), AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation, core JobSchedulerTest/BinaryTest/LogTest.
+- **Animation A1 as built (2026-11-17)** — docs/animation-design.md §10 "A1 as built" (3 deviations). Core
+  `Identifier::from_value()`. Enums Interpolation, LoopMode, RootMotionMode, LayerBlendMode, TrackTarget (incl. ROOT_*),
+  KeyEncoding, ClipFlag; NO_TRACK, MAXIMUM_SKIN_INFLUENCES 8, BLEND_WEIGHT_EPSILON. Runtime partitions :clip (ClipTrack 24 B
+  records, smallest-three rotations in 4 words, ClipView, AnimationClip extracting root motion so M∘J' = J at keys, additive
+  clips, advance_time, cursored sample_clip = same bits in any order, curves, morph weights, root_motion_delta across wraps),
+  :blending (blend_poses, additive_delta/apply_additive), :events (AnimationEventQueue, collect_events [from,to) / (to,from]),
+  :skinning (octahedral normals/tangents 32 bits, Skin, SkinnedMesh with weights summing to 65535 and per-vertex morph lists,
+  skin_vertices in the GPU's order, SkinnedVertex 20 B). Benchmark gfx_animation_benchmark (benchmarks/animation; CTest
+  AnimationBenchmark.Smoke): Release 100 chars 0.27 ms / 500 chars 1.23 ms on 6 threads. Tests: angles via 2·atan2(|v|,|w|) in
+  double (acos of float dots cannot resolve < 3e-4 rad); allocation tests need noinline operator new in Release.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1921,7 +1931,9 @@ the profiler plan is built and accepted. |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1642**, 2026-11-17 (animation A0: + 18 gfx_animation_tests, + 1 allocation test, + 1
+Test count at last report: **1667**, 2026-11-17 (animation A1: + 23 gfx_animation_tests, + 1 allocation, + 1
+AnimationBenchmark.Smoke; Debug 1667/1667; Release: the animation executables only, the full Release suite runs at the end of A2).
+Before: **1642**, 2026-11-17 (animation A0: + 18 gfx_animation_tests, + 1 allocation test, + 1
 AnimationDecoupling, + 11 core (jobs 3, binary 2, log 6); Debug 1642/1642, Release 1642/1642). Before: **1611**, 2026-11-15 (contacts reported only when wanted: + 1 WorldsReportingNoContactsPublishNone, + 6
 conformance runs; Debug 1611/1611 (596 s), Release 1611/1611 (596 s)). Before: **1604**, 2026-11-15 (follow-up after PF6, small worlds' passes and a large scene alone: + 4
 IslandRoundsFollowWhatTheLastStepUsed, + 1 PhysicsComparison.SingleWorld; Debug 1604/1604 (785 s); Release 1604/1604 (524 s; a first

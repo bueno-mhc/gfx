@@ -5,6 +5,10 @@ gfx_add_test(gfx_animation_tests
         skeleton_test.cpp
         pose_test.cpp
         format_test.cpp
+        clip_test.cpp
+        blend_test.cpp
+        skinning_test.cpp
+        event_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
 

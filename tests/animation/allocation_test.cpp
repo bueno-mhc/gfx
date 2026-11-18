@@ -15,8 +15,9 @@ std::atomic<std::uint64_t> g_allocations{0};
 
 } // namespace
 
-// Global allocation functions of this executable: counted while g_counting is set.
-auto
+// Global allocation functions of this executable: counted while g_counting is set. Never inlined, like the deletes: an
+// optimized caller would otherwise pair malloc() with operator delete (-Wmismatched-new-delete in Release builds).
+[[gnu::noinline]] auto
 operator new(std::size_t size) -> void*
 {
     if (g_counting.load(std::memory_order_relaxed))
@@ -30,7 +31,7 @@ operator new(std::size_t size) -> void*
     throw std::bad_alloc{};
 }
 
-auto
+[[gnu::noinline]] auto
 operator new[](std::size_t size) -> void*
 {
     return operator new(size);
@@ -117,6 +118,78 @@ TEST(AnimationAllocationTest, PosesMasksLookupsAndAssetReadsAllocateNothing)
     });
     EXPECT_EQ(allocations, 0U);
     EXPECT_TRUE(std::isfinite(checksum));
+}
+
+TEST(AnimationAllocationTest, SamplingBlendingSkinningEventsAndRootMotionAllocateNothing)
+{
+    // A clip of every interpolation and encoding with events and root motion, a skin, a morphed mesh; storage made first.
+    const Skeleton skeleton = gfx::tests::humanoid();
+    const std::array times{0.0F, 0.5F, 1.0F, 2.0F};
+    const std::array translations{0.0F, 1.0F, 0.0F, 0.1F, 1.0F, 0.5F, 0.0F, 1.0F, 1.0F, 0.2F, 1.0F, 2.0F};
+    const std::array rotations{0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.38268343F, 0.0F, 0.92387953F, 0.0F, 0.70710678F, 0.0F, 0.70710678F, 0.0F, 1.0F, 0.0F, 0.0F};
+    std::vector<float> cubic(times.size() * 9, 0.0F);
+    for (std::size_t key = 0; key < times.size(); ++key)
+    {
+        cubic[key * 9 + 3] = static_cast<float>(key);
+    }
+    const std::array tracks{ClipTrackDescription{.target = TrackTarget::TRANSLATION, .target_index = 0, .times = times, .values = translations},
+                            ClipTrackDescription{.target = TrackTarget::ROTATION, .target_index = 0, .times = times, .values = rotations},
+                            ClipTrackDescription{.target = TrackTarget::ROTATION, .target_index = 5, .interpolation = Interpolation::STEP, .times = times,
+                                                 .values = rotations},
+                            ClipTrackDescription{.target = TrackTarget::TRANSLATION, .target_index = 9, .interpolation = Interpolation::CUBIC_SPLINE,
+                                                 .times = times, .values = cubic}};
+    const std::array events{ClipEventDescription{.time = 0.25F, .name = "left"}, ClipEventDescription{.time = 1.25F, .name = "right"}};
+    const AnimationClip clip{skeleton, {.name = "walk", .duration = 2.0F, .tracks = tracks, .events = events, .root_motion = RootMotionMode::TRANSLATION_AND_YAW}};
+    std::vector<SkinJoint> joints;
+    for (std::uint32_t joint = 0; joint < skeleton.joint_count(); ++joint)
+    {
+        joints.push_back({.joint = static_cast<JointIndex>(joint)});
+    }
+    const Skin skin{skeleton, "body", joints};
+    std::vector<Vector3> positions(500, Vector3{.y = 1.0F});
+    std::vector<Vector3> normals(500, Vector3{.z = 1.0F});
+    std::vector<std::uint8_t> vertex_joints(500 * 4);
+    std::vector<float> weights(500 * 4, 0.25F);
+    for (std::size_t slot = 0; slot < vertex_joints.size(); ++slot)
+    {
+        vertex_joints[slot] = static_cast<std::uint8_t>(slot % skeleton.joint_count());
+    }
+    std::vector<Vector3> deltas(500, Vector3{.x = 0.1F});
+    const std::array morphs{MorphTargetDescription{.positions = deltas}};
+    const SkinnedMesh mesh{{.name = "body", .palette_size = skin.view().size(), .positions = positions, .normals = normals, .joints = vertex_joints,
+                            .weights = weights, .morph_targets = morphs}};
+    std::vector<std::uint32_t> cursor(clip.view().track_count());
+    std::vector<SoaJointTransform> sampled(soa_group_count(skeleton.joint_count()));
+    std::vector<SoaJointTransform> blended(sampled.size());
+    std::vector<AffineMatrix> model(skeleton.joint_count());
+    std::vector<AffineMatrix> palette(skin.view().size());
+    std::vector<SkinnedVertex> vertices(500);
+    AnimationEventQueue queue{64};
+    const JointMask mask = JointMask::from_joints(skeleton, std::array{gfx::animation::JointName::from_name("spine_01")});
+    const std::array morph_weights{0.5F};
+    float time = 0.0F;
+    Transform travelled{};
+
+    // 60 frames of a character's whole CPU path.
+    const std::uint64_t allocations = allocations_of([&] {
+        for (int frame = 0; frame < 60; ++frame)
+        {
+            const ClipTime next = advance_time(clip, time, 1.0F / 30.0F);
+            sample_clip(clip, skeleton, next.time, cursor, sampled);
+            const std::array layers{BlendLayer{.pose = skeleton.view().rest_pose()}, BlendLayer{.pose = sampled, .weight = 0.7F, .mask = &mask}};
+            blend_poses(skeleton, layers, blended);
+            local_to_model(skeleton, blended, model);
+            skinning_matrices(model, skin, palette);
+            skin_vertices(mesh, palette, morph_weights, 0, vertices);
+            queue.clear();
+            collect_events(clip, time, next.time, next.wraps, 1.0F, 0, queue);
+            travelled = travelled * root_motion_delta(clip, time, next.time, next.wraps);
+            time = next.time;
+        }
+    });
+    EXPECT_EQ(allocations, 0U);
+    EXPECT_GT(length(travelled.position), 1.0F) << "two seconds of a walk moving 2 m per cycle";
+    EXPECT_GT(queue.capacity(), 0U);
 }
 
 } // namespace

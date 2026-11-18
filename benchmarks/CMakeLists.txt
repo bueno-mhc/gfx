@@ -11,3 +11,7 @@ include(GfxRuntimeDeployment)
 if(TARGET gfx_physics)
     add_subdirectory(physics)
 endif()
+# The animation benchmark: characters sampled, blended and posed (later: every stage of the animation system).
+if(TARGET gfx_animation)
+    add_subdirectory(animation)
+endif()

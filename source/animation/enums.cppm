@@ -81,9 +81,75 @@ enum class AssetProblem : std::uint8_t
     MALFORMED_SECTION,         ///< A section's content is inconsistent (sizes, counts, references, values).
 };
 
+/// @brief How a track finds values between its keys.
+enum class Interpolation : std::uint8_t
+{
+    STEP,         ///< The previous key's value until the next key.
+    LINEAR,       ///< Linear between keys; rotations by normalized linear interpolation along the shorter way.
+    CUBIC_SPLINE, ///< Cubic Hermite between keys with in and out tangents (glTF); rotations normalized.
+};
+
+/// @brief How a clip's playback ends.
+enum class LoopMode : std::uint8_t
+{
+    ONCE, ///< Stops at its end (or start, played backward).
+    LOOP, ///< Wraps around.
+};
+
+/// @brief What a clip's root motion takes from its root joint.
+enum class RootMotionMode : std::uint8_t
+{
+    NONE,                ///< Nothing: the root joint moves as animated.
+    TRANSLATION,         ///< The horizontal translation (x, z); the root keeps its height.
+    TRANSLATION_AND_YAW, ///< The horizontal translation and the rotation about the vertical axis.
+    FULL,                ///< The whole translation and rotation.
+};
+
+/// @brief How a blend layer combines with the layers under it.
+enum class LayerBlendMode : std::uint8_t
+{
+    OVERRIDE, ///< Weighted average with the other override layers.
+    ADDITIVE, ///< Its deltas (an additive clip's pose) applied on top, scaled by its weight.
+};
+
+/// @brief What a clip track animates.
+enum class TrackTarget : std::uint8_t
+{
+    TRANSLATION,      ///< A joint's translation (3 components).
+    ROTATION,         ///< A joint's rotation (4 components: x, y, z, w).
+    SCALE,            ///< A joint's scale (3 components).
+    MORPH_WEIGHT,     ///< A morph target's weight (1 component).
+    CURVE,            ///< A named float curve (1 component).
+    ROOT_TRANSLATION, ///< The extracted root motion's translation (3 components).
+    ROOT_ROTATION,    ///< The extracted root motion's rotation (4 components).
+};
+
+/// @brief How a track's values are stored.
+enum class KeyEncoding : std::uint8_t
+{
+    EXACT,     ///< 32-bit floats.
+    QUANTIZED, ///< 16-bit words: rotations "smallest three", translations and scales over the track's range.
+};
+
+/// @brief Properties of a clip. Bitmask.
+enum class ClipFlag : std::uint32_t
+{
+    NONE = 0,          ///< No flag.
+    ADDITIVE = 1U << 0, ///< Its values are deltas from a reference pose.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
+
+/// @brief "No track": a clip without root motion has NO_TRACK as its root-motion tracks.
+inline constexpr std::uint32_t NO_TRACK = 0xFFFFFFFFU;
+
+/// @brief Joint influences of a vertex, at most (4 or 8 per mesh).
+inline constexpr std::uint32_t MAXIMUM_SKIN_INFLUENCES = 8;
+
+/// @brief Total blend weight under which a joint keeps the rest pose (no override layer covers it).
+inline constexpr float BLEND_WEIGHT_EPSILON = 1.0e-5F;
 
 /// @brief Joints of a skeleton, at most (joint indices fit 16 bits with NO_PARENT_JOINT to spare; palettes index 8 bits).
 inline constexpr std::uint32_t MAXIMUM_JOINTS = 256;
@@ -184,6 +250,83 @@ struct EnumerationTraits<animation::AssetProblem>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::Interpolation>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::Interpolation::STEP, "STEP"},
+        EnumeratorName{animation::Interpolation::LINEAR, "LINEAR"},
+        EnumeratorName{animation::Interpolation::CUBIC_SPLINE, "CUBIC_SPLINE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::LoopMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::LoopMode::ONCE, "ONCE"},
+        EnumeratorName{animation::LoopMode::LOOP, "LOOP"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::RootMotionMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::RootMotionMode::NONE, "NONE"},
+        EnumeratorName{animation::RootMotionMode::TRANSLATION, "TRANSLATION"},
+        EnumeratorName{animation::RootMotionMode::TRANSLATION_AND_YAW, "TRANSLATION_AND_YAW"},
+        EnumeratorName{animation::RootMotionMode::FULL, "FULL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::LayerBlendMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::LayerBlendMode::OVERRIDE, "OVERRIDE"},
+        EnumeratorName{animation::LayerBlendMode::ADDITIVE, "ADDITIVE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::TrackTarget>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::TrackTarget::TRANSLATION, "TRANSLATION"},
+        EnumeratorName{animation::TrackTarget::ROTATION, "ROTATION"},
+        EnumeratorName{animation::TrackTarget::SCALE, "SCALE"},
+        EnumeratorName{animation::TrackTarget::MORPH_WEIGHT, "MORPH_WEIGHT"},
+        EnumeratorName{animation::TrackTarget::CURVE, "CURVE"},
+        EnumeratorName{animation::TrackTarget::ROOT_TRANSLATION, "ROOT_TRANSLATION"},
+        EnumeratorName{animation::TrackTarget::ROOT_ROTATION, "ROOT_ROTATION"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::KeyEncoding>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::KeyEncoding::EXACT, "EXACT"},
+        EnumeratorName{animation::KeyEncoding::QUANTIZED, "QUANTIZED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::ClipFlag>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::ClipFlag::ADDITIVE, "ADDITIVE"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -194,4 +337,11 @@ static_assert(verify<animation::AnimationAssetSection>(), "EnumerationTraits<ani
 static_assert(verify<animation::AssetVerification>(), "EnumerationTraits<animation::AssetVerification>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::AssetProblem>(), "EnumerationTraits<animation::AssetProblem>::NAMES is out of sync with the enumeration");
 
+static_assert(verify<animation::Interpolation>(), "EnumerationTraits<animation::Interpolation>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::LoopMode>(), "EnumerationTraits<animation::LoopMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::RootMotionMode>(), "EnumerationTraits<animation::RootMotionMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::LayerBlendMode>(), "EnumerationTraits<animation::LayerBlendMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::TrackTarget>(), "EnumerationTraits<animation::TrackTarget>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::KeyEncoding>(), "EnumerationTraits<animation::KeyEncoding>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::ClipFlag>(), "EnumerationTraits<animation::ClipFlag>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

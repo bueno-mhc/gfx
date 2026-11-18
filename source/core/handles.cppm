@@ -210,6 +210,15 @@ public:
         return identifier;
     }
 
+    /// @brief The identifier whose hash is @p value, as data stores it (asset files keep names' hashes); 0 is the null
+    ///        identifier.
+    [[nodiscard]] static constexpr auto from_value(std::uint32_t value) noexcept -> Identifier
+    {
+        Identifier identifier;
+        identifier.m_value = value;
+        return identifier;
+    }
+
     /// @brief The hash (stable across runs and builds: it depends on the name only).
     [[nodiscard]] constexpr auto value() const noexcept -> std::uint32_t
     {
