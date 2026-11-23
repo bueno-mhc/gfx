@@ -1402,6 +1402,22 @@ Original hard requirements (from the user's initial specification):
   allocation (system updates 0), compile-failure AnimationGraphRejects{UnknownStates, UnreachableStates, TriggersUsedAsWeights}.
   Gotcha: the import scan of source/animation catches any draft directory (gpu/ excluded with -DEXCLUDE=gpu); a benchmark struct
   named `Character` collided with gfx::animation::Character.
+- **Animation A4 as built (2026-11-18)** — docs/animation-design.md §10 "A4 as built" (7 deviations). Target **`gfx::animation_gpu`**
+  (option GFX_BUILD_ANIMATION_GPU; module gfx.animation.gpu on gfx.enums/errors/handles/interface + gfx.animation; decoupling CTest
+  GpuResolverImportsOnlyGraphicsAndAnimation); shader includes in gpu/shaders/include/gfx/animation (cache variable
+  `GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY`; skinning.glsl: bindless views binding 3 as floats/words, octahedral codecs,
+  gfx_palette_point/vector, gfx_skin_position for vertex shaders). System side: `GpuSkinningConnection` (register/release/
+  begin_update/submit from jobs/end_update), `AnimationSystem::attach_gpu_resolver()`, `Character::set_morph_weights()`,
+  report.gpu_skinned. `GpuAnimationResolver`: meshes staged by itself, uploaded by prepare(); output pool, two ranges per character
+  (motion vectors); TransientBufferAllocator region per frame (work list, palettes, weights; atomic bumps); record() = barrier,
+  one dispatch, barrier; palette_of() for GPU_VERTEX; capabilities (storage range, 256 invocations, 12 KiB shared, workgroup count
+  — **Intel allows 65 535 workgroups per dispatch**) → BackendCapabilityError. skinning.comp: workgroups of 256, binary search of
+  the work item, **palette in shared memory**, `precise` → **positions = CPU bit for bit** (without precise both GPUs fail), normals/
+  tangents within one 16-bit step; CPU `skin_vertices()` skips morphing when every weight is 0. Measured Release (500 × 5 000
+  vertices): RTX 0.49–0.53 ms (budget 0.5), Intel 5.6–8.1 ms. Tests gfx_animation_gpu_tests (4 × 2 GPUs: bit-exact compute skinning,
+  vertex path via test shader vertex_skinning.comp, fallbacks, **0 allocations** with one reused command buffer — a fresh one grows
+  its barrier vector once —, measurement). Gotchas: `buffer` is a GLSL reserved word (again); shaders need
+  `GL_GOOGLE_include_directive`; `BindlessIndex::value()` is a function; a `Character&` into a vector that reallocates dangles.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1813,7 +1829,9 @@ gfx/
 │                  format/ (format.cppm, format.cpp); A1 runtime clip/blending/events/skinning; A2 import/ (gfx.animation.import:
 │                  import/scene/settings/registry/compiler .cppm, gltf/fbx/assimp importers, assimp_scene.hpp/.cpp and
 │                  settings_json.hpp/.cpp plain TUs, tools/importer_tool.cpp); A3 graph/ (graph.cppm, definition.cppm,
-│                  animation_graph.cppm/.cpp), system/ (system.cppm/.cpp); cmake/GfxAnimationAssets.cmake; tests/animation
+│                  animation_graph.cppm/.cpp), system/ (system.cppm/.cpp); A4 gpu/ (gpu.cppm/.cpp, shaders/skinning.comp,
+│                  shaders/include/gfx/animation/skinning.glsl); cmake/GfxAnimationAssets.cmake; tests/animation (A4 gpu_test.cpp,
+│                  shaders/vertex_skinning.comp)
 │                  (support modules, foundations/skeleton/pose/format/clip/blend/skinning/event/asset_sections tests,
 │                  allocation_test.cpp, import_test.cpp + import_test_support.cppm, embed_test.cpp + assets/capture.bvh/.json)
 ├── examples/windowed/  gfx_windowed_example (P6)
@@ -1971,11 +1989,12 @@ read-back regression found that way and fixed) committed at the user's request (
 performance sections, architecture.md §10, the physics comparison `gfx_physics_comparison` + launch configuration, `gfx::SharedMutex`,
 `StepStatistics::wall_seconds`) accepted with its 5 deviations and committed at the user's request (2026-11-14)**. Every phase of
 the profiler plan is built and accepted. |
-| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed (1f0499e)**; **A3 (graphs checked at compile time, state machines with crossfade and inertialization, sync groups, library, characters, policy, CPU resolver) committed** |
+| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed (1f0499e)**; **A3 (graphs checked at compile time, state machines with crossfade and inertialization, sync groups, library, characters, policy, CPU resolver) committed (41bcf24)**; **A4 (GPU resolver: fused morph + skinning compute pass bit-exact with the CPU, palettes for vertex shaders, gfx::animation_gpu) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1701**, 2026-11-18 (animation A3: + 12 gfx_animation_tests, + 1 allocation, + 3 compile-failure;
+Test count at last report: **1710**, 2026-11-18 (animation A4: + 8 gfx_animation_gpu_tests, + 1 decoupling;
+Debug 1710/1710 (654 s), Release 1710/1710 (600 s; the linker-diagnostic detector, which fails only under Bash, rerun from PowerShell)). Before: **1701**, 2026-11-18 (animation A3: + 12 gfx_animation_tests, + 1 allocation, + 3 compile-failure;
 Debug 1701/1701, Release 1701/1701 (541 s, 46 skips)). Before: **1685**, 2026-11-18 (animation A2: + 14 gfx_animation_import_tests, + 3 AnimationAssetSectionsTest,
 + 1 gfx_animation_embed_tests; Debug 1685/1685 (586 s), Release 1685/1685 (547 s, 46 skips); ctest from Bash this time: the
 linker-diagnostic detector passed). Before: **1667**, 2026-11-17 (animation A1: + 23 gfx_animation_tests, + 1 allocation, + 1

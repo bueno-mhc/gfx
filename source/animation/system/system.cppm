@@ -207,6 +207,35 @@ public:
                          const FrameContext& frame) noexcept = 0;
 };
 
+/// @brief A GPU resolver as the system sees it (gfx.animation.gpu implements it; the system itself needs no graphics).
+class GpuSkinningConnection
+{
+public:
+    virtual ~GpuSkinningConnection() = default;
+
+    /// @brief Called by create_character() (and when the connection is attached) for a character with @p mesh: its data
+    ///        and output made ready. @return Whether the connection will skin it (false: the CPU will).
+    virtual auto register_character(CharacterHandle character,
+                                    SkinnedMeshHandle mesh) -> bool = 0;
+
+    /// @brief Called when a registered character is released (or the connection detached).
+    virtual void release_character(CharacterHandle character) noexcept = 0;
+
+    /// @brief Called by update() before the characters' work.
+    virtual void begin_update(const FrameContext& frame) noexcept = 0;
+
+    /// @brief Called from the characters' work (any thread, each character at most once per update): @p character's palette
+    ///        and morph weights for @p path (GPU_COMPUTE or GPU_VERTEX). @return false when the connection cannot take them
+    ///        (the system skins the character on the CPU).
+    virtual auto submit(CharacterHandle character,
+                        SkinningPath path,
+                        std::span<const AffineMatrix> palette,
+                        std::span<const float> morph_weights) noexcept -> bool = 0;
+
+    /// @brief Called by update() after the characters' work.
+    virtual void end_update() noexcept = 0;
+};
+
 /// @brief Model poses, palettes and CPU skinning.
 class CpuAnimationResolver final : public AnimationResolver
 {
@@ -246,8 +275,9 @@ struct AnimationFrameReport
     std::uint32_t previous_pose = 0;      ///< Characters keeping their last pose (update interval, budget).
     std::uint32_t skipped = 0;            ///< Characters only advanced.
     std::uint32_t cpu_skinned = 0;        ///< Characters skinned on the CPU.
+    std::uint32_t gpu_skinned = 0;        ///< Characters whose palette went to the GPU resolver (compute or vertex path).
     std::uint32_t demoted = 0;            ///< Characters the CPU budget moved to their previous pose.
-    std::uint32_t fallbacks = 0;          ///< Choices that could not be honored (texture playback, GPU skinning without a GPU resolver).
+    std::uint32_t fallbacks = 0;          ///< Choices that could not be honored (texture playback, GPU skinning the resolver refused or without one).
     std::uint32_t transitions = 0;        ///< Transitions that started.
     std::uint32_t clips_sampled = 0;      ///< CLIP nodes sampled.
     std::uint32_t events = 0;             ///< Events collected.
@@ -308,6 +338,9 @@ public:
     /// @brief Forces its ExecutionChoice (nullopt: the policy's).
     void set_override(std::optional<ExecutionChoice> choice) noexcept;
 
+    /// @brief Its mesh's morph weights from now on (one per morph target; extra values ignored, missing ones 0).
+    void set_morph_weights(std::span<const float> weights) noexcept;
+
     /// @brief Stores @p pose (local, its skeleton's groups) as its graph's POSE_SNAPSHOT pose.
     void store_pose_snapshot(std::span<const SoaJointTransform> pose) noexcept;
 
@@ -365,6 +398,10 @@ public:
 
     /// @brief Forces every character's choice (after its own override; nullopt: none).
     void set_global_override(std::optional<ExecutionChoice> choice) noexcept;
+
+    /// @brief Skins characters asking GPU paths through @p connection (null: on the CPU), which must outlive the system or be
+    ///        detached; the characters with meshes are registered with it (and released from the previous one).
+    void attach_gpu_resolver(GpuSkinningConnection* connection);
 
     /// @brief Advances every character by @p frame's delta: releases, choices, the characters' work on the scheduler,
     ///        events merged by character slot. Allocates nothing.

@@ -1,0 +1,135 @@
+/// @file gpu.cppm
+/// @brief The GPU resolver (`import gfx.animation.gpu;`, target gfx::animation_gpu): characters whose ExecutionChoice says
+///        GPU_COMPUTE are skinned on the GPU by one fused compute pass (morph deltas, then linear blend skinning with 4 or
+///        8 influences, in the CPU reference's order: positions equal the CPU's bit for bit), GPU_VERTEX characters get their
+///        palette where the application's vertex shaders read it (gfx/animation/skinning.glsl). Attached to an
+///        AnimationSystem, it receives each character's palette from the system's jobs into this frame's transient region;
+///        the application records the pass (record()) into its own command buffer — the resolver never submits.
+/// @code
+/// gfx::animation::GpuAnimationResolver gpu{device, library, {.frames_in_flight = 2}};
+/// system.attach_gpu_resolver(&gpu);
+/// // each frame, after FrameTimeline::begin_frame():
+/// system.update(frame);                    // palettes and the work list written
+/// gpu.prepare(recorder);                   // meshes made since the last frame uploaded
+/// gpu.record(recorder);                    // the pass and the barrier to vertex input
+/// const gfx::animation::SkinnedOutput output = gpu.output_of(hero.handle()); // bindless buffer + first vertex for the draw
+/// @endcode
+export module gfx.animation.gpu;
+
+import std;
+import gfx.enums;
+import gfx.errors;
+import gfx.handles;
+import gfx.interface;
+import gfx.core.handles;
+import gfx.animation;
+
+export namespace gfx::animation
+{
+
+/// @brief Capacities of a GpuAnimationResolver.
+struct GpuAnimationResolverDescription
+{
+    std::uint32_t frames_in_flight = 2;            ///< Frames the GPU may be behind (transient regions).
+    std::uint32_t maximum_characters = 1024;       ///< Characters skinned or given palettes per frame, at most.
+    std::uint32_t maximum_palette_entries = 65536; ///< Palette entries (joints of every character) per frame, at most.
+    std::uint32_t maximum_morph_weights = 65536;   ///< Morph weights per frame, at most.
+    std::uint32_t output_vertices = 1U << 20;      ///< Skinned vertices of the output pool (two ranges per character).
+    std::string_view debug_name = "animation";     ///< Names its buffers.
+};
+
+/// @brief Where a character's skinned vertices are (SkinnedVertex: 20 bytes each).
+struct SkinnedOutput
+{
+    BufferHandle buffer{};                ///< The output pool.
+    StorageBufferIndex buffer_index{};    ///< Its bindless index.
+    std::uint32_t first_vertex = 0;       ///< This frame's vertices start here (in vertices).
+    std::uint32_t previous_first_vertex = 0; ///< Last frame's (motion vectors).
+    std::uint32_t vertex_count = 0;       ///< Its mesh's vertices (0: the character is not skinned on the GPU).
+};
+
+/// @brief Where a character's palette is this frame (GPU_VERTEX: the application's vertex shader skins).
+struct PaletteLocation
+{
+    StorageBufferIndex buffer_index{}; ///< The frame's transient buffer.
+    std::uint32_t first_float = 0;     ///< Its first float (12 per joint: three rows).
+    std::uint32_t joint_count = 0;     ///< Entries (0: none this frame).
+};
+
+/// @brief What the resolver did in its last frame.
+struct GpuAnimationStatistics
+{
+    std::uint32_t characters_skinned = 0; ///< Work items of the pass.
+    std::uint32_t vertices_skinned = 0;   ///< Vertices the pass wrote.
+    std::uint32_t workgroups = 0;         ///< Workgroups dispatched.
+    std::uint32_t palettes = 0;           ///< Palettes received (both paths).
+    std::uint32_t refused = 0;            ///< Submissions past a capacity (those characters were skinned on the CPU).
+    std::uint32_t meshes_uploaded = 0;    ///< Meshes uploaded by the last prepare().
+};
+
+/// @brief Skins characters on the GPU (see the file's description).
+class GpuAnimationResolver final : public GpuSkinningConnection, private HandleIssuer
+{
+public:
+    /// @brief A resolver on @p device for the meshes of @p library (both must outlive it).
+    /// @throws BackendCapabilityError when the device cannot hold @p description's capacities (storage buffer range).
+    GpuAnimationResolver(Device& device,
+                         const AnimationLibrary& library,
+                         GpuAnimationResolverDescription description = {});
+    ~GpuAnimationResolver() override;
+    GpuAnimationResolver(const GpuAnimationResolver&) = delete;
+    auto operator=(const GpuAnimationResolver&) -> GpuAnimationResolver& = delete;
+
+    /// @brief Records the uploads of the meshes registered since the last call (before record()).
+    void prepare(ComputeRecorder& recorder);
+
+    /// @brief Records the uploads of the meshes registered since the last call (before record()).
+    void prepare(GraphicsRecorder& recorder);
+
+    /// @brief Records the skinning pass of this frame's work list, and the barrier making its writes visible to vertex
+    ///        input and shaders.
+    void record(ComputeRecorder& recorder);
+
+    /// @brief Records the skinning pass (on a graphics queue).
+    void record(GraphicsRecorder& recorder);
+
+    /// @brief Where @p character's skinned vertices are.
+    [[nodiscard]] auto output_of(CharacterHandle character) const noexcept -> SkinnedOutput;
+
+    /// @brief The output pool (bound as a vertex or storage buffer by the application's draws).
+    [[nodiscard]] auto output_buffer() const noexcept -> const Buffer&;
+
+    /// @brief Where @p character's palette is this frame.
+    [[nodiscard]] auto palette_of(CharacterHandle character) const noexcept -> PaletteLocation;
+
+    /// @brief The state the outputs are in after record() (for a render graph).
+    [[nodiscard]] static constexpr auto output_state() noexcept -> ResourceState
+    {
+        return ResourceState::SHADER_STORAGE_READ;
+    }
+
+    /// @brief What the last frame did.
+    [[nodiscard]] auto statistics() const noexcept -> GpuAnimationStatistics;
+
+    // GpuSkinningConnection (called by the AnimationSystem).
+    auto register_character(CharacterHandle character,
+                            SkinnedMeshHandle mesh) -> bool override;
+    void release_character(CharacterHandle character) noexcept override;
+    void begin_update(const FrameContext& frame) noexcept override;
+    auto submit(CharacterHandle character,
+                SkinningPath path,
+                std::span<const AffineMatrix> palette,
+                std::span<const float> morph_weights) noexcept -> bool override;
+    void end_update() noexcept override;
+
+private:
+    struct State;
+    template<QueueType Q>
+    void prepare_on(Recorder<Q>& recorder);
+    template<QueueType Q>
+    void record_on(Recorder<Q>& recorder);
+
+    std::unique_ptr<State> m_state;
+};
+
+} // namespace gfx::animation

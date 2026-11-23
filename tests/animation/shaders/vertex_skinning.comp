@@ -1,0 +1,39 @@
+#version 460
+// Skins vertices with gfx_skin_position() — the call an application's vertex shader makes for a GPU_VERTEX character — from
+// the palette the resolver placed (PaletteLocation), one vertex per invocation. Vertices: 8 words each {position xyz,
+// joints (4 bytes), weights (4 floats)}; results: 4 floats each (xyz, 0).
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "gfx/animation/skinning.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint palette_buffer;
+    uint palette_first;
+    uint vertices;
+    uint results;
+    uint count;
+} push;
+
+void main()
+{
+    uint vertex = gl_GlobalInvocationID.x;
+    if (vertex >= push.count)
+    {
+        return;
+    }
+    uint at = vertex * 8U;
+    vec3 position = vec3(gfx_animation_floats[nonuniformEXT(push.vertices)].values[at], gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 1U],
+                         gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 2U]);
+    uint packed_joints = gfx_animation_words[nonuniformEXT(push.vertices)].words[at + 3U];
+    uvec4 joints = uvec4(packed_joints & 0xFFU, (packed_joints >> 8U) & 0xFFU, (packed_joints >> 16U) & 0xFFU, packed_joints >> 24U);
+    vec4 weights = vec4(gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 4U], gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 5U],
+                        gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 6U], gfx_animation_floats[nonuniformEXT(push.vertices)].values[at + 7U]);
+    vec3 skinned = gfx_skin_position(push.palette_buffer, push.palette_first, joints, weights, position);
+    gfx_animation_words[nonuniformEXT(push.results)].words[vertex * 4U] = floatBitsToUint(skinned.x);
+    gfx_animation_words[nonuniformEXT(push.results)].words[vertex * 4U + 1U] = floatBitsToUint(skinned.y);
+    gfx_animation_words[nonuniformEXT(push.results)].words[vertex * 4U + 2U] = floatBitsToUint(skinned.z);
+    gfx_animation_words[nonuniformEXT(push.results)].words[vertex * 4U + 3U] = 0U;
+}

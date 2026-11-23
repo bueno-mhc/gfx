@@ -42,9 +42,34 @@ if(GFX_BUILD_ANIMATION_IMPORT)
         EMBED MODULE gfx.tests.capture_asset NAMESPACE gfx::tests)
 endif()
 
+# The GPU resolver on every GPU of the machine with the Vulkan validation layers (found by tests/graphics/vulkan; its
+# fixtures in vulkan_test.hpp).
+if(GFX_BUILD_ANIMATION_GPU)
+    gfx_add_test(gfx_animation_gpu_tests
+        SOURCES gpu_test.cpp
+        MODULES animation_test_support.cppm
+        LIBRARIES gfx::animation_gpu
+        GPU_TESTS ^Gpu/)
+    set(_gfx_animation_layer_directory "")
+    if(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY)
+        set(_gfx_animation_layer_directory "${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+    endif()
+    target_compile_definitions(gfx_animation_gpu_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_animation_layer_directory}")
+    target_include_directories(gfx_animation_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+    gfx_add_shaders(gfx_animation_gpu_tests
+        MODULE gfx.tests.animation_shaders
+        NAMESPACE gfx::tests::animation_shaders
+        INCLUDE_DIRECTORIES ${GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY}
+        SHADERS shaders/vertex_skinning.comp)
+endif()
+
 # The runtime's sources import only core, the profiler and the animation modules (the link check is
 # gfx_require_decoupled in source/animation/CMakeLists.txt).
 set(_gfx_import_check ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 add_test(NAME AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" -DEXCLUDE=gpu
+                 -P ${_gfx_import_check})
+add_test(NAME AnimationDecoupling.GpuResolverImportsOnlyGraphicsAndAnimation
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation/gpu
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.animation;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
                  -P ${_gfx_import_check})

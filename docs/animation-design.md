@@ -1603,3 +1603,69 @@ Mutation checked: without the inertialization offset, or with followers advancin
    events go on every frame; only the pose and the palette are kept or skipped): root motion stays continuous at reduced rates.
 5. **Without a GPU resolver, GPU skinning paths fall back to CPU skinning** (reported as fallbacks); TEXTURE_PLAYBACK falls back
    to evaluation until A5.
+
+### A4 as built (2026-11-18)
+
+**Target `gfx::animation_gpu`** (source/animation/gpu, option `GFX_BUILD_ANIMATION_GPU`, ON with the animation libraries and the
+Vulkan backend; module `gfx.animation.gpu` on `gfx.enums`, `gfx.errors`, `gfx.handles`, `gfx.interface` and gfx.animation —
+`gfx_require_decoupled()` forbids platform, UI and physics; CTest `AnimationDecoupling.GpuResolverImportsOnlyGraphicsAndAnimation`,
+and the runtime's scan now skips gpu/). Shaders through `gfx_add_shaders()` (module `gfx.animation.gpu.shaders`); the includes
+an application adds to its own shaders are in `gpu/shaders/include/gfx/animation/` (cache variable
+`GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY`): `skinning.glsl` — the bindless storage-buffer views (set 0, binding 3, as floats and as
+words), octahedral encode/decode as the CPU's, palette rows, `gfx_palette_point/vector()` and **`gfx_skin_position()`** for
+vertex shaders.
+
+**The system side** (gfx.animation.system, no graphics): `GpuSkinningConnection` (register/release a character with a mesh,
+begin_update, `submit(character, path, palette, morph weights)` from the jobs, end_update); `AnimationSystem::
+attach_gpu_resolver()` (characters with meshes registered with the new connection, released from the old);
+`Character::set_morph_weights()`; a GPU_COMPUTE or GPU_VERTEX character gets its palette on the CPU (local → model → palette, as
+before) and hands it to the connection; refused (capacity) → skinned on the CPU that frame, counted in `fallbacks`;
+`AnimationFrameReport::gpu_skinned`.
+
+**`GpuAnimationResolver`** (`GpuAnimationResolverDescription`: frames in flight, maximum characters, palette entries, morph
+weights, output vertices): meshes uploaded once (a 16-word header + positions, normals, tangents, joints (bytes), weights
+(16 bits), morph offsets and deltas in one device-local buffer, staged when the first character using it is registered, copied by
+the next `prepare()`, the staging buffer released `frames_in_flight` frames later); an output pool with **two ranges per
+character** (this frame's and the last: `SkinnedOutput::first_vertex` / `previous_first_vertex` for motion vectors, no write
+over what the previous frame still reads); per frame one `TransientBufferAllocator` region (work list, palettes, morph weights)
+filled by `submit()` from any thread (atomic bumps); `end_update()` writes each item's first workgroup; `record()` = a barrier
+from the outputs' readers, one dispatch, a barrier to vertex input and every shader stage (`output_state()`
+SHADER_STORAGE_READ); the resolver never submits. GPU_VERTEX characters: `palette_of()` (bindless index, first float, entries)
+for the application's vertex shader. `statistics()`. Capacities past the device's storage-buffer range, workgroup size, shared
+memory or workgroup count → `BackendCapabilityError` naming the limits.
+
+**`skinning.comp`**: one dispatch for every GPU_COMPUTE character; workgroups of 256 vertices mapped to work items by binary
+search over the items' first workgroups; **each workgroup loads its character's palette into 12 KiB of shared memory**, then
+each invocation: morph deltas in list order (weights all 0: skipped), linear blend skinning with 4 or 8 influences in influence
+order (weight = word × the CPU's 1/65535 by its bits), every product and sum `precise`, normals and tangents normalized and
+encoded as the CPU does. **Positions equal `skin_vertices()` bit for bit on both GPUs**; normals and tangents within one step of
+their 16-bit encoding (3–6 of 2 574 per frame differ by one step: GPU square roots and divisions). CPU change: `skin_vertices()`
+skips morphing when every weight is 0 (the same bits as adding zero deltas except for −0, which both paths now keep).
+
+**Measured** (Release, no validation, GPU timestamps of the pass; design §6.1's crowd: 500 characters × 5 000 vertices × 4
+influences = 2.5 M vertices): **RTX 5060 0.49–0.53 ms** (3 runs in 4 under the 0.5 ms budget; this GPU's clocks are bimodal),
+0.55–0.58 ms with a morph target on three vertices in four; Intel RaptorLake 5.6–8.1 ms (not gated; 13.5 ms before the palette
+cache). The system's update for those 500 characters (palettes on 1 thread, submissions) 0.6–0.7 ms, the resolver's recording
+3–5 µs.
+
+**Tests**: gfx_animation_gpu_tests (4 × 2 GPUs, validation on): compute skinning = CPU (positions bit for bit, 4 and 8
+influences, a morph target, three frames alternating output ranges); the vertex path (`gfx_skin_position()` from a test compute
+shader reading `palette_of()`'s palette = CPU positions bit for bit), a palette past the capacity skinned on the CPU, capacities
+past the device refused, detaching; **frames allocate nothing** (10 characters on both paths: system update + prepare + record,
+30 frames after 10, one command buffer reused as an application's frame pools do — a fresh command buffer grows its barrier
+storage once); the measurement. Mutation checked: without `precise` the bit-for-bit test fails on both GPUs.
+
+**Deviations** (taken as accepted):
+
+1. **Palettes reach the resolver through `GpuSkinningConnection::submit()`** from the system's jobs (the system stays free of
+   graphics), not through an `AnimationResolver::resolve()` of the resolver: one copy into mapped memory per character.
+2. **Meshes are staged by the resolver itself** (one staging buffer per mesh, released after `frames_in_flight` frames), not by
+   `Uploader`.
+3. **Workgroups of 256 with the palette in shared memory** instead of 64 reading the palette buffer: Intel 13.5 → 8 ms, NVIDIA
+   within noise (0.47–0.51 ms before); Intel allows 65 535 workgroups per dispatch, which 64-wide workgroups exceed past
+   4.2 M output vertices (the check refuses it by name).
+4. **Normals and tangents are compared within one 16-bit step**, positions bit for bit (Q20's tolerance, measured).
+5. **The bone-texture variant of the vertex include comes with A5** (`bone_texture.glsl` belongs to texture animation).
+6. **No device-loss fallback in the resolver**: it only records; a lost device surfaces as the application's DeviceLostError at
+   submission. The fallback test runs on the real devices (capacities refused) instead of the fake device.
+7. **Morph weights all 0 skip morphing** in both the CPU reference and the pass.

@@ -1,0 +1,172 @@
+#version 460
+// The GPU resolver's one pass: every vertex of every character skinned on the GPU this frame — morph deltas in list order,
+// then linear blend skinning with 4 or 8 influences — in the CPU reference's order (gfx/animation/skinning.glsl), written as
+// SkinnedVertex (position, octahedral normal, octahedral tangent: 5 words) into the character's output range.
+//
+// Workgroups are mapped to characters by the work list the CPU writes (each item's first workgroup: a prefix sum of its
+// vertex count over 256): a workgroup finds its item by binary search, then loads the character's palette into shared memory
+// once (every vertex reads its influences' rows there; the values, hence the results, are those of the frame buffer).
+//
+// Work item (8 words): mesh buffer (bindless index), first palette float, first morph weight (or 0xFFFFFFFF), first output
+// vertex, first workgroup, vertex count, influences, palette entries.
+// Mesh buffer header (16 words): vertex count, influences, morph targets, then the word offsets of positions (3 floats per
+// vertex), normals (1 word), tangents (1 word), joints (bytes, 4 per word), weights (16 bits, 2 per word), morph offsets
+// (vertex count + 1 words) and morph deltas (10 words each: target, position, normal, tangent).
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "gfx/animation/skinning.glsl"
+
+layout(local_size_x = 256) in;
+
+// The character's palette: three rows per entry (MAXIMUM_JOINTS entries at most: 12 KiB).
+shared vec4 palette_rows[256 * 3];
+
+layout(push_constant) uniform Push
+{
+    uint frame_buffer;  // the transient buffer of this frame: work list, palettes, morph weights
+    uint work_first;    // first word of the work list
+    uint work_count;    // items
+    uint output_buffer; // skinned vertices
+} push;
+
+uint frame_word(uint at)
+{
+    return gfx_animation_words[nonuniformEXT(push.frame_buffer)].words[at];
+}
+
+float frame_float(uint at)
+{
+    return gfx_animation_floats[nonuniformEXT(push.frame_buffer)].values[at];
+}
+
+// transform_point() of cached palette entry @p joint: each row's x·p.x + y·p.y + z·p.z + w, in that order.
+vec3 cached_point(uint joint, vec3 point)
+{
+    vec4 r0 = palette_rows[joint * 3U];
+    vec4 r1 = palette_rows[joint * 3U + 1U];
+    vec4 r2 = palette_rows[joint * 3U + 2U];
+    precise float x = r0.x * point.x + r0.y * point.y + r0.z * point.z + r0.w;
+    precise float y = r1.x * point.x + r1.y * point.y + r1.z * point.z + r1.w;
+    precise float z = r2.x * point.x + r2.y * point.y + r2.z * point.z + r2.w;
+    return vec3(x, y, z);
+}
+
+// transform_vector() of cached palette entry @p joint.
+vec3 cached_vector(uint joint, vec3 vector)
+{
+    vec4 r0 = palette_rows[joint * 3U];
+    vec4 r1 = palette_rows[joint * 3U + 1U];
+    vec4 r2 = palette_rows[joint * 3U + 2U];
+    precise float x = r0.x * vector.x + r0.y * vector.y + r0.z * vector.z;
+    precise float y = r1.x * vector.x + r1.y * vector.y + r1.z * vector.z;
+    precise float z = r2.x * vector.x + r2.y * vector.y + r2.z * vector.z;
+    return vec3(x, y, z);
+}
+
+void main()
+{
+    // The item of this workgroup: the last whose first workgroup is at most this one.
+    uint low = 0U;
+    uint high = push.work_count;
+    while (high - low > 1U)
+    {
+        uint middle = (low + high) / 2U;
+        if (frame_word(push.work_first + middle * 8U + 4U) <= gl_WorkGroupID.x)
+        {
+            low = middle;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    uint item = push.work_first + low * 8U;
+    uint mesh = frame_word(item);
+    uint palette = frame_word(item + 1U);
+    uint weights = frame_word(item + 2U);
+    uint output_first = frame_word(item + 3U);
+
+    // The palette into shared memory, by every invocation of the workgroup, before any returns.
+    uint entries = frame_word(item + 7U);
+    for (uint row = gl_LocalInvocationID.x; row < entries * 3U; row += 256U)
+    {
+        uint at = palette + row * 4U;
+        palette_rows[row] = vec4(frame_float(at), frame_float(at + 1U), frame_float(at + 2U), frame_float(at + 3U));
+    }
+    barrier();
+    uint vertex = (gl_WorkGroupID.x - frame_word(item + 4U)) * 256U + gl_LocalInvocationID.x;
+    if (vertex >= frame_word(item + 5U))
+    {
+        return;
+    }
+    uint influences = frame_word(item + 6U);
+
+    // The vertex's streams.
+    uint positions = gfx_animation_words[nonuniformEXT(mesh)].words[3];
+    uint normals = gfx_animation_words[nonuniformEXT(mesh)].words[4];
+    uint tangents = gfx_animation_words[nonuniformEXT(mesh)].words[5];
+    uint joints = gfx_animation_words[nonuniformEXT(mesh)].words[6];
+    uint weight_words = gfx_animation_words[nonuniformEXT(mesh)].words[7];
+    uint morph_offsets = gfx_animation_words[nonuniformEXT(mesh)].words[8];
+    uint morph_deltas = gfx_animation_words[nonuniformEXT(mesh)].words[9];
+    precise vec3 position = vec3(uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[positions + vertex * 3U]),
+                                 uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[positions + vertex * 3U + 1U]),
+                                 uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[positions + vertex * 3U + 2U]));
+    precise vec3 normal = gfx_decode_direction(gfx_animation_words[nonuniformEXT(mesh)].words[normals + vertex]);
+    vec4 tangent_bits = gfx_decode_tangent(gfx_animation_words[nonuniformEXT(mesh)].words[tangents + vertex]);
+    precise vec3 tangent = tangent_bits.xyz;
+
+    // Morph deltas first, in list order.
+    if (weights != 0xFFFFFFFFU && morph_offsets != 0U)
+    {
+        uint first = gfx_animation_words[nonuniformEXT(mesh)].words[morph_offsets + vertex];
+        uint last = gfx_animation_words[nonuniformEXT(mesh)].words[morph_offsets + vertex + 1U];
+        for (uint entry = first; entry < last; ++entry)
+        {
+            uint at = morph_deltas + entry * 10U;
+            float weight = frame_float(weights + gfx_animation_words[nonuniformEXT(mesh)].words[at]);
+            vec3 delta_position = vec3(uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 1U]),
+                                       uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 2U]),
+                                       uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 3U]));
+            vec3 delta_normal = vec3(uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 4U]),
+                                     uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 5U]),
+                                     uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 6U]));
+            vec3 delta_tangent = vec3(uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 7U]),
+                                      uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 8U]),
+                                      uintBitsToFloat(gfx_animation_words[nonuniformEXT(mesh)].words[at + 9U]));
+            position = vec3(position.x + delta_position.x * weight, position.y + delta_position.y * weight, position.z + delta_position.z * weight);
+            normal = vec3(normal.x + delta_normal.x * weight, normal.y + delta_normal.y * weight, normal.z + delta_normal.z * weight);
+            tangent = vec3(tangent.x + delta_tangent.x * weight, tangent.y + delta_tangent.y * weight, tangent.z + delta_tangent.z * weight);
+        }
+    }
+
+    // Linear blend skinning in influence order: weight = word × (1 / 65535) (the CPU's float constant, by its bits).
+    const float WEIGHT_SCALE = uintBitsToFloat(0x37800080U);
+    // (A static mesh keeps its vertices.)
+    precise vec3 skinned_position = influences == 0U ? position : vec3(0.0);
+    precise vec3 skinned_normal = influences == 0U ? normal : vec3(0.0);
+    precise vec3 skinned_tangent = influences == 0U ? tangent : vec3(0.0);
+    for (uint influence = 0U; influence < influences; ++influence)
+    {
+        uint slot = vertex * influences + influence;
+        uint joint = (gfx_animation_words[nonuniformEXT(mesh)].words[joints + slot / 4U] >> ((slot % 4U) * 8U)) & 0xFFU;
+        uint word = (gfx_animation_words[nonuniformEXT(mesh)].words[weight_words + slot / 2U] >> ((slot % 2U) * 16U)) & 0xFFFFU;
+        precise float weight = float(word) * WEIGHT_SCALE;
+        precise vec3 moved = cached_point(joint, position);
+        precise vec3 turned_normal = cached_vector(joint, normal);
+        precise vec3 turned_tangent = cached_vector(joint, tangent);
+        skinned_position = vec3(skinned_position.x + weight * moved.x, skinned_position.y + weight * moved.y, skinned_position.z + weight * moved.z);
+        skinned_normal = vec3(skinned_normal.x + weight * turned_normal.x, skinned_normal.y + weight * turned_normal.y,
+                              skinned_normal.z + weight * turned_normal.z);
+        skinned_tangent = vec3(skinned_tangent.x + weight * turned_tangent.x, skinned_tangent.y + weight * turned_tangent.y,
+                               skinned_tangent.z + weight * turned_tangent.z);
+    }
+
+    // The vertex, as SkinnedVertex.
+    uint at = (output_first + vertex) * 5U;
+    gfx_animation_words[nonuniformEXT(push.output_buffer)].words[at] = floatBitsToUint(skinned_position.x);
+    gfx_animation_words[nonuniformEXT(push.output_buffer)].words[at + 1U] = floatBitsToUint(skinned_position.y);
+    gfx_animation_words[nonuniformEXT(push.output_buffer)].words[at + 2U] = floatBitsToUint(skinned_position.z);
+    gfx_animation_words[nonuniformEXT(push.output_buffer)].words[at + 3U] = gfx_encode_direction(gfx_normalized(skinned_normal));
+    gfx_animation_words[nonuniformEXT(push.output_buffer)].words[at + 4U] = gfx_encode_tangent(gfx_normalized(skinned_tangent), tangent_bits.w);
+}

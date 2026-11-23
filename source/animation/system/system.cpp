@@ -334,6 +334,8 @@ struct AnimationSystem::CharacterState
     std::vector<AffineMatrix> palette{};
     std::vector<SkinnedVertex> vertices{};
     std::vector<float> morph_weights{};
+    SkinnedMeshHandle mesh_handle{};
+    bool gpu_registered = false;
     AnimationEventQueue events;
     Transform world{};
     float bounding_radius = 1.0F;
@@ -344,6 +346,8 @@ struct AnimationSystem::CharacterState
     Transform root_motion{};
     GraphUpdateResult result{};
     bool cpu_skinned = false;
+    bool gpu_skinned = false;
+    bool gpu_refused = false;
 };
 
 struct AnimationSystem::State
@@ -361,6 +365,7 @@ struct AnimationSystem::State
     AnimationEventQueue events;
     AnimationFrameReport report{};
     CpuAnimationResolver resolver{};
+    GpuSkinningConnection* gpu = nullptr;
     std::uint32_t alive = 0;
 
     explicit State(std::uint32_t event_capacity)
@@ -413,6 +418,7 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
         character->palette.assign(character->skin.size(), AffineMatrix{});
         character->vertices.assign(character->mesh.vertex_count(), SkinnedVertex{});
         character->morph_weights.assign(character->mesh.parts().morph_target_count, 0.0F);
+        character->mesh_handle = description.mesh;
     }
     character->world = description.world;
     character->bounding_radius = description.bounding_radius;
@@ -440,7 +446,12 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
     state.active.reserve(state.slots.size());
     state.budget_order.reserve(state.slots.size());
     ++state.alive;
-    return Character{*this, CharacterHandle::create(handle_key(), slot, state.slots[slot]->generation)};
+    const CharacterHandle handle = CharacterHandle::create(handle_key(), slot, state.slots[slot]->generation);
+    if (state.gpu != nullptr && state.slots[slot]->mesh_handle.is_valid())
+    {
+        state.slots[slot]->gpu_registered = state.gpu->register_character(handle, state.slots[slot]->mesh_handle);
+    }
+    return Character{*this, handle};
 }
 
 void
@@ -453,6 +464,28 @@ void
 AnimationSystem::set_global_override(std::optional<ExecutionChoice> choice) noexcept
 {
     m_state->global_override = choice;
+}
+
+void
+AnimationSystem::attach_gpu_resolver(GpuSkinningConnection* connection)
+{
+    // Characters released from the previous connection, registered with the new one.
+    State& state = *m_state;
+    for (std::uint32_t slot = 0; slot < state.slots.size(); ++slot)
+    {
+        CharacterState& character = *state.slots[slot];
+        if (!character.alive || !character.mesh_handle.is_valid())
+        {
+            continue;
+        }
+        const CharacterHandle handle = CharacterHandle::create(handle_key(), slot, character.generation);
+        if (state.gpu != nullptr && character.gpu_registered)
+        {
+            state.gpu->release_character(handle);
+        }
+        character.gpu_registered = connection != nullptr && connection->register_character(handle, character.mesh_handle);
+    }
+    state.gpu = connection;
 }
 
 auto
@@ -480,6 +513,11 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
     for (const std::uint32_t slot : state.releases)
     {
         CharacterState& character = *state.slots[slot];
+        if (state.gpu != nullptr && character.gpu_registered)
+        {
+            state.gpu->release_character(CharacterHandle::create(handle_key(), slot, character.generation));
+            character.gpu_registered = false;
+        }
         character.alive = false;
         character.instance.reset();
         state.free_slots.push_back(slot);
@@ -523,9 +561,9 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 choice.joints = JointSource::CPU_EVALUATION;
                 ++report.fallbacks;
             }
-            if (choice.skinning == SkinningPath::GPU_COMPUTE || choice.skinning == SkinningPath::GPU_VERTEX)
+            if ((choice.skinning == SkinningPath::GPU_COMPUTE || choice.skinning == SkinningPath::GPU_VERTEX) && (state.gpu == nullptr || !character.gpu_registered))
             {
-                // No GPU resolver here yet: palettes are made; vertices are skinned on the CPU.
+                // No GPU resolver for this character: palettes are made; vertices are skinned on the CPU.
                 choice.skinning = view.has_mesh ? SkinningPath::CPU : SkinningPath::NONE;
                 report.fallbacks += view.has_mesh ? 1U : 0U;
             }
@@ -568,7 +606,12 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
         }
     }
 
-    // The characters' work, in ranges on the scheduler: each touches its own state only.
+    // The characters' work, in ranges on the scheduler: each touches its own state only (the GPU resolver takes palettes from
+    // any thread).
+    if (state.gpu != nullptr)
+    {
+        state.gpu->begin_update(frame);
+    }
     {
         PROFILE_SCOPE("Animation: characters");
         const auto work = [&](std::uint32_t begin, std::uint32_t end) {
@@ -578,6 +621,8 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 CharacterState& character = *state.slots[slot];
                 character.events.clear();
                 character.cpu_skinned = false;
+                character.gpu_skinned = false;
+                character.gpu_refused = false;
                 AnimationEventQueue* events = character.wants_events ? &character.events : nullptr;
                 const bool evaluate = character.choice.joints == JointSource::CPU_EVALUATION;
                 character.result = character.instance->update(frame.delta_seconds, events, slot, evaluate);
@@ -587,20 +632,37 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                     continue;
                 }
                 character.ever_evaluated = true;
-                const ResolveItem item{.skeleton = character.skeleton,
-                                       .local_pose = character.instance->pose(),
-                                       .model_pose = character.model,
-                                       .skin = character.skin,
-                                       .palette = character.palette,
-                                       .mesh = character.mesh,
-                                       .morph_weights = character.morph_weights,
-                                       .vertices = character.vertices,
-                                       .skinning = character.choice.skinning};
+                // Palettes on the CPU; vertices on the GPU when the resolver takes the palette, else on the CPU.
+                const bool gpu_path = character.choice.skinning == SkinningPath::GPU_COMPUTE || character.choice.skinning == SkinningPath::GPU_VERTEX;
+                ResolveItem item{.skeleton = character.skeleton,
+                                 .local_pose = character.instance->pose(),
+                                 .model_pose = character.model,
+                                 .skin = character.skin,
+                                 .palette = character.palette,
+                                 .mesh = character.mesh,
+                                 .morph_weights = character.morph_weights,
+                                 .vertices = character.vertices,
+                                 .skinning = gpu_path ? SkinningPath::NONE : character.choice.skinning};
                 state.resolver.resolve(std::span{&item, 1}, frame);
-                character.cpu_skinned = character.choice.skinning == SkinningPath::CPU;
+                if (gpu_path)
+                {
+                    character.gpu_skinned = state.gpu->submit(CharacterHandle::create(handle_key(), slot, character.generation), character.choice.skinning,
+                                                              character.palette, character.morph_weights);
+                    if (!character.gpu_skinned)
+                    {
+                        character.gpu_refused = true;
+                        item.skinning = SkinningPath::CPU;
+                        skin_vertices(character.mesh, character.palette, character.morph_weights, 0, character.vertices);
+                    }
+                }
+                character.cpu_skinned = item.skinning == SkinningPath::CPU || character.gpu_refused;
             }
         };
         for_each_range(state.description.scheduler, state.active.size(), state.description.characters_per_job, work);
+    }
+    if (state.gpu != nullptr)
+    {
+        state.gpu->end_update();
     }
 
     // Events in slot order; counts.
@@ -625,6 +687,8 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 case JointSource::TEXTURE_PLAYBACK: break;
             }
             report.cpu_skinned += character.cpu_skinned ? 1U : 0U;
+            report.gpu_skinned += character.gpu_skinned ? 1U : 0U;
+            report.fallbacks += character.gpu_refused ? 1U : 0U;
         }
         report.events = static_cast<std::uint32_t>(state.events.events().size());
         report.events_dropped += state.events.dropped();
@@ -718,6 +782,16 @@ void
 Character::set_override(std::optional<ExecutionChoice> choice) noexcept
 {
     slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).override_choice = choice;
+}
+
+void
+Character::set_morph_weights(std::span<const float> weights) noexcept
+{
+    std::vector<float>& stored = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).morph_weights;
+    for (std::size_t index = 0; index < stored.size(); ++index)
+    {
+        stored[index] = index < weights.size() ? weights[index] : 0.0F;
+    }
 }
 
 void

@@ -276,8 +276,10 @@ skin_vertices(const SkinnedMeshView& mesh,
     const SkinnedMeshView::Parts& parts = mesh.parts();
     require(first + output.size() <= parts.vertex_count, "skin_vertices", "the vertices asked for are past the mesh's");
     require(parts.influences == 0 || palette.size() >= parts.palette_size, "skin_vertices", "the palette is smaller than the mesh's skin");
-    const bool morphing = !morph_weights.empty() && !parts.morph_offsets.empty();
-    require(!morphing || morph_weights.size() >= parts.morph_target_count, "skin_vertices", "fewer morph weights than the mesh's targets");
+    const bool weighted = !morph_weights.empty() && !parts.morph_offsets.empty();
+    require(!weighted || morph_weights.size() >= parts.morph_target_count, "skin_vertices", "fewer morph weights than the mesh's targets");
+    // Weights all 0 morph nothing (skipped, as by the GPU's pass: the same bits either way).
+    const bool morphing = weighted && std::ranges::any_of(morph_weights.first(parts.morph_target_count), [](float weight) { return weight != 0.0F; });
     constexpr float WEIGHT_SCALE = 1.0F / 65535.0F;
     for (std::size_t item = 0; item < output.size(); ++item)
     {

@@ -52,6 +52,9 @@ cmake_dependent_option(GFX_PHYSICS_BACKEND_GPU_XPBD "Build the GPU physics backe
 
 # The animation libraries (docs/animation-design.md): the runtime depends on gfx::core only.
 option(GFX_BUILD_ANIMATION "Build the animation libraries (skeletal animation on the CPU and the GPU, IK, ragdolls)" ON)
+cmake_dependent_option(GFX_BUILD_ANIMATION_GPU
+                       "Build the GPU resolver of the animation libraries (skinning compute pass, vertex-shader includes)" ON
+                       "GFX_BUILD_ANIMATION;GFX_BACKEND_VULKAN" OFF)
 cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
                        "Build the animation importers and asset compiler (cgltf, ufbx and assimp; gfx_animation_importer)" ON
                        "GFX_BUILD_ANIMATION" OFF)

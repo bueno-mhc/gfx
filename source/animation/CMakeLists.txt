@@ -9,7 +9,12 @@
 #                    cgltf, FBX and OBJ through ufbx, BVH, Collada and the other formats of assimp, settings, keyframe
 #                    reduction, the `.gfxanim` writer's front end (`import gfx.animation.import;`), and the build-time tool
 #                    gfx_animation_importer behind gfx_add_animation_assets() (cmake/GfxAnimationAssets.cmake).
-# Later phases add gfx::animation_gpu (A4) and gfx::animation_physics (A7).
+#   gfx::animation_gpu  (A4, option GFX_BUILD_ANIMATION_GPU) the GPU resolver: meshes uploaded once, palettes per frame in
+#                    a transient region, one fused morph + skinning compute pass (positions equal the CPU's bit for bit),
+#                    palettes for vertex-shader skinning (shaders/include/gfx/animation/skinning.glsl, which applications
+#                    add to their gfx_add_shaders() include directories: GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY)
+#                    (`import gfx.animation.gpu;`), on the graphics library.
+# A later phase adds gfx::animation_physics (A7).
 # ==============================================================================
 include(GfxDependencies)
 include(GfxDecoupling)
@@ -61,6 +66,31 @@ target_link_libraries(gfx_animation
     PUBLIC gfx::core gfx::profiler
     PRIVATE gfx::project_options gfx::simde)
 gfx_require_decoupled(gfx_animation FORBIDDEN ${GFX_ANIMATION_FORBIDDEN_DEPENDENCIES})
+
+if(GFX_BUILD_ANIMATION_GPU)
+    add_library(gfx_animation_gpu)
+    add_library(gfx::animation_gpu ALIAS gfx_animation_gpu)
+    target_sources(gfx_animation_gpu
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES gpu/gpu.cppm
+        PRIVATE gpu/gpu.cpp)
+    target_compile_features(gfx_animation_gpu PUBLIC cxx_std_23)
+    target_link_libraries(gfx_animation_gpu
+        PUBLIC gfx::animation gfx::graphics
+        PRIVATE gfx::project_options)
+    set(GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/include
+        CACHE INTERNAL "Where #include \"gfx/animation/skinning.glsl\" is found")
+    include(GfxShaders)
+    gfx_add_shaders(gfx_animation_gpu
+        MODULE gfx.animation.gpu.shaders
+        NAMESPACE gfx::animation::shaders
+        INCLUDE_DIRECTORIES ${GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY}
+        SHADERS gpu/shaders/skinning.comp)
+    gfx_require_decoupled(gfx_animation_gpu FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
+                          gfx_physics_common gfx_physics_components gfx_physics gfx_camera)
+endif()
 
 if(GFX_BUILD_ANIMATION_IMPORT)
     # The importers: three readers fetched and pinned (cgltf, ufbx, assimp), JSON settings through nlohmann.

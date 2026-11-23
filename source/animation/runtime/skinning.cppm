@@ -315,7 +315,7 @@ private:
                                     std::span<std::uint16_t> words) noexcept -> bool;
 
 /// @brief Skins vertices [@p first, @p first + output.size()) of @p mesh with @p palette and @p morph_weights (one per
-///        morph target; empty: no morphing) into @p output: morph deltas added in list order, then each influence's matrix
+///        morph target; empty or all 0: no morphing) into @p output: morph deltas added in list order, then each influence's matrix
 ///        applied and weighted in influence order (weights = word × (1 / 65535)); normals and tangents normalized and
 ///        encoded. Allocates nothing; preconditions (checked, terminating): sizes, palette at least the mesh's palette size.
 void skin_vertices(const SkinnedMeshView& mesh,
