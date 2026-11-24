@@ -278,4 +278,41 @@ TEST(AnimationAllocationTest, SystemUpdatesAllocateNothing)
     EXPECT_GT(system.events().capacity(), 0U);
 }
 
+TEST(AnimationAllocationTest, InverseKinematicsAllocatesNothing)
+{
+    // A leg by two-bone IK, the spine to the head by FABRIK with limits, both arms and the spine by the full-body solver: 60
+    // solves each, targets moving.
+    const Skeleton humanoid = gfx::tests::humanoid();
+    const SkeletonView skeleton = humanoid.view();
+    std::vector<SoaJointTransform> pose(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    const TwoBoneSolver leg{{.root = 14, .middle = 15, .end = 16, .pole = Vector3{.x = 0.1F, .y = 0.5F, .z = 1.0F}}};
+    FabrikDescription spine{.joint_count = 5};
+    spine.joints = {1, 2, 3, 4, 5};
+    for (std::uint32_t joint = 0; joint < 5; ++joint)
+    {
+        spine.limits[joint] = {.kind = JointLimitKind::SWING_TWIST, .axis = {.y = 1.0F}, .minimum = -0.3F, .maximum = 0.3F, .swing = 0.5F};
+    }
+    const FabrikSolver neck{spine};
+    FullBodyDescription body{.joint_count = 9, .effector_count = 2};
+    body.joints = {1, 2, 3, 6, 7, 8, 10, 11, 12};
+    body.effectors = {9, 13};
+    const FullBodySolver arms{body};
+    WeightSpring weight{0.1F};
+    const std::uint64_t allocations = allocations_of([&] {
+        for (int frame = 0; frame < 60; ++frame)
+        {
+            const float phase = static_cast<float>(frame) * 0.05F;
+            std::ranges::copy(skeleton.rest_pose(), pose.begin());
+            const EffectorTarget foot{.position = {.x = 0.1F + 0.1F * std::sin(phase), .y = 0.2F, .z = 0.2F * std::cos(phase)}};
+            static_cast<void>(leg.solve(skeleton, pose, std::span{&foot, 1}, weight.update(1.0F, 1.0F / 60.0F)));
+            const EffectorTarget head{.position = {.x = 0.1F * std::sin(phase), .y = 1.6F, .z = 0.1F}};
+            static_cast<void>(neck.solve(skeleton, pose, std::span{&head, 1}, 1.0F));
+            const std::array hands{EffectorTarget{.position = {.x = 0.5F, .y = 1.3F + 0.1F * std::sin(phase), .z = 0.3F}},
+                                   EffectorTarget{.position = {.x = -0.5F, .y = 1.3F, .z = 0.3F + 0.1F * std::cos(phase)}}};
+            static_cast<void>(arms.solve(skeleton, pose, hands, 1.0F));
+        }
+    });
+    EXPECT_EQ(allocations, 0U);
+}
+
 } // namespace

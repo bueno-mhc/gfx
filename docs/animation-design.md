@@ -1726,3 +1726,51 @@ phase matched; the frame following the graph's clip time), textures past the dev
    the heavier state's clip; the instance switches when it changes).
 5. **Bakes happen at run time** (`bake_clip()`, CPU sampling then an upload); the build-time bake through the asset tool is not
    built.
+
+### A6 as built (2026-11-23)
+
+**Module `gfx.animation.inverse_kinematics`** (source/animation/ik, in gfx::animation, re-exported by gfx.animation;
+enumeration `JointLimitKind` {NONE, HINGE, SWING_TWIST}, constants `MAXIMUM_FABRIK_JOINTS` 16, `MAXIMUM_FULL_BODY_EFFECTORS` 8,
+`MAXIMUM_FULL_BODY_JOINTS` 32): `EffectorTarget` (model-space position, optional orientation, weights), `SolveResult` (reached,
+error, iterations, limited), `JointLimit` (relative to the joint's rest rotation: a hinge axis and range, or a swing cone and
+twist range), `swing_twist()`, `project_onto_limit()`, `model_transform()` (translation, rotation, scale composed up the
+chain), the `InverseKinematicsSolver` interface (`solve(skeleton, local, targets, weight)`, noexcept, fixed storage):
+
+- **`TwoBoneSolver`** — the law of cosines; the root aimed at the goal then swiveled about the root–goal line toward the pole
+  (none: the chain keeps its plane); bend limits; **soft reach** (the last `softness` meters eased exponentially, so a leg never
+  snaps straight); the end's orientation by its weight; the weight blends the solved rotations with the input's.
+- **`FabrikSolver`** — backward and forward passes on positions (the root anchored, lengths kept), then the rotations rebuilt
+  joint by joint (the shortest turn of each bone, twists kept) and **projected onto each joint's limit**, positions recomputed
+  from the limited rotations (so the result always obeys the limits); an optional `CollisionCheck` pushes joints out after each
+  pass. **A chain with limits that FABRIK leaves short is refined by damped least squares** over its joints (the full-body
+  solver): FABRIK puts the bending on the last joints (1.3–1.9 rad at the neck for a spine reaching 45–50 cm), their limits cap
+  it, and its passes never move it to the joints that still have room (found by the tests: 18 of 100 reachable targets; cyclic
+  coordinate descent passes, tried first, reached 4 then about a quarter).
+- **`FullBodySolver`** — damped weighted least squares on up to 32 joints and 8 effectors (positions and orientations):
+  per iteration the Jacobian of every joint's three rotation axes at its pivot (and the root's translation when `move_root`),
+  the smaller system (J S Jᵀ + λ² I) y = r solved by Cholesky (rows ≤ 48), Δ = S Jᵀ y with S the inverse stiffnesses (stiffer
+  joints move less), limits projected, and **Levenberg–Marquardt damping** (a worse pose undone and λ × 4, a better one λ ÷ 2),
+  with an **active set**: a joint its limit clipped in the last step weighs 0.02 in the next, so the joints with room take the
+  motion instead of steps the projection keeps undoing (without it a limited chain stalls: 68 of 100 targets reached instead of
+  90 — the test's threshold is 80).
+- Targets: `TargetProvider` / `GameplayTargets` (world targets turned into model space), `WeightSpring` (a critically damped
+  weight: effectors fade in and out without a pop).
+
+**Measured** (Release, one thread): a two-bone solve 0.35 µs; a full-body solve of 8 joints and one effector (≤ 12 iterations)
+8.1 µs — 20 % of 100 characters reaching with full-body IK costs about 0.16 ms, the two legs of 100 characters 0.07 ms.
+
+**Tests**: gfx_animation_tests + 5 (InverseKinematicsTest: two-bone on 200 random reachable targets — reached, bone lengths
+kept, the knee on the pole's side —, bend limits and soft reach, half weight; FABRIK on the spine with swing-twist limits —
+lengths kept, every joint within its limit (projecting again changes nothing), more than 80 of 100 reachable targets and of 100
+nearer, leaning targets reached (the latter fails without the active set) —; the full-body solver
+reaching both hands' targets and a stiff spine moving less than a supple one; limit projection idempotent, hinges keeping no
+swing; weight springs monotone to 1; gameplay targets in model space; the measurement), gfx_animation_allocation_tests + 1
+(two-bone, FABRIK and full-body solves for 60 frames: 0 allocations).
+
+**Deviations** (taken as accepted):
+
+1. **No debug lines in the IK module** (the module stays free of physics' DebugLines): the sample draws chains from the poses.
+2. **Limits are relative to each joint's rest rotation** (the skeleton's), not to an authored frame per limit.
+3. **The full-body solver's damping adapts per solve** (starting from `damping` each time), not across frames.
+4. **FABRIK with limits ends with a damped-least-squares refinement** (the design's FABRIK only): constrained FABRIK alone does
+   not reach targets that need the bending spread over the chain.

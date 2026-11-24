@@ -50,6 +50,7 @@ target_sources(gfx_animation
             graph/definition.cppm
             graph/animation_graph.cppm
             system/system.cppm
+            ik/ik.cppm
     PRIVATE
         errors.cpp
         runtime/skeleton.cpp
@@ -61,7 +62,8 @@ target_sources(gfx_animation
         runtime/pose_kernels.cpp   # plain translation unit: SIMDe's headers cannot share one with import std
         format/format.cpp
         graph/animation_graph.cpp
-        system/system.cpp)
+        system/system.cpp
+        ik/ik.cpp)
 
 target_compile_features(gfx_animation PUBLIC cxx_std_23)
 target_link_libraries(gfx_animation

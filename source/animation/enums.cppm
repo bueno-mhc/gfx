@@ -233,6 +233,14 @@ enum class SkinningPath : std::uint8_t
     NONE,        ///< Not skinned (no mesh, or joints only).
 };
 
+/// @brief How an inverse kinematics joint limit restricts a joint's rotation.
+enum class JointLimitKind : std::uint8_t
+{
+    NONE,        ///< Unrestricted.
+    HINGE,       ///< Only a rotation about one axis, within a range of angles.
+    SWING_TWIST, ///< A swing within a cone about an axis and a twist about it within a range.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -315,6 +323,15 @@ inline constexpr std::uint16_t NO_GRAPH_NODE = 0xFFFF;
 
 /// @brief Events of clips contributing less than this weight are not reported (graphs may change it).
 inline constexpr float DEFAULT_EVENT_WEIGHT_THRESHOLD = 0.5F;
+
+/// @brief Joints of a FABRIK chain, at most.
+inline constexpr std::uint32_t MAXIMUM_FABRIK_JOINTS = 16;
+
+/// @brief Effectors of a full-body inverse kinematics problem, at most.
+inline constexpr std::uint32_t MAXIMUM_FULL_BODY_EFFECTORS = 8;
+
+/// @brief Joints a full-body inverse kinematics problem moves, at most.
+inline constexpr std::uint32_t MAXIMUM_FULL_BODY_JOINTS = 32;
 
 } // namespace gfx::animation
 
@@ -580,6 +597,17 @@ struct EnumerationTraits<animation::SkinningPath>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::JointLimitKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::JointLimitKind::NONE, "NONE"},
+        EnumeratorName{animation::JointLimitKind::HINGE, "HINGE"},
+        EnumeratorName{animation::JointLimitKind::SWING_TWIST, "SWING_TWIST"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -605,4 +633,5 @@ static_assert(verify<animation::BlendCurve>(), "EnumerationTraits<animation::Ble
 static_assert(verify<animation::GraphProblem>(), "EnumerationTraits<animation::GraphProblem>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::JointSource>(), "EnumerationTraits<animation::JointSource>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::SkinningPath>(), "EnumerationTraits<animation::SkinningPath>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::JointLimitKind>(), "EnumerationTraits<animation::JointLimitKind>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

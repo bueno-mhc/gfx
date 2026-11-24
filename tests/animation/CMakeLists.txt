@@ -12,6 +12,7 @@ gfx_add_test(gfx_animation_tests
         asset_sections_test.cpp
         graph_test.cpp
         system_test.cpp
+        ik_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
 
