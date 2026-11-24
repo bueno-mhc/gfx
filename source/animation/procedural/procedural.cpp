@@ -388,4 +388,116 @@ ProceduralPosePipeline::apply(ProceduralState& state,
     return output;
 }
 
+// ================================================================================================= Ragdoll blending
+
+RagdollBlendController::RagdollBlendController(float to_ragdoll,
+                                               float to_animation) noexcept
+    : m_to_ragdoll{std::max(to_ragdoll, 0.0F)}
+    , m_to_animation{std::max(to_animation, 0.0F)}
+{
+    m_joint_weights.fill(1.0F);
+}
+
+void
+RagdollBlendController::activate(std::optional<float> seconds) noexcept
+{
+    if (m_state == RagdollState::RAGDOLL || m_state == RagdollState::BLENDING_TO_RAGDOLL)
+    {
+        return;
+    }
+    m_state = RagdollState::BLENDING_TO_RAGDOLL;
+    m_start = m_progress;
+    m_elapsed = 0.0F;
+    m_duration = std::max(seconds.value_or(m_to_ragdoll), 0.0F) * (1.0F - m_start);
+    update(0.0F);
+}
+
+void
+RagdollBlendController::deactivate(std::optional<float> seconds) noexcept
+{
+    if (m_state == RagdollState::ANIMATION || m_state == RagdollState::BLENDING_TO_ANIMATION)
+    {
+        return;
+    }
+    m_state = RagdollState::BLENDING_TO_ANIMATION;
+    m_start = m_progress;
+    m_elapsed = 0.0F;
+    m_duration = std::max(seconds.value_or(m_to_animation), 0.0F) * m_start;
+    update(0.0F);
+}
+
+void
+RagdollBlendController::update(float seconds) noexcept
+{
+    // The linear weight moves from where the blend started to its end over the blend's time.
+    m_elapsed += std::max(seconds, 0.0F);
+    const float fraction = m_duration > 0.0F ? std::min(m_elapsed / m_duration, 1.0F) : 1.0F;
+    if (m_state == RagdollState::BLENDING_TO_RAGDOLL)
+    {
+        m_progress = m_start + (1.0F - m_start) * fraction;
+        if (fraction >= 1.0F)
+        {
+            m_state = RagdollState::RAGDOLL;
+            m_progress = 1.0F;
+        }
+    }
+    else if (m_state == RagdollState::BLENDING_TO_ANIMATION)
+    {
+        m_progress = m_start * (1.0F - fraction);
+        if (fraction >= 1.0F)
+        {
+            m_state = RagdollState::ANIMATION;
+            m_progress = 0.0F;
+        }
+    }
+}
+
+auto
+RagdollBlendController::weight() const noexcept -> float
+{
+    // Eased (smoothstep): no jump in speed at either end of a blend.
+    return m_progress * m_progress * (3.0F - 2.0F * m_progress);
+}
+
+void
+RagdollBlendController::set_joint_weight(JointIndex joint,
+                                         float weight) noexcept
+{
+    if (joint < m_joint_weights.size())
+    {
+        m_joint_weights[joint] = std::clamp(weight, 0.0F, 1.0F);
+    }
+}
+
+void
+RagdollBlendController::set_joint_weights(float weight) noexcept
+{
+    m_joint_weights.fill(std::clamp(weight, 0.0F, 1.0F));
+}
+
+void
+RagdollBlendController::blend(const SkeletonView& skeleton,
+                              std::span<const SoaJointTransform> animated,
+                              std::span<const SoaJointTransform> ragdoll,
+                              std::span<SoaJointTransform> output) const noexcept
+{
+    const float blend_weight = weight();
+    for (std::uint32_t joint = 0; joint < skeleton.joint_count(); ++joint)
+    {
+        const auto index = static_cast<JointIndex>(joint);
+        const float amount = blend_weight * m_joint_weights[joint];
+        const JointTransform from = pose_joint(animated, index);
+        if (amount <= 0.0F)
+        {
+            set_pose_joint(output, index, from);
+            continue;
+        }
+        const JointTransform to = pose_joint(ragdoll, index);
+        set_pose_joint(output, index,
+                       {.translation = from.translation + (to.translation - from.translation) * amount,
+                        .rotation = interpolate(from.rotation, to.rotation, amount),
+                        .scale = from.scale + (to.scale - from.scale) * amount});
+    }
+}
+
 } // namespace gfx::animation

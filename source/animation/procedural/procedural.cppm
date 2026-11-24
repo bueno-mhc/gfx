@@ -208,4 +208,58 @@ private:
     AdaptiveSettings m_settings{};
 };
 
+/// @brief Between animation and a ragdoll (physics-free: poses in, pose out): the state machine ANIMATION →
+///        BLENDING_TO_RAGDOLL → RAGDOLL → BLENDING_TO_ANIMATION → ANIMATION (a hit while blending back blends to the ragdoll
+///        again from where it is), a weight eased over each blend time (0: the animation, 1: the ragdoll) and a weight per joint
+///        (a partial ragdoll: an arm alone).
+class RagdollBlendController
+{
+public:
+    /// @brief Blends of @p to_ragdoll and @p to_animation seconds by default.
+    explicit RagdollBlendController(float to_ragdoll = 0.15F,
+                                    float to_animation = 0.6F) noexcept;
+
+    /// @brief Starts blending to the ragdoll (over @p seconds, or the default), from the current weight.
+    void activate(std::optional<float> seconds = std::nullopt) noexcept;
+
+    /// @brief Starts blending back to the animation (over @p seconds, or the default), from the current weight.
+    void deactivate(std::optional<float> seconds = std::nullopt) noexcept;
+
+    /// @brief Advances the blend by @p seconds.
+    void update(float seconds) noexcept;
+
+    /// @brief Where it is.
+    [[nodiscard]] auto state() const noexcept -> RagdollState
+    {
+        return m_state;
+    }
+
+    /// @brief The blend weight: 0 the animation, 1 the ragdoll (eased).
+    [[nodiscard]] auto weight() const noexcept -> float;
+
+    /// @brief Joint @p joint follows the ragdoll by @p weight of the blend weight (1 by default; 0: the animation always).
+    void set_joint_weight(JointIndex joint,
+                          float weight) noexcept;
+
+    /// @brief Every joint's weight to @p weight.
+    void set_joint_weights(float weight) noexcept;
+
+    /// @brief Writes into @p output (local, @p skeleton's groups) the animated pose @p animated moved toward the ragdoll's
+    ///        @p ragdoll by each joint's weight × the blend weight (translations lerped, rotations by the shorter way).
+    void blend(const SkeletonView& skeleton,
+               std::span<const SoaJointTransform> animated,
+               std::span<const SoaJointTransform> ragdoll,
+               std::span<SoaJointTransform> output) const noexcept;
+
+private:
+    RagdollState m_state = RagdollState::ANIMATION;
+    float m_to_ragdoll = 0.15F;
+    float m_to_animation = 0.6F;
+    float m_duration = 0.0F;
+    float m_progress = 0.0F;   ///< Linear blend weight, 0 to 1.
+    float m_start = 0.0F;      ///< The linear weight the current blend started from.
+    float m_elapsed = 0.0F;
+    std::array<float, MAXIMUM_JOINTS> m_joint_weights{};
+};
+
 } // namespace gfx::animation

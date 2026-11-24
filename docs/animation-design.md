@@ -1819,3 +1819,44 @@ the allocation test.
 2. **The ground under a foot is a plane** through the probe's hit with its normal (no second probe toward the toes).
 3. **Stairs are reported** (`StairState`, the step's height, for the graph to choose a clip); no stair-specific foot motion.
 4. **The physics probe answers between steps only** (a query during a step is refused and counted).
+
+### A8 as built (2026-11-24)
+
+**Enumerations** `RagdollShape` {CAPSULE, BOX, SPHERE}, `RagdollJoint` {CONE_TWIST, HINGE, BALL_AND_SOCKET, FIXED}, `RagdollState`
+{ANIMATION, BLENDING_TO_RAGDOLL, RAGDOLL, BLENDING_TO_ANIMATION}, `RagdollMode` {PASSIVE, ACTIVE}, `GetUpSide` {FACE_UP, FACE_DOWN};
+`MAXIMUM_RAGDOLL_PARTS` 32, `NO_RAGDOLL_PART`.
+
+**Partition `gfx.animation.physics:ragdoll`**: `RagdollPartDescription` (the joint a body carries — the body's frame is the joint's
+—, the shape reaching the end joint or a length along the joint's y, radius or half extents, a mass fraction, the parent part, the
+joint kind, its axis in the joint's frame (default: the bone; a hinge's x), swing, twist or hinge range, a hinge's friction torque),
+`RagdollProfile` (parts, total mass, self collision, filter layers, material, damping, the root's forward axis), `RagdollNote`,
+**`RagdollBuilder::build(world, skeleton, profile, pose, world transform, simulated)`** (the profile checked as a whole —
+AnimationError naming each part's problem —; masses from the fractions normalized, or by volume; colliders sized and posed between
+the joint and its end, density = mass / volume; a negative collision group of the ragdoll's own unless self collision; joints at
+the child joints' positions, axes in world space; a joint the backend refuses (BackendCapabilityError) replaced by a ball and
+socket and noted), **`RagdollInstance`** (RAII: joints, then colliders, then bodies; `body()`, `collider()`, `joint()`,
+`skeleton_joint()`, `part_of()`, `part_mass()`, `notes()`; `follow()` — kinematic bodies moved to the animated pose over the next
+step (`move_kinematic`), so projectiles hit them —, `activate()` — dynamic at the animated pose with the animation's linear and
+angular velocities from its last two poses —, `deactivate()`, `read_pose()` — each simulated joint's local transform from its body
+in parent-first order, other joints keep theirs —, `apply_hit()`, `at_rest()`, `get_up_side()` (the root's forward axis up: on its
+back), `get_up_transform()` (under the root, turned toward the head)), `humanoid_ragdoll_parts()` (twelve parts with de Leva's mass
+fractions, the test humanoid's layout as an example). **`RagdollBlendController`** (in gfx.animation.procedural: physics-free):
+the state machine with eased weights (smoothstep), a hit while blending back starting from the current weight, per-joint weights
+(partial ragdolls), `blend()` joint by joint.
+
+**Tests**: gfx_animation_physics_tests + 5 × 2 backends (RagdollTest on Box3D and the reference backend: built at a bent pose and
+turned character — the pose read back equals it within 0.1 mm, masses sum to the total, no substitution —; kinematic parts
+following a walk at 1.5 m/s and activation keeping that velocity; a fall pushed backward coming to rest within 10 s above the floor,
+its joints within 2 cm, lying on its back, getting up behind; hits pushing a part; collision groups (negative and distinct per
+ragdoll, 0 with self collision); every profile problem named), gfx_animation_tests + 1 (RagdollBlendTest).
+
+**Deviations** (taken as accepted):
+
+1. **A body's frame is its joint's** (no separate body frame at the center of mass): mapping back is exact and simple; the
+   physics computes the center of mass from the colliders.
+2. **The passive controller is the application's loop** (activate / at_rest / get_up_transform / deactivate + the blend
+   controller), shown by the example, not a class of its own.
+3. **Hits come from the application** (`apply_hit()`); contact events are attributed through the colliders' handles by the
+   application (the example), not by the ragdoll.
+4. **No joint friction on cone-twist joints** (hinges only, as a motor at speed 0): physics joints have no drive toward an
+   orientation; active ragdolls (A9) damp them with muscles.

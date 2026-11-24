@@ -68,7 +68,7 @@ endif()
 # The animation libraries on real physics worlds (the CPU backends): ground probes (A7), ragdolls (A8, A9).
 if(GFX_BUILD_ANIMATION_PHYSICS)
     gfx_add_test(gfx_animation_physics_tests
-        SOURCES physics_probe_test.cpp
+        SOURCES physics_probe_test.cpp ragdoll_test.cpp
         MODULES animation_test_support.cppm
         LIBRARIES gfx::animation_physics)
 endif()

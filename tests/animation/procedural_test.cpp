@@ -285,4 +285,69 @@ TEST(AdaptiveMovementTest, MeasurementOfAHundredCharacters)
                  times[times.size() / 2]);
 }
 
+TEST(RagdollBlendTest, TheBlendMovesBetweenAnimationAndRagdollWithoutJumps)
+{
+    // ANIMATION → BLENDING_TO_RAGDOLL → RAGDOLL → BLENDING_TO_ANIMATION, hit again halfway back, then ANIMATION; the weight
+    // eased and continuous; a partial ragdoll (the left arm) and the pose blend joint by joint.
+    RagdollBlendController blend{0.2F, 0.5F};
+    EXPECT_EQ(blend.state(), RagdollState::ANIMATION);
+    EXPECT_EQ(blend.weight(), 0.0F);
+    blend.activate();
+    float previous = blend.weight();
+    float largest_change = 0.0F;
+    for (int frame = 0; frame < 12; ++frame)
+    {
+        blend.update(1.0F / 60.0F);
+        largest_change = std::max(largest_change, blend.weight() - previous);
+        EXPECT_GE(blend.weight(), previous);
+        previous = blend.weight();
+    }
+    EXPECT_EQ(blend.state(), RagdollState::RAGDOLL);
+    EXPECT_EQ(blend.weight(), 1.0F);
+    EXPECT_LT(largest_change, 0.15F) << "eased over 0.2 s";
+    blend.deactivate();
+    for (int frame = 0; frame < 15; ++frame)
+    {
+        blend.update(1.0F / 60.0F);
+    }
+    EXPECT_EQ(blend.state(), RagdollState::BLENDING_TO_ANIMATION);
+    const float halfway = blend.weight();
+    EXPECT_GT(halfway, 0.1F);
+    EXPECT_LT(halfway, 0.9F);
+    blend.activate();
+    EXPECT_EQ(blend.state(), RagdollState::BLENDING_TO_RAGDOLL);
+    EXPECT_NEAR(blend.weight(), halfway, 1.0e-6F) << "a hit while blending back starts from where it is";
+    for (int frame = 0; frame < 30; ++frame)
+    {
+        blend.update(1.0F / 60.0F);
+    }
+    EXPECT_EQ(blend.state(), RagdollState::RAGDOLL);
+    blend.deactivate(0.0F);
+    EXPECT_EQ(blend.state(), RagdollState::ANIMATION);
+
+    // A partial ragdoll: only the left arm follows the bodies.
+    const Skeleton skeleton = gfx::tests::humanoid();
+    const SkeletonView view = skeleton.view();
+    std::mt19937 generator{9};
+    const std::vector<SoaJointTransform> animated(view.rest_pose().begin(), view.rest_pose().end());
+    const std::vector<SoaJointTransform> ragdoll = gfx::tests::random_pose(view, generator);
+    std::vector<SoaJointTransform> output(animated.size());
+    RagdollBlendController arm{0.0F, 0.0F};
+    arm.set_joint_weights(0.0F);
+    for (const JointIndex joint : {JointIndex{7}, JointIndex{8}, JointIndex{9}})
+    {
+        arm.set_joint_weight(joint, 1.0F);
+    }
+    arm.activate();
+    arm.blend(view, animated, ragdoll, output);
+    for (std::uint32_t joint = 0; joint < view.joint_count(); ++joint)
+    {
+        const bool follows = joint >= 7 && joint <= 9;
+        const JointTransform expected = pose_joint(follows ? ragdoll : animated, static_cast<JointIndex>(joint));
+        const JointTransform found = pose_joint(output, static_cast<JointIndex>(joint));
+        EXPECT_NEAR(length(found.translation - expected.translation), 0.0F, 1.0e-5F) << joint;
+        EXPECT_NEAR(std::abs(dot(found.rotation, expected.rotation)), 1.0F, 1.0e-5F) << joint;
+    }
+}
+
 } // namespace

@@ -256,6 +256,46 @@ enum class StairState : std::uint8_t
     DOWN, ///< A step down ahead.
 };
 
+/// @brief The shape of a ragdoll part.
+enum class RagdollShape : std::uint8_t
+{
+    CAPSULE, ///< From the joint to its child (or along the part axis), of the part radius.
+    BOX,     ///< A box of the part half extents, centered between the joint and its child.
+    SPHERE,  ///< A sphere of the part radius at the joint.
+};
+
+/// @brief How a ragdoll part is joined to its parent part.
+enum class RagdollJoint : std::uint8_t
+{
+    CONE_TWIST,      ///< A swing cone about the twist axis and a twist range (shoulders, hips, spine, neck).
+    HINGE,           ///< One rotation about the axis within a range (knees, elbows).
+    BALL_AND_SOCKET, ///< Free rotation about the joint.
+    FIXED,           ///< No relative motion (a welded part).
+};
+
+/// @brief Where a ragdoll blend controller is between animation and physics.
+enum class RagdollState : std::uint8_t
+{
+    ANIMATION,             ///< The pose is the animation; the bodies follow it.
+    BLENDING_TO_RAGDOLL,   ///< The pose moves from the animation to the bodies over the blend time.
+    RAGDOLL,               ///< The pose is the bodies.
+    BLENDING_TO_ANIMATION, ///< The pose moves from the bodies back to the animation over the blend time.
+};
+
+/// @brief How a simulated ragdoll moves.
+enum class RagdollMode : std::uint8_t
+{
+    PASSIVE, ///< Limp: only the joints, their friction and the world act.
+    ACTIVE,  ///< Muscles drive the parts toward the animated pose.
+};
+
+/// @brief Which way a ragdoll lies when it comes to rest.
+enum class GetUpSide : std::uint8_t
+{
+    FACE_UP,   ///< On its back.
+    FACE_DOWN, ///< On its front.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -353,6 +393,12 @@ inline constexpr std::uint32_t MAXIMUM_FEET = 4;
 
 /// @brief Ground probes a character casts per update, at most (one per foot, two for stairs).
 inline constexpr std::uint32_t MAXIMUM_PROBES_PER_CHARACTER = 8;
+
+/// @brief Parts (bodies) of a ragdoll, at most.
+inline constexpr std::uint32_t MAXIMUM_RAGDOLL_PARTS = 32;
+
+/// @brief "No part": a root part has no parent part.
+inline constexpr std::uint32_t NO_RAGDOLL_PART = 0xFFFFFFFF;
 
 } // namespace gfx::animation
 
@@ -650,6 +696,61 @@ struct EnumerationTraits<animation::StairState>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::RagdollShape>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::RagdollShape::CAPSULE, "CAPSULE"},
+        EnumeratorName{animation::RagdollShape::BOX, "BOX"},
+        EnumeratorName{animation::RagdollShape::SPHERE, "SPHERE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::RagdollJoint>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::RagdollJoint::CONE_TWIST, "CONE_TWIST"},
+        EnumeratorName{animation::RagdollJoint::HINGE, "HINGE"},
+        EnumeratorName{animation::RagdollJoint::BALL_AND_SOCKET, "BALL_AND_SOCKET"},
+        EnumeratorName{animation::RagdollJoint::FIXED, "FIXED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::RagdollState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::RagdollState::ANIMATION, "ANIMATION"},
+        EnumeratorName{animation::RagdollState::BLENDING_TO_RAGDOLL, "BLENDING_TO_RAGDOLL"},
+        EnumeratorName{animation::RagdollState::RAGDOLL, "RAGDOLL"},
+        EnumeratorName{animation::RagdollState::BLENDING_TO_ANIMATION, "BLENDING_TO_ANIMATION"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::RagdollMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::RagdollMode::PASSIVE, "PASSIVE"},
+        EnumeratorName{animation::RagdollMode::ACTIVE, "ACTIVE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::GetUpSide>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::GetUpSide::FACE_UP, "FACE_UP"},
+        EnumeratorName{animation::GetUpSide::FACE_DOWN, "FACE_DOWN"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -678,4 +779,9 @@ static_assert(verify<animation::SkinningPath>(), "EnumerationTraits<animation::S
 static_assert(verify<animation::JointLimitKind>(), "EnumerationTraits<animation::JointLimitKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::ProbeKind>(), "EnumerationTraits<animation::ProbeKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::StairState>(), "EnumerationTraits<animation::StairState>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::RagdollShape>(), "EnumerationTraits<animation::RagdollShape>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::RagdollJoint>(), "EnumerationTraits<animation::RagdollJoint>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::RagdollState>(), "EnumerationTraits<animation::RagdollState>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::RagdollMode>(), "EnumerationTraits<animation::RagdollMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::GetUpSide>(), "EnumerationTraits<animation::GetUpSide>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

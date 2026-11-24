@@ -14,6 +14,7 @@ import std;
 import gfx.core.math;
 import gfx.animation;
 import gfx.physics.interface;
+export import :ragdoll;
 
 export namespace gfx::animation
 {
