@@ -335,6 +335,11 @@ struct AnimationSystem::CharacterState
     std::vector<SkinnedVertex> vertices{};
     std::vector<float> morph_weights{};
     SkinnedMeshHandle mesh_handle{};
+    const ProceduralPosePipeline* procedural = nullptr;
+    std::unique_ptr<ProceduralState> procedural_state{};
+    std::vector<SoaJointTransform> adapted{};
+    CharacterMotion motion{};
+    ProceduralOutput procedural_output{};
     std::vector<ClipHandle> slot_clips{};
     bool gpu_registered = false;
     bool texture_played = false;
@@ -363,6 +368,9 @@ struct AnimationSystem::State
     std::vector<std::uint32_t> free_slots{};
     std::vector<std::uint32_t> releases{};
     std::vector<std::uint32_t> active{};
+    std::vector<std::uint32_t> adaptive{};
+    float last_delta = 1.0F / 60.0F;
+    std::uint32_t probes_cast = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> budget_order{};
     AnimationEventQueue events;
     AnimationFrameReport report{};
@@ -428,6 +436,43 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
         character->morph_weights.assign(character->mesh.parts().morph_target_count, 0.0F);
         character->mesh_handle = description.mesh;
     }
+    if (description.procedural != nullptr)
+    {
+        // The rig's joints must be the skeleton's; its state and the adapted pose allocated now.
+        const ProceduralRig& rig = description.procedural->rig();
+        std::vector<std::string> problems;
+        const auto check = [&](JointIndex joint, std::string_view what) {
+            if (joint >= skeleton.joint_count())
+            {
+                problems.push_back(std::format("the procedural rig's {} is joint {}; '{}' has {}", what, joint, skeleton.name(), skeleton.joint_count()));
+            }
+        };
+        check(rig.pelvis, "pelvis");
+        if (rig.lean != NO_PARENT_JOINT)
+        {
+            check(rig.lean, "lean joint");
+        }
+        if (rig.foot_count == 0 || rig.foot_count > MAXIMUM_FEET)
+        {
+            problems.push_back(std::format("the procedural rig has {} feet: 1 to {}", rig.foot_count, MAXIMUM_FEET));
+        }
+        for (std::uint32_t foot = 0; foot < std::min(rig.foot_count, MAXIMUM_FEET); ++foot)
+        {
+            check(rig.feet[foot].thigh, "thigh");
+            check(rig.feet[foot].calf, "calf");
+            check(rig.feet[foot].foot, "foot");
+        }
+        if (!problems.empty())
+        {
+            throw AnimationError({.subsystem = AnimationSubsystem::ADAPTIVE_MOVEMENT,
+                                  .operation = "AnimationSystem::create_character",
+                                  .problems = std::move(problems),
+                                  .suggestion = "make the ProceduralRig from this skeleton's joints"});
+        }
+        character->procedural = description.procedural;
+        character->procedural_state = std::make_unique<ProceduralState>();
+        character->adapted.assign(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    }
     character->world = description.world;
     character->bounding_radius = description.bounding_radius;
     character->priority = description.priority;
@@ -452,6 +497,7 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
     state.releases.reserve(state.slots.size());
     state.free_slots.reserve(state.slots.size());
     state.active.reserve(state.slots.size());
+    state.adaptive.reserve(state.slots.size());
     state.budget_order.reserve(state.slots.size());
     ++state.alive;
     const CharacterHandle handle = CharacterHandle::create(handle_key(), slot, state.slots[slot]->generation);
@@ -556,7 +602,7 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                      .screen_coverage = distance > 1.0e-4F ? character.bounding_radius * frame.projection_scale / distance
                                                                            : std::numeric_limits<float>::max(),
                                      .distance = distance,
-                                     .needs_cpu_pose = false,
+                                     .needs_cpu_pose = character.procedural != nullptr,
                                      .has_mesh = character.mesh.vertex_count() > 0,
                                      .joint_count = character.skeleton.joint_count(),
                                      .vertex_count = character.mesh.vertex_count(),
@@ -668,10 +714,19 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                     continue;
                 }
                 character.ever_evaluated = true;
+                std::span<const SoaJointTransform> local = character.instance->pose();
+                if (character.procedural != nullptr)
+                {
+                    // The adaptive layers on a copy of the graph's pose (the graph keeps its own for transitions).
+                    std::ranges::copy(local, character.adapted.begin());
+                    character.procedural_output = character.procedural->apply(*character.procedural_state, character.skeleton, character.adapted, character.world,
+                                                                              character.motion, frame.delta_seconds);
+                    local = character.adapted;
+                }
                 // Palettes on the CPU; vertices on the GPU when the resolver takes the palette, else on the CPU.
                 const bool gpu_path = character.choice.skinning == SkinningPath::GPU_COMPUTE || character.choice.skinning == SkinningPath::GPU_VERTEX;
                 ResolveItem item{.skeleton = character.skeleton,
-                                 .local_pose = character.instance->pose(),
+                                 .local_pose = local,
                                  .model_pose = character.model,
                                  .skin = character.skin,
                                  .palette = character.palette,
@@ -729,6 +784,12 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
         report.events = static_cast<std::uint32_t>(state.events.events().size());
         report.events_dropped += state.events.dropped();
     }
+    for (const std::uint32_t slot : state.active)
+    {
+        report.adapted += state.slots[slot]->procedural != nullptr && state.slots[slot]->choice.joints == JointSource::CPU_EVALUATION ? 1U : 0U;
+    }
+    report.probes_cast = state.probes_cast;
+    state.last_delta = frame.delta_seconds > 0.0F ? frame.delta_seconds : state.last_delta;
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     PROFILE_COUNTER("Animation: characters evaluated", report.evaluated);
     return report;
@@ -821,6 +882,48 @@ Character::set_override(std::optional<ExecutionChoice> choice) noexcept
 }
 
 void
+AnimationSystem::run_probes(const GroundProbe* probe) noexcept
+{
+    // The adaptive characters' probes from their last poses (the rest pose before their first), cast per character on the
+    // scheduler: each touches its own state.
+    PROFILE_SCOPE("Animation: probes");
+    State& state = *m_state;
+    state.adaptive.clear();
+    for (std::uint32_t slot = 0; slot < state.slots.size(); ++slot)
+    {
+        if (state.slots[slot]->alive && state.slots[slot]->procedural != nullptr)
+        {
+            state.adaptive.push_back(slot);
+        }
+    }
+    std::atomic<std::uint32_t> cast{0};
+    const auto work = [&](std::uint32_t begin, std::uint32_t end) {
+        for (std::uint32_t index = begin; index < end; ++index)
+        {
+            CharacterState& character = *state.slots[state.adaptive[index]];
+            character.procedural->gather_probes(*character.procedural_state, character.skeleton, character.adapted, character.world, character.motion,
+                                                state.last_delta);
+            ProceduralPosePipeline::cast_probes(*character.procedural_state, probe);
+            cast.fetch_add(character.procedural_state->probes_cast, std::memory_order_relaxed);
+        }
+    };
+    for_each_range(state.description.scheduler, state.adaptive.size(), state.description.characters_per_job, work);
+    state.probes_cast = cast.load(std::memory_order_relaxed);
+}
+
+void
+Character::set_motion(const CharacterMotion& motion) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).motion = motion;
+}
+
+auto
+Character::procedural_output() const noexcept -> ProceduralOutput
+{
+    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).procedural_output;
+}
+
+void
 Character::set_morph_weights(std::span<const float> weights) noexcept
 {
     std::vector<float>& stored = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).morph_weights;
@@ -845,7 +948,8 @@ Character::root_motion() const noexcept -> Transform
 auto
 Character::local_pose() const noexcept -> std::span<const SoaJointTransform>
 {
-    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).instance->pose();
+    const auto& character = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key()));
+    return character.procedural != nullptr ? std::span<const SoaJointTransform>{character.adapted} : character.instance->pose();
 }
 
 auto

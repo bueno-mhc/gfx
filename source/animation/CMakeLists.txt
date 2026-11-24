@@ -16,7 +16,10 @@
 #                    (`import gfx.animation.gpu;`), on the graphics library; A5: texture animation (bone matrix, vertex
 #                    animation and morph-target textures, TexturePlayback, texture-played characters;
 #                    shaders/include/gfx/animation/bone_texture.glsl).
-# A later phase adds gfx::animation_physics (A7).
+#   gfx::animation_physics  (A7, option GFX_BUILD_ANIMATION_PHYSICS) the bridge to the physics libraries: ground probes
+#                    answered by a physics world's queries (`import gfx.animation.physics;`); ragdolls in A8 and A9. The
+#                    runtime's adaptive layers (gfx.animation.procedural) need no physics: the game's collision may answer
+#                    their probes instead.
 # ==============================================================================
 include(GfxDependencies)
 include(GfxDecoupling)
@@ -51,6 +54,7 @@ target_sources(gfx_animation
             graph/animation_graph.cppm
             system/system.cppm
             ik/ik.cppm
+            procedural/procedural.cppm
     PRIVATE
         errors.cpp
         runtime/skeleton.cpp
@@ -63,7 +67,8 @@ target_sources(gfx_animation
         format/format.cpp
         graph/animation_graph.cpp
         system/system.cpp
-        ik/ik.cpp)
+        ik/ik.cpp
+        procedural/procedural.cpp)
 
 target_compile_features(gfx_animation PUBLIC cxx_std_23)
 target_link_libraries(gfx_animation
@@ -94,6 +99,27 @@ if(GFX_BUILD_ANIMATION_GPU)
         SHADERS gpu/shaders/skinning.comp)
     gfx_require_decoupled(gfx_animation_gpu FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
                           gfx_physics_common gfx_physics_components gfx_physics gfx_camera)
+endif()
+
+if(GFX_BUILD_ANIMATION_PHYSICS)
+    add_library(gfx_animation_physics)
+    add_library(gfx::animation_physics ALIAS gfx_animation_physics)
+    target_sources(gfx_animation_physics
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES physics/physics.cppm
+        PRIVATE physics/physics_probe.cpp)
+    target_compile_features(gfx_animation_physics PUBLIC cxx_std_23)
+    target_link_libraries(gfx_animation_physics
+        PUBLIC gfx::animation gfx::physics
+        PRIVATE gfx::project_options)
+    # Graphics only through the physics library's GPU backend, when it is built (as gfx_physics itself).
+    set(_gfx_animation_physics_forbidden gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
+    if(NOT GFX_PHYSICS_BACKEND_GPU_XPBD)
+        list(APPEND _gfx_animation_physics_forbidden gfx)
+    endif()
+    gfx_require_decoupled(gfx_animation_physics FORBIDDEN ${_gfx_animation_physics_forbidden})
 endif()
 
 if(GFX_BUILD_ANIMATION_IMPORT)

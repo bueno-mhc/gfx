@@ -241,6 +241,21 @@ enum class JointLimitKind : std::uint8_t
     SWING_TWIST, ///< A swing within a cone about an axis and a twist about it within a range.
 };
 
+/// @brief The shape a ground probe casts.
+enum class ProbeKind : std::uint8_t
+{
+    RAY,    ///< A ray (a point moved along the direction).
+    SPHERE, ///< A sphere moved along the direction.
+};
+
+/// @brief Stairs the adaptive layers found ahead of a character.
+enum class StairState : std::uint8_t
+{
+    NONE, ///< No step ahead.
+    UP,   ///< A step up ahead.
+    DOWN, ///< A step down ahead.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -332,6 +347,12 @@ inline constexpr std::uint32_t MAXIMUM_FULL_BODY_EFFECTORS = 8;
 
 /// @brief Joints a full-body inverse kinematics problem moves, at most.
 inline constexpr std::uint32_t MAXIMUM_FULL_BODY_JOINTS = 32;
+
+/// @brief Feet of a procedural rig, at most.
+inline constexpr std::uint32_t MAXIMUM_FEET = 4;
+
+/// @brief Ground probes a character casts per update, at most (one per foot, two for stairs).
+inline constexpr std::uint32_t MAXIMUM_PROBES_PER_CHARACTER = 8;
 
 } // namespace gfx::animation
 
@@ -608,6 +629,27 @@ struct EnumerationTraits<animation::JointLimitKind>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::ProbeKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::ProbeKind::RAY, "RAY"},
+        EnumeratorName{animation::ProbeKind::SPHERE, "SPHERE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::StairState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::StairState::NONE, "NONE"},
+        EnumeratorName{animation::StairState::UP, "UP"},
+        EnumeratorName{animation::StairState::DOWN, "DOWN"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -634,4 +676,6 @@ static_assert(verify<animation::GraphProblem>(), "EnumerationTraits<animation::G
 static_assert(verify<animation::JointSource>(), "EnumerationTraits<animation::JointSource>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::SkinningPath>(), "EnumerationTraits<animation::SkinningPath>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::JointLimitKind>(), "EnumerationTraits<animation::JointLimitKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::ProbeKind>(), "EnumerationTraits<animation::ProbeKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::StairState>(), "EnumerationTraits<animation::StairState>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

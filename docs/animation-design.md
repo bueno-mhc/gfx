@@ -1774,3 +1774,48 @@ swing; weight springs monotone to 1; gameplay targets in model space; the measur
 3. **The full-body solver's damping adapts per solve** (starting from `damping` each time), not across frames.
 4. **FABRIK with limits ends with a damped-least-squares refinement** (the design's FABRIK only): constrained FABRIK alone does
    not reach targets that need the bending spread over the chain.
+
+### A7 as built (2026-11-24)
+
+**Module `gfx.animation.procedural`** (source/animation/procedural, in gfx::animation; enumerations `ProbeKind` {RAY, SPHERE},
+`StairState` {NONE, UP, DOWN}, constants `MAXIMUM_FEET` 4, `MAXIMUM_PROBES_PER_CHARACTER` 8): `ProbeRequest`/`ProbeResult`, the
+`GroundProbe` interface (the game's collision or a physics world answers; several threads at once; nothing allocated),
+`CharacterMotion`, `FootDescription`, `ProceduralRig` (pelvis, up to four feet, a lean joint), `AdaptiveSettings`, per-character
+`ProceduralState` (probe slots with their last requests — a result is reused while its request stays within the reuse distance —,
+each foot's ground plane, planted and locked position, the smoothed pelvis offset and balance shift, the stairs found), and
+**`ProceduralPosePipeline`** (shared by every character of a rig): `gather_probes()` (a ray down through each foot's ankle predicted
+for the frame; while moving, a sphere toward a riser and a ray down onto the tread ahead), `cast_probes()` (the fresh requests in
+one call), `apply()`: each foot's target = its animated ankle moved by the ground's height under it relative to the character's
+base (swing heights kept), **planted feet locked in world space** until the animation moves them past the release distance, the
+foot turned to the ground (tilt limited); the pelvis lowered by **what each leg lacks to reach its target within its firm reach**
+(the two-bone legs' soft reach eases the last 2 cm: lowered only by the lower foot's drop, a stretched leg stopped 7 mm above the
+ground — found by the tests), limited, through a critically damped spring; the lean
+joint turned a fraction of the slope; **balance**: the capture point (pelvis + v / √(g / h)) against the convex hull of the planted
+soles shrunk by a margin, the pelvis shifted toward it (limited, smoothed); then each leg by `TwoBoneSolver` (pole = the knee's
+side, soft reach); stairs: a step up when the riser is met and the tread is a step's height above, down when the tread is below.
+
+**Integration**: `CharacterDescription::procedural` (the pipeline; the rig's joints checked against the skeleton — AnimationError
+names each), `Character::set_motion()`, `Character::procedural_output()`, **`AnimationSystem::run_probes(probe)`** (between physics
+steps, before `update()`: the adaptive characters' probes gathered from their last adapted poses and cast on the job scheduler),
+`update()` adapts a copy of the graph's pose (the graph keeps its own for its transitions) before the palette; such characters are
+evaluated every frame (`needs_cpu_pose`); `Character::local_pose()` returns the adapted pose; `AnimationFrameReport::adapted`,
+`probes_cast`. **Target `gfx::animation_physics`** (option `GFX_BUILD_ANIMATION_PHYSICS`; module `gfx.animation.physics`; the only
+animation target linking physics, `gfx_require_decoupled` forbids graphics/platform/UI; CTest
+`AnimationDecoupling.PhysicsBridgeImportsOnlyPhysicsAndAnimation`): **`PhysicsGroundProbe`** (rays as `ray_cast()`, spheres as
+`shape_cast()` of a sphere — no allocation —; a refused query reads as no hit and is counted).
+
+**Measured** (Release, one thread): a hundred characters' probes gathered and their adaptive layers with two-bone legs 0.209 ms (median; the casts excluded — they are the game's or the physics world's); Debug 1.12 ms.
+
+**Tests**: gfx_animation_tests + 7 (AdaptiveMovementTest on analytic ground: feet on uneven ground within 2 mm and the pelvis
+dropping for the lower one and the legs' margin (and limited at 40 cm), slopes turning the feet and leaning the spine, planted feet staying until released, stairs found up and
+down (none standing still or on flat ground), the pelvis shifted toward the support against a push, probes reused while they stay
+put and nothing found without a probe, the measurement), gfx_animation_physics_tests (new: PhysicsProbeTest × Box3D and the
+reference backend: rays and spheres finding the world's surfaces, a character standing on a step through the AnimationSystem),
+the allocation test.
+
+**Deviations** (taken as accepted):
+
+1. **Probes are cast per character** (each its few fresh requests in one call), not gathered into one batch across characters.
+2. **The ground under a foot is a plane** through the probe's hit with its normal (no second probe toward the toes).
+3. **Stairs are reported** (`StairState`, the step's height, for the graph to choose a clip); no stair-specific foot motion.
+4. **The physics probe answers between steps only** (a query during a step is refused and counted).

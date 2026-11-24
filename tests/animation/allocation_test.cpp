@@ -315,4 +315,71 @@ TEST(AnimationAllocationTest, InverseKinematicsAllocatesNothing)
     EXPECT_EQ(allocations, 0U);
 }
 
+/// Ground with a step at x > 0 (the adaptive layers' allocation test): rays down only.
+class SteppedFloor final : public GroundProbe
+{
+public:
+    void cast(std::span<const ProbeRequest> requests,
+              std::span<ProbeResult> results) const noexcept override
+    {
+        for (std::size_t index = 0; index < requests.size(); ++index)
+        {
+            const ProbeRequest& request = requests[index];
+            const float ground = request.origin.x > 0.0F ? 0.1F : 0.0F;
+            const float distance = request.origin.y - ground;
+            results[index] = distance >= 0.0F && distance <= request.length && request.direction.y < -0.99F
+                                 ? ProbeResult{.hit = true, .point = {.x = request.origin.x, .y = ground, .z = request.origin.z}, .distance = distance}
+                                 : ProbeResult{};
+        }
+    }
+};
+
+TEST(AnimationAllocationTest, AdaptiveCharactersAllocateNothing)
+{
+    // Eight walking characters with the adaptive layers on 4 threads: probes run and updates (graph, feet, pelvis, balance,
+    // two-bone legs, palettes) for 120 frames after 30.
+    AnimationLibrary library;
+    Skeleton humanoid = gfx::tests::humanoid();
+    const SkeletonView view = humanoid.view();
+    const ClipHandle idle = library.add_clip(AnimationClip{view, {.name = "idle", .duration = 1.0F}});
+    const SkeletonHandle skeleton = library.add_skeleton(std::move(humanoid));
+    static constexpr AnimationGraphDefinition STANDING = make_animation_graph([](GraphBuilder& graph) { return graph.clip("idle"); });
+    const AnimationGraphHandle graph = library.add_graph(AnimationGraph{STANDING});
+    ProceduralRig rig{.pelvis = 0, .foot_count = 2, .lean = 2};
+    rig.feet[0] = {.thigh = 14, .calf = 15, .foot = 16};
+    rig.feet[1] = {.thigh = 18, .calf = 19, .foot = 20};
+    const ProceduralPosePipeline pipeline{rig};
+    ThreadJobScheduler scheduler{4};
+    AnimationSystem system{library, {.scheduler = &scheduler, .characters_per_job = 2}};
+    const std::array clips{ClipSlotBinding{.slot = ClipSlotName::from_name("idle"), .clip = idle}};
+    std::vector<Character> characters;
+    for (int index = 0; index < 8; ++index)
+    {
+        characters.push_back(system.create_character({.graph = graph, .skeleton = skeleton, .clips = clips, .procedural = &pipeline}));
+    }
+    const SteppedFloor ground;
+    const auto frame = [&](std::uint64_t number) {
+        for (std::size_t index = 0; index < characters.size(); ++index)
+        {
+            const float x = std::sin(static_cast<float>(number) * 0.02F + static_cast<float>(index)) * 0.5F;
+            characters[index].set_world_transform({.position = {.x = x, .z = static_cast<float>(index)}});
+            characters[index].set_motion({.velocity = {.x = 0.6F}});
+        }
+        system.run_probes(&ground);
+        static_cast<void>(system.update({.delta_seconds = 1.0F / 60.0F, .frame = number}));
+    };
+    for (std::uint64_t number = 0; number < 30; ++number)
+    {
+        frame(number);
+    }
+    const std::uint64_t allocations = allocations_of([&] {
+        for (std::uint64_t number = 30; number < 150; ++number)
+        {
+            frame(number);
+        }
+    });
+    EXPECT_EQ(allocations, 0U);
+    EXPECT_EQ(characters[0].procedural_output().feet_on_ground, 2U);
+}
+
 } // namespace

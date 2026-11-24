@@ -28,6 +28,7 @@ import gfx.animation.errors;
 import gfx.animation.runtime;
 import gfx.animation.format;
 import gfx.animation.graph;
+import gfx.animation.procedural;
 
 export namespace gfx::animation
 {
@@ -280,6 +281,8 @@ struct CharacterDescription
     float bounding_radius = 1.0F;            ///< Meters (screen coverage).
     std::uint32_t priority = 0;              ///< Larger: demoted last when the budget is exceeded.
     bool wants_events = true;                ///< Its events are collected (and its pose evaluated when skipped).
+    const ProceduralPosePipeline* procedural = nullptr; ///< Adapts its pose to the ground after its graph (shared by the
+                                                        ///< characters of a rig; outlives them). Evaluated every frame.
 };
 
 /// @brief What an update did.
@@ -299,6 +302,8 @@ struct AnimationFrameReport
     std::uint32_t clips_sampled = 0;      ///< CLIP nodes sampled.
     std::uint32_t events = 0;             ///< Events collected.
     std::uint32_t events_dropped = 0;     ///< Events a full queue dropped.
+    std::uint32_t adapted = 0;            ///< Characters whose pose the adaptive layers adapted.
+    std::uint32_t probes_cast = 0;        ///< Probes the last run_probes() cast (the others reused).
     double seconds = 0.0;                 ///< The update's wall time.
 };
 
@@ -357,6 +362,12 @@ public:
 
     /// @brief Its mesh's morph weights from now on (one per morph target; extra values ignored, missing ones 0).
     void set_morph_weights(std::span<const float> weights) noexcept;
+
+    /// @brief How the game's controller moves it (the adaptive layers: predicted feet, stairs ahead, balance).
+    void set_motion(const CharacterMotion& motion) noexcept;
+
+    /// @brief What its adaptive layers did in the last update (nothing without a pipeline).
+    [[nodiscard]] auto procedural_output() const noexcept -> ProceduralOutput;
 
     /// @brief Stores @p pose (local, its skeleton's groups) as its graph's POSE_SNAPSHOT pose.
     void store_pose_snapshot(std::span<const SoaJointTransform> pose) noexcept;
@@ -423,6 +434,11 @@ public:
     /// @brief Advances every character by @p frame's delta: releases, choices, the characters' work on the scheduler,
     ///        events merged by character slot. Allocates nothing.
     auto update(const FrameContext& frame) noexcept -> const AnimationFrameReport&;
+
+    /// @brief Gathers the probes of the characters with an adaptive pipeline (from their last poses and motions) and casts
+    ///        them through @p probe (null: nothing hits), on the job scheduler; the next update() adapts with their results.
+    ///        Call between physics steps (a world's queries are refused during a step), before update().
+    void run_probes(const GroundProbe* probe) noexcept;
 
     /// @brief The events of the last update, in character slot order.
     [[nodiscard]] auto events() const noexcept -> const AnimationEventQueue&;

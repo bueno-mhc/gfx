@@ -17,3 +17,4 @@ export import gfx.animation.format;
 export import gfx.animation.graph;
 export import gfx.animation.system;
 export import gfx.animation.inverse_kinematics;
+export import gfx.animation.procedural;

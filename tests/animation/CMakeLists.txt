@@ -13,6 +13,7 @@ gfx_add_test(gfx_animation_tests
         graph_test.cpp
         system_test.cpp
         ik_test.cpp
+        procedural_test.cpp
     MODULES animation_test_support.cppm
     LIBRARIES gfx::animation)
 
@@ -64,12 +65,23 @@ if(GFX_BUILD_ANIMATION_GPU)
         SHADERS shaders/vertex_skinning.comp shaders/texture_sampling.comp)
 endif()
 
+# The animation libraries on real physics worlds (the CPU backends): ground probes (A7), ragdolls (A8, A9).
+if(GFX_BUILD_ANIMATION_PHYSICS)
+    gfx_add_test(gfx_animation_physics_tests
+        SOURCES physics_probe_test.cpp
+        MODULES animation_test_support.cppm
+        LIBRARIES gfx::animation_physics)
+endif()
+
 # The runtime's sources import only core, the profiler and the animation modules (the link check is
 # gfx_require_decoupled in source/animation/CMakeLists.txt).
 set(_gfx_import_check ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 add_test(NAME AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation
-         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" -DEXCLUDE=gpu
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" "-DEXCLUDE=gpu;physics"
                  -P ${_gfx_import_check})
+add_test(NAME AnimationDecoupling.PhysicsBridgeImportsOnlyPhysicsAndAnimation
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation/physics
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.animation;gfx.physics" -P ${_gfx_import_check})
 add_test(NAME AnimationDecoupling.GpuResolverImportsOnlyGraphicsAndAnimation
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation/gpu
                  "-DALLOWED=gfx.core;gfx.profiler;gfx.animation;gfx.enums;gfx.errors;gfx.handles;gfx.interface"

@@ -55,6 +55,9 @@ option(GFX_BUILD_ANIMATION "Build the animation libraries (skeletal animation on
 cmake_dependent_option(GFX_BUILD_ANIMATION_GPU
                        "Build the GPU resolver of the animation libraries (skinning compute pass, vertex-shader includes)" ON
                        "GFX_BUILD_ANIMATION;GFX_BACKEND_VULKAN" OFF)
+cmake_dependent_option(GFX_BUILD_ANIMATION_PHYSICS
+                       "Build the animation libraries' bridge to physics (ground probes, ragdolls)" ON
+                       "GFX_BUILD_ANIMATION;GFX_BUILD_PHYSICS" OFF)
 cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
                        "Build the animation importers and asset compiler (cgltf, ufbx and assimp; gfx_animation_importer)" ON
                        "GFX_BUILD_ANIMATION" OFF)
