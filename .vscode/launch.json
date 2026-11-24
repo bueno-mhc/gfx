@@ -246,6 +246,43 @@
             "preLaunchTask": "gfx: Build Release (physics comparison)"
         },
         {
+            // The animation example (examples/physics_sandbox/animation_example.cpp): a crowd walking over stairs and a ridge,
+            // feet placed by the adaptive layers on the physics world's ground, ragdolls knocked over by balls shot with Space
+            // (M: passive or active), the level of detail colored. Debug, with the validation layers. Asks for the platform
+            // and the physics backend.
+            "name": "gfx: Animation example",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/debug/examples/physics_sandbox/gfx_animation_example.exe",
+            "args": ["--backend", "${input:platformBackend}", "--physics", "${input:animationPhysicsBackend}", "--validation"],
+            "cwd": "${workspaceFolder}/build/debug",
+            "environment": [
+                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "_NO_DEBUG_HEAP", "value": "1" }
+            ],
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ],
+            "preLaunchTask": "gfx: Build Debug"
+        },
+        {
+            // The animation example in Release, without a debugger or validation layers (the frame rate as shipped).
+            "name": "gfx: Animation example (Release, no debugger)",
+            "type": "node-terminal",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/build/release",
+            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_animation_example.exe' --backend ${input:platformBackend} --physics ${input:animationPhysicsBackend}",
+            "preLaunchTask": "gfx: Build Release (animation example)"
+        },
+        {
             // The physics example (examples/physics): a headless scene stepped for four seconds, then checked
             // (each check printed; the exit code is 1 when one fails). Asks for the physics backend.
             "name": "gfx: Physics example",
@@ -278,6 +315,13 @@
             "description": "Platform backend of the example",
             "options": ["sdl3", "glfw"],
             "default": "sdl3"
+        },
+        {
+            "id": "animationPhysicsBackend",
+            "type": "pickString",
+            "description": "Physics backend of the animation example",
+            "options": ["box3d", "reference"],
+            "default": "box3d"
         },
         {
             "id": "physicsBackend",
@@ -378,7 +422,7 @@
                 { "label": "animation import - ImportTest.* (glTF, FBX, OBJ, BVH, Collada; assimp against cgltf and ufbx)", "value": "animation/gfx_animation_import_tests.exe" },
                 { "label": "animation embedded asset - AnimationEmbedTest.*", "value": "animation/gfx_animation_embed_tests.exe" },
                 { "label": "animation GPU - Gpu/GpuSkinningTest.*, Gpu/TextureAnimationTest.* (every GPU)", "value": "animation/gfx_animation_gpu_tests.exe" },
-                { "label": "animation physics - Backends/PhysicsProbeTest.*, RagdollTest.*", "value": "animation/gfx_animation_physics_tests.exe" },
+                { "label": "animation physics - Backends/PhysicsProbeTest.*, RagdollTest.*, ActiveRagdollTest.*", "value": "animation/gfx_animation_physics_tests.exe" },
                 { "label": "toolchain  - ToolchainTest.*", "value": "toolchain/gfx_toolchain_tests.exe" }
             ],
             "default": "graphics/handles/gfx_handles_tests.exe"

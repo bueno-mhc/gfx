@@ -1,0 +1,1041 @@
+// gfx_animation_example: a crowd walking over stairs and a slope, every library of the animation system at work in one window.
+// Each character plays a state machine (an idle and a walk blended by speed) on the AnimationSystem, its feet placed on the
+// physics world's ground by the adaptive layers (probes through PhysicsGroundProbe, run between steps), its update path chosen
+// by the execution policy from its distance to the camera (colored: evaluated every frame blue, every 2nd green, every 4th
+// yellow, skipped grey). Each character carries a ragdoll (kinematic, following its animated pose, so projectiles hit it): a
+// ball shot with Space knocks it over — passive: limp until it rests, then it gets up where it lies; active: its muscles
+// (stable PD toward the animation, a root assist) stagger and recover —, its pose blended from the animation to the bodies and
+// back (RagdollBlendController). The panel shows the frame's report and switches the ragdoll mode, the adaptive layers and the
+// level of detail.
+//
+//   gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] [--mode passive|active]
+//                         [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation]
+//                         [--capture <file.ppm>] [--capture-frame <index>]
+//
+//   Right mouse   turn the camera        Space   shoot a ball where the pointer is
+//   Middle mouse  pan                    M       passive / active ragdolls
+//   Wheel         zoom                   Escape  quit
+//
+//   --script     shoots at a character every 60 frames (the camera fixed) and checks at the end: characters knocked over and
+//                back on their feet, every pose finite, every ankle above the ground it stands on; exit code 1 otherwise
+#include <gfx/profiler.hpp>
+import std;
+import gfx.platform.graphics;   // gfx (graphics), gfx.platform (windows and input), WindowSwapchain
+import gfx.ui;
+import gfx.ui.platform;
+import gfx.camera;
+import gfx.core.jobs;
+import gfx.animation;
+import gfx.animation.physics;
+import physics_sandbox.font;
+import physics_sandbox.renderer;
+import physics_sandbox.interaction; // CameraRig
+
+namespace
+{
+
+using namespace physics_sandbox;
+using namespace gfx::platform::literals;
+using namespace gfx::animation::literals;
+using namespace std::chrono_literals;
+namespace physics = gfx::physics;
+namespace camera = gfx::camera;
+namespace platform = gfx::platform;
+namespace animation = gfx::animation;
+
+constexpr auto INPUT = platform::make_input_schema(
+    platform::actions(platform::action("turn"),
+                      platform::action("pan"),
+                      platform::action("look_x", platform::ActionValueType::AXIS_1D),
+                      platform::action("look_y", platform::ActionValueType::AXIS_1D),
+                      platform::action("wheel", platform::ActionValueType::AXIS_1D),
+                      platform::action("shoot"),
+                      platform::action("mode"),
+                      platform::action("quit")),
+    platform::context("example",
+                      platform::bind("turn"_action, platform::MouseButton::RIGHT),
+                      platform::bind("pan"_action, platform::MouseButton::MIDDLE),
+                      platform::bind("look_x"_action, platform::MouseAxis::MOTION_X),
+                      platform::bind("look_y"_action, platform::MouseAxis::MOTION_Y),
+                      platform::bind("wheel"_action, platform::MouseAxis::WHEEL_Y),
+                      platform::bind("shoot"_action, platform::Key::SPACE),
+                      platform::bind("mode"_action, platform::Key::M),
+                      platform::bind("quit"_action, platform::Key::ESCAPE)));
+
+constexpr std::string_view TITLE = "gfx animation example";
+constexpr gfx::Extent INITIAL_SIZE{.width = 1600, .height = 900, .depth = 1};
+constexpr std::uint32_t FRAMES_IN_FLIGHT = 2;
+constexpr float STEP = 1.0F / 60.0F;
+constexpr float TURN_RADIANS_PER_PIXEL = 0.006F;
+constexpr float SHOT_SPEED = 40.0F;
+constexpr float INTERFACE_FONT_SIZE = 15.0F;
+constexpr std::size_t MAXIMUM_BALLS = 24;
+constexpr float REST_SECONDS = 3.0F;          ///< A passive ragdoll gets up after resting this long (or at most 6 s).
+constexpr float ACTIVE_SECONDS = 1.6F;        ///< An active ragdoll's stagger before the animation takes over again.
+constexpr float STEP_LIMIT = 0.32F;           ///< A walker turns back from ground ahead rising or dropping more than this.
+constexpr float LOOK_AHEAD = 0.6F;            ///< How far ahead it looks for that.
+constexpr float FOOT_SPACING = 0.15F;         ///< How far beside its path it looks too (its feet's side).
+/// The ragdolls' layer, left out of the ground probes (a ray down through an ankle would hit the character's own leg).
+constexpr physics::LayerMask RAGDOLL_LAYER = physics::LayerMask::LAYER_1;
+/// The balls' layer: the feet may step on them, the walkers' bases and the script's check see the static ground only.
+constexpr physics::LayerMask PROP_LAYER = physics::LayerMask::LAYER_2;
+/// The script's bounds on ankles under the ground they stand over: a swing foot reads its probe a frame late and a foot on
+/// an edge is measured by one ray at its ankle, so a few ankle-frames dip at step edges.
+constexpr double BELOW_GROUND_RATE = 0.001;
+constexpr float BELOW_GROUND_DEPTH = 0.15F;
+
+// ------------------------------------------------------------------------------------------------- the character
+
+/// The humanoid's joints (the tests' humanoid: pelvis at 1 m, legs 87 cm to the ankles).
+auto
+humanoid_joints() -> std::vector<animation::JointDescription>
+{
+    using animation::JointDescription;
+    using animation::NO_PARENT_JOINT;
+    const auto at = [](float x, float y, float z) { return animation::JointTransform{.translation = {.x = x, .y = y, .z = z}}; };
+    return {
+        JointDescription{.name = "pelvis", .parent = NO_PARENT_JOINT, .rest = at(0.0F, 1.0F, 0.0F)},
+        JointDescription{.name = "spine_01", .parent = 0, .rest = at(0.0F, 0.1F, 0.0F)},
+        JointDescription{.name = "spine_02", .parent = 1, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "spine_03", .parent = 2, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "neck", .parent = 3, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "head", .parent = 4, .rest = at(0.0F, 0.1F, 0.0F)},
+        JointDescription{.name = "clavicle_l", .parent = 3, .rest = at(0.05F, 0.1F, 0.0F)},
+        JointDescription{.name = "upper_arm_l", .parent = 6, .rest = at(0.15F, 0.0F, 0.0F)},
+        JointDescription{.name = "lower_arm_l", .parent = 7, .rest = at(0.28F, 0.0F, 0.0F)},
+        JointDescription{.name = "hand_l", .parent = 8, .rest = at(0.25F, 0.0F, 0.0F)},
+        JointDescription{.name = "clavicle_r", .parent = 3, .rest = at(-0.05F, 0.1F, 0.0F)},
+        JointDescription{.name = "upper_arm_r", .parent = 10, .rest = at(-0.15F, 0.0F, 0.0F)},
+        JointDescription{.name = "lower_arm_r", .parent = 11, .rest = at(-0.28F, 0.0F, 0.0F)},
+        JointDescription{.name = "hand_r", .parent = 12, .rest = at(-0.25F, 0.0F, 0.0F)},
+        JointDescription{.name = "thigh_l", .parent = 0, .rest = at(0.1F, -0.05F, 0.0F)},
+        JointDescription{.name = "calf_l", .parent = 14, .rest = at(0.0F, -0.45F, 0.0F)},
+        JointDescription{.name = "foot_l", .parent = 15, .rest = at(0.0F, -0.42F, 0.0F)},
+        JointDescription{.name = "ball_l", .parent = 16, .rest = at(0.0F, -0.05F, 0.12F)},
+        JointDescription{.name = "thigh_r", .parent = 0, .rest = at(-0.1F, -0.05F, 0.0F)},
+        JointDescription{.name = "calf_r", .parent = 18, .rest = at(0.0F, -0.45F, 0.0F)},
+        JointDescription{.name = "foot_r", .parent = 19, .rest = at(0.0F, -0.42F, 0.0F)},
+        JointDescription{.name = "ball_r", .parent = 20, .rest = at(0.0F, -0.05F, 0.12F)},
+    };
+}
+
+/// A rotation track of @p joint: @p amplitude radians about @p axis, a sine of one cycle over @p duration, phase @p phase.
+auto
+swing_track(animation::JointIndex joint,
+            gfx::Vector3 axis,
+            float amplitude,
+            float phase,
+            float offset,
+            float duration,
+            std::deque<std::vector<float>>& storage) -> animation::ClipTrackDescription
+{
+    std::vector<float>& times = storage.emplace_back();
+    std::vector<float>& values = storage.emplace_back();
+    for (int key = 0; key <= 16; ++key)
+    {
+        const float fraction = static_cast<float>(key) / 16.0F;
+        times.push_back(fraction * duration);
+        const gfx::Quaternion rotation = gfx::Quaternion::from_axis_angle(axis, offset + amplitude * std::sin(fraction * 6.2831853F + phase));
+        values.insert(values.end(), {rotation.x, rotation.y, rotation.z, rotation.w});
+    }
+    return {.target = animation::TrackTarget::ROTATION, .target_index = joint, .times = times, .values = values};
+}
+
+/// A walk cycle (legs and arms swinging, knees bending) of @p duration seconds, or an idle (a slow sway) when @p walking is false.
+auto
+make_clip(const animation::SkeletonView& skeleton,
+          bool walking) -> animation::AnimationClip
+{
+    std::deque<std::vector<float>> storage; // A deque: the tracks refer to the vectors it holds.
+    std::vector<animation::ClipTrackDescription> tracks;
+    const float duration = walking ? 1.0F : 3.0F;
+    const gfx::Vector3 across{.x = 1.0F};
+    if (walking)
+    {
+        tracks.push_back(swing_track(14, across, 0.45F, 0.0F, 0.0F, duration, storage));
+        tracks.push_back(swing_track(18, across, 0.45F, 3.1415927F, 0.0F, duration, storage));
+        tracks.push_back(swing_track(15, across, 0.35F, 1.2F, -0.4F, duration, storage));
+        tracks.push_back(swing_track(19, across, 0.35F, 1.2F + 3.1415927F, -0.4F, duration, storage));
+        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.1F, 0.0F, -1.2F, duration, storage));
+        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.1F, 0.0F, 1.2F, duration, storage));
+    }
+    else
+    {
+        tracks.push_back(swing_track(2, {.z = 1.0F}, 0.04F, 0.0F, 0.0F, duration, storage));
+        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.05F, 0.0F, -1.3F, duration, storage));
+        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.05F, 0.0F, 1.3F, duration, storage));
+    }
+    return animation::AnimationClip{skeleton, {.name = walking ? "walk" : "idle", .duration = duration, .tracks = tracks}};
+}
+
+/// The locomotion graph: idle and walk blended by "speed" (0 to 1), in sync.
+constexpr animation::AnimationGraphDefinition LOCOMOTION = animation::make_animation_graph([](animation::GraphBuilder& graph) {
+    return graph.blend(graph.clip("idle"), graph.clip("walk"), graph.float_parameter("speed"));
+});
+
+/// The legs, pelvis and spine the adaptive layers move.
+auto
+humanoid_rig() -> animation::ProceduralRig
+{
+    animation::ProceduralRig rig{.pelvis = 0, .foot_count = 2, .lean = 2};
+    rig.feet[0] = {.thigh = 14, .calf = 15, .foot = 16, .ankle_height = 0.08F};
+    rig.feet[1] = {.thigh = 18, .calf = 19, .foot = 20, .ankle_height = 0.08F};
+    return rig;
+}
+
+/// Where a character is in its life.
+enum class Phase : std::uint8_t
+{
+    WALKING,
+    KNOCKED,   ///< Its ragdoll simulated.
+    GETTING_UP ///< Blending back to the animation.
+};
+
+/// One walker.
+struct Walker
+{
+    animation::Character character;
+    std::unique_ptr<animation::RagdollInstance> ragdoll{};
+    std::unique_ptr<animation::ActiveRagdollController> controller{};
+    animation::RagdollBlendController blend{0.12F, 0.6F};
+    std::vector<animation::SoaJointTransform> previous_pose{};
+    std::vector<animation::SoaJointTransform> ragdoll_pose{};
+    std::vector<animation::SoaJointTransform> shown_pose{};
+    gfx::Transform world{};
+    gfx::Transform previous_world{};
+    float radius = 5.0F;   ///< The circle it walks.
+    float angle = 0.0F;
+    float speed = 1.3F;    ///< m/s.
+    float direction = 1.0F; ///< +1: around the circle counterclockwise seen from above (angle growing), -1: back.
+    Phase phase = Phase::WALKING;
+    animation::RagdollMode knocked_mode = animation::RagdollMode::PASSIVE;
+    float phase_time = 0.0F;
+    std::uint32_t knocked = 0;
+    std::uint32_t got_up = 0;
+};
+
+// ------------------------------------------------------------------------------------------------- options
+
+struct Options
+{
+    std::optional<platform::PlatformBackendKind> backend{};
+    physics::PhysicsBackendKind physics = physics::PhysicsBackendKind::BOX3D;
+    std::uint32_t characters = 48;
+    animation::RagdollMode mode = animation::RagdollMode::PASSIVE;
+    std::optional<std::size_t> physical_device{};
+    std::uint32_t threads = std::max(1U, std::thread::hardware_concurrency() / 2U);
+    std::optional<std::uint64_t> frames{};
+    bool script = false;
+    bool validation = false;
+    std::optional<std::string> capture{};
+    std::optional<std::uint64_t> capture_frame{};
+};
+
+auto
+parse_options(std::span<char* const> arguments) -> std::optional<Options>
+{
+    Options options;
+    for (std::size_t index = 1; index < arguments.size(); ++index)
+    {
+        const std::string_view argument = arguments[index];
+        const bool has_value = index + 1 < arguments.size();
+        const auto number = [&](auto& target) {
+            const std::string_view text = arguments[++index];
+            return std::from_chars(text.data(), text.data() + text.size(), target).ec == std::errc{};
+        };
+        if (argument == "--backend" && has_value)
+        {
+            const std::string_view name = arguments[++index];
+            options.backend = name == "glfw" ? platform::PlatformBackendKind::GLFW : platform::PlatformBackendKind::SDL3;
+        }
+        else if (argument == "--physics" && has_value)
+        {
+            const std::string_view name = arguments[++index];
+            options.physics = name == "reference" ? physics::PhysicsBackendKind::REFERENCE : physics::PhysicsBackendKind::BOX3D;
+        }
+        else if (argument == "--characters" && has_value)
+        {
+            if (!number(options.characters) || options.characters == 0 || options.characters > 512)
+            {
+                std::println(std::cerr, "--characters needs 1 to 512");
+                return std::nullopt;
+            }
+        }
+        else if (argument == "--mode" && has_value)
+        {
+            options.mode = std::string_view{arguments[++index]} == "active" ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
+        }
+        else if (argument == "--device" && has_value)
+        {
+            std::size_t device = 0;
+            if (!number(device))
+            {
+                return std::nullopt;
+            }
+            options.physical_device = device;
+        }
+        else if (argument == "--threads" && has_value)
+        {
+            if (!number(options.threads) || options.threads == 0)
+            {
+                return std::nullopt;
+            }
+        }
+        else if (argument == "--frames" && has_value)
+        {
+            std::uint64_t frames = 0;
+            if (!number(frames))
+            {
+                return std::nullopt;
+            }
+            options.frames = frames;
+        }
+        else if (argument == "--capture" && has_value)
+        {
+            options.capture = arguments[++index];
+        }
+        else if (argument == "--capture-frame" && has_value)
+        {
+            std::uint64_t frame = 0;
+            if (!number(frame))
+            {
+                return std::nullopt;
+            }
+            options.capture_frame = frame;
+        }
+        else if (argument == "--script")
+        {
+            options.script = true;
+        }
+        else if (argument == "--validation")
+        {
+            options.validation = true;
+        }
+        else
+        {
+            std::println(std::cerr, "usage: gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] "
+                                    "[--mode passive|active] [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation] "
+                                    "[--capture <file.ppm>] [--capture-frame <index>]");
+            return std::nullopt;
+        }
+    }
+    if (options.script && !options.frames)
+    {
+        options.frames = 600;
+    }
+    return options;
+}
+
+// ------------------------------------------------------------------------------------------------- helpers
+
+auto
+choose_format(const gfx::SurfaceSupport& support) -> gfx::Format
+{
+    constexpr gfx::SurfaceFormat PREFERRED{.format = gfx::Format::B8G8R8A8_SRGB, .color_space = gfx::ColorSpace::SRGB_NONLINEAR};
+    if (std::ranges::contains(support.formats, PREFERRED))
+    {
+        return PREFERRED.format;
+    }
+    const auto found = std::ranges::find(support.formats, gfx::ColorSpace::SRGB_NONLINEAR, &gfx::SurfaceFormat::color_space);
+    return found != support.formats.end() ? found->format : gfx::Format::B8G8R8A8_SRGB;
+}
+
+class ValidationErrors
+{
+public:
+    void report(const gfx::DebugMessage& message)
+    {
+        std::println(std::cerr, "[{} {}] {}", message.severity, message.type, message.text);
+        if (message.severity == gfx::DebugMessageSeverity::CRITICAL)
+        {
+            m_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] auto count() const noexcept -> std::uint32_t
+    {
+        return m_count.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<std::uint32_t> m_count{0};
+};
+
+void
+write_capture(const std::string& path,
+              std::span<const std::uint32_t> pixels,
+              gfx::Extent extent,
+              bool blue_first)
+{
+    std::ofstream file{path, std::ios::binary};
+    file << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
+    std::vector<char> row(std::size_t{extent.width} * 3);
+    for (std::uint32_t y = 0; y < extent.height; ++y)
+    {
+        for (std::uint32_t x = 0; x < extent.width; ++x)
+        {
+            const std::uint32_t pixel = pixels[std::size_t{y} * extent.width + x];
+            const auto first = static_cast<char>(pixel & 0xFFU);
+            const auto second = static_cast<char>((pixel >> 8U) & 0xFFU);
+            const auto third = static_cast<char>((pixel >> 16U) & 0xFFU);
+            row[std::size_t{x} * 3] = blue_first ? third : first;
+            row[std::size_t{x} * 3 + 1] = second;
+            row[std::size_t{x} * 3 + 2] = blue_first ? first : third;
+        }
+        file.write(row.data(), static_cast<std::streamsize>(row.size()));
+    }
+}
+
+/// The rotation turning +y onto the unit @p direction.
+auto
+from_up(gfx::Vector3 direction) -> gfx::Quaternion
+{
+    const float cosine = gfx::dot(gfx::Vector3{.y = 1.0F}, direction);
+    if (cosine > 0.99999F)
+    {
+        return {};
+    }
+    if (cosine < -0.99999F)
+    {
+        return gfx::Quaternion::from_axis_angle({.x = 1.0F}, 3.1415927F);
+    }
+    return gfx::Quaternion::from_axis_angle(gfx::normalized(gfx::cross({.y = 1.0F}, direction)), std::acos(std::clamp(cosine, -1.0F, 1.0F)));
+}
+
+/// The color of an update path.
+auto
+path_color(const animation::ExecutionChoice& choice,
+           Phase phase) -> physics::DebugColor
+{
+    if (phase != Phase::WALKING)
+    {
+        return {.red = 230, .green = 110, .blue = 60};
+    }
+    if (choice.joints == animation::JointSource::SKIPPED)
+    {
+        return {.red = 120, .green = 120, .blue = 120};
+    }
+    switch (choice.update_interval)
+    {
+        case 1: return {.red = 80, .green = 140, .blue = 235};
+        case 2: return {.red = 90, .green = 200, .blue = 110};
+        default: return {.red = 225, .green = 205, .blue = 80};
+    }
+}
+
+/// The ground's height under (x, z) from a ray straight down from @p top (0 when nothing is there).
+auto
+ground_height(const animation::GroundProbe& probe,
+              float x,
+              float z,
+              float top) -> float
+{
+    const std::array requests{animation::ProbeRequest{.origin = {.x = x, .y = top, .z = z}, .direction = {.y = -1.0F}, .length = top + 4.0F}};
+    std::array<animation::ProbeResult, 1> results{};
+    probe.cast(requests, results);
+    return results[0].hit ? results[0].point.y : 0.0F;
+}
+
+// ------------------------------------------------------------------------------------------------- the program
+
+auto
+run(const Options& options) -> int
+{
+    // The window, the GPU, the UI (as the physics sandbox).
+    const std::vector<platform::PlatformBackendKind> backends = platform::available_platform_backends();
+    if (backends.empty())
+    {
+        std::println(std::cerr, "no platform backend is available");
+        return 1;
+    }
+    if (!physics::physics_backend_availability(options.physics).available)
+    {
+        std::println(std::cerr, "the {} physics backend is unavailable: {}", options.physics, physics::physics_backend_availability(options.physics).reason);
+        return 1;
+    }
+    const std::unique_ptr<platform::Platform> host = platform::create_platform(options.backend.value_or(backends.front()), {.application_name = TITLE});
+    platform::WindowDescription window_description;
+    window_description.title = TITLE;
+    window_description.size = INITIAL_SIZE;
+    window_description.surface_api = platform::SurfaceApi::VULKAN;
+    if (options.frames)
+    {
+        window_description.flags &= ~platform::WindowFlag::FOCUS_ON_SHOW;
+    }
+    const std::unique_ptr<platform::Window> window = host->create_window(window_description);
+    ValidationErrors validation_errors;
+    const std::unique_ptr<gfx::Instance> instance = gfx::create_instance(
+        gfx::BackendKind::VULKAN, {.application_name = TITLE,
+                                   .enable_validation = options.validation,
+                                   .debug_message_severities = gfx::DebugMessageSeverity::WARNING | gfx::DebugMessageSeverity::CRITICAL,
+                                   .debug_callback = [&validation_errors](const gfx::DebugMessage& message) { validation_errors.report(message); }});
+    gfx::PhysicalDevice& physical_device =
+        options.physical_device ? instance->physical_device(*options.physical_device) : instance->select_physical_device();
+    static constexpr std::array QUEUES{gfx::QueueRequest{.type = gfx::QueueType::GRAPHICS, .count = 1, .priority = 1.0F}};
+    const std::unique_ptr<gfx::Device> device = physical_device.create_device({.queues = QUEUES, .debug_name = "animation example device"});
+    gfx::Queue& queue = device->queue(gfx::QueueType::GRAPHICS);
+    const gfx::SurfaceSupport support = physical_device.surface_support(window->native_handle());
+    const bool capturing = options.capture.has_value() && gfx::has_all(support.supported_usage, gfx::ImageUsage::TRANSFER_SOURCE);
+    platform::WindowSwapchain presentation{
+        *device, *window,
+        {.format = choose_format(support),
+         .usage = capturing ? gfx::ImageUsage::COLOR_ATTACHMENT | gfx::ImageUsage::TRANSFER_SOURCE : gfx::ImageUsage::COLOR_ATTACHMENT,
+         .debug_name = "animation example swapchain"}};
+    const gfx::DeviceLimits& limits = physical_device.properties().limits;
+    const gfx::SampleCount samples = gfx::has_all(limits.color_sample_counts, gfx::SampleCount::FOUR) && gfx::has_all(limits.depth_sample_counts, gfx::SampleCount::FOUR)
+                                         ? gfx::SampleCount::FOUR
+                                         : gfx::SampleCount::ONE;
+    gfx::FrameTimeline timeline{*device, FRAMES_IN_FLIGHT};
+    gfx::FrameCommandPools command_pools{*device, {.queue_type = gfx::QueueType::GRAPHICS, .debug_name = "animation example commands"}, timeline.timeline(),
+                                         FRAMES_IN_FLIGHT};
+    gfx::ui::UiWindowServices ui_services{*host, *window};
+    gfx::ui::UiContext ui{{.services = &ui_services}};
+    ui.load_font(gfx::ui::FontAtlas::load(sandbox_font), INTERFACE_FONT_SIZE);
+    gfx::ui::UiPlatformInput ui_input{*window};
+    gfx::ui::UiRenderer ui_renderer{*device, ui.fonts(), {.color_format = presentation.format(), .frames_in_flight = FRAMES_IN_FLIGHT}};
+    SceneRenderer renderer{*device, {.color_format = presentation.format(), .samples = samples, .frames_in_flight = FRAMES_IN_FLIGHT, .frame_bytes = 16ULL << 20U}};
+    const std::unique_ptr<camera::Camera> view_camera = camera::create_camera(
+        {.projection = camera::PerspectiveProjection{.vertical_field_of_view = 0.9F, .aspect_ratio = 1.6F, .near_plane = 0.05F,
+                                                     .far_plane = camera::INFINITE_FAR_PLANE},
+         .clip = {.reversed_depth = true, .y_axis = camera::NormalizedDeviceYAxis::DOWN}});
+    CameraRig rig{camera::OrbitControllerDescription{.distance = 22.0F, .maximum_distance = 200.0F}};
+    rig.aim({.y = 0.5F}, 22.0F, 0.6F, -0.55F);
+
+    // The world: a floor, stairs on one side, a slope on the other; balls shot into it.
+    physics::ThreadTaskScheduler scheduler{options.threads};
+    const std::unique_ptr<physics::PhysicsWorld> world =
+        physics::create_physics_world({.task_scheduler = &scheduler, .debug_name = "animation example world"}, options.physics);
+    struct Static
+    {
+        std::unique_ptr<physics::RigidBody> body;
+        std::unique_ptr<physics::Collider> collider;
+        std::shared_ptr<const physics::Shape> shape;
+        gfx::Transform pose;
+        physics::DebugColor color;
+    };
+    std::vector<Static> statics;
+    const auto add_static = [&](gfx::Vector3 half_extents, const gfx::Transform& pose, physics::DebugColor color, std::uint32_t flags = 0) {
+        Static made{.body = {}, .collider = {}, .shape = physics::make_shape(physics::BoxShape{.half_extents = half_extents}), .pose = pose, .color = color};
+        made.body = world->create_rigid_body({.kind = physics::BodyKind::STATIC, .pose = pose});
+        made.collider = made.body->add_collider({.shape = made.shape});
+        statics.push_back(std::move(made));
+        static_cast<void>(flags);
+    };
+    add_static({.x = 30.0F, .y = 0.5F, .z = 30.0F}, {.position = {.y = -0.5F}}, {.red = 70, .green = 74, .blue = 82});
+    // Stairs across the walkers' circles at x = 8, where they walk along z: six steps of 15 cm and 40 cm up toward +z, a
+    // landing, five steps down. Walkers meeting them from a side turn back (the steering below).
+    const physics::DebugColor stone{.red = 150, .green = 130, .blue = 100};
+    for (int step = 0; step < 6; ++step)
+    {
+        const float top = 0.15F * static_cast<float>(step + 1);
+        add_static({.x = 1.2F, .y = top * 0.5F, .z = 0.2F}, {.position = {.x = 8.0F, .y = top * 0.5F, .z = -2.4F + 0.4F * static_cast<float>(step)}}, stone);
+    }
+    add_static({.x = 1.2F, .y = 0.45F, .z = 0.4F}, {.position = {.x = 8.0F, .y = 0.45F, .z = 0.2F}}, stone);
+    for (int step = 0; step < 5; ++step)
+    {
+        const float top = 0.15F * static_cast<float>(5 - step);
+        add_static({.x = 1.2F, .y = top * 0.5F, .z = 0.2F}, {.position = {.x = 8.0F, .y = top * 0.5F, .z = 0.8F + 0.4F * static_cast<float>(step)}}, stone);
+    }
+    // A ridge across the circles at x = -8: two plates rising 0.5 m over 3 m toward z = 0, their low edges in the floor.
+    const float ridge_angle = std::atan(0.5F / 3.0F);
+    const physics::DebugColor grass{.red = 110, .green = 150, .blue = 110};
+    add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = -1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, -ridge_angle)}, grass);
+    add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = 1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, ridge_angle)}, grass);
+    world->step(STEP);
+    const animation::PhysicsGroundProbe ground{*world, {.layers = ~(std::to_underlying(RAGDOLL_LAYER) | std::to_underlying(PROP_LAYER))}};
+    const animation::PhysicsGroundProbe feet_ground{*world, {.layers = ~std::to_underlying(RAGDOLL_LAYER)}};
+
+    // The animation: a library, the system with its policy, one rig for every walker.
+    animation::AnimationLibrary library;
+    animation::Skeleton humanoid{"humanoid", humanoid_joints()};
+    const animation::SkeletonView skeleton = humanoid.view();
+    const animation::ClipHandle idle = library.add_clip(make_clip(skeleton, false));
+    const animation::ClipHandle walk = library.add_clip(make_clip(skeleton, true));
+    const animation::SkeletonHandle skeleton_handle = library.add_skeleton(std::move(humanoid));
+    const animation::SkeletonView shared_skeleton = library.skeleton(skeleton_handle);
+    const animation::AnimationGraphHandle graph = library.add_graph(animation::AnimationGraph{LOCOMOTION});
+    const std::array clips{animation::ClipSlotBinding{.slot = "idle"_clip_slot, .clip = idle}, animation::ClipSlotBinding{.slot = "walk"_clip_slot, .clip = walk}};
+    gfx::ThreadJobScheduler jobs{options.threads};
+    animation::AnimationSystem system{library, {.scheduler = &jobs}};
+    animation::DefaultExecutionPolicy policy{{}};
+    system.set_policy(&policy);
+    animation::ProceduralPosePipeline adaptive{humanoid_rig()};
+    const std::vector<animation::RagdollPartDescription> parts =
+        animation::humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
+    animation::RagdollSystem ragdolls{&jobs};
+    const animation::ActiveRagdollDescription active{.root_assist_force = 3000.0F, .root_assist_torque = 1200.0F};
+
+    std::deque<Walker> walkers;
+    std::unordered_map<physics::ColliderHandle, std::size_t> owners; ///< A ragdoll collider → its walker.
+    std::mt19937 generator{7};
+    std::uniform_real_distribution<float> unit{0.0F, 1.0F};
+    for (std::uint32_t index = 0; index < options.characters; ++index)
+    {
+        Walker& walker = walkers.emplace_back(Walker{.character = system.create_character({.graph = graph, .skeleton = skeleton_handle, .clips = clips,
+                                                                                           .bounding_radius = 1.0F, .procedural = &adaptive})});
+        walker.radius = 3.0F + 8.0F * unit(generator);
+        walker.angle = 6.2831853F * unit(generator);
+        walker.speed = 0.8F + 0.8F * unit(generator);
+        walker.character.set_parameter("speed"_parameter, std::min(1.0F, walker.speed / 1.4F));
+        walker.previous_pose.assign(shared_skeleton.rest_pose().begin(), shared_skeleton.rest_pose().end());
+        walker.ragdoll_pose = walker.previous_pose;
+        walker.shown_pose = walker.previous_pose;
+        walker.direction = unit(generator) < 0.5F ? -1.0F : 1.0F;
+        const float start_x = walker.radius * std::cos(walker.angle);
+        const float start_z = walker.radius * std::sin(walker.angle);
+        walker.world = {.position = {.x = start_x, .y = ground_height(ground, start_x, start_z, 2.0F), .z = start_z},
+                        .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F))};
+        walker.previous_world = walker.world;
+        walker.ragdoll = std::make_unique<animation::RagdollInstance>(
+            animation::RagdollBuilder::build(*world, shared_skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}}, walker.previous_pose, walker.world));
+        walker.controller = std::make_unique<animation::ActiveRagdollController>(*walker.ragdoll, shared_skeleton, active);
+        for (std::uint32_t part = 0; part < walker.ragdoll->part_count(); ++part)
+        {
+            owners.emplace(walker.ragdoll->collider(part).handle(), walkers.size() - 1);
+        }
+    }
+
+    // The bones' capsules (one shape per bone), the balls.
+    std::vector<std::shared_ptr<const physics::Shape>> bone_shapes(shared_skeleton.joint_count());
+    for (std::uint32_t joint = 1; joint < shared_skeleton.joint_count(); ++joint)
+    {
+        const float length = gfx::length(shared_skeleton.rest_transform(static_cast<animation::JointIndex>(joint)).translation);
+        bone_shapes[joint] = physics::make_shape(physics::CapsuleShape{.half_height = std::max(length * 0.5F - 0.035F, 0.005F), .radius = 0.035F});
+    }
+    const std::shared_ptr<const physics::Shape> ball_shape = physics::make_shape(physics::SphereShape{.radius = 0.12F});
+    struct Ball
+    {
+        std::unique_ptr<physics::RigidBody> body;
+        std::unique_ptr<physics::Collider> collider;
+    };
+    std::deque<Ball> balls;
+    std::unordered_set<physics::ColliderHandle> ball_colliders;
+    const auto shoot = [&](gfx::Vector3 origin, gfx::Vector3 direction) {
+        if (balls.size() >= MAXIMUM_BALLS)
+        {
+            ball_colliders.erase(balls.front().collider->handle());
+            balls.pop_front();
+        }
+        Ball& ball = balls.emplace_back();
+        ball.body = world->create_rigid_body({.pose = {.position = origin}, .linear_velocity = direction * SHOT_SPEED,
+                                              .motion_quality = physics::MotionQuality::CONTINUOUS});
+        ball.collider = ball.body->add_collider({.shape = ball_shape, .density = 3000.0F, .filter = {.category = PROP_LAYER}});
+        ball_colliders.insert(ball.collider->handle());
+    };
+
+    // The loop.
+    platform::InputSystem input{INPUT};
+    const platform::ContextActivation context = input.activate_context("example"_context);
+    animation::RagdollMode mode = options.mode;
+    bool adapt = true;
+    bool level_of_detail = true;
+    bool running = true;
+    bool ui_wants_mouse = false;
+    bool ui_wants_keyboard = false;
+    std::uint64_t presented = 0;
+    double ui_time = 0.0;
+    double average_frame = 0.0;
+    double average_animation = 0.0;
+    double average_physics = 0.0;
+    std::uint32_t non_finite = 0;
+    std::uint32_t below_ground = 0;
+    std::uint64_t ankles_checked = 0;
+    float deepest = 0.0F;
+    std::vector<animation::RagdollEntry> entries;
+    entries.reserve(walkers.size());
+    auto previous_time = std::chrono::steady_clock::now();
+    while (running && (!options.frames || presented < *options.frames))
+    {
+        const platform::EventSpan events = window->is_minimized() ? host->wait_events_timeout(50ms) : host->poll_events();
+        ui_input.begin_frame();
+        ui_input.add_events(events);
+        for (const platform::Event& event : events)
+        {
+            presentation.handle_event(event);
+            if (event.window() == window->handle() && event.type() == platform::EventType::WINDOW_CLOSE_REQUESTED)
+            {
+                running = false;
+            }
+        }
+        const platform::InputFrame& frame = input.update(events);
+        running = running && !frame.was_action_just_pressed("quit"_action);
+        const auto now = std::chrono::steady_clock::now();
+        const double frame_seconds = std::chrono::duration<double>(now - previous_time).count();
+        previous_time = now;
+        ui_time += frame_seconds;
+        average_frame = average_frame == 0.0 ? frame_seconds : 0.95 * average_frame + 0.05 * frame_seconds;
+        if (!ui_wants_keyboard && frame.was_action_just_pressed("mode"_action))
+        {
+            mode = mode == animation::RagdollMode::PASSIVE ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
+        }
+
+        // The camera (fixed while scripted).
+        const gfx::Extent extent = presentation.extent();
+        FrameCommands commands{};
+        const gfx::Extent window_size = window->size();
+        const gfx::Extent pixels = window->framebuffer_size();
+        const float scale = window_size.width > 0 ? static_cast<float>(pixels.width) / static_cast<float>(window_size.width) : 1.0F;
+        commands.pointer = {.x = frame.mouse_position().x * scale, .y = frame.mouse_position().y * scale};
+        if (!ui_wants_mouse && !options.script)
+        {
+            const float dx = frame.get_action_value("look_x"_action);
+            const float dy = frame.get_action_value("look_y"_action);
+            if (frame.is_action_pressed("turn"_action))
+            {
+                commands.look = {.x = dx * TURN_RADIANS_PER_PIXEL, .y = -dy * TURN_RADIANS_PER_PIXEL};
+            }
+            if (frame.is_action_pressed("pan"_action))
+            {
+                commands.pan = {.x = -dx / std::max(1.0F, static_cast<float>(window_size.height)), .y = dy / std::max(1.0F, static_cast<float>(window_size.height))};
+            }
+            commands.zoom = frame.get_action_value("wheel"_action);
+        }
+        rig.update(*view_camera, commands, static_cast<float>(frame_seconds));
+        view_camera->set_aspect_ratio(static_cast<float>(extent.width) / static_cast<float>(std::max(extent.height, 1U)));
+
+        // Shots: Space at the pointer; scripted, at a walker every 60 frames.
+        if (!ui_wants_keyboard && frame.was_action_just_pressed("shoot"_action))
+        {
+            const physics::Ray ray = view_camera->screen_to_world_ray(commands.pointer, {.width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height)});
+            shoot(ray.origin + ray.direction * 0.5F, ray.direction);
+        }
+        if (options.script && presented % 60 == 30)
+        {
+            Walker& target = walkers[(presented / 60) * 7 % walkers.size()];
+            const gfx::Vector3 chest = target.world.position + gfx::Vector3{.y = 1.35F};
+            const gfx::Vector3 origin = chest + gfx::Vector3{.x = 3.0F, .y = 0.6F, .z = 3.0F};
+            shoot(origin, gfx::normalized(chest - origin));
+            mode = (presented / 60) % 2 == 0 ? animation::RagdollMode::PASSIVE : animation::RagdollMode::ACTIVE;
+        }
+
+        // The physics step, then its hits: a ball touching a walking character's ragdoll knocks it over.
+        const auto physics_started = std::chrono::steady_clock::now();
+        world->step(STEP);
+        average_physics = 0.95 * average_physics + 0.05 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - physics_started).count();
+        for (const physics::ContactEvent& contact : world->events().contacts)
+        {
+            if (contact.kind != physics::ContactEventKind::BEGIN)
+            {
+                continue;
+            }
+            const physics::ColliderHandle first = contact.first;
+            const physics::ColliderHandle second = contact.second;
+            const bool first_ball = ball_colliders.contains(first);
+            const auto owner = owners.find(first_ball ? second : first);
+            if ((!first_ball && !ball_colliders.contains(second)) || owner == owners.end())
+            {
+                continue;
+            }
+            Walker& walker = walkers[owner->second];
+            if (walker.phase != Phase::WALKING)
+            {
+                continue;
+            }
+            walker.phase = Phase::KNOCKED;
+            walker.phase_time = 0.0F;
+            walker.knocked_mode = mode;
+            ++walker.knocked;
+            walker.ragdoll->activate(shared_skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, STEP);
+            walker.blend.activate();
+            walker.controller->recover();
+            walker.controller->set_mode(mode);
+        }
+
+        // The walkers move along their circles (while walking), their roots on the ground below.
+        for (Walker& walker : walkers)
+        {
+            walker.previous_world = walker.world;
+            walker.phase_time += STEP;
+            if (walker.phase == Phase::WALKING)
+            {
+                // Along its circle, turning back when the ground ahead rises or drops more than a step (a wall, a ledge).
+                const auto place = [&](float angle) noexcept -> gfx::Vector3 {
+                    return {.x = walker.radius * std::cos(angle), .z = walker.radius * std::sin(angle)};
+                };
+                // Ahead under its middle and under each foot (a circle passing beside a wall puts a foot over it).
+                const float ahead_angle = walker.angle + walker.direction * LOOK_AHEAD / walker.radius;
+                bool blocked = false;
+                for (const float side : {0.0F, -FOOT_SPACING, FOOT_SPACING})
+                {
+                    const float ahead_radius = walker.radius + side;
+                    const gfx::Vector3 ahead{.x = ahead_radius * std::cos(ahead_angle), .z = ahead_radius * std::sin(ahead_angle)};
+                    blocked = blocked || std::abs(ground_height(ground, ahead.x, ahead.z, walker.world.position.y + 1.0F) - walker.world.position.y) > STEP_LIMIT;
+                }
+                if (blocked)
+                {
+                    walker.direction = -walker.direction;
+                }
+                walker.angle += walker.direction * walker.speed / walker.radius * STEP;
+                const gfx::Vector3 next = place(walker.angle);
+                const float height = ground_height(ground, next.x, next.z, walker.world.position.y + 1.0F);
+                walker.world = {.position = {.x = next.x, .y = height, .z = next.z},
+                                .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F))};
+                const gfx::Vector3 velocity = (walker.world.position - walker.previous_world.position) * (1.0F / STEP);
+                walker.character.set_motion({.velocity = velocity});
+            }
+            walker.character.set_world_transform(walker.world);
+            walker.character.set_override(level_of_detail ? std::nullopt : std::optional{animation::ExecutionChoice{.skinning = animation::SkinningPath::NONE}});
+        }
+
+        // The animation: probes between steps, then the update; the adaptive layers off by the panel use no probe.
+        const auto animation_started = std::chrono::steady_clock::now();
+        system.run_probes(adapt ? &feet_ground : nullptr);
+        const gfx::Vector3 eye = view_camera->position();
+        const animation::AnimationFrameReport report =
+            system.update({.time = static_cast<double>(presented) * STEP, .delta_seconds = STEP, .frame = presented, .camera_position = eye,
+                           .projection_scale = static_cast<float>(extent.height) / (2.0F * std::tan(0.45F))});
+
+        // The ragdolls: kinematic ones follow their animation; knocked ones simulated, active ones driven by muscles.
+        entries.clear();
+        for (Walker& walker : walkers)
+        {
+            const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
+            if (walker.phase == Phase::WALKING)
+            {
+                walker.ragdoll->follow(shared_skeleton, pose, walker.world, STEP);
+            }
+            else if (walker.phase == Phase::KNOCKED && walker.knocked_mode == animation::RagdollMode::ACTIVE)
+            {
+                entries.push_back({.controller = walker.controller.get(), .previous_local = walker.previous_pose, .local = pose, .world = walker.world});
+            }
+        }
+        ragdolls.before_step(entries, STEP);
+        average_animation = 0.95 * average_animation + 0.05 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - animation_started).count();
+
+        // Knocked characters: their shown pose blended toward the bodies'; at rest (passive) or after the stagger (active),
+        // they get up — where the passive ragdoll lies, turned toward its head — and blend back to the animation.
+        for (Walker& walker : walkers)
+        {
+            const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
+            walker.blend.update(STEP);
+            if (walker.phase == Phase::KNOCKED)
+            {
+                std::ranges::copy(pose, walker.ragdoll_pose.begin());
+                walker.ragdoll->read_pose(shared_skeleton, walker.ragdoll_pose, walker.world);
+                const bool passive_done = walker.knocked_mode == animation::RagdollMode::PASSIVE
+                                          && ((walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS);
+                const bool active_done = walker.knocked_mode == animation::RagdollMode::ACTIVE && walker.phase_time > ACTIVE_SECONDS;
+                if (passive_done || active_done)
+                {
+                    if (walker.knocked_mode == animation::RagdollMode::PASSIVE)
+                    {
+                        const gfx::Transform stand = walker.ragdoll->get_up_transform(0.0F);
+                        walker.radius = std::max(2.0F, std::sqrt(stand.position.x * stand.position.x + stand.position.z * stand.position.z));
+                        walker.angle = std::atan2(stand.position.z, stand.position.x);
+                    }
+                    walker.ragdoll->deactivate();
+                    walker.blend.deactivate();
+                    walker.phase = Phase::GETTING_UP;
+                    walker.phase_time = 0.0F;
+                }
+            }
+            else if (walker.phase == Phase::GETTING_UP && walker.blend.state() == animation::RagdollState::ANIMATION)
+            {
+                walker.phase = Phase::WALKING;
+                ++walker.got_up;
+            }
+            walker.blend.blend(shared_skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
+            std::ranges::copy(pose, walker.previous_pose.begin());
+        }
+
+        // The checks of every frame: finite poses, ankles not under the ground they walk on.
+        for (const Walker& walker : walkers)
+        {
+            const gfx::Vector3 pelvis = animation::model_transform(shared_skeleton, walker.shown_pose, 0).translation;
+            non_finite += std::isfinite(pelvis.x) && std::isfinite(pelvis.y) ? 0U : 1U;
+            if (walker.phase == Phase::WALKING && adapt && presented > 30)
+            {
+                for (const animation::JointIndex ankle : {animation::JointIndex{16}, animation::JointIndex{20}})
+                {
+                    const gfx::Vector3 position = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, ankle).translation);
+                    const float depth = ground_height(ground, position.x, position.z, position.y + 0.6F) + 0.02F - position.y;
+                    below_ground += depth > 0.0F ? 1U : 0U;
+                    deepest = std::max(deepest, depth);
+                    ++ankles_checked;
+                }
+            }
+        }
+
+        // The image.
+        const std::optional<platform::SwapchainFrame> image = presentation.acquire();
+        if (!image)
+        {
+            continue;
+        }
+        const std::uint64_t frame_number = timeline.begin_frame();
+        command_pools.begin_frame(frame_number);
+        ui_renderer.begin_frame(frame_number);
+        renderer.begin_frame(frame_number);
+        for (const Static& piece : statics)
+        {
+            renderer.add(piece.shape, piece.pose, piece.color, piece.pose.position.y < -0.4F ? 1U : 0U);
+        }
+        for (const Ball& ball : balls)
+        {
+            renderer.add(ball_shape, ball.body->state().pose, {.red = 235, .green = 235, .blue = 235});
+        }
+        for (const Walker& walker : walkers)
+        {
+            // Each bone a capsule from its parent joint to it, colored by the character's update path.
+            const physics::DebugColor color = path_color(walker.character.last_choice(), walker.phase);
+            std::array<gfx::Vector3, animation::MAXIMUM_JOINTS> positions{};
+            for (std::uint32_t joint = 0; joint < shared_skeleton.joint_count(); ++joint)
+            {
+                positions[joint] = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, static_cast<animation::JointIndex>(joint)).translation);
+            }
+            for (std::uint32_t joint = 1; joint < shared_skeleton.joint_count(); ++joint)
+            {
+                const animation::JointIndex parent = shared_skeleton.parents()[joint];
+                const gfx::Vector3 from = positions[parent];
+                const gfx::Vector3 to = positions[joint];
+                const gfx::Vector3 bone = to - from;
+                if (gfx::length(bone) < 1.0e-4F || joint == 6 || joint == 10)
+                {
+                    continue;
+                }
+                renderer.add(bone_shapes[joint], {.position = (from + to) * 0.5F, .orientation = from_up(gfx::normalized(bone))}, color);
+            }
+        }
+
+        // The panel.
+        gfx::ui::UiFrame& ui_frame = ui.begin_frame(ui_input.frame_input(ui_time));
+        ui_frame.set_next_window_position({.x = 12.0F, .y = 12.0F}, gfx::ui::UiCondition::FIRST_USE_EVER);
+        if (ui_frame.begin_window("Animation", gfx::ui::UiWindowFlag::ALWAYS_AUTO_RESIZE))
+        {
+            std::uint32_t knocked = 0;
+            std::uint32_t got_up = 0;
+            for (const Walker& walker : walkers)
+            {
+                knocked += walker.phase == Phase::KNOCKED ? 1U : 0U;
+                got_up += walker.got_up;
+            }
+            ui_frame.text("{} characters on {}: frame {:.1f} ms ({:.0f} a second)", walkers.size(), to_string(options.physics), average_frame * 1000.0,
+                                      average_frame > 0.0 ? 1.0 / average_frame : 0.0);
+            ui_frame.text("animation {:.2f} ms (probes + update + ragdolls), physics {:.2f} ms", average_animation, average_physics);
+            ui_frame.text("every frame {}, every 2nd/4th {}, skipped {}", report.evaluated, report.previous_pose, report.skipped);
+            ui_frame.text("adapted {}, probes cast {}, knocked over now {}, got up {}", report.adapted, report.probes_cast, knocked, got_up);
+            bool active_mode = mode == animation::RagdollMode::ACTIVE;
+            if (ui_frame.checkbox("active ragdolls (M)", active_mode))
+            {
+                mode = active_mode ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
+            }
+            ui_frame.checkbox("feet on the ground", adapt);
+            ui_frame.checkbox("level of detail", level_of_detail);
+            ui_frame.text("Space: shoot  ·  right mouse: turn  ·  wheel: zoom");
+        }
+        ui_frame.end_window();
+        static_cast<void>(ui.end_frame());
+        ui_wants_mouse = ui.wants_mouse();
+        ui_wants_keyboard = ui.wants_keyboard();
+        const gfx::ui::UiDrawData& ui_data = ui.draw_data();
+
+        const bool capture_now = options.capture_frame ? presented == *options.capture_frame : options.frames && presented + 1 == *options.frames;
+        std::unique_ptr<gfx::Buffer> readback{};
+        gfx::CommandBuffer& commands_buffer = command_pools.command_buffer();
+        {
+            gfx::GraphicsRecorder recorder{commands_buffer};
+            const std::array to_attachment{gfx::image_barrier(image->image.image, gfx::ResourceState::UNDEFINED, gfx::ResourceState::COLOR_ATTACHMENT_WRITE)};
+            recorder.barrier({.image_barriers = to_attachment});
+            renderer.prepare(recorder);
+            ui_renderer.prepare(recorder, ui_data);
+            renderer.render(recorder, image->image.view, extent, {.view_projection = view_camera->view_projection()});
+            const std::array to_interface{
+                gfx::image_barrier(image->image.image, gfx::ResourceState::COLOR_ATTACHMENT_WRITE, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE)};
+            recorder.barrier({.image_barriers = to_interface});
+            {
+                const std::array attachments{gfx::ColorAttachment{.view = image->image.view, .load = gfx::LoadOperation::LOAD}};
+                gfx::RenderingScope scope = recorder.begin_rendering(
+                    {.area = {.width = extent.width, .height = extent.height}, .color_attachments = attachments, .debug_name = "animation example interface"});
+                ui_renderer.record(scope, ui_data);
+            }
+            if (capture_now && capturing)
+            {
+                readback = device->create_buffer({.size = std::uint64_t{extent.width} * extent.height * 4,
+                                                  .usage = gfx::BufferUsage::TRANSFER_DESTINATION,
+                                                  .location = gfx::MemoryLocation::HOST_READBACK,
+                                                  .debug_name = "animation example capture"});
+                const std::array to_copy{
+                    gfx::image_barrier(image->image.image, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE, gfx::ResourceState::TRANSFER_SOURCE)};
+                recorder.barrier({.image_barriers = to_copy});
+                const std::array regions{gfx::BufferImageCopyRegion{.image_extent = extent}};
+                recorder.copy_image_to_buffer(image->image.image, gfx::ImageLayout::TRANSFER_SOURCE, readback->handle(), regions);
+                const std::array to_present{gfx::image_barrier(image->image.image, gfx::ResourceState::TRANSFER_SOURCE, gfx::ResourceState::PRESENT)};
+                const std::array to_host{gfx::buffer_barrier(readback->handle(), gfx::ResourceState::TRANSFER_DESTINATION, gfx::ResourceState::HOST_READ)};
+                recorder.barrier({.buffer_barriers = to_host, .image_barriers = to_present});
+            }
+            else
+            {
+                const std::array to_present{
+                    gfx::image_barrier(image->image.image, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE, gfx::ResourceState::PRESENT)};
+                recorder.barrier({.image_barriers = to_present});
+            }
+        }
+        const std::array command_buffers{commands_buffer.handle()};
+        const std::array waits{gfx::SemaphoreWait{.semaphore = image->acquired}};
+        const std::array signals{gfx::SemaphoreSignal{.semaphore = image->rendered}};
+        const std::array timeline_signals{timeline.frame_signal()};
+        const std::array batches{gfx::SubmitDescription{.command_buffers = command_buffers, .waits = waits, .signals = signals, .timeline_signals = timeline_signals}};
+        queue.submit(batches);
+        static_cast<void>(presentation.present(queue, *image));
+        ++presented;
+        if (readback != nullptr)
+        {
+            device->wait_idle();
+            readback->invalidate_mapped_range();
+            write_capture(*options.capture, readback->mapped_elements<std::uint32_t>(), extent,
+                          presentation.format() == gfx::Format::B8G8R8A8_SRGB || presentation.format() == gfx::Format::B8G8R8A8_UNORM);
+            std::println("captured frame {} into {}", presented - 1, *options.capture);
+        }
+    }
+    device->wait_idle();
+
+    // The summary and the script's checks.
+    std::uint32_t knocked = 0;
+    std::uint32_t got_up = 0;
+    for (const Walker& walker : walkers)
+    {
+        knocked += walker.knocked;
+        got_up += walker.got_up;
+    }
+    const double below_rate = ankles_checked > 0 ? static_cast<double>(below_ground) / static_cast<double>(ankles_checked) : 0.0;
+    std::println("{} frames, {} characters: {} knocked over, {} got up again; animation {:.2f} ms a frame, physics {:.2f} ms; {} non-finite poses, "
+                 "{} of {} walking ankles under the ground (the deepest {:.3f} m); {} validation errors",
+                 presented, walkers.size(), knocked, got_up, average_animation, average_physics, non_finite, below_ground, ankles_checked,
+                 deepest, validation_errors.count());
+    bool passed = validation_errors.count() == 0;
+    if (options.script)
+    {
+        const auto check = [&](bool condition, std::string_view what) {
+            std::println("{} {}", condition ? "PASS" : "FAIL", what);
+            passed = passed && condition;
+        };
+        check(knocked >= 3, "characters were knocked over by the shots");
+        check(got_up >= 1, "a character got up and walked again");
+        check(non_finite == 0, "every pose stayed finite");
+        check(below_rate < BELOW_GROUND_RATE && deepest < BELOW_GROUND_DEPTH, "walking ankles stayed over the ground (rare dips at step edges)");
+    }
+    return passed ? 0 : 1;
+}
+
+} // namespace
+
+int
+main(int argument_count,
+     char** arguments)
+{
+    try
+    {
+        const std::optional<Options> options = parse_options(std::span{arguments, static_cast<std::size_t>(argument_count)});
+        return options ? run(*options) : 2;
+    }
+    catch (const gfx::Error& error)
+    {
+        std::println(std::cerr, "{}", error.what());
+        return 1;
+    }
+    catch (const std::exception& error)
+    {
+        std::println(std::cerr, "{}", error.what());
+        return 1;
+    }
+}

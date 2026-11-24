@@ -5,6 +5,10 @@
 #   gfx_physics_comparison [--backend sdl3|glfw] [--scene pyramid|pile|wrecking|chains|cloth] [--size <factor>]
 #                          [--left <physics backend>] [--right <physics backend>] [--real-time] [--device <index>]
 #                          [--threads <count>] [--frames <count>] [--validation]
+#   gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] [--mode passive|active]
+#                         [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation]
+#                         [--capture <file.ppm>] [--capture-frame <index>]
+#     (the animation system's sample, on the sandbox's renderer and camera rig: built with the animation's physics bridge)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -17,12 +21,18 @@ set(_gfx_sources_gfx_physics_sandbox physics_sandbox.cpp controls.cpp)
 set(_gfx_modules_gfx_physics_sandbox controls.cppm)
 set(_gfx_sources_gfx_physics_comparison physics_comparison.cpp large_scenes.cpp)
 set(_gfx_modules_gfx_physics_comparison large_scenes.cppm)
+set(_gfx_sources_gfx_animation_example animation_example.cpp)
+set(_gfx_modules_gfx_animation_example "")
+set(_gfx_sandbox_programs gfx_physics_sandbox gfx_physics_comparison)
+if(TARGET gfx_animation_physics)
+    list(APPEND _gfx_sandbox_programs gfx_animation_example)
+endif()
 
 include(GfxDependencies)
 include(GfxUiAtlas)
 gfx_require_ui_test_fonts()
 
-foreach(_gfx_program IN ITEMS gfx_physics_sandbox gfx_physics_comparison)
+foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
     add_executable(${_gfx_program})
     target_sources(${_gfx_program}
         PRIVATE
@@ -35,6 +45,9 @@ foreach(_gfx_program IN ITEMS gfx_physics_sandbox gfx_physics_comparison)
                 ${_gfx_modules_${_gfx_program}})
     target_link_libraries(${_gfx_program} PRIVATE
         gfx::platform_graphics gfx::ui gfx::ui_platform gfx::physics gfx::camera gfx::project_options)
+    if(_gfx_program STREQUAL "gfx_animation_example")
+        target_link_libraries(${_gfx_program} PRIVATE gfx::animation_physics)
+    endif()
 
     # The GPU backend's worlds on the program's own device (its direct entry, module gfx.physics.gpu_xpbd).
     if(GFX_PHYSICS_BACKEND_GPU_XPBD)
@@ -118,6 +131,24 @@ if(GFX_BUILD_TESTS)
             endif()
         endif()
     endforeach()
+
+    # The animation example's script on each platform backend (SDL3 with Box3D, GLFW with the reference backend): shots
+    # every 60 frames, then characters knocked over and back on their feet, every pose finite, walking ankles over the ground.
+    if(TARGET gfx_animation_example)
+        foreach(_gfx_backend IN ITEMS SDL3 GLFW)
+            if(GFX_PLATFORM_BACKEND_${_gfx_backend})
+                string(TOLOWER ${_gfx_backend} _gfx_backend_name)
+                add_test(NAME AnimationExample.${_gfx_backend}
+                         COMMAND gfx_animation_example --backend ${_gfx_backend_name} --physics ${_gfx_sandbox_physics_${_gfx_backend}}
+                                 --script ${_gfx_sandbox_validation})
+                set_tests_properties(AnimationExample.${_gfx_backend} PROPERTIES
+                    ENVIRONMENT "${_gfx_sandbox_environment}"
+                    LABELS example
+                    TIMEOUT 900)
+                gfx_use_gpu_in_tests(AnimationExample.${_gfx_backend})
+            endif()
+        endforeach()
+    endif()
 
     # The comparison on a small pile (size 0.25: 500 bodies), 120 frames in lockstep on the first platform backend: Box3D
     # against the GPU backend (the reference backend for either not built), both stepped, no validation error; and the

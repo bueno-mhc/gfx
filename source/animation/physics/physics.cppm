@@ -24,7 +24,9 @@ export namespace gfx::animation
 struct PhysicsGroundProbeDescription
 {
     physics::QueryEngine engine = physics::QueryEngine::BACKEND; ///< The backend's queries or the abstraction's.
-    std::uint64_t layers = ~std::uint64_t{0};                   ///< The layers probes may hit (and with each request's filter).
+    std::uint64_t layers = ~std::uint64_t{0};                   ///< The layers probes may hit (and with each request's filter):
+                                                                ///< leave the characters' ragdoll layers out (a ray down
+                                                                ///< through an ankle hits its own leg first).
 };
 
 /// @brief Probes answered by a physics world (which must outlive it). A query refused (a step in progress, a failure)

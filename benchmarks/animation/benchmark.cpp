@@ -4,12 +4,19 @@
 // functions. "system": the same characters made by an AnimationSystem playing a graph — a state machine whose locomotion
 // state is a 1D blend space of two synchronized clips under an additive layer masked to the upper body, and a ONCE jump
 // entered by inertialization and left by a crossfade, a jump fired every 120 frames per character — every character
-// evaluated every frame (the policy overridden). Prints the mean and median frame times and the time per character for
-// each mode, character count and thread count. Later phases add their stages (GPU skinning, IK, probes, ragdolls) and A10
-// adds baselines and a gate.
+// evaluated every frame (the policy overridden). "adaptive": 100 humanoids walking over steps, each frame the adaptive layers'
+// probes gathered and cast (an analytic ground: the casts are the game's), the feet placed by two-bone IK, the pelvis and the
+// balance, and one character in five reaching with full-body IK (both hands, the spine) — the "IK + adaptive" budget.
+// Prints the mean and median frame times and the time per character for each mode, character count and thread count, then
+// the budgets of docs/animation-design.md §6.1 measured here (CPU 500 characters on 6 threads, CPU resolver 100 characters on
+// 6 threads, IK + adaptive 100 characters on 6 threads) as PASS or OVER. With --baseline, each median is compared with the
+// file's (same mode, characters and threads): more than 5 % slower is a regression, measured again (up to --confirmations
+// times, the best kept); the exit code is 1 when one remains. --record-baseline writes the medians. The GPU and ragdoll
+// budgets are measured by their tests (gfx_animation_gpu_tests, gfx_animation_physics_tests: printed).
 //
-//   gfx_animation_benchmark [--modes raw,system] [--characters 100,500] [--threads 1,6,0] [--frames 200] [--warm-up 20]
-//                           [--vertices 0]   (--threads 0: every hardware thread)
+//   gfx_animation_benchmark [--modes raw,system,adaptive] [--characters 100,500] [--threads 1,6,0] [--frames 200]
+//                           [--warm-up 20] [--vertices 0] [--baseline <file>] [--record-baseline <file>] [--confirmations 2]
+//                           (--threads 0: every hardware thread)
 import std;
 import gfx.animation;
 
@@ -30,6 +37,19 @@ struct Options
     std::uint32_t vertices = 0;
     bool raw = true;
     bool system = true;
+    bool adaptive = true;
+    std::optional<std::string> baseline{};
+    std::optional<std::string> record_baseline{};
+    std::uint32_t confirmations = 2;
+};
+
+/// One measurement: a mode's median frame time for a character and thread count.
+struct Measurement
+{
+    std::string mode{};
+    std::uint32_t characters = 0;
+    std::uint32_t threads = 0;
+    double median = 0.0;
 };
 
 /// The graph of the "system" mode.
@@ -83,6 +103,7 @@ parse(std::span<char*> arguments) -> Options
             const std::string_view modes = value();
             options.raw = modes.contains("raw");
             options.system = modes.contains("system");
+            options.adaptive = modes.contains("adaptive");
         }
         else if (argument == "--characters")
         {
@@ -103,6 +124,18 @@ parse(std::span<char*> arguments) -> Options
         else if (argument == "--vertices")
         {
             options.vertices = parse_list(value()).at(0);
+        }
+        else if (argument == "--baseline")
+        {
+            options.baseline = std::string{value()};
+        }
+        else if (argument == "--record-baseline")
+        {
+            options.record_baseline = std::string{value()};
+        }
+        else if (argument == "--confirmations")
+        {
+            options.confirmations = parse_list(value()).at(0);
         }
         else
         {
@@ -196,6 +229,75 @@ summarize(std::vector<double> values) -> Summary
     return {.mean = total / static_cast<double>(values.size()), .median = values[values.size() / 2]};
 }
 
+/// The humanoid of the adaptive mode (the tests' and the example's: legs of 87 cm to the ankles).
+auto
+make_humanoid() -> Skeleton
+{
+    const auto at = [](float x, float y, float z) { return JointTransform{.translation = {.x = x, .y = y, .z = z}}; };
+    const std::array joints{
+        JointDescription{.name = "pelvis", .parent = NO_PARENT_JOINT, .rest = at(0.0F, 1.0F, 0.0F)},
+        JointDescription{.name = "spine_01", .parent = 0, .rest = at(0.0F, 0.1F, 0.0F)},
+        JointDescription{.name = "spine_02", .parent = 1, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "spine_03", .parent = 2, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "neck", .parent = 3, .rest = at(0.0F, 0.15F, 0.0F)},
+        JointDescription{.name = "head", .parent = 4, .rest = at(0.0F, 0.1F, 0.0F)},
+        JointDescription{.name = "clavicle_l", .parent = 3, .rest = at(0.05F, 0.1F, 0.0F)},
+        JointDescription{.name = "upper_arm_l", .parent = 6, .rest = at(0.15F, 0.0F, 0.0F)},
+        JointDescription{.name = "lower_arm_l", .parent = 7, .rest = at(0.28F, 0.0F, 0.0F)},
+        JointDescription{.name = "hand_l", .parent = 8, .rest = at(0.25F, 0.0F, 0.0F)},
+        JointDescription{.name = "clavicle_r", .parent = 3, .rest = at(-0.05F, 0.1F, 0.0F)},
+        JointDescription{.name = "upper_arm_r", .parent = 10, .rest = at(-0.15F, 0.0F, 0.0F)},
+        JointDescription{.name = "lower_arm_r", .parent = 11, .rest = at(-0.28F, 0.0F, 0.0F)},
+        JointDescription{.name = "hand_r", .parent = 12, .rest = at(-0.25F, 0.0F, 0.0F)},
+        JointDescription{.name = "thigh_l", .parent = 0, .rest = at(0.1F, -0.05F, 0.0F)},
+        JointDescription{.name = "calf_l", .parent = 14, .rest = at(0.0F, -0.45F, 0.0F)},
+        JointDescription{.name = "foot_l", .parent = 15, .rest = at(0.0F, -0.42F, 0.0F)},
+        JointDescription{.name = "thigh_r", .parent = 0, .rest = at(-0.1F, -0.05F, 0.0F)},
+        JointDescription{.name = "calf_r", .parent = 17, .rest = at(0.0F, -0.45F, 0.0F)},
+        JointDescription{.name = "foot_r", .parent = 18, .rest = at(0.0F, -0.42F, 0.0F)},
+    };
+    return Skeleton{"humanoid", joints};
+}
+
+/// Ground of steps (17 cm every 30 cm along z) on a slope along x, answered analytically (the game's collision stand-in).
+class SteppedGround final : public GroundProbe
+{
+public:
+    void cast(std::span<const ProbeRequest> requests,
+              std::span<ProbeResult> results) const noexcept override
+    {
+        for (std::size_t index = 0; index < requests.size(); ++index)
+        {
+            const ProbeRequest& request = requests[index];
+            results[index] = {};
+            for (float travelled = 0.0F; travelled <= request.length; travelled += 0.01F)
+            {
+                const Vector3 point = request.origin + request.direction * travelled;
+                const float ground = height(point.x, point.z);
+                if (point.y - request.radius <= ground)
+                {
+                    results[index] = {.hit = true, .point = {.x = point.x, .y = ground, .z = point.z}, .normal = {.y = 1.0F}, .distance = travelled};
+                    break;
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] static auto height(float x,
+                                     float z) noexcept -> float
+    {
+        return 0.05F * x + 0.17F * std::floor(std::max(z, 0.0F) / 0.3F);
+    }
+};
+
+/// The median of @p values.
+auto
+median_of(std::vector<double> values) -> double
+{
+    std::ranges::sort(values);
+    return values.empty() ? 0.0 : values[values.size() / 2];
+}
+
 } // namespace
 
 auto
@@ -205,6 +307,7 @@ main(int count,
     try
     {
         const Options options = parse({arguments, static_cast<std::size_t>(count)});
+        std::vector<Measurement> collected;
 
         // The assets: a skeleton, three clips (the third made additive), an upper-body mask, a skin, a mesh.
         const Skeleton skeleton = make_skeleton();
@@ -287,6 +390,7 @@ main(int count,
                 const Summary summary = summarize(frame_times);
                 std::println("{:>10} {:>8} {:>12.3f} {:>12.3f} {:>16.2f}", character_count, threads, summary.mean, summary.median,
                              summary.median * 1000.0 / character_count);
+                collected.push_back({.mode = "raw", .characters = character_count, .threads = threads, .median = summary.median});
             }
         }
 
@@ -351,7 +455,151 @@ main(int count,
                     const Summary summary = summarize(frame_times);
                     std::println("{:>10} {:>8} {:>12.3f} {:>12.3f} {:>16.2f}", character_count, threads, summary.mean, summary.median,
                                  summary.median * 1000.0 / character_count);
+                    collected.push_back({.mode = "system", .characters = character_count, .threads = threads, .median = summary.median});
                 }
+            }
+        }
+        // Adaptive movement and IK: 100 walkers (each its pose set from the rest pose, as a graph would hand it over), their
+        // probes gathered and cast, the adaptive layers with two-bone legs; one in five reaching with full-body IK.
+        std::vector<Measurement> measurements;
+        const auto adaptive_frame_times = [&](std::uint32_t character_count, std::uint32_t threads) {
+            const Skeleton humanoid = make_humanoid();
+            const SkeletonView view = humanoid.view();
+            ProceduralRig rig{.pelvis = 0, .foot_count = 2, .lean = 2};
+            rig.feet[0] = {.thigh = 14, .calf = 15, .foot = 16, .ankle_height = 0.08F};
+            rig.feet[1] = {.thigh = 17, .calf = 18, .foot = 19, .ankle_height = 0.08F};
+            const ProceduralPosePipeline pipeline{rig};
+            FullBodyDescription body{.joint_count = 9, .effector_count = 2};
+            body.joints = {1, 2, 3, 6, 7, 8, 10, 11, 12};
+            body.effectors = {9, 13};
+            const FullBodySolver reach{body};
+            const SteppedGround ground;
+            struct Walker
+            {
+                std::vector<SoaJointTransform> pose{};
+                ProceduralState state{};
+                Transform world{};
+            };
+            std::vector<Walker> walkers(character_count);
+            ThreadJobScheduler scheduler{threads};
+            std::vector<double> times;
+            for (std::uint32_t frame = 0; frame < options.warm_up + options.frames; ++frame)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                for_each_range(&scheduler, walkers.size(), 4, [&](std::uint32_t begin, std::uint32_t end) {
+                    for (std::uint32_t index = begin; index < end; ++index)
+                    {
+                        Walker& walker = walkers[index];
+                        walker.pose.assign(view.rest_pose().begin(), view.rest_pose().end());
+                        walker.world = {.position = {.x = static_cast<float>(index % 10), .z = static_cast<float>(frame) * 0.02F + static_cast<float>(index / 10)}};
+                        walker.world.position.y = SteppedGround::height(walker.world.position.x, walker.world.position.z);
+                        const CharacterMotion motion{.velocity = {.z = 1.2F}};
+                        pipeline.gather_probes(walker.state, view, walker.pose, walker.world, motion, 1.0F / 60.0F);
+                        ProceduralPosePipeline::cast_probes(walker.state, &ground);
+                        static_cast<void>(pipeline.apply(walker.state, view, walker.pose, walker.world, motion, 1.0F / 60.0F));
+                        if (index % 5 == 0)
+                        {
+                            const float phase = static_cast<float>(frame) * 0.05F;
+                            const std::array hands{EffectorTarget{.position = {.x = 0.5F, .y = 1.3F + 0.1F * std::sin(phase), .z = 0.3F}},
+                                                   EffectorTarget{.position = {.x = -0.5F, .y = 1.3F, .z = 0.3F + 0.1F * std::cos(phase)}}};
+                            static_cast<void>(reach.solve(view, walker.pose, hands, 1.0F));
+                        }
+                    }
+                });
+                if (frame >= options.warm_up)
+                {
+                    times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                }
+            }
+            return times;
+        };
+        if (options.adaptive)
+        {
+            std::println("\nadaptive: probes (an analytic ground of steps on a slope), feet by two-bone IK, pelvis, slope, stairs, balance; "
+                         "one character in five reaching both hands with full-body IK");
+            std::println("{:>10} {:>8} {:>12} {:>12} {:>16}", "characters", "threads", "mean (ms)", "median (ms)", "per character (µs)");
+            for (const std::uint32_t thread_option : options.threads)
+            {
+                const std::uint32_t threads = thread_option == 0 ? std::max(1U, std::thread::hardware_concurrency()) : thread_option;
+                const Summary summary = summarize(adaptive_frame_times(100, threads));
+                std::println("{:>10} {:>8} {:>12.3f} {:>12.3f} {:>16.2f}", 100, threads, summary.mean, summary.median, summary.median * 1000.0 / 100.0);
+                measurements.push_back({.mode = "adaptive", .characters = 100, .threads = threads, .median = summary.median});
+            }
+        }
+        for (const Measurement& measurement : collected)
+        {
+            measurements.push_back(measurement);
+        }
+
+        // The budgets measured here.
+        const auto find = [&](std::string_view mode, std::uint32_t characters, std::uint32_t threads) -> std::optional<double> {
+            const auto found = std::ranges::find_if(measurements, [&](const Measurement& measurement) {
+                return measurement.mode == mode && measurement.characters == characters && measurement.threads == threads;
+            });
+            return found == measurements.end() ? std::nullopt : std::optional{found->median};
+        };
+        std::println("\nbudgets (docs/animation-design.md §6.1; medians):");
+        const auto budget = [&](std::string_view name, std::optional<double> value, double limit) {
+            if (value)
+            {
+                std::println("  {:<44} {:>8.3f} ms of {:>5.2f} ms  {}", name, *value, limit, *value <= limit ? "PASS" : "OVER");
+            }
+            else
+            {
+                std::println("  {:<44} not measured (run its character and thread counts)", name);
+            }
+        };
+        budget("CPU animation, 500 characters, 6 threads", find("system", 500, 6), 2.0);
+        budget("CPU resolver, 100 characters, 6 threads", find("system", 100, 6), 1.0);
+        budget("IK + adaptive, 100 characters, 6 threads", find("adaptive", 100, 6), 1.5);
+
+        // The baseline: written, or compared (5 %), slower medians measured again before they count.
+        if (options.record_baseline)
+        {
+            std::ofstream file{*options.record_baseline};
+            for (const Measurement& measurement : measurements)
+            {
+                file << std::format("{}\t{}\t{}\t{:.6f}\n", measurement.mode, measurement.characters, measurement.threads, measurement.median);
+            }
+            std::println("baseline written to {}", *options.record_baseline);
+        }
+        if (options.baseline)
+        {
+            std::ifstream file{*options.baseline};
+            if (!file)
+            {
+                throw std::invalid_argument{std::format("no baseline file '{}'", *options.baseline)};
+            }
+            std::uint32_t regressions = 0;
+            std::string mode;
+            std::uint32_t characters = 0;
+            std::uint32_t threads = 0;
+            double median = 0.0;
+            while (file >> mode >> characters >> threads >> median)
+            {
+                const std::optional<double> now = find(mode, characters, threads);
+                if (!now)
+                {
+                    continue;
+                }
+                double best = *now;
+                for (std::uint32_t attempt = 0; attempt < options.confirmations && best > median * 1.05; ++attempt)
+                {
+                    // Measured again: only the adaptive mode is cheap to repeat here; the others keep their first median.
+                    if (mode == "adaptive")
+                    {
+                        best = std::min(best, median_of(adaptive_frame_times(characters, threads)));
+                    }
+                }
+                const double change = (best / median - 1.0) * 100.0;
+                std::println("  {:<9} {:>4} characters {:>3} threads: {:.3f} ms against {:.3f} ms ({:+.1f} %) {}", mode, characters, threads, best, median, change,
+                             change > 5.0 ? "REGRESSION" : "ok");
+                regressions += change > 5.0 ? 1U : 0U;
+            }
+            if (regressions > 0)
+            {
+                std::println("{} regression(s) past 5 %", regressions);
+                return 1;
             }
         }
         return 0;

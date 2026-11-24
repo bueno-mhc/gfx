@@ -1927,3 +1927,58 @@ parts measured).
    carries the body's weight (the muscles carry theirs from the root out).
 5. **Muscle frequencies are limited by the step rate** (`muscle_frequency_limit`, see finding 6): at 60 steps a second the default
    6 Hz muscles act as 3 Hz ones.
+
+### A10 as built (2026-11-24)
+
+**Sample `gfx_animation_example`** (examples/physics_sandbox/animation_example.cpp, a third program beside the physics sandbox and
+the comparison: it compiles the sandbox's renderer, scene, presets and interaction modules itself and draws with its
+`SceneRenderer` and `CameraRig`; links `gfx::animation_physics`). A crowd (48 by default, `--characters`) walking circles over a
+floor, stairs rising along their path (six 15 cm steps, a landing, five steps down) and a ridge (two plates rising 0.5 m), each
+a `Character` of the `AnimationSystem` playing a compile-time graph (idle and walk blended by speed) on a generated mannequin
+with procedural clips; feet placed by the adaptive layers (probes through `PhysicsGroundProbe`, `run_probes()` between steps);
+the level of detail colored (every frame blue, every 2nd green, every 4th yellow, skipped grey); each walker carries a ragdoll
+(kinematic, following its pose, on its own layer); balls shot with Space knock walkers over — passive: limp until at rest, then
+standing up where it lies; active (M): muscles, the root assist and a stagger before the animation takes over —, the pose blended
+from the bodies back to the animation by `RagdollBlendController`. Walkers steer: the ground ahead under their middle and under
+each foot's side rising or dropping more than a step turns them back. Panel: counts, frame, animation and physics times, the
+frame report, toggles (active ragdolls, feet on the ground, level of detail). Options `--backend`, `--physics box3d|reference`,
+`--characters`, `--mode`, `--device`, `--threads`, `--frames`, `--script`, `--validation`, `--capture`/`--capture-frame`.
+**`--script`**: a shot every 60 frames for 600 frames, then checks — characters knocked over, one up and walking again, every pose
+finite, **walking ankles over the ground they stand over** (fewer than 0.1 % of ankle-frames dip, none deeper than 15 cm) — and
+no validation message; exit code 1 otherwise. CTest **`AnimationExample.{SDL3,GLFW}`** (SDL3 with Box3D, GLFW with the reference
+backend, validation layers; label example). launch.json: **"gfx: Animation example"** (Debug, layers) and **"gfx: Animation
+example (Release, no debugger)"** (task "gfx: Build Release (animation example)"), input animationPhysicsBackend.
+
+**Found by the sample's checks** (each fixed):
+
+1. **Ground probes hit the characters' own ragdolls**: a ray down through an ankle met the kinematic calf first (12 444 ankle-frames
+   "under the ground" in 600 frames) → ragdolls on their own layer, left out of the probes' layers (documented on
+   `PhysicsGroundProbeDescription::layers`).
+2. **Probes starting 4 m up hit flying balls** (a base or a check read 2 m of "ground") → probes start just above what they measure;
+   balls on a prop layer the walkers' bases ignore but the feet may step on.
+3. **Walkers met the stairs and the slope from their sides** (a tilted plate's edge 1 m tall: feet inside it) → the geometry along
+   the walkers' paths and the steering above.
+4. **A dangling reference in the sample's clip builder** (`std::vector<std::vector<float>>` grown while a track referred to an
+   element: a crash in one run of three) → a `std::deque`.
+
+Remaining dips (9 of about 50 000 walking ankle-frames, at most 9 cm): a swing foot reads its probe one frame late at a step's
+edge, and one ray at the ankle measures a foot standing on an edge.
+
+**Benchmark** (`gfx_animation_benchmark`): mode **`adaptive`** — 100 humanoids walking over steps on a slope (an analytic ground:
+the casts are the game's), each frame the probes gathered and cast, the feet by two-bone IK, the pelvis, slopes, stairs, the
+balance, one character in five reaching both hands with full-body IK; the **budgets** of §6.1 measured where their character and
+thread counts are run (CPU animation 500 characters on 6 threads, CPU resolver 100 on 6, IK + adaptive 100 on 6) and printed as
+PASS or OVER (the GPU and ragdoll budgets by their tests); **`--baseline <file>`** compares each median with the file's (same
+mode, characters and threads): more than 5 % slower is a regression measured again up to `--confirmations` times, the best kept,
+exit code 1 when one remains; `--record-baseline <file>`.
+
+**Measured** (Release, Box3D, SDL3, no validation, the RTX 5060 drawing): 48 characters 4.2 ms a frame — 240 frames a second, the display's rate — of which animation (probes, update, ragdolls) 0.42 ms and physics 0.69 ms; 200 characters 6.3 ms (158 a second), animation 1.43 ms, physics 1.97 ms. Benchmark (Debug) adaptive mode 100 characters 5.6 ms on one thread.
+
+**Deviations** (taken as accepted):
+
+1. **The sample lives beside the physics sandbox** (examples/physics_sandbox, not examples/animation): it draws with the sandbox's
+   renderer and camera rig, and the sandbox's programs each compile those modules themselves.
+2. **The mannequin and its clips are generated** (no CC0 humanoid fetched: design question 16 left the choice of the asset to be
+   made with the user); characters are drawn as their bones; GPU skinning and texture playback are shown by their tests.
+3. **The stress scene is the sample with `--characters`** (no separate scene).
+4. **The ankle check allows rare dips** at step edges (above), bounded by a rate and a depth.
