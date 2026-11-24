@@ -13,7 +13,9 @@
 #                    a transient region, one fused morph + skinning compute pass (positions equal the CPU's bit for bit),
 #                    palettes for vertex-shader skinning (shaders/include/gfx/animation/skinning.glsl, which applications
 #                    add to their gfx_add_shaders() include directories: GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY)
-#                    (`import gfx.animation.gpu;`), on the graphics library.
+#                    (`import gfx.animation.gpu;`), on the graphics library; A5: texture animation (bone matrix, vertex
+#                    animation and morph-target textures, TexturePlayback, texture-played characters;
+#                    shaders/include/gfx/animation/bone_texture.glsl).
 # A later phase adds gfx::animation_physics (A7).
 # ==============================================================================
 include(GfxDependencies)
@@ -74,8 +76,8 @@ if(GFX_BUILD_ANIMATION_GPU)
         PUBLIC
             FILE_SET public_modules TYPE CXX_MODULES
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
-            FILES gpu/gpu.cppm
-        PRIVATE gpu/gpu.cpp)
+            FILES gpu/gpu.cppm gpu/textures.cppm
+        PRIVATE gpu/gpu.cpp gpu/textures.cpp)
     target_compile_features(gfx_animation_gpu PUBLIC cxx_std_23)
     target_link_libraries(gfx_animation_gpu
         PUBLIC gfx::animation gfx::graphics

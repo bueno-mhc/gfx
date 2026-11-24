@@ -1418,6 +1418,19 @@ Original hard requirements (from the user's initial specification):
   vertex path via test shader vertex_skinning.comp, fallbacks, **0 allocations** with one reused command buffer — a fresh one grows
   its barrier vector once —, measurement). Gotchas: `buffer` is a GLSL reserved word (again); shaders need
   `GL_GOOGLE_include_directive`; `BindlessIndex::value()` is a function; a `Character&` into a vector that reallocates dangles.
+- **Animation A5 as built (2026-11-23)** — docs/animation-design.md §10 "A5 as built" (5 deviations). Exported partition
+  `gfx.animation.gpu:textures` (textures.cppm/.cpp; include gfx/animation/bone_texture.glsl): BakeDescription, BakedTexture (RGBA32F,
+  texels kept as the CPU reference, record_upload once, sizes checked → BackendCapabilityError; array flag — a one-target morph
+  texture is still an array view), BoneTexture (3 texels per palette entry per frame; `row()` = the shader's a + (b − a) t;
+  **`frame_at(now, start, rate)`** = gfx_bone_texture_frame()'s ops: wrap by floor of a division corrected by one turn),
+  VertexAnimationTexture (position + encoded normal bits in w), MorphTargetTexture, TexturePlayback (regions per frame in flight,
+  only changed instances written, `set()` from several threads, `add_instance()`). System: `GpuSkinningConnection::can_play()` /
+  `submit_playback()`; TEXTURE_PLAYBACK characters update their graph without the pose and hand over the **heaviest CLIP node**
+  (clip, time, node speed); `AnimationFrameReport::texture_played`; CharacterState::slot_clips. Resolver: `bake_clip(skeleton, clip,
+  mesh)`, `bone_texture()`, one instance per registered character rewritten only on clip/rate/phase change (> 0.01 frame), epoch
+  moved every 1 024 s, `playback_of()`; work items with word 7 bit 31 → skinning.comp loads the palette from the texture at the frame
+  it computes (push constants + playback buffer, region, now). Tests TextureAnimationTest (7 × 2 GPUs; fixture + helpers in
+  tests/animation/gpu_test_support.hpp, shared with GpuSkinningTest; test shader texture_sampling.comp modes 0–4). Measured Release: 10 000 playbacks written 0.005 ms CPU, evaluated 0.053 ms RTX / 1.03 ms Intel.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -1830,8 +1843,9 @@ gfx/
 │                  import/scene/settings/registry/compiler .cppm, gltf/fbx/assimp importers, assimp_scene.hpp/.cpp and
 │                  settings_json.hpp/.cpp plain TUs, tools/importer_tool.cpp); A3 graph/ (graph.cppm, definition.cppm,
 │                  animation_graph.cppm/.cpp), system/ (system.cppm/.cpp); A4 gpu/ (gpu.cppm/.cpp, shaders/skinning.comp,
-│                  shaders/include/gfx/animation/skinning.glsl); cmake/GfxAnimationAssets.cmake; tests/animation (A4 gpu_test.cpp,
-│                  shaders/vertex_skinning.comp)
+│                  shaders/include/gfx/animation/skinning.glsl; A5 textures.cppm/.cpp, bone_texture.glsl); cmake/GfxAnimationAssets.cmake;
+│                  tests/animation (A4 gpu_test.cpp, shaders/vertex_skinning.comp; A5 texture_test.cpp, gpu_test_support.hpp,
+│                  shaders/texture_sampling.comp)
 │                  (support modules, foundations/skeleton/pose/format/clip/blend/skinning/event/asset_sections tests,
 │                  allocation_test.cpp, import_test.cpp + import_test_support.cppm, embed_test.cpp + assets/capture.bvh/.json)
 ├── examples/windowed/  gfx_windowed_example (P6)
@@ -1989,11 +2003,12 @@ read-back regression found that way and fixed) committed at the user's request (
 performance sections, architecture.md §10, the physics comparison `gfx_physics_comparison` + launch configuration, `gfx::SharedMutex`,
 `StepStatistics::wall_seconds`) accepted with its 5 deviations and committed at the user's request (2026-11-14)**. Every phase of
 the profiler plan is built and accepted. |
-| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed (1f0499e)**; **A3 (graphs checked at compile time, state machines with crossfade and inertialization, sync groups, library, characters, policy, CPU resolver) committed (41bcf24)**; **A4 (GPU resolver: fused morph + skinning compute pass bit-exact with the CPU, palettes for vertex shaders, gfx::animation_gpu) committed** |
+| AN | **Animation system** (user prompts 2026-11-17, five: architecture; CPU/GPU resolver; IK + adaptive movement; passive/active ragdolls; performance, testing, hardening + validation report) | **design proposed** ([docs/animation-design.md](../docs/animation-design.md): §1.2 24 rows where the prompts meet the code, §2 modules, §3 data flow, §4 API, §5 integration, §6 performance, §7 testing, §8 risks, **§9 22 questions**, §10 phases A0–A11); 5 Mermaid diagrams render in 10.9.1 + 11.4.1; **all answered as recommended (2026-11-17)**; **A0 (foundations: core jobs/binary/log, gfx::animation runtime with skeletons, poses, SIMD local-to-model, the `.gfxanim` container) committed by Claude (user, 2026-11-17: "commit and proceed to next step … for all steps … assume everything as recommended")**; **A1 (clips, sampling, blending, events, skinning on the CPU) committed (604ef6e)**; **A2 (import: cgltf, ufbx, assimp — user 2026-11-18: MIT-like packages such as assimp —; CLIPS/SKINS/MESHES sections; gfx_animation_importer, gfx_add_animation_assets) committed (1f0499e)**; **A3 (graphs checked at compile time, state machines with crossfade and inertialization, sync groups, library, characters, policy, CPU resolver) committed (41bcf24)**; **A4 (GPU resolver: fused morph + skinning compute pass bit-exact with the CPU, palettes for vertex shaders, gfx::animation_gpu) committed (1fc1710)**; **A5 (texture animation: bone, vertex and morph textures, playback instances, texture-played characters skinned by the pass) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`); a headless graphics sample (compute + readback) not yet |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **1710**, 2026-11-18 (animation A4: + 8 gfx_animation_gpu_tests, + 1 decoupling;
+Test count at last report: **1724**, 2026-11-23 (animation A5: + 14 TextureAnimationTest (7 × 2 GPUs);
+Debug 1724/1724 (756 s; the linker-diagnostic detector fails only under Bash), Release the animation tests 60/60 (the full Release suite runs at A11)). Before: **1710**, 2026-11-18 (animation A4: + 8 gfx_animation_gpu_tests, + 1 decoupling;
 Debug 1710/1710 (654 s), Release 1710/1710 (600 s; the linker-diagnostic detector, which fails only under Bash, rerun from PowerShell)). Before: **1701**, 2026-11-18 (animation A3: + 12 gfx_animation_tests, + 1 allocation, + 3 compile-failure;
 Debug 1701/1701, Release 1701/1701 (541 s, 46 skips)). Before: **1685**, 2026-11-18 (animation A2: + 14 gfx_animation_import_tests, + 3 AnimationAssetSectionsTest,
 + 1 gfx_animation_embed_tests; Debug 1685/1685 (586 s), Release 1685/1685 (547 s, 46 skips); ctest from Bash this time: the

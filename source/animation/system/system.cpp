@@ -335,7 +335,9 @@ struct AnimationSystem::CharacterState
     std::vector<SkinnedVertex> vertices{};
     std::vector<float> morph_weights{};
     SkinnedMeshHandle mesh_handle{};
+    std::vector<ClipHandle> slot_clips{};
     bool gpu_registered = false;
+    bool texture_played = false;
     AnimationEventQueue events;
     Transform world{};
     float bounding_radius = 1.0F;
@@ -400,6 +402,12 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
     }
     auto character = std::make_unique<CharacterState>(state.description.events_per_character);
     character->instance = std::make_unique<AnimationGraphInstance>(graph, skeleton, bindings);
+    // The clip of each of the graph's slots (texture playback names the heaviest one).
+    for (const ClipSlotName& slot_name : graph.clip_slots())
+    {
+        const auto bound = std::ranges::find(description.clips, slot_name, &ClipSlotBinding::slot);
+        character->slot_clips.push_back(bound == description.clips.end() ? ClipHandle{} : bound->clip);
+    }
     character->skeleton = skeleton;
     character->model.assign(skeleton.joint_count(), AffineMatrix{});
     if (description.mesh.is_valid())
@@ -556,8 +564,11 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
             ExecutionChoice choice = character.override_choice ? *character.override_choice
                                      : state.global_override ? *state.global_override
                                                              : policy.choose_path(view, frame);
-            if (choice.joints == JointSource::TEXTURE_PLAYBACK)
+            if (choice.joints == JointSource::TEXTURE_PLAYBACK
+                && (state.gpu == nullptr || !character.gpu_registered || (choice.skinning != SkinningPath::GPU_COMPUTE && choice.skinning != SkinningPath::GPU_VERTEX)
+                    || !state.gpu->can_play(CharacterHandle::create(handle_key(), slot, character.generation), character.slot_clips)))
             {
+                // Played from textures only by a GPU resolver holding every clip of the character, skinned on the GPU.
                 choice.joints = JointSource::CPU_EVALUATION;
                 ++report.fallbacks;
             }
@@ -623,10 +634,35 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 character.cpu_skinned = false;
                 character.gpu_skinned = false;
                 character.gpu_refused = false;
+                character.texture_played = false;
                 AnimationEventQueue* events = character.wants_events ? &character.events : nullptr;
                 const bool evaluate = character.choice.joints == JointSource::CPU_EVALUATION;
                 character.result = character.instance->update(frame.delta_seconds, events, slot, evaluate);
                 character.root_motion = character.result.root_motion;
+                if (character.choice.joints == JointSource::TEXTURE_PLAYBACK)
+                {
+                    // The graph's heaviest clip, its time and rate to the GPU resolver: no joint work here.
+                    const AnimationGraphDefinition& definition = character.instance->graph().definition();
+                    GraphIndex heaviest = NO_GRAPH_NODE;
+                    float weight = 0.0F;
+                    for (std::uint32_t node = 0; node < definition.node_count; ++node)
+                    {
+                        const auto clip_node = static_cast<GraphIndex>(node);
+                        if (definition.nodes[node].kind == GraphNodeKind::CLIP && character.instance->node_weight(clip_node) > weight)
+                        {
+                            weight = character.instance->node_weight(clip_node);
+                            heaviest = clip_node;
+                        }
+                    }
+                    character.texture_played =
+                        heaviest != NO_GRAPH_NODE
+                        && state.gpu->submit_playback(CharacterHandle::create(handle_key(), slot, character.generation), character.choice.skinning,
+                                                      character.slot_clips[character.instance->graph().slot_of(heaviest)], character.instance->clip_time(heaviest),
+                                                      definition.nodes[heaviest].speed, character.morph_weights);
+                    character.gpu_refused = !character.texture_played;
+                    character.gpu_skinned = character.texture_played;
+                    continue;
+                }
                 if (!evaluate)
                 {
                     continue;
@@ -684,7 +720,7 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 case JointSource::CPU_EVALUATION: ++report.evaluated; break;
                 case JointSource::PREVIOUS_POSE: ++report.previous_pose; break;
                 case JointSource::SKIPPED: ++report.skipped; break;
-                case JointSource::TEXTURE_PLAYBACK: break;
+                case JointSource::TEXTURE_PLAYBACK: report.texture_played += character.texture_played ? 1U : 0U; break;
             }
             report.cpu_skinned += character.cpu_skinned ? 1U : 0U;
             report.gpu_skinned += character.gpu_skinned ? 1U : 0U;

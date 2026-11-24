@@ -377,7 +377,7 @@
                 { "label": "animation allocations - AnimationAllocationTest.*", "value": "animation/gfx_animation_allocation_tests.exe" },
                 { "label": "animation import - ImportTest.* (glTF, FBX, OBJ, BVH, Collada; assimp against cgltf and ufbx)", "value": "animation/gfx_animation_import_tests.exe" },
                 { "label": "animation embedded asset - AnimationEmbedTest.*", "value": "animation/gfx_animation_embed_tests.exe" },
-                { "label": "animation GPU - Gpu/GpuSkinningTest.* (every GPU)", "value": "animation/gfx_animation_gpu_tests.exe" },
+                { "label": "animation GPU - Gpu/GpuSkinningTest.*, Gpu/TextureAnimationTest.* (every GPU)", "value": "animation/gfx_animation_gpu_tests.exe" },
                 { "label": "toolchain  - ToolchainTest.*", "value": "toolchain/gfx_toolchain_tests.exe" }
             ],
             "default": "graphics/handles/gfx_handles_tests.exe"

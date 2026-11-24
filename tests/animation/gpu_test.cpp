@@ -2,13 +2,8 @@
 // the CPU reference's positions bit for bit and its normals and tangents within one step of their 16-bit encoding (4 and 8
 // influences, morph targets), in alternating output ranges; palettes for GPU_VERTEX characters; capacities refused by the
 // device or exceeded in a frame fall back to the CPU; a measurement of a crowd (printed, not judged).
-#include "vulkan_test.hpp"
+#include "gpu_test_support.hpp"
 
-import std;
-import gfx;
-import gfx.animation;
-import gfx.animation.gpu;
-import gfx.tests.animation_support;
 import gfx.tests.animation_shaders;
 
 namespace
@@ -75,165 +70,11 @@ using namespace gfx;
 using namespace gfx::animation;
 using namespace gfx::animation::literals;
 
-constexpr AnimationGraphDefinition SWING = make_animation_graph([](GraphBuilder& graph) {
-    return graph.blend(graph.clip("slow"), graph.clip("fast"), graph.float_parameter("speed"));
-});
+using gfx::tests::PositionBits;
+using gfx::tests::within_one_step;
 
-/// A clip of the humanoid swinging a few joints about axes of their own.
-auto
-swinging_clip(const SkeletonView& skeleton,
-              std::string_view name,
-              float duration) -> AnimationClip
+class GpuSkinningTest : public gfx::tests::AnimationGpuTest
 {
-    std::vector<float> times;
-    std::vector<std::vector<float>> values(4);
-    for (int key = 0; key <= 8; ++key)
-    {
-        const float fraction = static_cast<float>(key) / 8.0F;
-        times.push_back(fraction * duration);
-        for (std::size_t track = 0; track < values.size(); ++track)
-        {
-            const Quaternion rotation = Quaternion::from_axis_angle(normalized(Vector3{.x = 1.0F, .y = static_cast<float>(track), .z = 0.5F}),
-                                                                    0.6F * std::sin(fraction * 6.2831853F + static_cast<float>(track)));
-            values[track].insert(values[track].end(), {rotation.x, rotation.y, rotation.z, rotation.w});
-        }
-    }
-    const std::array<JointIndex, 4> joints{3, 7, 14, 19};
-    std::vector<ClipTrackDescription> tracks;
-    for (std::size_t track = 0; track < joints.size(); ++track)
-    {
-        tracks.push_back({.target = TrackTarget::ROTATION, .target_index = joints[track], .times = times, .values = values[track]});
-    }
-    return AnimationClip{skeleton, {.name = name, .duration = duration, .tracks = tracks}};
-}
-
-/// A mesh of @p vertices around the humanoid with @p influences random influences and one morph target.
-auto
-random_mesh(const SkeletonView& skeleton,
-            std::uint32_t vertices,
-            std::uint32_t influences,
-            std::uint32_t seed) -> SkinnedMesh
-{
-    std::mt19937 generator{seed};
-    std::uniform_real_distribution<float> unit{-1.0F, 1.0F};
-    std::uniform_int_distribution<std::uint32_t> joint{0, skeleton.joint_count() - 1};
-    std::vector<Vector3> positions;
-    std::vector<Vector3> normals;
-    std::vector<Vector4> tangents;
-    std::vector<std::uint8_t> joints;
-    std::vector<float> weights;
-    std::vector<Vector3> deltas;
-    for (std::uint32_t vertex = 0; vertex < vertices; ++vertex)
-    {
-        positions.push_back({.x = unit(generator) * 0.5F, .y = 1.0F + unit(generator), .z = unit(generator) * 0.3F});
-        const Vector3 normal = normalized(Vector3{.x = unit(generator), .y = unit(generator), .z = unit(generator) + 0.1F});
-        normals.push_back(normal);
-        const Vector3 tangent = normalized(cross(normal, Vector3{.x = 0.3F, .y = 1.0F, .z = 0.2F}));
-        tangents.push_back({.x = tangent.x, .y = tangent.y, .z = tangent.z, .w = vertex % 3 == 0 ? -1.0F : 1.0F});
-        for (std::uint32_t slot = 0; slot < influences; ++slot)
-        {
-            joints.push_back(static_cast<std::uint8_t>(joint(generator)));
-            weights.push_back(slot == 0 ? 1.0F : std::abs(unit(generator)) * 0.5F);
-        }
-        deltas.push_back(vertex % 4 == 0 ? Vector3{} : Vector3{.x = unit(generator) * 0.05F, .y = unit(generator) * 0.05F});
-    }
-    const std::array morphs{MorphTargetDescription{.positions = deltas}};
-    return SkinnedMesh{{.name = influences == 8 ? "eight" : "four", .influences = influences, .palette_size = skeleton.joint_count(), .positions = positions,
-                        .normals = normals, .tangents = tangents, .joints = joints, .weights = weights, .morph_targets = morphs}};
-}
-
-/// A position's bits.
-using PositionBits = std::array<std::uint32_t, 3>;
-
-/// Whether two encoded directions are within one step in each 16-bit field (the top bit, a tangent's sign, equal).
-auto
-within_one_step(std::uint32_t first,
-                std::uint32_t second) -> bool
-{
-    const auto low = [](std::uint32_t bits) { return static_cast<std::int32_t>(static_cast<std::int16_t>(bits & 0xFFFFU)); };
-    const auto high = [](std::uint32_t bits) { return static_cast<std::int32_t>((bits >> 16U) & 0x7FFFU); };
-    return std::abs(low(first) - low(second)) <= 1 && std::abs(high(first) - high(second)) <= 1 && (first & 0x80000000U) == (second & 0x80000000U);
-}
-
-class GpuSkinningTest : public gfx::tests::VulkanDeviceTest,
-                        public testing::WithParamInterface<std::size_t>
-{
-protected:
-    [[nodiscard]] auto physical_device() -> PhysicalDevice& override
-    {
-        return m_instance->physical_device(GetParam());
-    }
-
-    void release_device_objects() override
-    {
-        m_characters.clear();
-        m_system.reset();
-        m_resolver.reset();
-    }
-
-    /// The library: the humanoid, two clips, a skin of its rest pose, a mesh of 4 and one of 8 influences, the graph.
-    void make_library(std::uint32_t vertices)
-    {
-        // Characters are referred to by reference while more are made: their vector never reallocates.
-        m_characters.reserve(256);
-        Skeleton humanoid = gfx::tests::humanoid();
-        const SkeletonView view = humanoid.view();
-        std::vector<AffineMatrix> model(view.joint_count());
-        local_to_model(view, view.rest_pose(), model);
-        std::vector<SkinJoint> joints;
-        for (std::uint32_t joint = 0; joint < view.joint_count(); ++joint)
-        {
-            joints.push_back({.joint = static_cast<JointIndex>(joint), .inverse_bind = inverse(model[joint])});
-        }
-        m_clips = {ClipSlotBinding{.slot = "slow"_clip_slot, .clip = m_library.add_clip(swinging_clip(view, "slow", 1.3F))},
-                   ClipSlotBinding{.slot = "fast"_clip_slot, .clip = m_library.add_clip(swinging_clip(view, "fast", 0.7F))}};
-        const SkinHandle skin = m_library.add_skin(Skin{view, "body", joints});
-        m_four = m_library.add_mesh(random_mesh(view, vertices, 4, 11), skin);
-        m_eight = m_library.add_mesh(random_mesh(view, vertices + 37, 8, 12), skin);
-        m_skeleton = m_library.add_skeleton(std::move(humanoid));
-        m_graph = m_library.add_graph(AnimationGraph{SWING});
-    }
-
-    /// A character with @p mesh at speed @p speed.
-    auto add_character(SkinnedMeshHandle mesh,
-                       float speed) -> Character&
-    {
-        m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = mesh,
-                                                           .world = {.position = {.z = 2.0F}}}));
-        m_characters.back().set_parameter("speed"_parameter, speed);
-        return m_characters.back();
-    }
-
-    /// One frame: the system's update, then the resolver's uploads and pass on the compute queue.
-    auto frame(std::uint64_t number) -> AnimationFrameReport
-    {
-        const AnimationFrameReport report = m_system->update({.delta_seconds = 1.0F / 30.0F, .frame = number});
-        run<QueueType::COMPUTE>([&](ComputeRecorder& recorder) {
-            m_resolver->prepare(recorder);
-            m_resolver->record(recorder);
-        });
-        return report;
-    }
-
-    /// The CPU reference of @p character's vertices with its palette and morph weights.
-    auto expected_vertices(const Character& character,
-                           SkinnedMeshHandle mesh,
-                           std::span<const float> morph_weights) -> std::vector<SkinnedVertex>
-    {
-        std::vector<SkinnedVertex> vertices(m_library.mesh(mesh).vertex_count());
-        skin_vertices(m_library.mesh(mesh), character.palette(), morph_weights, 0, vertices);
-        return vertices;
-    }
-
-    AnimationLibrary m_library{};
-    SkeletonHandle m_skeleton{};
-    AnimationGraphHandle m_graph{};
-    SkinnedMeshHandle m_four{};
-    SkinnedMeshHandle m_eight{};
-    std::vector<ClipSlotBinding> m_clips{};
-    std::unique_ptr<GpuAnimationResolver> m_resolver{};
-    std::unique_ptr<AnimationSystem> m_system{};
-    std::vector<Character> m_characters{};
 };
 
 TEST_P(GpuSkinningTest, ComputeSkinningGivesTheCpusPositionsBitForBit)
@@ -264,7 +105,7 @@ TEST_P(GpuSkinningTest, ComputeSkinningGivesTheCpusPositionsBitForBit)
             const SkinnedOutput output = m_resolver->output_of(m_characters[index].handle());
             ASSERT_EQ(output.vertex_count, m_library.mesh(mesh).vertex_count());
             EXPECT_NE(output.first_vertex, output.previous_first_vertex);
-            const std::vector<SkinnedVertex> expected = expected_vertices(m_characters[index], mesh, morph_weights);
+            const std::vector<SkinnedVertex> expected = expected_vertices(m_characters[index].palette(), mesh, morph_weights);
             for (std::size_t vertex = 0; vertex < expected.size(); ++vertex)
             {
                 const SkinnedVertex& gpu = outputs[output.first_vertex + vertex];
@@ -368,8 +209,8 @@ TEST_P(GpuSkinningTest, VertexPathPalettesAndFallbacksToTheCpu)
 
 TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
 {
-    // Ten morphing characters on both GPU paths: after ten frames, the system's update (palettes and work items submitted from
-    // its jobs) and the resolver's prepare() and record() allocate nothing.
+    // Ten morphing characters on both GPU paths and played from bone textures: after ten frames, the system's update (palettes,
+    // work items and playback instances submitted from its jobs) and the resolver's prepare() and record() allocate nothing.
     make_library(256);
     m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 16});
     m_system = std::make_unique<AnimationSystem>(m_library);
@@ -378,9 +219,12 @@ TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
     for (int index = 0; index < 10; ++index)
     {
         Character& character = add_character(index % 2 == 0 ? m_four : m_eight, 0.1F * static_cast<float>(index));
-        character.set_override(ExecutionChoice{.joints = JointSource::CPU_EVALUATION, .skinning = index < 7 ? SkinningPath::GPU_COMPUTE : SkinningPath::GPU_VERTEX});
+        character.set_override(ExecutionChoice{.joints = index >= 7 && index < 9 ? JointSource::TEXTURE_PLAYBACK : JointSource::CPU_EVALUATION,
+                                               .skinning = index < 9 ? SkinningPath::GPU_COMPUTE : SkinningPath::GPU_VERTEX});
         character.set_morph_weights(morph_weights);
     }
+    m_resolver->bake_clip(m_skeleton, m_slow, m_four);
+    m_resolver->bake_clip(m_skeleton, m_fast, m_four);
     // One command buffer reused frame after frame, as an application's frame pools do (a fresh one grows its storage).
     std::unique_ptr<CommandPool> pool = m_device->create_command_pool({.queue_type = QueueType::COMPUTE, .debug_name = "frames"});
     std::unique_ptr<CommandBuffer> commands = pool->allocate(CommandBufferLevel::PRIMARY, "frame");
@@ -402,8 +246,9 @@ TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
         submit_and_wait(m_device->queue(QueueType::COMPUTE), commands->handle());
     }
     EXPECT_EQ(allocations, 0U) << "allocations in 30 frames";
-    EXPECT_EQ(m_resolver->statistics().characters_skinned, 7U);
-    EXPECT_EQ(m_resolver->statistics().palettes, 10U);
+    EXPECT_EQ(m_resolver->statistics().characters_skinned, 9U);
+    EXPECT_EQ(m_resolver->statistics().palettes, 8U);
+    EXPECT_EQ(m_resolver->statistics().texture_played, 2U);
 }
 
 TEST_P(GpuSkinningTest, MeasurementOfACrowd)

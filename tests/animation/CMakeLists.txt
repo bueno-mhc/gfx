@@ -46,7 +46,7 @@ endif()
 # fixtures in vulkan_test.hpp).
 if(GFX_BUILD_ANIMATION_GPU)
     gfx_add_test(gfx_animation_gpu_tests
-        SOURCES gpu_test.cpp
+        SOURCES gpu_test.cpp texture_test.cpp
         MODULES animation_test_support.cppm
         LIBRARIES gfx::animation_gpu
         GPU_TESTS ^Gpu/)
@@ -60,7 +60,7 @@ if(GFX_BUILD_ANIMATION_GPU)
         MODULE gfx.tests.animation_shaders
         NAMESPACE gfx::tests::animation_shaders
         INCLUDE_DIRECTORIES ${GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY}
-        SHADERS shaders/vertex_skinning.comp)
+        SHADERS shaders/vertex_skinning.comp shaders/texture_sampling.comp)
 endif()
 
 # The runtime's sources import only core, the profiler and the animation modules (the link check is

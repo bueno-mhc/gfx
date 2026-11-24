@@ -1,0 +1,96 @@
+#version 460
+// Reads baked animation textures through gfx/animation/bone_texture.glsl as an application's shader would, one query per
+// invocation (queries: 4 words {frame (float bits), index, row or target, unused}; results: 4 floats each).
+//   mode 0: row `row` of joint `index` of a bone texture at the fractional frame.
+//   mode 1: vertex `index` of a vertex animation texture at the fractional frame (xyz), and the texel of its first frame's w.
+//   mode 2: the delta of vertex `index` in morph target `row` of a morph-target texture.
+//   mode 3: playback instance `index` (TexturePlayback's buffer) at time `frame`: its frame, and row 0 of joint `row` there.
+//   mode 4: every palette row of every playback instance at time `frame` of the first query (no further queries read): one
+//           invocation per (instance, row), `width` joints per instance, results in instance order — a crowd's evaluation.
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "gfx/animation/skinning.glsl"
+#include "gfx/animation/bone_texture.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint image;
+    uint sampler_index;
+    uint frame_count;
+    uint mode;
+    uint queries;        // bindless storage buffer of the queries
+    uint results;        // bindless storage buffer of the results
+    uint count;          // queries
+    uint width;          // vertex and morph textures: texels per row
+    uint rows_per_frame; // vertex textures
+    uint playback;       // mode 3: the playback buffer
+    uint playback_first; // mode 3: its region's first word
+} push;
+
+void write_result(uint query, vec4 value)
+{
+    gfx_animation_words[nonuniformEXT(push.results)].words[query * 4U] = floatBitsToUint(value.x);
+    gfx_animation_words[nonuniformEXT(push.results)].words[query * 4U + 1U] = floatBitsToUint(value.y);
+    gfx_animation_words[nonuniformEXT(push.results)].words[query * 4U + 2U] = floatBitsToUint(value.z);
+    gfx_animation_words[nonuniformEXT(push.results)].words[query * 4U + 3U] = floatBitsToUint(value.w);
+}
+
+void main()
+{
+    uint query = gl_GlobalInvocationID.x;
+    if (query >= push.count)
+    {
+        return;
+    }
+    if (push.mode == 4U)
+    {
+        uint rows = push.width * 3U;
+        uint instance = query / rows;
+        uint row = query % rows;
+        uint at = push.playback_first + instance * 8U;
+        float now = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.queries)].words[0]);
+        uint image = gfx_animation_words[nonuniformEXT(push.playback)].words[at];
+        uint sampler_index = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 1U];
+        uint frame_count = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 2U];
+        float sample_rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 3U]);
+        float start = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 4U]);
+        float rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 5U]);
+        bool looping = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 6U] != 0U;
+        float played = gfx_bone_texture_frame(now, start, rate, sample_rate, frame_count, looping);
+        write_result(query, gfx_bone_texture_row(image, sampler_index, frame_count, played, row / 3U, row % 3U));
+        return;
+    }
+    float frame = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.queries)].words[query * 4U]);
+    uint index = gfx_animation_words[nonuniformEXT(push.queries)].words[query * 4U + 1U];
+    uint row = gfx_animation_words[nonuniformEXT(push.queries)].words[query * 4U + 2U];
+    if (push.mode == 0U)
+    {
+        write_result(query, gfx_bone_texture_row(push.image, push.sampler_index, push.frame_count, frame, index, row));
+    }
+    else if (push.mode == 1U)
+    {
+        vec3 position = gfx_vertex_animation_position(push.image, push.sampler_index, push.width, push.rows_per_frame, push.frame_count, frame, index);
+        float encoded = gfx_vertex_animation_texel(push.image, push.sampler_index, push.width, push.rows_per_frame, uint(floor(frame)), index).w;
+        write_result(query, vec4(position, encoded));
+    }
+    else if (push.mode == 2U)
+    {
+        write_result(query, vec4(gfx_morph_target_delta(push.image, push.sampler_index, push.width, row, index), 0.0));
+    }
+    else
+    {
+        uint at = push.playback_first + index * 8U;
+        uint image = gfx_animation_words[nonuniformEXT(push.playback)].words[at];
+        uint sampler_index = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 1U];
+        uint frame_count = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 2U];
+        float sample_rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 3U]);
+        float start = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 4U]);
+        float rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback)].words[at + 5U]);
+        bool looping = gfx_animation_words[nonuniformEXT(push.playback)].words[at + 6U] != 0U;
+        float played = gfx_bone_texture_frame(frame, start, rate, sample_rate, frame_count, looping);
+        vec4 first_row = gfx_bone_texture_row(image, sampler_index, frame_count, played, row, 0U);
+        write_result(query, vec4(played, first_row.xyz));
+    }
+}

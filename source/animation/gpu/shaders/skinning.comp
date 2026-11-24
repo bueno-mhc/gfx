@@ -7,14 +7,16 @@
 // vertex count over 256): a workgroup finds its item by binary search, then loads the character's palette into shared memory
 // once (every vertex reads its influences' rows there; the values, hence the results, are those of the frame buffer).
 //
-// Work item (8 words): mesh buffer (bindless index), first palette float, first morph weight (or 0xFFFFFFFF), first output
-// vertex, first workgroup, vertex count, influences, palette entries.
+// Work item (8 words): mesh buffer (bindless index), first palette float (or the playback instance), first morph weight (or
+// 0xFFFFFFFF), first output vertex, first workgroup, vertex count, influences, palette entries (| 0x80000000: the palette is
+// read from the character's bone texture at the frame its playback instance shows now, gfx/animation/bone_texture.glsl).
 // Mesh buffer header (16 words): vertex count, influences, morph targets, then the word offsets of positions (3 floats per
 // vertex), normals (1 word), tangents (1 word), joints (bytes, 4 per word), weights (16 bits, 2 per word), morph offsets
 // (vertex count + 1 words) and morph deltas (10 words each: target, position, normal, tangent).
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 #include "gfx/animation/skinning.glsl"
+#include "gfx/animation/bone_texture.glsl"
 
 layout(local_size_x = 256) in;
 
@@ -27,6 +29,9 @@ layout(push_constant) uniform Push
     uint work_first;    // first word of the work list
     uint work_count;    // items
     uint output_buffer; // skinned vertices
+    uint playback_buffer; // texture playback instances
+    uint playback_first;  // this frame's region
+    float now;            // playback time (seconds since the resolver's epoch)
 } push;
 
 uint frame_word(uint at)
@@ -86,12 +91,33 @@ void main()
     uint weights = frame_word(item + 2U);
     uint output_first = frame_word(item + 3U);
 
-    // The palette into shared memory, by every invocation of the workgroup, before any returns.
-    uint entries = frame_word(item + 7U);
-    for (uint row = gl_LocalInvocationID.x; row < entries * 3U; row += 256U)
+    // The palette into shared memory, by every invocation of the workgroup, before any returns: from the frame buffer, or from
+    // the bone texture at the frame the playback instance shows now.
+    uint entries_word = frame_word(item + 7U);
+    uint entries = entries_word & 0x7FFFFFFFU;
+    if ((entries_word & 0x80000000U) != 0U)
     {
-        uint at = palette + row * 4U;
-        palette_rows[row] = vec4(frame_float(at), frame_float(at + 1U), frame_float(at + 2U), frame_float(at + 3U));
+        uint at = push.playback_first + palette * 8U;
+        uint image = gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at];
+        uint sampler_index = gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 1U];
+        uint frame_count = gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 2U];
+        float sample_rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 3U]);
+        float start = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 4U]);
+        float rate = uintBitsToFloat(gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 5U]);
+        bool looping = gfx_animation_words[nonuniformEXT(push.playback_buffer)].words[at + 6U] != 0U;
+        float played = gfx_bone_texture_frame(push.now, start, rate, sample_rate, frame_count, looping);
+        for (uint row = gl_LocalInvocationID.x; row < entries * 3U; row += 256U)
+        {
+            palette_rows[row] = gfx_bone_texture_row(image, sampler_index, frame_count, played, row / 3U, row % 3U);
+        }
+    }
+    else
+    {
+        for (uint row = gl_LocalInvocationID.x; row < entries * 3U; row += 256U)
+        {
+            uint at = palette + row * 4U;
+            palette_rows[row] = vec4(frame_float(at), frame_float(at + 1U), frame_float(at + 2U), frame_float(at + 3U));
+        }
     }
     barrier();
     uint vertex = (gl_WorkGroupID.x - frame_word(item + 4U)) * 256U + gl_LocalInvocationID.x;

@@ -5,6 +5,9 @@
 ///        palette where the application's vertex shaders read it (gfx/animation/skinning.glsl). Attached to an
 ///        AnimationSystem, it receives each character's palette from the system's jobs into this frame's transient region;
 ///        the application records the pass (record()) into its own command buffer — the resolver never submits.
+///        TEXTURE_PLAYBACK characters (clips baked by bake_clip()) cost no joint work: the system hands over their dominant
+///        clip and its time, the resolver keeps one TexturePlayback instance per character (rewritten only when the clip, the
+///        rate or the phase changes), and the pass loads their palette from the bone texture at the frame it computes itself.
 /// @code
 /// gfx::animation::GpuAnimationResolver gpu{device, library, {.frames_in_flight = 2}};
 /// system.attach_gpu_resolver(&gpu);
@@ -23,6 +26,7 @@ import gfx.handles;
 import gfx.interface;
 import gfx.core.handles;
 import gfx.animation;
+export import :textures;
 
 export namespace gfx::animation
 {
@@ -56,6 +60,20 @@ struct PaletteLocation
     std::uint32_t joint_count = 0;     ///< Entries (0: none this frame).
 };
 
+/// @brief Where a texture-played character's playback instance is (GPU_VERTEX: the application's vertex shader reads it with
+///        gfx/animation/bone_texture.glsl's gfx_bone_texture_frame() and gfx_bone_texture_point()).
+struct PlaybackLocation
+{
+    StorageBufferIndex buffer_index{}; ///< The playback buffer.
+    std::uint32_t first_word = 0;      ///< This frame's region (the instance is at first_word + 8 × instance).
+    std::uint32_t instance = 0;        ///< The character's instance.
+    float now = 0.0F;                  ///< The time to pass as `now` this frame (seconds since the resolver's epoch).
+    float start_time = 0.0F;           ///< The instance's start (same epoch).
+    float rate = 1.0F;                 ///< The instance's rate.
+    const BoneTexture* texture = nullptr; ///< The clip's bone texture.
+    bool playing = false;              ///< The character is texture-played this frame.
+};
+
 /// @brief What the resolver did in its last frame.
 struct GpuAnimationStatistics
 {
@@ -65,6 +83,9 @@ struct GpuAnimationStatistics
     std::uint32_t palettes = 0;           ///< Palettes received (both paths).
     std::uint32_t refused = 0;            ///< Submissions past a capacity (those characters were skinned on the CPU).
     std::uint32_t meshes_uploaded = 0;    ///< Meshes uploaded by the last prepare().
+    std::uint32_t textures_uploaded = 0;  ///< Bone textures uploaded by the last prepare().
+    std::uint32_t texture_played = 0;     ///< Characters played from bone textures.
+    std::uint32_t playback_writes = 0;    ///< Playback instances rewritten (clip, rate or phase changed).
 };
 
 /// @brief Skins characters on the GPU (see the file's description).
@@ -80,7 +101,19 @@ public:
     GpuAnimationResolver(const GpuAnimationResolver&) = delete;
     auto operator=(const GpuAnimationResolver&) -> GpuAnimationResolver& = delete;
 
-    /// @brief Records the uploads of the meshes registered since the last call (before record()).
+    /// @brief Bakes @p clip of @p skeleton for @p mesh's skin into a bone texture (once per clip and skin; uploaded by the
+    ///        next prepare()): characters of that mesh may then be TEXTURE_PLAYBACK while they play it.
+    /// @throws BackendCapabilityError when the texture does not fit the device's images.
+    auto bake_clip(SkeletonHandle skeleton,
+                   ClipHandle clip,
+                   SkinnedMeshHandle mesh,
+                   const BakeDescription& description = {}) -> const BoneTexture&;
+
+    /// @brief The bone texture of @p clip for @p mesh's skin (null: not baked).
+    [[nodiscard]] auto bone_texture(ClipHandle clip,
+                                    SkinnedMeshHandle mesh) const noexcept -> const BoneTexture*;
+
+    /// @brief Records the uploads of the meshes registered and the clips baked since the last call (before record()).
     void prepare(ComputeRecorder& recorder);
 
     /// @brief Records the uploads of the meshes registered since the last call (before record()).
@@ -102,6 +135,9 @@ public:
     /// @brief Where @p character's palette is this frame.
     [[nodiscard]] auto palette_of(CharacterHandle character) const noexcept -> PaletteLocation;
 
+    /// @brief Where @p character's playback instance is (playing false: not texture-played this frame).
+    [[nodiscard]] auto playback_of(CharacterHandle character) const noexcept -> PlaybackLocation;
+
     /// @brief The state the outputs are in after record() (for a render graph).
     [[nodiscard]] static constexpr auto output_state() noexcept -> ResourceState
     {
@@ -120,12 +156,24 @@ public:
                 SkinningPath path,
                 std::span<const AffineMatrix> palette,
                 std::span<const float> morph_weights) noexcept -> bool override;
+    [[nodiscard]] auto can_play(CharacterHandle character,
+                                std::span<const ClipHandle> clips) const noexcept -> bool override;
+    auto submit_playback(CharacterHandle character,
+                         SkinningPath path,
+                         ClipHandle clip,
+                         float clip_time,
+                         float rate,
+                         std::span<const float> morph_weights) noexcept -> bool override;
     void end_update() noexcept override;
 
 private:
     struct State;
     template<QueueType Q>
     void prepare_on(Recorder<Q>& recorder);
+    auto add_work_item(const void* character_entry,
+                       std::uint32_t palette,
+                       std::uint32_t entries,
+                       std::span<const float> morph_weights) noexcept -> bool;
     template<QueueType Q>
     void record_on(Recorder<Q>& recorder);
 

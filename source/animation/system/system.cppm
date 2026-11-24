@@ -234,6 +234,22 @@ public:
 
     /// @brief Called by update() after the characters' work.
     virtual void end_update() noexcept = 0;
+
+    /// @brief Whether registered @p character can be played from bone textures whichever of @p clips (the clips bound to its
+    ///        graph's slots) it shows: called by update() while choosing paths (false: it is evaluated on the CPU instead).
+    [[nodiscard]] virtual auto can_play(CharacterHandle character,
+                                        std::span<const ClipHandle> clips) const noexcept -> bool = 0;
+
+    /// @brief Called from the characters' work for a TEXTURE_PLAYBACK character: its graph's heaviest clip @p clip at
+    ///        @p clip_time, advancing at @p rate (clip seconds per second), skinned by @p path (GPU_COMPUTE or GPU_VERTEX).
+    ///        @return false when the connection cannot (the character keeps its previous pose this frame, counted as a
+    ///        fallback).
+    virtual auto submit_playback(CharacterHandle character,
+                                 SkinningPath path,
+                                 ClipHandle clip,
+                                 float clip_time,
+                                 float rate,
+                                 std::span<const float> morph_weights) noexcept -> bool = 0;
 };
 
 /// @brief Model poses, palettes and CPU skinning.
@@ -274,10 +290,11 @@ struct AnimationFrameReport
     std::uint32_t evaluated = 0;          ///< Graphs evaluated on the CPU.
     std::uint32_t previous_pose = 0;      ///< Characters keeping their last pose (update interval, budget).
     std::uint32_t skipped = 0;            ///< Characters only advanced.
+    std::uint32_t texture_played = 0;     ///< Characters played from bone textures by the GPU resolver (no joint work).
     std::uint32_t cpu_skinned = 0;        ///< Characters skinned on the CPU.
     std::uint32_t gpu_skinned = 0;        ///< Characters whose palette went to the GPU resolver (compute or vertex path).
     std::uint32_t demoted = 0;            ///< Characters the CPU budget moved to their previous pose.
-    std::uint32_t fallbacks = 0;          ///< Choices that could not be honored (texture playback, GPU skinning the resolver refused or without one).
+    std::uint32_t fallbacks = 0;          ///< Choices that could not be honored (texture playback or GPU skinning without a resolver able to, or refused).
     std::uint32_t transitions = 0;        ///< Transitions that started.
     std::uint32_t clips_sampled = 0;      ///< CLIP nodes sampled.
     std::uint32_t events = 0;             ///< Events collected.

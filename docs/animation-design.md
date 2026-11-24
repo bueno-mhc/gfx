@@ -1669,3 +1669,60 @@ storage once); the measurement. Mutation checked: without `precise` the bit-for-
 6. **No device-loss fallback in the resolver**: it only records; a lost device surfaces as the application's DeviceLostError at
    submission. The fallback test runs on the real devices (capacities refused) instead of the fake device.
 7. **Morph weights all 0 skip morphing** in both the CPU reference and the pass.
+
+### A5 as built (2026-11-18)
+
+**In gfx::animation_gpu** (exported partition `gfx.animation.gpu:textures`, units textures.cpp; include
+`gfx/animation/bone_texture.glsl`): `BakeDescription` (sample rate, maximum width, name); `BakedTexture` (RGBA32F image sampled
+by texelFetch through a nearest clamping sampler, both bindless; the texels kept on the CPU as the reference; `record_upload()`
+once; sizes past the device's image dimension or layers → BackendCapabilityError naming the limit); **`BoneTexture`** (per
+frame — at least two, the last at the clip's end, the rate adjusted so that frames fall evenly — per palette entry the three rows
+of its skinning matrix: texel (3 j + r, frame); `row(frame, joint, row)` blends two frames as the shader does, a + (b − a) × t;
+**`frame_at(now, start, rate)`** repeats `gfx_bone_texture_frame()`'s operations: (now − start) × rate × sample rate, looping
+clips wrapped by a floor of a division and corrected by one turn either way, other clips clamped); **`VertexAnimationTexture`**
+(per frame the clip's CPU skinning of a mesh: position xyz and the encoded normal's bits in w, vertices wrapped over rows of
+`maximum_width`); **`MorphTargetTexture`** (an array, one layer per target, the position deltas; always an array view, one layer
+included); **`TexturePlayback`** (instances {image, sampler, frames, rate of frames, start, rate, looping, entries} in a host
+buffer with one region per frame in flight; `begin_frame()` writes into this frame's region only the instances changed since
+that region was last written; `set()` callable from several threads for different instances; `add()`, `add_instance()`).
+
+**Texture-played characters** (`JointSource::TEXTURE_PLAYBACK`): `GpuSkinningConnection::can_play(character, clips)` (asked while
+choosing paths: every clip of the character's slots baked for its skin, a playback instance free; otherwise the character is
+evaluated, counted as a fallback) and `submit_playback(character, path, clip, clip time, rate, morph weights)` from the
+characters' work: the system updates the graph without the pose (times, transitions, events, root motion as before), takes its
+**heaviest CLIP node** and hands over that clip, its time and the node's speed — no joint work; `AnimationFrameReport::
+texture_played`. `GpuAnimationResolver::bake_clip(skeleton, clip, mesh)` (once per clip and skin, uploaded by the next
+`prepare()`), `bone_texture(clip, mesh)`, one playback instance per registered character, rewritten only when the clip, the rate
+or the phase (more than 0.01 frame from the graph's clip time) changes — a rate of 0 is written each frame at rate 1 —, times
+relative to an epoch moved forward every 1 024 s (start times rewritten) to keep float seconds precise; `playback_of()`
+(buffer, region, instance, `now`, start, rate, texture) for vertex shaders. GPU_COMPUTE texture characters are work items whose
+palette comes from the texture: `skinning.comp` computes the frame from the instance and loads the palette's rows from the
+texture into shared memory instead of the frame buffer; the rest of the pass is unchanged.
+
+**Measured** (Release, no validation, GPU timestamps): **10 000 texture playbacks** — the instances that changed (1 % a frame)
+written in 0.005 ms on the CPU; every instance's palette (23 entries × 3 rows, 690 000 rows: the frame computed, two texels
+blended per row) evaluated in **0.053 ms on the RTX 5060** (budget 0.2 ms) and 1.03 ms on Intel. The skinning pass with
+texture-played characters costs what A4's does (the palette rows come from the texture instead of the frame buffer).
+
+**Tests**: gfx_animation_gpu_tests + 7 × 2 GPUs (TextureAnimationTest; the fixture and helpers now in gpu_test_support.hpp,
+shared with GpuSkinningTest): bone textures (each frame = the CPU's palette at frame / rate; the shader's rows at integer and
+fractional frames and past both ends = `row()` bit for bit), vertex animation textures (integer frames = the CPU's skinning of
+the clip, positions and encoded normals' bits through the texture; fractional frames = the blend), morph-target textures (every
+delta, zeros elsewhere, one layer as an array), playback (only changed instances written per region; the shader's frame =
+`frame_at()` bit for bit for looping clips played forward, faster and backward; the row there), texture-played characters
+through the system (fallback before baking; then skinned by the pass = the CPU's skinning of the texture's rows at
+`frame_at()`, positions bit for bit for 4 and 8 influences; switching to evaluation and back; no instance rewritten while the
+phase matched; the frame following the graph's clip time), textures past the device refused, a crowd of 10 000 playbacks.
+
+**Deviations** (taken as accepted):
+
+1. **RGBA32F everywhere** (exact; RGBA16F and RGBA16 UNORM variants not built): memory per bone texture 48 bytes × entries ×
+   frames (23 joints, 40 frames: 44 KiB).
+2. **The vertex animation texture stores the encoded normal's bits in w** (one texel per vertex per frame) instead of a second
+   texel; tangents are not baked.
+3. **Texture playback is a joint source for GPU-skinned characters only** (GPU_COMPUTE through the resolver's pass, GPU_VERTEX
+   through `playback_of()`); CPU skinning of a texture-played character falls back to evaluation.
+4. **One clip per texture-played character**: the graph's heaviest clip, no cross-fade between two textures (a transition shows
+   the heavier state's clip; the instance switches when it changes).
+5. **Bakes happen at run time** (`bake_clip()`, CPU sampling then an upload); the build-time bake through the asset tool is not
+   built.
