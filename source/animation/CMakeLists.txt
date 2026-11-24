@@ -108,8 +108,8 @@ if(GFX_BUILD_ANIMATION_PHYSICS)
         PUBLIC
             FILE_SET public_modules TYPE CXX_MODULES
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
-            FILES physics/physics.cppm physics/ragdoll.cppm
-        PRIVATE physics/physics_probe.cpp physics/ragdoll.cpp)
+            FILES physics/physics.cppm physics/ragdoll.cppm physics/active.cppm
+        PRIVATE physics/physics_probe.cpp physics/ragdoll.cpp physics/active.cpp)
     target_compile_features(gfx_animation_physics PUBLIC cxx_std_23)
     target_link_libraries(gfx_animation_physics
         PUBLIC gfx::animation gfx::physics

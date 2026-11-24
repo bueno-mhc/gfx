@@ -1860,3 +1860,70 @@ ragdoll, 0 with self collision); every profile problem named), gfx_animation_tes
    application (the example), not by the ragdoll.
 4. **No joint friction on cone-twist joints** (hinges only, as a motor at speed 0): physics joints have no drive toward an
    orientation; active ragdolls (A9) damp them with muscles.
+
+### A9 as built (2026-11-24)
+
+**Partition `gfx.animation.physics:active`**: `MuscleSettings` (frequency, damping ratio, strength), `ActiveRagdollDescription`
+(muscles per part or a default; `muscle_frequency_limit` 0.05 of the step rate; impact strength 0.2, falloff 0.5 per part of
+distance, recovery 1 s; an optional, labelled **root assist** — the force and torque it may use, the frequencies of its springs
+toward the root's animated place (2 Hz) and orientation (4 Hz), 0 by default —; the largest angular speed; the separation limit
+and the steps it may last; the fall's tilt and height; the world's gravity), `ActiveRagdollReport`, `RagdollHit`,
+**`ActiveRagdollController`**: `compute(previous pose, pose, world, seconds)` (any thread: one state and mass read per body) — the
+**guards** (non-finite states; angular speeds past the limit clamped; **each part's speed relative to the body's center of mass
+clamped to what the body spinning at the limit would give it there**; a joint whose child is farther than the limit from where its
+parent body says it should be, for N steps in a row) ask for a **reset** (the bodies teleported to the animated pose at rest,
+reported); the **fall** (the root tilted past the limit or below a fraction of its animated height) makes the controller limp; per
+part with a parent the **stable PD muscle** toward the animated orientation **relative to the parent part**: error e = rotation
+vector of (q_parent · q_rel*) · q⁻¹, target relative angular velocity ω* from the animation's last two poses, ω_rel = ω − ω_parent;
+**gains proportional to the pair's reduced inertia tensor** I = (I_child⁻¹ + I_parent⁻¹)⁻¹, each side's tensor about its joint
+(its own, and the parts below it as **reduced masses** m M / (m + M) at its children's joints) **divided by the muscles meeting at
+that part**, so k_d I⁻¹ is the number 2ζω and τ = I (ω² (e − Δt ω_rel) − 2ζω (ω_rel − ω*)) / (1 + 2ζω Δt), ω = 2π min(f, limit ×
+step rate); **plus the weight of the parts below the joint carried** ((C_below − pivot) × (−M_below g)); |τ| ≤ strength × the
+part's multiplier, **τ on the child and −τ on the parent** (internal: momentum kept). **The root assist**: the body's weight carried
+at the root's center of mass with the torque of that weight about it; the springs toward the root's animated place and orientation
+as a **uniform field over the whole body** — one linear and one angular acceleration from the body's momentum, mass and inertia
+tensor about its center (stable PD), each part receiving its own mass's and inertia's share, so no part is pushed against its
+neighbours. `apply()` (between steps, in ragdoll order) records the torques, forces, clamped speeds, a reset; `hit()` — the impulse,
+the hit part's multiplier to the impact strength and its relatives' by falloff^distance, each recovering to 1 over the recovery
+time (eased), a `RagdollHit` for the game's stagger —; `set_mode()`, `recover()`. **`RagdollSystem::before_step(entries,
+seconds)`**: every entry's `compute()` in parallel on the job scheduler (each touches its own controller), then every `apply()` in
+entry order (the world's edits the same whatever the threads); LOD: `RagdollEntry::update_interval` (torques held between
+computations; clamps are one-off).
+
+**Found by the tests** (each traced step by step, each fixed and the test passing on Box3D and the reference backend after it):
+
+1. **The root assist carried only the pelvis's own 8 kg** of a 70 kg body (a spring on the root part's mass): the body sank and
+   was found fallen at frame 90 → the body's weight carried at the root, and every muscle carries the weight below it.
+2. **Gains on the inertia about the error's axis, damping applied on every axis**: when the error became a twist along the
+   bone, damping sized for the arm's heavy axis acted on its light one (Δt k_d / I ≈ 15) and both arms spun at 11 rad/s in one step
+   → gains proportional to inertia tensors (each axis damped by its own inertia; the stable denominator becomes a number).
+3. **The parent's tensor counted its children's whole masses**: the pelvis is free, so the spine and legs move with it only by
+   their reduced masses; its gains came out four times too stiff and its pitch speed flipped sign and tripled every step
+   (0.04, −0.10, 0.30, −0.88, 2.73 rad/s…) → reduced masses, and each part's inertia shared among the muscles meeting at it.
+4. **A root assist on the root part alone** turned a 70 kg body with the pelvis's 0.03 kg·m² share: after a chest hit the body
+   tilted slowly past 1 rad and was found fallen → the uniform field over the whole body (the stagger now peaks at 0.2 rad and the
+   pose returns within 0.03 rad).
+5. **The angular clamp alone** let a forearm flung by a 150 N·s hit come back at 124 rad/s four steps later (its joint turned the
+   linear speed into spin) → the relative linear clamp.
+6. **6 Hz muscles on 60 Hz steps** kept a forearm oscillating against its elbow at up to 162 rad/s on the reference backend after
+   strong hits (3 Hz: 38 rad/s; Box3D below 61 rad/s at any setting) → the frequency limited to 0.05 of the step rate.
+
+**Measured** (Release, one thread, the physics step excluded): 50 active ragdolls of 12 parts, `before_step()` 0.53 ms (Box3D and the reference backend alike; Debug 4.4 ms).
+
+**Tests**: gfx_animation_physics_tests + 5 × 2 backends (ActiveRagdollTest: a standing ragdoll held by its root assist keeps
+every part within 7° of the pose, a sideways hit on the chest weakens it (the neighbour less), staggers it and it recovers and
+returns to the pose; 600 frames of random 150 N·s hits every 20 frames never give a non-finite state nor a part turning faster than
+three times the limit after the step a hit lands in; without the assist a pushed ragdoll falls, is found fallen and goes limp,
+`recover()` restores it; eight ragdolls (some at half rate) give the same poses bit for bit on 1 and 8 threads; 50 ragdolls of 12
+parts measured).
+
+**Deviations** (taken as accepted):
+
+1. **No balance by stepping** (SIMBICON feedback and steps toward the capture point): a standing active ragdoll needs the root
+   assist; without it a fall is detected and handed to passive — the hit–stagger–recover scenario runs with the assist.
+2. **The support polygon from contacts is not used**: the fall is judged from the root's tilt and height.
+3. **Joint-space muscles only** (no world-space targets for hands or feet).
+4. **The root assist is a uniform field over the whole body**, not a force and torque on the root part (see finding 4), and it
+   carries the body's weight (the muscles carry theirs from the root out).
+5. **Muscle frequencies are limited by the step rate** (`muscle_frequency_limit`, see finding 6): at 60 steps a second the default
+   6 Hz muscles act as 3 Hz ones.
