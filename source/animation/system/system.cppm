@@ -44,6 +44,15 @@ struct AssetContents
     std::vector<SkinnedMeshHandle> meshes{};  ///< In the asset's order.
 };
 
+/// @brief What AnimationLibrary::poll_changes() did with one changed asset file.
+struct AssetReload
+{
+    std::filesystem::path path{};                            ///< The file.
+    AssetReloadResult result = AssetReloadResult::RELOADED;  ///< Reloaded, refused (incompatible) or unreadable.
+    std::uint32_t clips = 0;                                 ///< Clips replaced behind their handles.
+    std::string message{};                                   ///< Why it was refused or failed, or what was not reloaded.
+};
+
 /// @brief The contents of the `.gfxanim` file @p path, in storage aligned for reading in place.
 /// @throws AnimationError when the file cannot be read.
 [[nodiscard]] auto load_asset_file(const std::filesystem::path& path) -> std::vector<std::byte>;
@@ -60,6 +69,23 @@ public:
     /// @brief Adds the asset in @p blob (validated; the library keeps an aligned copy).
     /// @throws AnimationError describing why the blob is not a valid asset.
     auto add_asset(std::span<const std::byte> blob) -> AssetContents;
+
+    /// @brief Adds the asset in the file @p path and remembers the file for poll_changes().
+    /// @throws AnimationError when the file cannot be read or is not a valid asset.
+    auto add_asset_file(const std::filesystem::path& path) -> AssetContents;
+
+    /// @brief Debug builds: reloads every file added with add_asset_file() that changed since it was read — its clips replaced
+    ///        behind the same handles (matched by name, each animating the same skeleton; new clips get new handles, added to
+    ///        the file's contents), the old data kept alive (views stay valid); a skeleton that changed refuses the file;
+    ///        skins and meshes are not reloaded (reported). Characters of an AnimationSystem rebind their clips at its next
+    ///        update. Call it outside update(). Release builds return {} without looking at the files (as shaders).
+    auto poll_changes() -> std::vector<AssetReload>;
+
+    /// @brief Changes whenever poll_changes() replaced clips.
+    [[nodiscard]] auto generation() const noexcept -> std::uint64_t;
+
+    /// @brief What the file @p path held when last read by add_asset_file() or poll_changes() (null: not watched).
+    [[nodiscard]] auto watched_contents(const std::filesystem::path& path) const noexcept -> const AssetContents*;
 
     /// @brief Adds @p skeleton.
     auto add_skeleton(Skeleton skeleton) -> SkeletonHandle;
@@ -304,6 +330,8 @@ struct AnimationFrameReport
     std::uint32_t events_dropped = 0;     ///< Events a full queue dropped.
     std::uint32_t adapted = 0;            ///< Characters whose pose the adaptive layers adapted.
     std::uint32_t probes_cast = 0;        ///< Probes the last run_probes() cast (the others reused).
+    std::uint32_t rebound = 0;            ///< Characters that rebound their clips after a hot reload.
+    AnimationFrameProblem problems = AnimationFrameProblem::NONE; ///< What went wrong (also logged when it starts).
     double seconds = 0.0;                 ///< The update's wall time.
 };
 

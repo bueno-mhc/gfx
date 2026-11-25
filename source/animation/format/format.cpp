@@ -289,6 +289,13 @@ AnimationAssetWriter::add_clip(std::uint32_t skeleton,
                               .problems = {std::format("clip '{}' does not animate skeleton {} of the asset", parts.name, skeleton)},
                               .suggestion = "add the skeleton the clip was built for first and pass its index"});
     }
+    if (parts.tracks.empty())
+    {
+        throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
+                              .operation = "AnimationAssetWriter::add_clip",
+                              .problems = {std::format("clip '{}' has no track (the reader refuses such clips)", parts.name)},
+                              .suggestion = "leave out clips that animate nothing"});
+    }
     StoredClip stored{.name = add_name(parts.name),
                       .skeleton = skeleton,
                       .scalars = parts,
@@ -344,6 +351,13 @@ AnimationAssetWriter::add_mesh(std::uint32_t skin,
                               .problems = {std::format("mesh '{}' ({} influences, palette of {}) cannot be bound with skin {}", parts.name, parts.influences,
                                                        parts.palette_size, skin)},
                               .suggestion = "pass NO_SKIN for a static mesh, else the index of the skin it was bound with (added first)"});
+    }
+    if (parts.indices.size() % 3 != 0)
+    {
+        throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
+                              .operation = "AnimationAssetWriter::add_mesh",
+                              .problems = {std::format("mesh '{}' has {} indices: not whole triangles (the reader refuses it)", parts.name, parts.indices.size())},
+                              .suggestion = "triangulate the mesh and drop partial triangles"});
     }
     m_meshes.push_back({.name = add_name(parts.name),
                         .skin = skin,

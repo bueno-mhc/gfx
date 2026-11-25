@@ -2,6 +2,7 @@
 gfx_add_test(gfx_animation_tests
     SOURCES
         foundations_test.cpp
+        hot_reload_test.cpp
         skeleton_test.cpp
         pose_test.cpp
         format_test.cpp
@@ -28,6 +29,13 @@ gfx_add_test(gfx_animation_allocation_tests
 if(GFX_BUILD_ANIMATION_IMPORT)
     gfx_add_test(gfx_animation_import_tests
         SOURCES import_test.cpp
+        MODULES import_test_support.cppm
+        LIBRARIES gfx::animation_import)
+
+    # The importers and the compiler under a deterministic mutation fuzzer (200 mutations per source and importer here;
+    # GFX_FUZZ_ITERATIONS=20000 for a long campaign).
+    gfx_add_test(gfx_animation_fuzz_tests
+        SOURCES fuzz_test.cpp
         MODULES import_test_support.cppm
         LIBRARIES gfx::animation_import)
 

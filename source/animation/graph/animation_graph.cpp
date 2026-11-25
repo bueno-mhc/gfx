@@ -353,6 +353,45 @@ describe_graph_problems(const AnimationGraphDefinition& definition) -> std::vect
 
 // ================================================================================================= AnimationGraphInstance
 
+auto
+AnimationGraphInstance::rebind_clips(std::span<const ClipBinding> clips) -> bool
+{
+    // Every CLIP node's slot bound to a clip of this skeleton, or nothing changes.
+    const AnimationGraphDefinition& definition = m_graph->definition();
+    for (GraphIndex node = 0; node < definition.node_count; ++node)
+    {
+        if (definition.nodes[node].kind != GraphNodeKind::CLIP)
+        {
+            continue;
+        }
+        const ClipSlotName slot = m_graph->clip_slots()[m_graph->slot_of(node)];
+        const auto found = std::ranges::find(clips, slot, &ClipBinding::slot);
+        if (found == clips.end() || found->clip.skeleton_hash() != m_skeleton.hash() || found->clip.parts().joint_count != m_skeleton.joint_count())
+        {
+            return false;
+        }
+    }
+    // The clips swapped, cursors laid out again from zero, times kept within the new durations.
+    std::uint32_t cursors = 0;
+    for (GraphIndex node = 0; node < definition.node_count; ++node)
+    {
+        if (definition.nodes[node].kind != GraphNodeKind::CLIP)
+        {
+            continue;
+        }
+        const ClipSlotName slot = m_graph->clip_slots()[m_graph->slot_of(node)];
+        const ClipView clip = std::ranges::find(clips, slot, &ClipBinding::slot)->clip;
+        ClipPlayback& playback = m_clips[node];
+        playback.clip = clip;
+        playback.first_cursor = cursors;
+        playback.time = std::clamp(playback.time, 0.0F, clip.duration());
+        playback.previous_time = playback.time;
+        cursors += clip.track_count();
+    }
+    m_cursors.assign(cursors, 0);
+    return true;
+}
+
 AnimationGraphInstance::AnimationGraphInstance(const AnimationGraph& graph,
                                                const SkeletonView& skeleton,
                                                std::span<const ClipBinding> clips)

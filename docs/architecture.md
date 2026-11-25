@@ -1,9 +1,9 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-11-14: the libraries, their modules, the
+This document describes the code as it is built, on 2026-11-24: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
-backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, and how
-everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
+backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
+system, and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
 the sandbox and the profiler, with the alternatives considered, are in [platform-design.md](platform-design.md),
 [ui-design.md](ui-design.md), [physics-design.md](physics-design.md), [gpu-xpbd-design.md](gpu-xpbd-design.md),
 [physics-sandbox-design.md](physics-sandbox-design.md) and [profiler-performance-design.md](profiler-performance-design.md)
@@ -15,7 +15,7 @@ on" unless a diagram says otherwise.
 
 ## 1. Libraries, modules and dependencies
 
-Thirteen libraries (and a build-time tool), each a CMake target whose public API is a set of C++ modules.
+Seventeen libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
 Backends are modules of a **private** file set: only the factory of their library imports them, so no
 consumer can name a backend type or include a native header through gfx.
 
@@ -62,6 +62,10 @@ flowchart TB
     subgraph gpu_physics_lib["gfx::physics_gpu_xpbd (§8)"]
         gpu_physics["gfx.physics.gpu_xpbd<br/>XPBD in compute shaders"]
     end
+    subgraph animation_libs["gfx::animation and its bridges (§11)"]
+        animation["gfx.animation<br/>runtime, graphs, system, IK, adaptive"]
+        animation_bridges["gfx.animation.gpu, .physics, .import"]
+    end
     subgraph core_lib["gfx::core"]
         core["gfx.core<br/>enums machinery, errors, handles,<br/>identifiers, types, native_window"]
         tables["gfx.core.slot_table, gfx.core.handle_table<br/>(backend utilities), gfx.core.shared_mutex"]
@@ -90,6 +94,11 @@ flowchart TB
     profiler_gpu --> profiler
     profiler_gpu --> gfx_module
     profiler --> core
+    animation --> profiler
+    animation_bridges --> animation
+    animation_bridges --> gfx_module
+    animation_bridges --> physics_modules
+    animation_bridges --> third_import["cgltf, ufbx, assimp"]
     core --> third_math["cglm, SIMDe<br/>(gfx.core.math at run time)"]
     ui_platform --> ui
     ui_platform --> platform_module
@@ -131,6 +140,10 @@ flowchart TB
 | GPU physics backend | `source/physics/backends/gpu_xpbd/` | `gfx.physics.gpu_xpbd` (partitions `:settings`, `:primitives`, `:bvh`, `:narrow_phase`); built with `GFX_PHYSICS_BACKEND_GPU_XPBD` | `gfx::physics::gpu_xpbd` |
 | profiler | `source/profiler/` | `gfx.profiler` (partitions), `gfx.profiler.enums`, `.handles`, `.errors`; the macros of `<gfx/profiler.hpp>` | `gfx::profiler` |
 | profiler bridge | `source/profiler_graphics/` | `gfx.profiler.graphics` (`GpuTimer`) | `gfx::profiler` |
+| animation | `source/animation/` | `gfx.animation` = `gfx.animation.enums`, `.handles`, `.errors`, `.runtime`, `.format`, `.graph`, `.system`, `.inverse_kinematics`, `.procedural` | `gfx::animation` |
+| animation import | `source/animation/import/` | `gfx.animation.import`; the tool `gfx_animation_importer` behind `gfx_add_animation_assets()` | `gfx::animation` |
+| animation GPU | `source/animation/gpu/` | `gfx.animation.gpu` (partition `:textures`) | `gfx::animation` |
+| animation physics | `source/animation/physics/` | `gfx.animation.physics` (partitions `:ragdoll`, `:active`) | `gfx::animation` |
 
 Rules every library follows:
 
@@ -944,7 +957,7 @@ flowchart TB
 ```
 
 - **`gfx::physics_common`**: one enumerations file for physics and camera, 17 handle kinds (core's `Handle<Tag>`,
-  explicitly instantiated once: a toolchain workaround, §11), `PhysicsError` (capability gaps throw core's `BackendCapabilityError`),
+  explicitly instantiated once: a toolchain workaround, §12), `PhysicsError` (capability gaps throw core's `BackendCapabilityError`),
   `QueryResult<T> = std::expected<T, QueryFailure>`, and primitives whose tests are constexpr, with SIMD batches
   (frustum culling of boxes and spheres) giving the same bits as the scalar code.
 - **`gfx::camera`** depends on the primitives only; **`gfx::physics_components`** never on the camera.
@@ -1711,7 +1724,133 @@ snapshot) and the GPU backend's CPU side (contacts sorted by 64-bit keys and con
 and joints, no denormal floats, each body's motion kept for the step's speculative margin, the first part submitted once the
 broad phase is recorded) changed for every world.
 
-## 11. Build and tests
+## 11. The animation system
+
+Skeletal animation on the CPU and the GPU, inverse kinematics, adaptive movement and ragdolls, over the graphics library and the
+physics system without depending on either: the runtime reaches the GPU through `GpuSkinningConnection` and the world through
+`GroundProbe`, and only the bridges link them. The decisions and each phase's record are in
+[animation-design.md](animation-design.md); how to use it, tune active ragdolls and ship it, in
+[animation-guide.md](animation-guide.md); the validation report in [animation-validation-report.md](animation-validation-report.md).
+
+### 11.1 Targets and modules
+
+```mermaid
+flowchart LR
+    subgraph runtime_target["gfx::animation"]
+        direction TB
+        runtime["gfx.animation.runtime<br/>skeletons, poses, clips, blending,<br/>events, skinning (SIMD)"]
+        format["gfx.animation.format<br/>.gfxanim read in place"]
+        graph_module["gfx.animation.graph<br/>graphs checked at compile time,<br/>state machines, inertialization"]
+        system_module["gfx.animation.system<br/>library, characters, policy,<br/>AnimationSystem, CPU resolver"]
+        ik_module["gfx.animation.inverse_kinematics<br/>two-bone, FABRIK, full body"]
+        procedural_module["gfx.animation.procedural<br/>probes, feet, pelvis, stairs,<br/>balance, ragdoll blending"]
+    end
+    subgraph import_target["gfx::animation_import"]
+        importers["gfx.animation.import<br/>cgltf, ufbx, assimp,<br/>asset compiler"]
+    end
+    subgraph gpu_target["gfx::animation_gpu"]
+        gpu_module["gfx.animation.gpu<br/>GPU resolver, textures,<br/>skinning.comp"]
+    end
+    subgraph physics_target["gfx::animation_physics"]
+        bridge_module["gfx.animation.physics<br/>PhysicsGroundProbe, ragdolls,<br/>active ragdolls"]
+    end
+    runtime_target ~~~ import_target
+    system_module --> graph_module --> runtime
+    system_module --> procedural_module --> ik_module --> runtime
+    runtime --> format
+    importers --> format
+    gpu_module --> system_module
+    gpu_module --> graphics_lib["gfx (graphics)"]
+    bridge_module --> procedural_module
+    bridge_module --> physics_lib["gfx.physics"]
+    runtime --> core_lib["gfx.core, gfx.profiler"]
+```
+
+- **Decoupled**: `gfx::animation` links core and the profiler only; the importers, the GPU resolver and the physics bridge are
+  separate targets, and the build checks every target's imports and links (`AnimationDecoupling.*`).
+- **Assets are read in place**: a `.gfxanim` file is checked once (in constant expressions too) and then read as spans of the
+  runtime's own records — no parsing per frame, assets embeddable in a program by `gfx_add_animation_assets()`.
+
+### 11.2 A frame
+
+```mermaid
+sequenceDiagram
+    participant G as game thread
+    participant S as AnimationSystem
+    participant J as job threads
+    participant W as physics world
+    participant R as GPU resolver
+    G->>S: parameters, world transforms, motion
+    G->>S: run_probes(ground) (between steps)
+    S->>W: rays and spheres (fresh requests only)
+    G->>S: update(frame)
+    S->>S: releases, choices (overrides, policy, budget), reloads
+    S->>J: per character: graph, adaptive layers, palette, events
+    J-->>S: poses, palettes or GPU submissions, events
+    S-->>G: AnimationFrameReport (counts, problems)
+    G->>W: ragdolls: follow(), RagdollSystem::before_step()
+    G->>W: step
+    G->>R: prepare() (uploads), record() (one compute pass)
+```
+
+The update is `noexcept` and allocates nothing after the warm-up; a character's work touches only its own state, so the same
+bits come out on any number of threads, and events merge in character order.
+
+### 11.3 Paths: where joints and vertices are computed
+
+```mermaid
+flowchart LR
+    choice{"ExecutionChoice<br/>(override, policy, budget)"}
+    choice -->|CPU_EVALUATION| graph_eval["graph: clips sampled,<br/>blended, state machines"]
+    choice -->|TEXTURE_PLAYBACK| texture["heaviest clip handed to<br/>the GPU: bone texture row"]
+    choice -->|PREVIOUS_POSE / SKIPPED| keep["times, events and root<br/>motion advance; pose kept"]
+    graph_eval --> adapt["adaptive layers<br/>(feet, pelvis, balance, IK)"]
+    adapt --> palette["model pose, palette"]
+    palette -->|CPU| cpu_skin["skin_vertices()"]
+    palette -->|GPU_COMPUTE| compute["skinning.comp:<br/>morphs + linear blend skinning"]
+    palette -->|GPU_VERTEX| vertex["the application's<br/>vertex shaders"]
+    texture --> compute
+```
+
+The compute pass maps workgroups of 256 vertices to characters, keeps each character's palette in shared memory and computes
+in the CPU's order with `precise` arithmetic: positions equal the CPU's bit for bit on both test GPUs.
+
+### 11.4 Ragdolls and active ragdolls
+
+```mermaid
+flowchart TB
+    animated["animated pose"] --> follow["kinematic parts follow it<br/>(move_kinematic: projectiles hit them)"]
+    hit["hit()"] --> activate["activate(): dynamic, with the<br/>animation's velocities"]
+    activate --> controller
+    subgraph controller["ActiveRagdollController (any thread), then apply() in order"]
+        direction TB
+        guards["guards: non-finite, speeds,<br/>separated joints → reset"]
+        fall["fall: root tilt or height → limp"]
+        muscles["muscles: stable PD on the pair's reduced<br/>inertia tensor + weight carried, ±τ"]
+        assist["root assist: weight at the root +<br/>uniform field over the whole body"]
+        guards --> fall --> muscles --> assist
+    end
+    controller --> world["physics step"]
+    world --> read["read_pose()"]
+    read --> blend["RagdollBlendController:<br/>animation ⇄ bodies, per-joint weights"]
+    blend --> shown["shown pose"]
+```
+
+### 11.5 Checked by tests and runs
+
+| What | How |
+|---|---|
+| Sampling, blending, skinning | against double-precision references; bit-identical pose sampling in any order |
+| Graphs | every node kind; problems as compile errors (three compile-failure tests) |
+| GPU resolver | positions bit for bit against the CPU on both GPUs, with validation layers |
+| Import | glTF, FBX, OBJ, BVH, Collada; assimp against cgltf and ufbx on the same scenes; a mutation fuzzer |
+| IK and adaptive layers | random targets, limits, uneven ground, slopes, stairs, balance, planted feet |
+| Ragdolls | on Box3D and the reference backend: built at a pose, kinematic following, falls, hits, standing, staggers, random hits |
+| Determinism | the same bits on 1 and 8 threads (system, ragdoll controllers) |
+| Allocations | zero per frame after the warm-up (system, IK, adaptive layers, GPU recording) |
+| The sample | `AnimationExample.{SDL3,GLFW}`: shots, falls, getting up, finite poses, ankles over the ground |
+
+## 12. Build and tests
 
 ```mermaid
 flowchart TB

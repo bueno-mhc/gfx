@@ -1982,3 +1982,61 @@ exit code 1 when one remains; `--record-baseline <file>`.
    made with the user); characters are drawn as their bones; GPU skinning and texture playback are shown by their tests.
 3. **The stress scene is the sample with `--characters`** (no separate scene).
 4. **The ankle check allows rare dips** at step edges (above), bounded by a rate and a depth.
+
+### A11 as built (2026-11-25)
+
+**Hot reload** (design §2.14): `AnimationLibrary::add_asset_file(path)` (the asset added, the file remembered with its time of
+writing), **`poll_changes()`** (Debug builds; Release returns at once): each file written since it was read is read again and
+validated in a new aligned copy; the same skeletons (by hash) or `AssetReloadResult::REFUSED`; its clips matched by name and
+skeleton replaced **behind their handles** (new clips get new handles, added to the file's contents, `watched_contents()`); the
+old blobs stay alive so no view dangles; skins and meshes not reloaded (reported); `generation()` changes. The
+`AnimationSystem` compares the library's generation at each update and rebinds every character's clips
+(`AnimationGraphInstance::rebind_clips()`: every slot bound to a clip of the skeleton or nothing changes; cursors reset, times
+kept within the new durations; `report.rebound`).
+
+**Frame problems and logging** (design §2.13): `AnimationFrameProblem` bitmask in `AnimationFrameReport::problems`
+(EVENTS_DROPPED, BUDGET_DEMOTIONS, FALLBACKS, CLIPS_REBOUND), each **logged when it starts** (not every frame it lasts) through
+`gfx.core.log`; reloads and their refusals and failures logged; active ragdolls log falls and resets; profiler scope "Animation:
+ragdoll controllers". Enumerations `AssetReloadResult` (RELOADED, REFUSED, UNREADABLE — not FAILED: a Windows macro, caught by CompilationCheck.NamesDoNotCollideWithPlatformMacros), `AnimationFrameProblem` (written by hand: the scratchpad generator has no
+bitmask values).
+
+**Fuzzing**: `gfx_animation_fuzz_tests` — a deterministic mutation fuzzer (bits flipped, boundary bytes, ranges deleted,
+duplicated or moved, the end cut; one to four per input) over the import tests' glTF, FBX, OBJ, BVH and Collada sources through
+every importer of each format, whatever imports compiled and read back; 200 mutations per source and importer under CTest,
+`GFX_FUZZ_ITERATIONS` for long campaigns. **Found and fixed**:
+
+1. **assimp 6.0.6 crashes on glTF** whose skin has no `inverseBindMatrices` (optional in glTF 2.0; `glTF2Importer::ImportNode`
+   dereferences it) and on references a damaged file leaves invalid → the assimp importer has glTF checked by cgltf first
+   (`gltf_unsafe_for_assimp()`: parse, buffers, `cgltf_validate`, every skin's inverse bind matrices) and refuses with the reason.
+2. **The compiler wrote clips without tracks** (a damaged FBX whose channels animate no joint), which the reader refuses → the
+   compiler skips them with a warning, and `AnimationAssetWriter::add_clip()` refuses a trackless clip (writer and reader agree).
+3. **Writer and reader disagreed on meshes** (the long campaign: a damaged glTF read by assimp): a mesh whose morph targets are
+   all zero has targets and no deltas, which the runtime builds and the writer wrote but the reader refused → the reader accepts
+   targets without deltas (deltas without targets stay invalid; [animation-format.md](animation-format.md) updated), and
+   `add_mesh()` refuses indices that are not whole triangles (the compiler reports the mesh by name).
+
+**Coverage**: preset `coverage` (Debug with `--coverage`; examples, benchmarks, platform and UI off) and
+`tools/coverage_summary.py` (standard library: gcov's JSON per object file, executed lines per source file, a Markdown table).
+
+**Documentation**: [animation-guide.md](animation-guide.md) (integration: targets, assets, a frame, probes and collision layers,
+paths, hot reload, logging and telemetry; active-ragdoll tuning: every parameter with its effect and failure modes, the rules the
+A9 defects taught; production checklist; known limitations), [animation-validation-report.md](animation-validation-report.md)
+(prompt 5's format), README "Animation" (a sample compiled with `-Werror` and run in a temporary target), architecture.md §11 (5
+subsections, 4 diagrams; build and tests now §12; all 45 diagrams render in Mermaid 10.9.1 and 11.4.1).
+
+**Measured**: line coverage of `source/animation` 91.1 % (6 926 of 7 606 lines; runtime 95.5 %, format 96.0 %, procedural 96.1 %,
+GPU host code 91.2 %, IK 90.4 %, graph 89.0 %, physics bridge 88.8 %, import 87.8 %, system 87.1 %); the long fuzz campaign 140 000
+mutations through gfx's importers and compiler in 126 s (Release) without a crash; the budgets of prompt 5 in Release (benchmark):
+CPU animation 500 characters 0.95 ms on 6 threads, CPU resolver 100 characters 0.25 ms, IK + adaptive 100 characters 0.28 ms —
+PASS; GPU skinning and active ragdolls as measured by their tests (0.49–0.53 ms RTX 5060, 0.53 ms).
+
+**Deviations** (taken as accepted):
+
+1. **Hot reload replaces clips only**; tuning parameters are the application's values (no `RigProfile` JSON file was built:
+   the adaptive, IK and ragdoll settings are plain descriptions the application owns and may reload itself).
+2. **The fuzzer runs in process** (a crash fails the test executable); assimp on formats other than glTF is fuzzed, not guarded:
+   the long campaign (20 000 mutations per source and importer, 126 s in Release) ran 140 000 mutations through gfx's code
+   without a crash and found **assimp 6.0.6's Collada reader crashing** (`ColladaLoader::CreateAnimation`) within 1 000
+   mutations: a third-party defect left documented (import through the build-time tool, in its own process).
+3. **No Doxygen HTML target** (open question 4 of the project): the API reference is the Doxygen comments in the module
+   interfaces.

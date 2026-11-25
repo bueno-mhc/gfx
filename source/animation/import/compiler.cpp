@@ -676,6 +676,13 @@ compile_asset(std::span<const ImportedScene> scenes,
                     root_joint = *found;
                 }
             }
+            // A clip none of whose channels animates a joint, a curve or a morph target has nothing to play: skipped (the
+            // reader refuses trackless clips; found by the importers' fuzzer on damaged FBX files).
+            if (track_descriptions.empty())
+            {
+                report.warnings.push_back(std::format("clip '{}' animates nothing this asset holds: skipped", clip.name));
+                continue;
+            }
             try
             {
                 const AnimationClip compiled{skeleton_view,

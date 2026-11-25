@@ -296,6 +296,24 @@ enum class GetUpSide : std::uint8_t
     FACE_DOWN, ///< On its front.
 };
 
+/// @brief What AnimationLibrary::poll_changes() did with a changed asset file.
+enum class AssetReloadResult : std::uint8_t
+{
+    RELOADED, ///< Its clips were replaced behind their handles (characters rebind at their next update).
+    REFUSED,  ///< Valid but incompatible (a skeleton changed): nothing replaced; characters must be created again.
+    UNREADABLE, ///< Unreadable or not a valid asset: nothing replaced.
+};
+
+/// @brief What went wrong in an AnimationSystem update (AnimationFrameReport::problems): the hot path never throws.
+enum class AnimationFrameProblem : std::uint32_t
+{
+    NONE = 0,                  ///< Nothing.
+    EVENTS_DROPPED = 1U << 0,  ///< An event queue was full: events were dropped.
+    BUDGET_DEMOTIONS = 1U << 1, ///< The CPU budget kept characters at their previous pose.
+    FALLBACKS = 1U << 2,       ///< Choices could not be honored (GPU skinning or texture playback unavailable or refused).
+    CLIPS_REBOUND = 1U << 3,   ///< Characters rebound their clips after a hot reload (cursors reset).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -751,6 +769,29 @@ struct EnumerationTraits<animation::GetUpSide>
     };
 };
 
+template<>
+struct EnumerationTraits<animation::AssetReloadResult>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::AssetReloadResult::RELOADED, "RELOADED"},
+        EnumeratorName{animation::AssetReloadResult::REFUSED, "REFUSED"},
+        EnumeratorName{animation::AssetReloadResult::UNREADABLE, "UNREADABLE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::AnimationFrameProblem>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::AnimationFrameProblem::EVENTS_DROPPED, "EVENTS_DROPPED"},
+        EnumeratorName{animation::AnimationFrameProblem::BUDGET_DEMOTIONS, "BUDGET_DEMOTIONS"},
+        EnumeratorName{animation::AnimationFrameProblem::FALLBACKS, "FALLBACKS"},
+        EnumeratorName{animation::AnimationFrameProblem::CLIPS_REBOUND, "CLIPS_REBOUND"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -784,4 +825,6 @@ static_assert(verify<animation::RagdollJoint>(), "EnumerationTraits<animation::R
 static_assert(verify<animation::RagdollState>(), "EnumerationTraits<animation::RagdollState>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::RagdollMode>(), "EnumerationTraits<animation::RagdollMode>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::GetUpSide>(), "EnumerationTraits<animation::GetUpSide>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::AssetReloadResult>(), "EnumerationTraits<animation::AssetReloadResult>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::AnimationFrameProblem>(), "EnumerationTraits<animation::AnimationFrameProblem>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

@@ -456,6 +456,16 @@ AssimpImporter::import(const ImportSource& source) const -> std::expected<Import
     const std::string extension = lowercase_extension(source.path);
     const bool bvh = extension == ".bvh" || leading_text(source.bytes.first(std::min<std::size_t>(source.bytes.size(), 64))).starts_with("HIERARCHY");
     ImportedScene scene{.source = source.path.string(), .format = format_of(bvh ? std::string_view{".bvh"} : std::string_view{extension})};
+    // glTF is checked by cgltf first: assimp's glTF2 importer dereferences what a damaged file leaves invalid and a skin's
+    // optional inverse bind matrices (found by the importers' fuzzer: a null accessor reference in ImportNode).
+    if (extension == ".gltf" || extension == ".glb")
+    {
+        if (const std::optional<std::string> unsafe = gltf_unsafe_for_assimp(source))
+        {
+            return std::unexpected{ImportError{.source = scene.source, .problem = std::format("refused before assimp reads it: {}", *unsafe),
+                                               .suggestion = "check that the file is complete and valid glTF 2.0, or use the glTF importer"}};
+        }
+    }
     SceneBuilder builder{scene};
     std::array<char, 1024> error{};
     const std::string path = source.path.empty() ? std::string{"source"} : source.path.generic_string();

@@ -18,6 +18,8 @@ to present frames.
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
 | profiler | `import gfx.profiler;` and `<gfx/profiler.hpp>` | CPU scopes, counters and markers from any library, sessions, Chrome and binary traces, reports; compiled out when off ([Profiler](#profiler)) |
 | profiler bridge | `import gfx.profiler.graphics;` | GPU timing with the graphics library's query pools, on the CPU's timeline ([Profiler](#profiler)) |
+| animation | `import gfx.animation;` | skeletal animation: skeletons, clips, blending, graphs checked at compile time, an allocation-free system for crowds, IK, adaptive movement ([Animation](#animation)) |
+| animation bridges | `import gfx.animation.import;`, `.gpu;`, `.physics;` | importers and the asset compiler, the GPU resolver (skinning, texture animation), ground probes and (active) ragdolls on a physics world ([Animation](#animation)) |
 
 > **Status:** the graphics interface is complete: objects, typed recording, bindless resources,
 > parallel rendering passes, ray tracing, mesh shading, GPU-driven drawing, pipeline caches, frame
@@ -40,7 +42,10 @@ to present frames.
 > entirely in compute shaders ([docs/gpu-xpbd-design.md](docs/gpu-xpbd-design.md)); one conformance suite runs
 > the same scenarios on the three, and the [physics example](#examples) checks a scene on each. The
 > [profiler](#profiler) times the CPU and GPU work of any library, and the [physics benchmark](#performance) measured
-> the GPU backend against Box3D through the optimizations it guided ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+> the GPU backend against Box3D through the optimizations it guided ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). The
+> **animation system** is complete ([docs/animation-design.md](docs/animation-design.md)): import, the runtime and its graphs,
+> the CPU and GPU resolvers, texture animation, IK, adaptive movement, ragdolls and active ragdolls, a sample and a benchmark
+> ([Animation](#animation)).
 
 ```cpp
 import std;
@@ -1478,6 +1483,144 @@ gimbal lock; `set_orientation_from()` and `yaw_pitch_roll()` convert). Screen po
 origin at its top-left corner. Controllers (free fly, first person, orbit) clamp pitch and distance; an
 application's own camera (off-axis stereo, jittered projections) derives from `Camera` and is constructed directly.
 
+## Animation
+
+`import gfx.animation;` (target `gfx::animation`) is skeletal animation from asset to palette: skeletons up to 256 joints,
+clips sampled and blended with SIMD, graphs (blends, blend spaces, layers, masks, additive layers, state machines with
+crossfades and inertialization, sync groups, root motion, events) **checked at compile time** when written in code, and an
+`AnimationSystem` that updates every character on a job scheduler without allocating, choosing per character and per frame where
+its joints and vertices are computed — evaluated on the CPU, played from a bone texture, kept or skipped; skinned on the CPU,
+by one GPU compute pass, or in the application's vertex shaders. Inverse kinematics (two-bone, FABRIK, full-body), adaptive
+movement (feet on uneven ground, slopes, stairs, balance) and ragdolls (passive and active, blended with the animation) are in
+the same libraries. The runtime depends on the core library and the profiler only; the bridges add the rest:
+
+| Target | Import | Adds |
+|---|---|---|
+| `gfx::animation_import` | `import gfx.animation.import;` | importers (glTF through cgltf, FBX and OBJ through ufbx, BVH, Collada and more through assimp) and the asset compiler; `gfx_add_animation_assets()` imports at build time into a `.gfxanim` file or a module holding it |
+| `gfx::animation_gpu` | `import gfx.animation.gpu;` | the GPU resolver: compute skinning bit-exact with the CPU, palettes for vertex shaders, bone, vertex-animation and morph textures, crowds played from textures |
+| `gfx::animation_physics` | `import gfx.animation.physics;` | ground probes answered by a physics world, ragdolls, active ragdolls (stable PD muscles, a root assist, stagger and recovery) |
+
+```cpp
+import std;
+import gfx.core.jobs;
+import gfx.core.math;
+import gfx.animation;
+import gfx.animation.physics;
+import gfx.physics;
+
+using namespace gfx::animation::literals;
+namespace animation = gfx::animation;
+namespace physics = gfx::physics;
+
+// A graph written in code is checked by the compiler: an unknown state, an unreachable one or a parameter of the wrong
+// kind is a compile error naming it.
+constexpr animation::AnimationGraphDefinition LOCOMOTION = animation::make_animation_graph([](animation::GraphBuilder& graph) {
+    return graph.blend(graph.clip("idle"), graph.clip("walk"), graph.float_parameter("speed"));
+});
+
+// A clip swinging the legs (assets usually come from gfx_add_animation_assets() at build time).
+auto
+walk_cycle(const animation::SkeletonView& skeleton,
+           float amplitude) -> animation::AnimationClip
+{
+    std::vector<float> times;
+    std::array<std::vector<float>, 2> rotations;
+    for (int key = 0; key <= 8; ++key)
+    {
+        const float angle = amplitude * std::sin(static_cast<float>(key) / 8.0F * 6.2831853F);
+        times.push_back(static_cast<float>(key) / 8.0F);
+        for (std::size_t leg = 0; leg < 2; ++leg)
+        {
+            const gfx::Quaternion turn = gfx::Quaternion::from_axis_angle({.x = 1.0F}, leg == 0 ? angle : -angle);
+            rotations[leg].insert(rotations[leg].end(), {turn.x, turn.y, turn.z, turn.w});
+        }
+    }
+    const std::array tracks{
+        animation::ClipTrackDescription{.target = animation::TrackTarget::ROTATION, .target_index = 1, .times = times, .values = rotations[0]},
+        animation::ClipTrackDescription{.target = animation::TrackTarget::ROTATION, .target_index = 4, .times = times, .values = rotations[1]}};
+    return animation::AnimationClip{skeleton, {.name = amplitude > 0.0F ? "walk" : "idle", .duration = 1.0F, .tracks = tracks}};
+}
+
+int main()
+{
+    // A skeleton: a pelvis 0.95 m up and two legs (hip, knee, ankle).
+    const auto at = [](float x, float y) { return animation::JointTransform{.translation = {.x = x, .y = y}}; };
+    const std::array joints{animation::JointDescription{.name = "pelvis", .rest = at(0.0F, 0.95F)},
+                            animation::JointDescription{.name = "thigh_l", .parent = 0, .rest = at(0.1F, -0.05F)},
+                            animation::JointDescription{.name = "calf_l", .parent = 1, .rest = at(0.0F, -0.42F)},
+                            animation::JointDescription{.name = "foot_l", .parent = 2, .rest = at(0.0F, -0.40F)},
+                            animation::JointDescription{.name = "thigh_r", .parent = 0, .rest = at(-0.1F, -0.05F)},
+                            animation::JointDescription{.name = "calf_r", .parent = 4, .rest = at(0.0F, -0.42F)},
+                            animation::JointDescription{.name = "foot_r", .parent = 5, .rest = at(0.0F, -0.40F)}};
+    animation::Skeleton body{"walker", joints};
+
+    // The library holds assets, objects built in code and graphs; the system updates characters on a job scheduler.
+    animation::AnimationLibrary library;
+    const animation::ClipHandle idle = library.add_clip(walk_cycle(body.view(), 0.0F));
+    const animation::ClipHandle walk = library.add_clip(walk_cycle(body.view(), 0.5F));
+    const animation::SkeletonView skeleton = body.view();
+    const animation::SkeletonHandle skeleton_handle = library.add_skeleton(std::move(body));
+    const animation::AnimationGraphHandle graph = library.add_graph(animation::AnimationGraph{LOCOMOTION});
+    gfx::ThreadJobScheduler jobs{4};
+    animation::AnimationSystem system{library, {.scheduler = &jobs}};
+
+    // A physics world with a floor and a step under the left foot; the adaptive layers place the feet on what its queries find
+    // (not on the character's own ragdoll: its layer is left out of the probe's).
+    std::unique_ptr<physics::PhysicsWorld> world = physics::create_physics_world({}, physics::PhysicsBackendKind::REFERENCE);
+    std::unique_ptr<physics::RigidBody> ground = world->create_rigid_body({.kind = physics::BodyKind::STATIC});
+    std::unique_ptr<physics::Collider> floor = ground->add_collider(
+        {.shape = physics::make_shape(physics::BoxShape{.half_extents = {.x = 20.0F, .y = 0.5F, .z = 20.0F}}), .pose = {.position = {.y = -0.5F}}});
+    std::unique_ptr<physics::Collider> step = ground->add_collider(
+        {.shape = physics::make_shape(physics::BoxShape{.half_extents = {.x = 0.1F, .y = 0.075F, .z = 0.3F}}), .pose = {.position = {.x = 0.15F, .y = 0.075F}}});
+    world->step(1.0F / 60.0F);
+    constexpr physics::LayerMask RAGDOLL_LAYER = physics::LayerMask::LAYER_1;
+    const animation::PhysicsGroundProbe probe{*world, {.layers = ~std::to_underlying(RAGDOLL_LAYER)}};
+    animation::ProceduralRig rig{.pelvis = 0, .foot_count = 2};
+    rig.feet[0] = {.thigh = 1, .calf = 2, .foot = 3, .ankle_height = 0.08F};
+    rig.feet[1] = {.thigh = 4, .calf = 5, .foot = 6, .ankle_height = 0.08F};
+    const animation::ProceduralPosePipeline adaptive{rig};
+
+    // A character: its graph, the clips of the graph's slots, its adaptive layers.
+    const std::array clips{animation::ClipSlotBinding{.slot = "idle"_clip_slot, .clip = idle},
+                           animation::ClipSlotBinding{.slot = "walk"_clip_slot, .clip = walk}};
+    animation::Character walker = system.create_character({.graph = graph, .skeleton = skeleton_handle, .clips = clips, .procedural = &adaptive});
+    walker.set_parameter("speed"_parameter, 0.0F);
+
+    // A ragdoll of three parts following the animated pose (kinematic, on its own collision layer that the probes leave out).
+    const std::array parts{animation::RagdollPartDescription{.joint = 0, .shape = animation::RagdollShape::SPHERE, .radius = 0.12F, .mass_fraction = 0.5F},
+                           animation::RagdollPartDescription{.joint = 1, .end = 3, .radius = 0.06F, .mass_fraction = 0.25F, .parent = 0},
+                           animation::RagdollPartDescription{.joint = 4, .end = 6, .radius = 0.06F, .mass_fraction = 0.25F, .parent = 0}};
+    animation::RagdollInstance ragdoll = animation::RagdollBuilder::build(*world, skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}},
+                                                                          skeleton.rest_pose(), walker.world_transform());
+
+    // Frames: probes between physics steps, the update, the kinematic ragdoll following, the step.
+    for (std::uint64_t frame = 1; frame <= 120; ++frame)
+    {
+        system.run_probes(&probe);
+        const animation::AnimationFrameReport& report = system.update({.delta_seconds = 1.0F / 60.0F, .frame = frame});
+        ragdoll.follow(skeleton, walker.local_pose(), walker.world_transform(), 1.0F / 60.0F);
+        world->step(1.0F / 60.0F);
+        if (frame == 120)
+        {
+            const gfx::Vector3 left = animation::model_transform(skeleton, walker.local_pose(), 3).translation;
+            const gfx::Vector3 right = animation::model_transform(skeleton, walker.local_pose(), 6).translation;
+            std::println("{} character adapted ({} probes cast this frame, the others reused); ankles {:.3f} m (on the 15 cm step) and {:.3f} m (on the floor)",
+                         report.adapted, report.probes_cast, left.y, right.y);
+        }
+    }
+}
+```
+
+What to call when in a frame, the collision layers to give ragdolls, hot reload, logging and telemetry, tuning active ragdolls
+and the production checklist are in [docs/animation-guide.md](docs/animation-guide.md); the design and each phase's record in
+[docs/animation-design.md](docs/animation-design.md); the validation report (performance results, test coverage, hardening
+checklist, remaining risks) in [docs/animation-validation-report.md](docs/animation-validation-report.md).
+
+Measured (Release, i9-14900HX, RTX 5060 Laptop): 500 characters updated in 0.98 ms on 6 threads; 500 characters × 5 000
+vertices skinned by the GPU pass in 0.49–0.53 ms; 10 000 characters played from bone textures in 0.005 ms of CPU; a two-bone
+solve 0.35 µs, a full-body solve 8.1 µs; the adaptive layers of 100 characters 0.21 ms on one thread; 50 active ragdolls'
+controllers 0.53 ms on one thread.
+
 ## Profiler
 
 `import gfx.profiler;` (target `gfx::profiler`, which depends on gfx::core only) and the macros of
@@ -1763,6 +1906,20 @@ build/profile/examples/physics_sandbox/gfx_physics_comparison.exe --single gpu_x
 the window in front on a quiet machine: a locked screen blocks the window's presentations, and a build or a test run beside it
 takes the GPU and the processor.
 
+`examples/physics_sandbox` builds the **animation example** too (`gfx_animation_example`): a crowd walking circles over a
+floor, stairs along their path and a ridge, each character a graph (idle and walk blended by speed) on the `AnimationSystem`,
+its feet placed by the adaptive layers on the physics world's ground, the level of detail colored (every frame blue, every
+2nd green, every 4th yellow, skipped grey); each carries a ragdoll following its pose, so balls shot with Space knock walkers
+over — passive (limp, at rest, standing up where they lie) or, with M, active (muscles and a stagger) — and the pose blends
+back to the animation. `--characters`, `--physics box3d|reference`, `--script` (shots, then checks: knocked over, back on their
+feet, finite poses, ankles over the ground), launch configurations "gfx: Animation example" (Debug, validation layers) and
+"gfx: Animation example (Release, no debugger)". In Release, 48 characters run at the display's 240 frames a second, 200 at
+158.
+
+```bash
+build/release/examples/physics_sandbox/gfx_animation_example.exe --characters 200
+```
+
 ## Requirements (Windows)
 
 | Tool | Version verified | Notes |
@@ -1809,7 +1966,9 @@ its version, its license and what of it ends up in a program.
 | `GFX_PHYSICS_BACKEND_BOX3D` | `ON` | The Box3D physics backend (Box3D fetched, pinned by SHA-256 and linked statically) |
 | `GFX_PHYSICS_BACKEND_GPU_XPBD` | `OFF` (`ON` in the presets and `build.py`) | The GPU physics backend (`gfx::physics_gpu_xpbd`, `import gfx.physics.gpu_xpbd;`; needs `GFX_BACKEND_VULKAN`): with it, `gfx::physics` links the graphics library through this backend, for the factory's `PhysicsBackendKind::GPU_XPBD` |
 | `GFX_PHYSICS_CUSTOM_BACKEND_TARGET` | (empty) | A target whose module `gfx.physics.backends.custom` becomes the factory's `PhysicsBackendKind::CUSTOM` (it links `gfx::physics_components` and exports `gfx::physics::custom_backend::unavailable_reason()` and `create_physics_world(description)`) |
-| `GFX_BUILD_ANIMATION` | `ON` | The animation runtime (`gfx::animation`, `import gfx.animation;`: skeletons, poses, clips, blending, skinning, the `.gfxanim` format — [docs/animation-design.md](docs/animation-design.md), in progress), which depends on the core library only — the build checks it |
+| `GFX_BUILD_ANIMATION` | `ON` | The animation runtime (`gfx::animation`, `import gfx.animation;`: skeletons, poses, clips, blending, skinning, the `.gfxanim` format — [docs/animation-design.md](docs/animation-design.md)), which depends on the core library and the profiler only — the build checks it |
+| `GFX_BUILD_ANIMATION_GPU` | `ON` | The GPU resolver (`gfx::animation_gpu`, `import gfx.animation.gpu;`), on the graphics library |
+| `GFX_BUILD_ANIMATION_PHYSICS` | `ON` | The physics bridge (`gfx::animation_physics`, `import gfx.animation.physics;`): ground probes, ragdolls, active ragdolls |
 | `GFX_BUILD_ANIMATION_IMPORT` | `ON` | The animation importers and asset compiler (`gfx::animation_import`, `import gfx.animation.import;`) and the tool `gfx_animation_importer` behind `gfx_add_animation_assets()` (`cmake/GfxAnimationAssets.cmake`): glTF 2.0 through cgltf, FBX and OBJ through ufbx, BVH, Collada and other formats through assimp, all fetched and pinned |
 | `GFX_PROFILER` | `ON` in Debug, `OFF` otherwise | The profiler records (`gfx::profiler`, `import gfx.profiler;`, the `PROFILE_*` macros of `<gfx/profiler.hpp>`); off, its macros compile to nothing. The `profile` preset (`python build.py --profile`, into `build/profile`) is a Release build with it on, for measurements |
 | `GFX_SIMD_INSTRUCTION_SET` | `SSE2` | The instruction set of the SIMD paths: `SSE2`, `AVX2` (with FMA) or `NATIVE` (`-march=native`) |
@@ -1846,7 +2005,9 @@ gfx/
 │                         profiler and the performance work: decisions, phases), PERFORMANCE.md (the measurements)
 ├── benchmarks/physics/   gfx_physics_benchmark: seven scenes on Box3D and the GPU backend, quality checks, reports,
 │                         a baseline per machine; pareto.py (solver settings against their error)
-├── tools/                tetrahedralize.py: any surface mesh to a tetrahedral mesh for XPBD soft bodies
+├── tools/                tetrahedralize.py: any surface mesh to a tetrahedral mesh for XPBD soft bodies;
+│                         coverage_summary.py: line coverage per source file from the coverage preset's build
+├── benchmarks/animation/ gfx_animation_benchmark: raw sampling, the system, the adaptive layers; budgets, baseline, gate
 ├── examples/windowed/    a window, compile-time input contexts and Vulkan presentation
 ├── examples/ui_editor/   an editor-like UI (docking, menus, a table, a text panel) drawn by a render thread
 ├── examples/physics/     a headless physics scene on Box3D, the reference backend or the GPU backend, with two cameras, checked

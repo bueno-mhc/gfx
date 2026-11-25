@@ -41,12 +41,23 @@
       "displayName": "Profile - Release with the profiler on (measurements, benchmarks)",
       "inherits": "msys2-ucrt64",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "GFX_PROFILER": "ON" }
+    },
+    {
+      "name": "coverage",
+      "displayName": "Coverage - Debug with --coverage, no examples or benchmarks (tools/coverage_summary.py reads it)",
+      "inherits": "msys2-ucrt64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug", "GFX_PROFILER": "ON",
+        "CMAKE_C_FLAGS": "--coverage", "CMAKE_CXX_FLAGS": "--coverage", "CMAKE_EXE_LINKER_FLAGS": "--coverage",
+        "GFX_BUILD_EXAMPLES": "OFF", "GFX_BUILD_BENCHMARKS": "OFF"
+      }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
-    { "name": "profile", "configurePreset": "profile" }
+    { "name": "profile", "configurePreset": "profile" },
+    { "name": "coverage", "configurePreset": "coverage" }
   ],
   "testPresets": [
     {
@@ -64,6 +75,12 @@
     {
       "name": "profile",
       "configurePreset": "profile",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": "" }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
       "output": { "outputOnFailure": true },
       "execution": { "jobs": "" }
     }

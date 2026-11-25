@@ -11,6 +11,7 @@ module gfx.animation.system;
 import std;
 import gfx.core.handles;
 import gfx.core.jobs;
+import gfx.core.log;
 import gfx.core.math;
 import gfx.profiler;
 import gfx.animation.enums;
@@ -69,6 +70,16 @@ struct AnimationLibrary::Storage
     std::vector<SkinnedMeshView> meshes{};
     std::vector<SkinHandle> mesh_skins{};
     std::vector<std::unique_ptr<AnimationGraph>> graphs{};
+
+    /// A file added with add_asset_file(): what it held when last read and when it was written.
+    struct WatchedFile
+    {
+        std::filesystem::path path{};
+        std::filesystem::file_time_type written{};
+        AssetContents contents{};
+    };
+    std::vector<WatchedFile> watched{};
+    std::uint64_t generation = 0;
 };
 
 AnimationLibrary::AnimationLibrary()
@@ -139,6 +150,121 @@ AnimationLibrary::add_asset(std::span<const std::byte> blob) -> AssetContents
     }
     storage.blobs.push_back(std::move(copy));
     return contents;
+}
+
+auto
+AnimationLibrary::add_asset_file(const std::filesystem::path& path) -> AssetContents
+{
+    // Read, added, remembered with its time of writing.
+    const std::vector<std::byte> bytes = load_asset_file(path);
+    AssetContents contents = add_asset(bytes);
+    std::error_code error;
+    const std::filesystem::file_time_type written = std::filesystem::last_write_time(path, error);
+    m_storage->watched.push_back({.path = path, .written = error ? std::filesystem::file_time_type{} : written, .contents = contents});
+    return contents;
+}
+
+auto
+AnimationLibrary::poll_changes() -> std::vector<AssetReload>
+{
+    std::vector<AssetReload> reloads;
+    if constexpr (!DEBUG_BUILD)
+    {
+        return reloads;
+    }
+    Storage& storage = *m_storage;
+    for (Storage::WatchedFile& file : storage.watched)
+    {
+        // Only files written since they were read.
+        std::error_code error;
+        const std::filesystem::file_time_type written = std::filesystem::last_write_time(file.path, error);
+        if (error || written == file.written)
+        {
+            continue;
+        }
+        file.written = written;
+        AssetReload& reload = reloads.emplace_back(AssetReload{.path = file.path});
+
+        // Read and validated in an aligned copy.
+        std::vector<std::byte> bytes;
+        try
+        {
+            bytes = load_asset_file(file.path);
+        }
+        catch (const AnimationError& failure)
+        {
+            reload.result = AssetReloadResult::UNREADABLE;
+            reload.message = failure.what();
+            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: unreadable", file.path.string());
+            continue;
+        }
+        AlignedBlob copy{.bytes = std::unique_ptr<std::byte, AlignedDelete>{static_cast<std::byte*>(::operator new(std::max<std::size_t>(bytes.size(), 1),
+                                                                                                                  std::align_val_t{ANIMATION_ASSET_ALIGNMENT}))},
+                         .size = bytes.size()};
+        std::ranges::copy(bytes, copy.bytes.get());
+        const std::expected<AnimationAssetView, AssetReadError> view = AnimationAssetView::parse(std::span<const std::byte>{copy.bytes.get(), copy.size});
+        if (!view)
+        {
+            reload.result = AssetReloadResult::UNREADABLE;
+            reload.message = describe_asset_error(view.error());
+            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: {}", file.path.string(), reload.message);
+            continue;
+        }
+
+        // The same skeletons, or nothing is replaced.
+        bool same_skeletons = view->skeleton_count() == file.contents.skeletons.size();
+        for (std::uint32_t index = 0; same_skeletons && index < view->skeleton_count(); ++index)
+        {
+            same_skeletons = view->skeleton(index).hash() == storage.skeletons[file.contents.skeletons[index].index(handle_key())].hash();
+        }
+        if (!same_skeletons)
+        {
+            reload.result = AssetReloadResult::REFUSED;
+            reload.message = "its skeletons changed: create the characters again with a library holding the new asset";
+            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: its skeletons changed", file.path.string());
+            continue;
+        }
+
+        // Clips matched by name and skeleton replaced behind their handles; new ones added.
+        for (std::uint32_t index = 0; index < view->clip_count(); ++index)
+        {
+            const ClipView clip = view->clip(index);
+            const auto old = std::ranges::find_if(file.contents.clips, [&](ClipHandle handle) {
+                return storage.clips[handle.index(handle_key())].name() == clip.name();
+            });
+            if (old != file.contents.clips.end() && storage.clips[old->index(handle_key())].skeleton_hash() == clip.skeleton_hash())
+            {
+                storage.clips[old->index(handle_key())] = clip;
+                ++reload.clips;
+            }
+            else if (old == file.contents.clips.end())
+            {
+                file.contents.clips.push_back(ClipHandle::create(handle_key(), static_cast<std::uint32_t>(storage.clips.size()), 1));
+                storage.clips.push_back(clip);
+            }
+        }
+        if (view->skin_count() != 0 || view->mesh_count() != 0)
+        {
+            reload.message = "skins and meshes are not reloaded";
+        }
+        storage.blobs.push_back(std::move(copy));
+        ++storage.generation;
+        log_message(LogSeverity::INFORMATION, "gfx::animation::ASSETS", "{} reloaded: {} clips replaced", file.path.string(), reload.clips);
+    }
+    return reloads;
+}
+
+auto
+AnimationLibrary::generation() const noexcept -> std::uint64_t
+{
+    return m_storage->generation;
+}
+
+auto
+AnimationLibrary::watched_contents(const std::filesystem::path& path) const noexcept -> const AssetContents*
+{
+    const auto found = std::ranges::find(m_storage->watched, path, &Storage::WatchedFile::path);
+    return found == m_storage->watched.end() ? nullptr : &found->contents;
 }
 
 auto
@@ -341,6 +467,7 @@ struct AnimationSystem::CharacterState
     CharacterMotion motion{};
     ProceduralOutput procedural_output{};
     std::vector<ClipHandle> slot_clips{};
+    std::vector<ClipSlotBinding> clip_bindings{}; ///< What it was created with (rebound after a hot reload).
     bool gpu_registered = false;
     bool texture_played = false;
     AnimationEventQueue events;
@@ -377,6 +504,9 @@ struct AnimationSystem::State
     CpuAnimationResolver resolver{};
     GpuSkinningConnection* gpu = nullptr;
     std::uint32_t alive = 0;
+    std::uint64_t library_generation = 0;           ///< The library's generation the characters' clips were bound in.
+    AnimationFrameProblem last_problems = AnimationFrameProblem::NONE; ///< Logged when they start.
+    std::vector<ClipBinding> rebind_scratch{};
 
     explicit State(std::uint32_t event_capacity)
         : events{event_capacity}
@@ -389,6 +519,7 @@ AnimationSystem::AnimationSystem(const AnimationLibrary& library,
     : m_state{std::make_unique<State>(description.event_capacity)}
 {
     m_state->library = &library;
+    m_state->library_generation = library.generation();
     m_state->description = description;
     m_state->description.characters_per_job = std::max(1U, description.characters_per_job);
 }
@@ -410,6 +541,7 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
     }
     auto character = std::make_unique<CharacterState>(state.description.events_per_character);
     character->instance = std::make_unique<AnimationGraphInstance>(graph, skeleton, bindings);
+    character->clip_bindings.assign(description.clips.begin(), description.clips.end());
     // The clip of each of the graph's slots (texture playback names the heaviest one).
     for (const ClipSlotName& slot_name : graph.clip_slots())
     {
@@ -587,6 +719,30 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
         }
     }
     report.characters = static_cast<std::uint32_t>(state.active.size());
+
+    // After a hot reload the characters play the library's new clips (reload frames only: this allocates).
+    if (state.library->generation() != state.library_generation)
+    {
+        state.library_generation = state.library->generation();
+        for (const std::uint32_t slot : state.active)
+        {
+            CharacterState& character = *state.slots[slot];
+            state.rebind_scratch.clear();
+            try
+            {
+                for (const ClipSlotBinding& binding : character.clip_bindings)
+                {
+                    state.rebind_scratch.push_back({.slot = binding.slot, .clip = state.library->clip(binding.clip)});
+                }
+                report.rebound += character.instance->rebind_clips(state.rebind_scratch) ? 1U : 0U;
+            }
+            catch (...)
+            {
+                // A handle the library no longer knows or no memory: the character keeps its clips.
+            }
+        }
+        log_message(LogSeverity::INFORMATION, "gfx::animation::CPU_RESOLVER", "{} characters rebound their clips after a reload", report.rebound);
+    }
 
     // Choices: the character's override, the global one, else the policy; what cannot be honored falls back; intervals; the
     // budget demotes the lowest priorities (the highest slots first among equals).
@@ -790,6 +946,29 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
     }
     report.probes_cast = state.probes_cast;
     state.last_delta = frame.delta_seconds > 0.0F ? frame.delta_seconds : state.last_delta;
+
+    // What went wrong, logged when it starts (not every frame it lasts).
+    report.problems = (report.events_dropped > 0 ? AnimationFrameProblem::EVENTS_DROPPED : AnimationFrameProblem::NONE)
+                      | (report.demoted > 0 ? AnimationFrameProblem::BUDGET_DEMOTIONS : AnimationFrameProblem::NONE)
+                      | (report.fallbacks > 0 ? AnimationFrameProblem::FALLBACKS : AnimationFrameProblem::NONE)
+                      | (report.rebound > 0 ? AnimationFrameProblem::CLIPS_REBOUND : AnimationFrameProblem::NONE);
+    const AnimationFrameProblem started = report.problems & ~state.last_problems;
+    state.last_problems = report.problems;
+    if ((started & AnimationFrameProblem::EVENTS_DROPPED) != AnimationFrameProblem::NONE)
+    {
+        log_message(LogSeverity::WARNING, "gfx::animation::CPU_RESOLVER", "{} events dropped: a queue is full (raise events_per_character or event_capacity)",
+                    report.events_dropped);
+    }
+    if ((started & AnimationFrameProblem::BUDGET_DEMOTIONS) != AnimationFrameProblem::NONE)
+    {
+        log_message(LogSeverity::INFORMATION, "gfx::animation::CPU_RESOLVER", "the CPU budget kept {} characters at their previous pose", report.demoted);
+    }
+    if ((started & AnimationFrameProblem::FALLBACKS) != AnimationFrameProblem::NONE)
+    {
+        log_message(LogSeverity::WARNING, "gfx::animation::CPU_RESOLVER",
+                    "{} characters' choices could not be honored (no GPU resolver able to, or refused): they are evaluated and skinned on the CPU",
+                    report.fallbacks);
+    }
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     PROFILE_COUNTER("Animation: characters evaluated", report.evaluated);
     return report;

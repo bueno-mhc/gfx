@@ -11,3 +11,14 @@ export import :scene;
 export import :settings;
 export import :registry;
 export import :compiler;
+
+import std;
+
+namespace gfx::animation
+{
+
+/// Why assimp must not read the glTF source @p source — cgltf finds it invalid, or a skin has no inverseBindMatrices (optional
+/// in glTF 2.0, dereferenced unconditionally by assimp 6.0.6's glTF2 importer: found by the importers' fuzzer) —, or nothing.
+[[nodiscard]] auto gltf_unsafe_for_assimp(const ImportSource& source) -> std::optional<std::string>;
+
+} // namespace gfx::animation

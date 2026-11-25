@@ -412,6 +412,37 @@ GltfImporter::import(const ImportSource& source) const -> std::expected<Imported
 } // namespace
 
 auto
+gltf_unsafe_for_assimp(const ImportSource& source) -> std::optional<std::string>
+{
+    // Parsed, its buffers loaded and validated by cgltf, then every skin's inverse bind matrices present.
+    cgltf_options options{};
+    DataOwner owner;
+    const std::string path = source.path.string();
+    cgltf_result result = cgltf_parse(&options, source.bytes.data(), source.bytes.size(), &owner.data);
+    if (result == cgltf_result_success)
+    {
+        result = cgltf_load_buffers(&options, owner.data, path.c_str());
+    }
+    if (result == cgltf_result_success)
+    {
+        result = cgltf_validate(owner.data);
+    }
+    if (result != cgltf_result_success)
+    {
+        return std::format("cgltf finds it invalid: {}", describe(result));
+    }
+    for (std::size_t index = 0; index < owner.data->skins_count; ++index)
+    {
+        if (owner.data->skins[index].inverse_bind_matrices == nullptr)
+        {
+            return std::format("skin {} has no inverseBindMatrices (optional in glTF 2.0, which assimp 6.0.6 dereferences): read it with the glTF importer",
+                               index);
+        }
+    }
+    return std::nullopt;
+}
+
+auto
 make_gltf_importer() -> std::unique_ptr<ImporterPlugin>
 {
     return std::make_unique<GltfImporter>();

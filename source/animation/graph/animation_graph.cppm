@@ -130,6 +130,11 @@ public:
         return *m_graph;
     }
 
+    /// @brief Plays @p clips from now on (a hot reload replaced them): every slot's clip swapped, the sampling cursors reset,
+    ///        each clip's time kept within its new duration. Nothing changes when a slot is unbound or a clip animates another
+    ///        skeleton (returns false). Allocates when the clips have more tracks than before.
+    auto rebind_clips(std::span<const ClipBinding> clips) -> bool;
+
     /// @brief Sets FLOAT, INTEGER or BOOLEAN parameter @p parameter (an index from find_parameter()).
     void set_parameter(GraphIndex parameter,
                        float value) noexcept;

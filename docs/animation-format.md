@@ -189,7 +189,7 @@ A **mesh record** (80 bytes; `SkinnedMeshView::Parts`):
 | 72 | 8 bytes | reserved (0) |
 
 Checked: name and flags; a static mesh has no skin and no palette, a skinned one 4 or 8 influences, a skin of the asset
-and a palette within it; whole triangles; morph targets and deltas both present or both absent; every array in place;
+and a palette within it; whole triangles; morph deltas only with morph targets (targets without deltas — every delta zero — are valid); every array in place;
 positions and UVs finite; every joint within the palette and every vertex's weights summing to 65535; every index naming a
 vertex; morph offsets from 0 to the delta count, never decreasing, each vertex's deltas in increasing target order, below
 the target count, finite.

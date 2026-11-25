@@ -2,11 +2,18 @@
 // the weight below each joint carried, gains from the pair's inertias shared among the muscles meeting at a part), the root
 // assist (the body's weight and springs toward the root's animated pose), impact weakening and recovery, guards, fall detection,
 // and the system running many controllers.
+module;
+
+#define GFX_PROFILE_CATEGORY ::gfx::profiler::ProfilerCategory::ANIMATION
+#include <gfx/profiler.hpp>
+
 module gfx.animation.physics;
 
 import std;
+import gfx.core.log;
 import gfx.core.math;
 import gfx.core.jobs;
+import gfx.profiler;
 import gfx.animation;
 import gfx.physics.interface;
 
@@ -226,6 +233,8 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
     m_reset_requested = broken || m_separated_steps >= m_description.separation_steps;
     if (m_reset_requested)
     {
+        log_message(LogSeverity::WARNING, "gfx::animation::RAGDOLL", "a ragdoll is reset to the animated pose: {}",
+                    broken ? "a body's state is not finite" : "a joint stayed separated");
         return;
     }
 
@@ -242,6 +251,7 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
     {
         m_fallen = true;
         m_mode = RagdollMode::PASSIVE;
+        log_message(LogSeverity::INFORMATION, "gfx::animation::RAGDOLL", "a ragdoll fell (tilt {:.2f} rad): its controller goes limp", tilt);
     }
     m_report.fallen = m_fallen;
     if (m_mode == RagdollMode::PASSIVE)
@@ -524,6 +534,7 @@ RagdollSystem::before_step(std::span<RagdollEntry> entries,
                            float seconds)
 {
     // Torques computed in parallel (each controller touches only itself), then recorded in entry order.
+    PROFILE_SCOPE("Animation: ragdoll controllers");
     const std::uint64_t step = m_steps++;
     const auto compute = [&](std::uint32_t begin, std::uint32_t end) {
         for (std::uint32_t index = begin; index < end; ++index)

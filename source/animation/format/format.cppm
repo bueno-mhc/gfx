@@ -1212,9 +1212,10 @@ AnimationAssetView::check_meshes(std::uint64_t section,
         {
             return malformed(record + MeshRecord::SKIN, item, m_skin_count, skin, "a static mesh has a skin, or a skinned mesh's skin, influences or palette size is invalid");
         }
-        if (index_count % 3 != 0 || (targets == 0) != (deltas == 0))
+        // Morph targets may have no delta (every one zero: the runtime keeps none), deltas need targets.
+        if (index_count % 3 != 0 || (targets == 0 && deltas != 0))
         {
-            return malformed(record + MeshRecord::INDEX_COUNT, item, 0, index_count, "the indices are not whole triangles, or morph deltas and targets disagree");
+            return malformed(record + MeshRecord::INDEX_COUNT, item, 0, index_count, "the indices are not whole triangles, or morph deltas have no target");
         }
         const std::uint64_t skinned = std::uint64_t{vertices} * influences;
         if (!array_fits(word(MeshRecord::POSITIONS), std::uint64_t{vertices} * 12, 4) || !array_fits(word(MeshRecord::NORMALS), std::uint64_t{vertices} * 4, 4)
