@@ -407,17 +407,24 @@ DefaultExecutionPolicy::choose_path(const CharacterView& character,
                                     const FrameContext&) const noexcept -> ExecutionChoice
 {
     const SkinningPath skinning = character.has_mesh ? m_description.skinning : SkinningPath::NONE;
+    // Evaluated on the GPU every frame where the bands evaluate (its CPU work is the graph's control only).
+    const bool gpu = m_description.gpu_evaluation && character.gpu_evaluation && !character.needs_cpu_pose
+                     && (skinning == SkinningPath::GPU_COMPUTE || skinning == SkinningPath::GPU_VERTEX);
+    const auto evaluated = [&](std::uint8_t interval) -> ExecutionChoice {
+        return gpu ? ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = skinning, .update_interval = 1}
+                   : ExecutionChoice{.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = interval};
+    };
     if (character.needs_cpu_pose || character.screen_coverage >= m_description.full_rate_coverage)
     {
-        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 1};
+        return evaluated(1);
     }
     if (character.screen_coverage >= m_description.half_rate_coverage)
     {
-        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 2};
+        return evaluated(2);
     }
     if (character.screen_coverage >= m_description.quarter_rate_coverage)
     {
-        return {.joints = JointSource::CPU_EVALUATION, .skinning = skinning, .update_interval = 4};
+        return evaluated(4);
     }
     return {.joints = JointSource::SKIPPED, .skinning = SkinningPath::NONE, .update_interval = 1};
 }
@@ -468,7 +475,13 @@ struct AnimationSystem::CharacterState
     ProceduralOutput procedural_output{};
     std::vector<ClipHandle> slot_clips{};
     std::vector<ClipSlotBinding> clip_bindings{}; ///< What it was created with (rebound after a hot reload).
+    SkeletonHandle skeleton_handle{};
     bool gpu_registered = false;
+    bool gpu_evaluable = false;                 ///< The GPU resolver can evaluate its pose.
+    bool needs_cpu_pose = false;                ///< Its pose is read on the CPU: never GPU_EVALUATION.
+    bool gpu_evaluated = false;                 ///< This update's pose was evaluated on the GPU.
+    bool evaluation_refused = false;            ///< GPU_EVALUATION this update, evaluated on the CPU instead.
+    std::unique_ptr<PoseProgram> program{};     ///< Its pose program (GPU_EVALUATION), made when registered.
     bool texture_played = false;
     AnimationEventQueue events;
     Transform world{};
@@ -499,6 +512,8 @@ struct AnimationSystem::State
     float last_delta = 1.0F / 60.0F;
     std::uint32_t probes_cast = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> budget_order{};
+    std::vector<std::uint32_t> cpu_work{};      ///< This update's characters worked on the scheduler.
+    std::vector<std::uint32_t> gpu_work{};      ///< This update's GPU_EVALUATION characters (the calling thread).
     AnimationEventQueue events;
     AnimationFrameReport report{};
     CpuAnimationResolver resolver{};
@@ -549,6 +564,8 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
         character->slot_clips.push_back(bound == description.clips.end() ? ClipHandle{} : bound->clip);
     }
     character->skeleton = skeleton;
+    character->skeleton_handle = description.skeleton;
+    character->needs_cpu_pose = description.needs_cpu_pose;
     character->model.assign(skeleton.joint_count(), AffineMatrix{});
     if (description.mesh.is_valid())
     {
@@ -631,13 +648,29 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
     state.active.reserve(state.slots.size());
     state.adaptive.reserve(state.slots.size());
     state.budget_order.reserve(state.slots.size());
+    state.cpu_work.reserve(state.slots.size());
+    state.gpu_work.reserve(state.slots.size());
     ++state.alive;
     const CharacterHandle handle = CharacterHandle::create(handle_key(), slot, state.slots[slot]->generation);
     if (state.gpu != nullptr && state.slots[slot]->mesh_handle.is_valid())
     {
-        state.slots[slot]->gpu_registered = state.gpu->register_character(handle, state.slots[slot]->mesh_handle);
+        register_with_gpu(*state.gpu, handle, *state.slots[slot]);
     }
     return Character{*this, handle};
+}
+
+void
+AnimationSystem::register_with_gpu(GpuSkinningConnection& connection,
+                                   CharacterHandle handle,
+                                   CharacterState& character)
+{
+    // Skinned there, then (when it can) evaluated there: its program's storage made now (updates allocate nothing).
+    character.gpu_registered = connection.register_character(handle, character.mesh_handle);
+    character.gpu_evaluable = character.gpu_registered && connection.register_evaluation(handle, character.skeleton_handle, character.slot_clips);
+    if (character.gpu_evaluable && character.program == nullptr)
+    {
+        character.program = std::make_unique<PoseProgram>();
+    }
 }
 
 void
@@ -669,7 +702,12 @@ AnimationSystem::attach_gpu_resolver(GpuSkinningConnection* connection)
         {
             state.gpu->release_character(handle);
         }
-        character.gpu_registered = connection != nullptr && connection->register_character(handle, character.mesh_handle);
+        character.gpu_registered = false;
+        character.gpu_evaluable = false;
+        if (connection != nullptr)
+        {
+            register_with_gpu(*connection, handle, character);
+        }
     }
     state.gpu = connection;
 }
@@ -758,8 +796,9 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                      .screen_coverage = distance > 1.0e-4F ? character.bounding_radius * frame.projection_scale / distance
                                                                            : std::numeric_limits<float>::max(),
                                      .distance = distance,
-                                     .needs_cpu_pose = character.procedural != nullptr,
+                                     .needs_cpu_pose = character.procedural != nullptr || character.needs_cpu_pose,
                                      .has_mesh = character.mesh.vertex_count() > 0,
+                                     .gpu_evaluation = state.gpu != nullptr && character.gpu_evaluable,
                                      .joint_count = character.skeleton.joint_count(),
                                      .vertex_count = character.mesh.vertex_count(),
                                      .priority = character.priority};
@@ -784,8 +823,16 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
             {
                 choice.skinning = SkinningPath::NONE;
             }
+            if (choice.joints == JointSource::GPU_EVALUATION
+                && (!view.gpu_evaluation || view.needs_cpu_pose || (choice.skinning != SkinningPath::GPU_COMPUTE && choice.skinning != SkinningPath::GPU_VERTEX)))
+            {
+                // Evaluated on the GPU only by a resolver holding its skeleton and clips, skinned there, its pose not read here.
+                choice.joints = JointSource::CPU_EVALUATION;
+                ++report.fallbacks;
+            }
             const std::uint32_t interval = std::max<std::uint32_t>(1, choice.update_interval);
-            if (choice.joints == JointSource::CPU_EVALUATION && character.ever_evaluated && (frame.frame + slot) % interval != 0)
+            if ((choice.joints == JointSource::CPU_EVALUATION || choice.joints == JointSource::GPU_EVALUATION) && character.ever_evaluated
+                && (frame.frame + slot) % interval != 0)
             {
                 choice.joints = JointSource::PREVIOUS_POSE;
             }
@@ -827,20 +874,38 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
     }
     {
         PROFILE_SCOPE("Animation: characters");
-        const auto work = [&](std::uint32_t begin, std::uint32_t end) {
-            for (std::uint32_t index = begin; index < end; ++index)
+        const auto work_on = [&](std::uint32_t slot) {
             {
-                const std::uint32_t slot = state.active[index];
                 CharacterState& character = *state.slots[slot];
                 character.events.clear();
                 character.cpu_skinned = false;
                 character.gpu_skinned = false;
                 character.gpu_refused = false;
                 character.texture_played = false;
+                character.gpu_evaluated = false;
+                character.evaluation_refused = false;
                 AnimationEventQueue* events = character.wants_events ? &character.events : nullptr;
+                const bool gpu_evaluation = character.choice.joints == JointSource::GPU_EVALUATION;
                 const bool evaluate = character.choice.joints == JointSource::CPU_EVALUATION;
                 character.result = character.instance->update(frame.delta_seconds, events, slot, evaluate);
                 character.root_motion = character.result.root_motion;
+                if (gpu_evaluation)
+                {
+                    // The graph's evaluation as a program for the GPU resolver: no pose here.
+                    character.gpu_evaluated =
+                        character.instance->emit_program(*character.program)
+                        && state.gpu->submit_program(CharacterHandle::create(handle_key(), slot, character.generation), character.choice.skinning,
+                                                     *character.program, character.morph_weights);
+                    if (character.gpu_evaluated)
+                    {
+                        character.ever_evaluated = true;
+                        character.gpu_skinned = true;
+                        return;
+                    }
+                    // Not this time (an inertializing state machine, a full frame): evaluated on the CPU.
+                    character.evaluation_refused = true;
+                    character.result.clips_sampled += character.instance->evaluate_pose();
+                }
                 if (character.choice.joints == JointSource::TEXTURE_PLAYBACK)
                 {
                     // The graph's heaviest clip, its time and rate to the GPU resolver: no joint work here.
@@ -863,11 +928,11 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                                       definition.nodes[heaviest].speed, character.morph_weights);
                     character.gpu_refused = !character.texture_played;
                     character.gpu_skinned = character.texture_played;
-                    continue;
+                    return;
                 }
-                if (!evaluate)
+                if (!evaluate && !gpu_evaluation)
                 {
-                    continue;
+                    return;
                 }
                 character.ever_evaluated = true;
                 std::span<const SoaJointTransform> local = character.instance->pose();
@@ -905,7 +970,30 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 character.cpu_skinned = item.skinning == SkinningPath::CPU || character.gpu_refused;
             }
         };
-        for_each_range(state.description.scheduler, state.active.size(), state.description.characters_per_job, work);
+        // GPU_EVALUATION characters on the calling thread (their control only: no worker threads), the others in ranges.
+        state.cpu_work.clear();
+        state.gpu_work.clear();
+        for (const std::uint32_t slot : state.active)
+        {
+            (state.slots[slot]->choice.joints == JointSource::GPU_EVALUATION ? state.gpu_work : state.cpu_work).push_back(slot);
+        }
+        {
+            PROFILE_SCOPE("Animation: GPU-evaluated characters");
+            for (const std::uint32_t slot : state.gpu_work)
+            {
+                work_on(slot);
+            }
+        }
+        const auto work = [&](std::uint32_t begin, std::uint32_t end) {
+            for (std::uint32_t index = begin; index < end; ++index)
+            {
+                work_on(state.cpu_work[index]);
+            }
+        };
+        if (!state.cpu_work.empty())
+        {
+            for_each_range(state.description.scheduler, state.cpu_work.size(), state.description.characters_per_job, work);
+        }
     }
     if (state.gpu != nullptr)
     {
@@ -932,6 +1020,11 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 case JointSource::PREVIOUS_POSE: ++report.previous_pose; break;
                 case JointSource::SKIPPED: ++report.skipped; break;
                 case JointSource::TEXTURE_PLAYBACK: report.texture_played += character.texture_played ? 1U : 0U; break;
+                case JointSource::GPU_EVALUATION:
+                    report.gpu_evaluated += character.gpu_evaluated ? 1U : 0U;
+                    report.evaluated += character.evaluation_refused ? 1U : 0U;
+                    report.fallbacks += character.evaluation_refused ? 1U : 0U;
+                    break;
             }
             report.cpu_skinned += character.cpu_skinned ? 1U : 0U;
             report.gpu_skinned += character.gpu_skinned ? 1U : 0U;
@@ -1088,6 +1181,12 @@ AnimationSystem::run_probes(const GroundProbe* probe) noexcept
     };
     for_each_range(state.description.scheduler, state.adaptive.size(), state.description.characters_per_job, work);
     state.probes_cast = cast.load(std::memory_order_relaxed);
+}
+
+void
+Character::set_needs_cpu_pose(bool needed) noexcept
+{
+    slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).needs_cpu_pose = needed;
 }
 
 void

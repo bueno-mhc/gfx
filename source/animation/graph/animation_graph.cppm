@@ -114,6 +114,35 @@ struct GraphUpdateResult
     std::uint32_t transitions_started = 0; ///< Transitions that started.
 };
 
+/// @brief A command of a pose program: 16 bytes, the layout the GPU reads (gfx.animation.gpu's evaluation pass).
+struct PoseCommand
+{
+    PoseCommandKind kind = PoseCommandKind::SAMPLE; ///< What it does.
+    std::uint8_t output = 0;      ///< The register it writes (OVERRIDE, ADDITIVE: the base it also reads).
+    std::uint8_t input = 0;       ///< OVERRIDE, ADDITIVE: the layer's register; BLEND: how many registers it averages.
+    std::uint8_t reserved = 0;    ///< 0.
+    std::uint16_t operand = 0;    ///< SAMPLE: the clip slot; BLEND: its first weight; OVERRIDE, ADDITIVE: the mask (or NO_POSE_MASK).
+    std::uint16_t reserved_2 = 0; ///< 0.
+    float value = 0.0F;           ///< SAMPLE: the clip's time; OVERRIDE, ADDITIVE: the layer's weight.
+    std::uint32_t reserved_3 = 0; ///< 0.
+};
+static_assert(sizeof(PoseCommand) == 16);
+
+/// @brief An animation graph's pose evaluation as commands over pose registers, in the order the CPU evaluates it
+///        (AnimationGraphInstance::emit_program()): run per joint by the GPU, register 0 the result.
+struct PoseProgram
+{
+    std::array<PoseCommand, MAXIMUM_POSE_COMMANDS> commands{}; ///< The commands, the first command_count in use.
+    std::uint32_t command_count = 0;                            ///< Commands in use.
+    std::array<float, MAXIMUM_POSE_WEIGHTS> weights{};          ///< BLEND weights (each BLEND's in its registers' order).
+    std::array<std::uint8_t, MAXIMUM_POSE_WEIGHTS> blend_registers{}; ///< The register each BLEND weight applies to.
+    std::uint32_t weight_count = 0;                             ///< Weights in use.
+    std::array<const JointMask*, MAXIMUM_GRAPH_MASKS> masks{};  ///< The masks OVERRIDE and ADDITIVE commands name.
+    std::uint32_t mask_count = 0;                               ///< Masks in use.
+    std::span<const SoaJointTransform> snapshot{};             ///< SNAPSHOT's pose (the instance's stored snapshot).
+    std::uint32_t registers = 0;                                ///< Registers the commands use.
+};
+
 /// @brief One character's state of a graph.
 class AnimationGraphInstance
 {
@@ -166,6 +195,16 @@ public:
                 AnimationEventQueue* events,
                 std::uint32_t source,
                 bool evaluate_pose) noexcept -> GraphUpdateResult;
+
+    /// @brief Writes the pose evaluation of the last update (made with or without a pose) into @p program: the same
+    ///        samples, blends, layers and crossfades the CPU's evaluation makes, in its order. @return false when the pose
+    ///        cannot be a program this time — a state machine inertializing (AG1), more than MAXIMUM_POSE_REGISTERS registers,
+    ///        commands or weights — (evaluate it on the CPU: evaluate_pose()). Allocates nothing.
+    [[nodiscard]] auto emit_program(PoseProgram& program) const noexcept -> bool;
+
+    /// @brief Evaluates the pose of the last update (made without one) on the CPU: pose() is then current.
+    /// @return The CLIP nodes it sampled.
+    auto evaluate_pose() noexcept -> std::uint32_t;
 
     /// @brief The local pose the last evaluating update made.
     [[nodiscard]] auto pose() const noexcept -> std::span<const SoaJointTransform>
@@ -257,6 +296,9 @@ private:
     void evaluate_machine(GraphIndex node,
                           std::uint32_t output,
                           GraphUpdateResult& result) noexcept;
+    auto emit(GraphIndex node,
+              std::uint32_t output,
+              PoseProgram& program) const noexcept -> bool;
 
     const AnimationGraph* m_graph = nullptr;
     SkeletonView m_skeleton{};

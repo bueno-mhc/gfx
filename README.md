@@ -1489,15 +1489,16 @@ application's own camera (off-axis stereo, jittered projections) derives from `C
 clips sampled and blended with SIMD, graphs (blends, blend spaces, layers, masks, additive layers, state machines with
 crossfades and inertialization, sync groups, root motion, events) **checked at compile time** when written in code, and an
 `AnimationSystem` that updates every character on a job scheduler without allocating, choosing per character and per frame where
-its joints and vertices are computed — evaluated on the CPU, played from a bone texture, kept or skipped; skinned on the CPU,
-by one GPU compute pass, or in the application's vertex shaders. Inverse kinematics (two-bone, FABRIK, full-body), adaptive
+its joints and vertices are computed — evaluated on the CPU, evaluated on the GPU (the graph's control on the CPU, its pose as
+a program the GPU resolver runs), played from a bone texture, kept or skipped; skinned on the CPU, by one GPU compute pass, or in
+the application's vertex shaders. Inverse kinematics (two-bone, FABRIK, full-body), adaptive
 movement (feet on uneven ground, slopes, stairs, balance) and ragdolls (passive and active, blended with the animation) are in
 the same libraries. The runtime depends on the core library and the profiler only; the bridges add the rest:
 
 | Target | Import | Adds |
 |---|---|---|
 | `gfx::animation_import` | `import gfx.animation.import;` | importers (glTF through cgltf, FBX and OBJ through ufbx, BVH, Collada and more through assimp) and the asset compiler; `gfx_add_animation_assets()` imports at build time into a `.gfxanim` file or a module holding it |
-| `gfx::animation_gpu` | `import gfx.animation.gpu;` | the GPU resolver: compute skinning bit-exact with the CPU, palettes for vertex shaders, bone, vertex-animation and morph textures, crowds played from textures |
+| `gfx::animation_gpu` | `import gfx.animation.gpu;` | the GPU resolver: pose evaluation on the GPU (clips, blends, layers, additives, crossfades, snapshots; no CPU pose), compute skinning bit-exact with the CPU, palettes for vertex shaders, bone, vertex-animation and morph textures, crowds played from textures |
 | `gfx::animation_physics` | `import gfx.animation.physics;` | ground probes answered by a physics world, ragdolls, active ragdolls (stable PD muscles, a root assist, stagger and recovery) |
 
 ```cpp

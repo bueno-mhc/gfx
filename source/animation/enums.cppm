@@ -222,6 +222,17 @@ enum class JointSource : std::uint8_t
     TEXTURE_PLAYBACK, ///< The GPU samples a baked bone matrix texture: no joint work on the CPU.
     PREVIOUS_POSE,    ///< The last pose kept (update-rate level of detail).
     SKIPPED,          ///< Culled: times advance (and events, when wanted), nothing is produced.
+    GPU_EVALUATION,   ///< The graph's control on the CPU, its pose evaluated on the GPU (a pose program): no CPU pose.
+};
+
+/// @brief A command of a pose program (the evaluation of an animation graph, run on the GPU).
+enum class PoseCommandKind : std::uint8_t
+{
+    SAMPLE,   ///< A clip sampled at a time into a register (the rest pose under it, the identity for an additive clip).
+    BLEND,    ///< Consecutive registers averaged by weights into the first (the rest pose where they weigh nothing).
+    OVERRIDE, ///< A register blended over another at a weight, per joint by a mask.
+    ADDITIVE, ///< A register's deltas applied to another at a weight, per joint by a mask.
+    SNAPSHOT, ///< The character's stored pose snapshot into a register.
 };
 
 /// @brief Where a character's vertices are skinned this frame.
@@ -396,6 +407,18 @@ inline constexpr std::uint16_t NO_GRAPH_NODE = 0xFFFF;
 
 /// @brief Events of clips contributing less than this weight are not reported (graphs may change it).
 inline constexpr float DEFAULT_EVENT_WEIGHT_THRESHOLD = 0.5F;
+
+/// @brief Commands of a pose program, at most.
+inline constexpr std::uint32_t MAXIMUM_POSE_COMMANDS = 128;
+
+/// @brief Blend weights of a pose program, at most.
+inline constexpr std::uint32_t MAXIMUM_POSE_WEIGHTS = 256;
+
+/// @brief Pose registers a pose program uses, at most (its graph's pose buffers: deeper graphs are evaluated on the CPU).
+inline constexpr std::uint32_t MAXIMUM_POSE_REGISTERS = 16;
+
+/// @brief "No mask" in a pose command.
+inline constexpr std::uint16_t NO_POSE_MASK = 0xFFFF;
 
 /// @brief Joints of a FABRIK chain, at most.
 inline constexpr std::uint32_t MAXIMUM_FABRIK_JOINTS = 16;
@@ -667,6 +690,20 @@ struct EnumerationTraits<animation::JointSource>
         EnumeratorName{animation::JointSource::TEXTURE_PLAYBACK, "TEXTURE_PLAYBACK"},
         EnumeratorName{animation::JointSource::PREVIOUS_POSE, "PREVIOUS_POSE"},
         EnumeratorName{animation::JointSource::SKIPPED, "SKIPPED"},
+        EnumeratorName{animation::JointSource::GPU_EVALUATION, "GPU_EVALUATION"},
+    };
+};
+
+template<>
+struct EnumerationTraits<animation::PoseCommandKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{animation::PoseCommandKind::SAMPLE, "SAMPLE"},
+        EnumeratorName{animation::PoseCommandKind::BLEND, "BLEND"},
+        EnumeratorName{animation::PoseCommandKind::OVERRIDE, "OVERRIDE"},
+        EnumeratorName{animation::PoseCommandKind::ADDITIVE, "ADDITIVE"},
+        EnumeratorName{animation::PoseCommandKind::SNAPSHOT, "SNAPSHOT"},
     };
 };
 
@@ -827,4 +864,5 @@ static_assert(verify<animation::RagdollMode>(), "EnumerationTraits<animation::Ra
 static_assert(verify<animation::GetUpSide>(), "EnumerationTraits<animation::GetUpSide>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::AssetReloadResult>(), "EnumerationTraits<animation::AssetReloadResult>::NAMES is out of sync with the enumeration");
 static_assert(verify<animation::AnimationFrameProblem>(), "EnumerationTraits<animation::AnimationFrameProblem>::NAMES is out of sync with the enumeration");
+static_assert(verify<animation::PoseCommandKind>(), "EnumerationTraits<animation::PoseCommandKind>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

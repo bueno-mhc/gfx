@@ -96,7 +96,7 @@ if(GFX_BUILD_ANIMATION_GPU)
         MODULE gfx.animation.gpu.shaders
         NAMESPACE gfx::animation::shaders
         INCLUDE_DIRECTORIES ${GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY}
-        SHADERS gpu/shaders/skinning.comp)
+        SHADERS gpu/shaders/skinning.comp gpu/shaders/pose_evaluation.comp)
     gfx_require_decoupled(gfx_animation_gpu FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
                           gfx_physics_common gfx_physics_components gfx_physics gfx_camera)
 endif()

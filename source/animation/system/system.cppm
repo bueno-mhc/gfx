@@ -164,6 +164,7 @@ struct CharacterView
     bool needs_cpu_pose = false;     ///< Its pose is read on the CPU this frame (events wanted, a snapshot asked).
     bool has_mesh = false;           ///< It has vertices to skin.
     bool has_texture_playback = false; ///< Baked textures exist for what it plays.
+    bool gpu_evaluation = false;     ///< The GPU resolver can evaluate its pose (JointSource::GPU_EVALUATION).
     std::uint32_t joint_count = 0;   ///< Its skeleton's joints.
     std::uint32_t vertex_count = 0;  ///< Its mesh's vertices.
     std::uint32_t priority = 0;      ///< Larger: demoted last when the budget is exceeded.
@@ -187,10 +188,15 @@ struct DefaultExecutionPolicyDescription
     float half_rate_coverage = 0.02F;    ///< At least this: every second frame.
     float quarter_rate_coverage = 0.005F; ///< At least this: every fourth frame; below, SKIPPED.
     SkinningPath skinning = SkinningPath::GPU_COMPUTE; ///< The path asked for characters with meshes.
+    bool gpu_evaluation = true; ///< Characters the GPU resolver can evaluate, skinned on the GPU and whose pose no CPU code
+                                ///< reads, are GPU_EVALUATION every frame where the bands say CPU_EVALUATION (their CPU
+                                ///< work is their graph's control only).
 };
 
 /// @brief Bands of screen coverage: the update interval falls with the coverage, characters below the last band are
-///        skipped (their times and events go on), characters whose pose is read on the CPU are evaluated every frame.
+///        skipped (their times and events go on), characters whose pose is read on the CPU are evaluated every frame;
+///        characters the GPU resolver can evaluate are GPU_EVALUATION every frame (DefaultExecutionPolicyDescription::
+///        gpu_evaluation).
 class DefaultExecutionPolicy final : public AnimationExecutionPolicy
 {
 public:
@@ -262,6 +268,28 @@ public:
     /// @brief Called by update() after the characters' work.
     virtual void end_update() noexcept = 0;
 
+    /// @brief Called after register_character() returned true, with what @p character plays: @p skeleton and @p clips (the
+    ///        clips bound to its graph's slots, in slot order; null handles for unbound slots). @return Whether the connection
+    ///        can evaluate its pose (JointSource::GPU_EVALUATION): by default false.
+    virtual auto register_evaluation([[maybe_unused]] CharacterHandle character,
+                                     [[maybe_unused]] SkeletonHandle skeleton,
+                                     [[maybe_unused]] std::span<const ClipHandle> clips) -> bool
+    {
+        return false;
+    }
+
+    /// @brief Called by update() on its calling thread for a GPU_EVALUATION character: its graph's pose evaluation as
+    ///        @p program (AnimationGraphInstance::emit_program()), skinned by @p path (GPU_COMPUTE or GPU_VERTEX). @return
+    ///        false when the connection cannot take it (the system evaluates the character on the CPU this frame, counted as
+    ///        a fallback): by default false.
+    virtual auto submit_program([[maybe_unused]] CharacterHandle character,
+                                [[maybe_unused]] SkinningPath path,
+                                [[maybe_unused]] const PoseProgram& program,
+                                [[maybe_unused]] std::span<const float> morph_weights) noexcept -> bool
+    {
+        return false;
+    }
+
     /// @brief Whether registered @p character can be played from bone textures whichever of @p clips (the clips bound to its
     ///        graph's slots) it shows: called by update() while choosing paths (false: it is evaluated on the CPU instead).
     [[nodiscard]] virtual auto can_play(CharacterHandle character,
@@ -309,6 +337,8 @@ struct CharacterDescription
     bool wants_events = true;                ///< Its events are collected (and its pose evaluated when skipped).
     const ProceduralPosePipeline* procedural = nullptr; ///< Adapts its pose to the ground after its graph (shared by the
                                                         ///< characters of a rig; outlives them). Evaluated every frame.
+    bool needs_cpu_pose = false;             ///< Its pose (local_pose(), model_pose(), palette()) is read on the CPU: never
+                                             ///< GPU_EVALUATION (whose pose exists on the GPU only).
 };
 
 /// @brief What an update did.
@@ -317,6 +347,7 @@ struct AnimationFrameReport
     std::uint64_t frame = 0;              ///< The frame's number.
     std::uint32_t characters = 0;         ///< Characters alive.
     std::uint32_t evaluated = 0;          ///< Graphs evaluated on the CPU.
+    std::uint32_t gpu_evaluated = 0;      ///< Graphs whose pose the GPU resolver evaluated (their CPU work: the graph's control).
     std::uint32_t previous_pose = 0;      ///< Characters keeping their last pose (update interval, budget).
     std::uint32_t skipped = 0;            ///< Characters only advanced.
     std::uint32_t texture_played = 0;     ///< Characters played from bone textures by the GPU resolver (no joint work).
@@ -400,16 +431,20 @@ public:
     /// @brief Stores @p pose (local, its skeleton's groups) as its graph's POSE_SNAPSHOT pose.
     void store_pose_snapshot(std::span<const SoaJointTransform> pose) noexcept;
 
+    /// @brief Whether its pose is read on the CPU (CharacterDescription::needs_cpu_pose): never GPU_EVALUATION while true.
+    void set_needs_cpu_pose(bool needed) noexcept;
+
     /// @brief The root motion of the last update (in its frame).
     [[nodiscard]] auto root_motion() const noexcept -> Transform;
 
-    /// @brief Its local pose after the last evaluation.
+    /// @brief Its local pose after the last evaluation on the CPU (not updated while it is GPU_EVALUATION).
     [[nodiscard]] auto local_pose() const noexcept -> std::span<const SoaJointTransform>;
 
-    /// @brief Its model-space joints after the last evaluation.
+    /// @brief Its model-space joints after the last evaluation on the CPU (not updated while it is GPU_EVALUATION).
     [[nodiscard]] auto model_pose() const noexcept -> std::span<const AffineMatrix>;
 
-    /// @brief Its skinning matrices after the last evaluation (empty without a mesh).
+    /// @brief Its skinning matrices after the last evaluation on the CPU (empty without a mesh; not updated while it is
+    ///        GPU_EVALUATION: GpuAnimationResolver::palette_of() tells where the GPU wrote them).
     [[nodiscard]] auto palette() const noexcept -> std::span<const AffineMatrix>;
 
     /// @brief Its vertices skinned on the CPU (empty unless the last choice skinned it on the CPU).
@@ -478,6 +513,9 @@ private:
     friend class Character;
     struct State;
     struct CharacterState;
+    static void register_with_gpu(GpuSkinningConnection& connection,
+                                  CharacterHandle handle,
+                                  CharacterState& character);
     std::unique_ptr<State> m_state;
 };
 

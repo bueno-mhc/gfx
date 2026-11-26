@@ -978,6 +978,210 @@ AnimationGraphInstance::update(float seconds,
     return result;
 }
 
+auto
+AnimationGraphInstance::evaluate_pose() noexcept -> std::uint32_t
+{
+    GraphUpdateResult result{};
+    evaluate(m_graph->definition().root, 0, result);
+    return result.clips_sampled;
+}
+
+auto
+AnimationGraphInstance::emit_program(PoseProgram& program) const noexcept -> bool
+{
+    program.command_count = 0;
+    program.weight_count = 0;
+    program.mask_count = 0;
+    program.snapshot = {};
+    program.registers = 0;
+    return emit(m_graph->definition().root, 0, program);
+}
+
+auto
+AnimationGraphInstance::emit(GraphIndex node_index,
+                             std::uint32_t output,
+                             PoseProgram& program) const noexcept -> bool
+{
+    // evaluate()'s recursion, each pose operation a command (the same registers: an input i of a blend in output + i, a layer
+    // in output + 1).
+    const AnimationGraphDefinition& definition = m_graph->definition();
+    const GraphNode& node = definition.nodes[node_index];
+    const float weight = m_weights[node_index];
+    const auto command = [&](PoseCommand value) noexcept {
+        if (program.command_count >= MAXIMUM_POSE_COMMANDS)
+        {
+            return false;
+        }
+        program.commands[program.command_count++] = value;
+        return true;
+    };
+    const auto uses = [&](std::uint32_t registers) noexcept {
+        program.registers = std::max(program.registers, registers);
+        return registers <= MAXIMUM_POSE_REGISTERS;
+    };
+    const auto mask_operand = [&](GraphIndex mask) noexcept -> std::optional<std::uint16_t> {
+        if (mask == NO_GRAPH_NODE)
+        {
+            return NO_POSE_MASK;
+        }
+        if (program.mask_count >= MAXIMUM_GRAPH_MASKS)
+        {
+            return std::nullopt;
+        }
+        program.masks[program.mask_count] = &m_masks[mask];
+        return static_cast<std::uint16_t>(program.mask_count++);
+    };
+    // A BLEND of the registers @p registers by @p weights (in their order) into output.
+    const auto blend = [&](std::span<const std::uint32_t> registers,
+                           std::span<const float> weights) noexcept {
+        if (program.weight_count + registers.size() > MAXIMUM_POSE_WEIGHTS)
+        {
+            return false;
+        }
+        const auto first = static_cast<std::uint16_t>(program.weight_count);
+        for (std::size_t index = 0; index < registers.size(); ++index)
+        {
+            program.weights[program.weight_count] = weights[index];
+            program.blend_registers[program.weight_count] = static_cast<std::uint8_t>(registers[index]);
+            ++program.weight_count;
+        }
+        return command({.kind = PoseCommandKind::BLEND,
+                        .output = static_cast<std::uint8_t>(output),
+                        .input = static_cast<std::uint8_t>(registers.size()),
+                        .operand = first});
+    };
+    if (!uses(output + 1))
+    {
+        return false;
+    }
+    switch (node.kind)
+    {
+        case GraphNodeKind::CLIP:
+            return command({.kind = PoseCommandKind::SAMPLE,
+                            .output = static_cast<std::uint8_t>(output),
+                            .operand = static_cast<std::uint16_t>(m_graph->slot_of(node_index)),
+                            .value = m_clips[node_index].time});
+        case GraphNodeKind::POSE_SNAPSHOT:
+            program.snapshot = m_snapshot;
+            return command({.kind = PoseCommandKind::SNAPSHOT, .output = static_cast<std::uint8_t>(output)});
+        case GraphNodeKind::BLEND:
+        case GraphNodeKind::BLEND_SPACE_1D:
+        case GraphNodeKind::BLEND_SPACE_2D:
+        {
+            // The inputs that weigh anything, as evaluate() picks them; each into output + its index, then averaged.
+            std::array<GraphIndex, MAXIMUM_GRAPH_INPUTS> nodes{};
+            std::array<float, MAXIMUM_GRAPH_INPUTS> weights{};
+            std::size_t count = 0;
+            for (std::size_t input = 0; input < node.input_count; ++input)
+            {
+                const GraphIndex child = definition.inputs[node.first_input + input].node;
+                if (m_weights[child] > BLEND_WEIGHT_EPSILON)
+                {
+                    nodes[count] = child;
+                    weights[count] = weight > 0.0F ? m_weights[child] / weight : 0.0F;
+                    ++count;
+                }
+            }
+            if (count == 0)
+            {
+                nodes[0] = definition.inputs[node.first_input].node;
+                weights[0] = 1.0F;
+                count = 1;
+            }
+            std::array<std::uint32_t, MAXIMUM_GRAPH_INPUTS> registers{};
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                registers[index] = output + static_cast<std::uint32_t>(index);
+                if (!emit(nodes[index], registers[index], program))
+                {
+                    return false;
+                }
+            }
+            return count < 2 || blend(std::span{registers}.first(count), std::span{weights}.first(count));
+        }
+        case GraphNodeKind::LAYERS:
+        {
+            if (!emit(definition.inputs[node.first_input].node, output, program))
+            {
+                return false;
+            }
+            for (std::size_t index = 1; index < node.input_count; ++index)
+            {
+                const GraphInput& layer = definition.inputs[node.first_input + index];
+                const float layer_weight = layer.parameter != NO_GRAPH_NODE ? std::clamp(m_parameters[layer.parameter], 0.0F, 1.0F) : layer.weight;
+                if (layer_weight <= BLEND_WEIGHT_EPSILON)
+                {
+                    continue;
+                }
+                const std::optional<std::uint16_t> mask = mask_operand(layer.mask);
+                if (!mask || !emit(layer.node, output + 1, program)
+                    || !command({.kind = layer.mode == LayerBlendMode::OVERRIDE ? PoseCommandKind::OVERRIDE : PoseCommandKind::ADDITIVE,
+                                 .output = static_cast<std::uint8_t>(output),
+                                 .input = static_cast<std::uint8_t>(output + 1),
+                                 .operand = *mask,
+                                 .value = layer_weight}))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case GraphNodeKind::ADDITIVE:
+        {
+            if (!emit(definition.inputs[node.first_input].node, output, program))
+            {
+                return false;
+            }
+            const float additive_weight = std::clamp(m_parameters[node.parameter], 0.0F, 1.0F);
+            if (additive_weight <= BLEND_WEIGHT_EPSILON)
+            {
+                return true;
+            }
+            return emit(definition.inputs[node.first_input + 1].node, output + 1, program)
+                   && command({.kind = PoseCommandKind::ADDITIVE,
+                               .output = static_cast<std::uint8_t>(output),
+                               .input = static_cast<std::uint8_t>(output + 1),
+                               .operand = NO_POSE_MASK,
+                               .value = additive_weight});
+        }
+        case GraphNodeKind::STATE_MACHINE:
+        {
+            const MachineState& machine = m_machines[m_machine_slots[node_index]];
+            if (!emit(definition.states[node.first_state + machine.current].node, output, program))
+            {
+                return false;
+            }
+            if (machine.transition == NO_GRAPH_NODE)
+            {
+                return true;
+            }
+            const GraphTransition& transition = definition.transitions[machine.transition];
+            if (transition.blend == TransitionBlend::INERTIALIZATION)
+            {
+                return false; // AG1: inertialization offsets and histories on the GPU
+            }
+            if (transition.blend != TransitionBlend::CROSSFADE || machine.source == NO_GRAPH_NODE || machine.source == machine.current)
+            {
+                return true;
+            }
+            const float fade = curve_weight(transition.curve, machine.transition_elapsed / transition.duration);
+            if (fade >= 1.0F - BLEND_WEIGHT_EPSILON)
+            {
+                return true;
+            }
+            // The source in output + 1, then both blended in evaluate_machine()'s order: the source first.
+            if (!emit(definition.states[node.first_state + machine.source].node, output + 1, program))
+            {
+                return false;
+            }
+            const std::array<std::uint32_t, 2> registers{output + 1, output};
+            const std::array<float, 2> weights{1.0F - fade, fade};
+            return blend(registers, weights);
+        }
+    }
+    return false;
+}
+
 void
 AnimationGraphInstance::blend_inputs(std::span<const GraphIndex> nodes,
                                      std::span<const float> weights,

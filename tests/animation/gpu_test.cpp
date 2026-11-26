@@ -209,8 +209,9 @@ TEST_P(GpuSkinningTest, VertexPathPalettesAndFallbacksToTheCpu)
 
 TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
 {
-    // Ten morphing characters on both GPU paths and played from bone textures: after ten frames, the system's update (palettes,
-    // work items and playback instances submitted from its jobs) and the resolver's prepare() and record() allocate nothing.
+    // Ten morphing characters on both GPU paths and played from bone textures, two evaluated on the GPU: after ten frames, the
+    // system's update (palettes, work items, playback instances and pose programs) and the resolver's prepare() and record()
+    // allocate nothing.
     make_library(256);
     m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 16});
     m_system = std::make_unique<AnimationSystem>(m_library);
@@ -222,6 +223,12 @@ TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
         character.set_override(ExecutionChoice{.joints = index >= 7 && index < 9 ? JointSource::TEXTURE_PLAYBACK : JointSource::CPU_EVALUATION,
                                                .skinning = index < 9 ? SkinningPath::GPU_COMPUTE : SkinningPath::GPU_VERTEX});
         character.set_morph_weights(morph_weights);
+    }
+    for (int index = 0; index < 2; ++index)
+    {
+        // Evaluated on the GPU (AG0): the program and its operands written into the frame region.
+        Character& character = add_character(m_four, 0.3F * static_cast<float>(index));
+        character.set_override(ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = SkinningPath::GPU_COMPUTE});
     }
     m_resolver->bake_clip(m_skeleton, m_slow, m_four);
     m_resolver->bake_clip(m_skeleton, m_fast, m_four);
@@ -246,8 +253,9 @@ TEST_P(GpuSkinningTest, FramesAllocateNothingAfterTheFirst)
         submit_and_wait(m_device->queue(QueueType::COMPUTE), commands->handle());
     }
     EXPECT_EQ(allocations, 0U) << "allocations in 30 frames";
-    EXPECT_EQ(m_resolver->statistics().characters_skinned, 9U);
+    EXPECT_EQ(m_resolver->statistics().characters_skinned, 11U);
     EXPECT_EQ(m_resolver->statistics().palettes, 8U);
+    EXPECT_EQ(m_resolver->statistics().characters_evaluated, 2U);
     EXPECT_EQ(m_resolver->statistics().texture_played, 2U);
 }
 

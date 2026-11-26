@@ -8,6 +8,10 @@
 ///        TEXTURE_PLAYBACK characters (clips baked by bake_clip()) cost no joint work: the system hands over their dominant
 ///        clip and its time, the resolver keeps one TexturePlayback instance per character (rewritten only when the clip, the
 ///        rate or the phase changes), and the pass loads their palette from the bone texture at the frame it computes itself.
+///        GPU_EVALUATION characters (AG0) cost their graph's control only: the system hands over their pose program
+///        (AnimationGraphInstance::emit_program()), the resolver writes it with its operands into the frame region, and an
+///        evaluation pass before the skinning pass runs it — one workgroup per character over the skeleton, skin and clips
+///        it uploaded once (prepare()) — and writes the palette where the skinning pass and GPU_VERTEX shaders read it.
 /// @code
 /// gfx::animation::GpuAnimationResolver gpu{device, library, {.frames_in_flight = 2}};
 /// system.attach_gpu_resolver(&gpu);
@@ -39,6 +43,10 @@ struct GpuAnimationResolverDescription
     std::uint32_t maximum_palette_entries = 65536; ///< Palette entries (joints of every character) per frame, at most.
     std::uint32_t maximum_morph_weights = 65536;   ///< Morph weights per frame, at most.
     std::uint32_t output_vertices = 1U << 20;      ///< Skinned vertices of the output pool (two ranges per character).
+    std::uint32_t evaluation_words = 1U << 20;     ///< Words of pose programs and their operands (weights, masks, snapshots,
+                                                   ///< clip tables) per frame, at most (GPU_EVALUATION).
+    std::uint32_t evaluation_registers = 1U << 22; ///< Floats of pose registers of a frame's GPU_EVALUATION characters (10 per
+                                                   ///< joint per register; a device-local scratch buffer).
     std::string_view debug_name = "animation";     ///< Names its buffers.
 };
 
@@ -85,6 +93,8 @@ struct GpuAnimationStatistics
     std::uint32_t meshes_uploaded = 0;    ///< Meshes uploaded by the last prepare().
     std::uint32_t textures_uploaded = 0;  ///< Bone textures uploaded by the last prepare().
     std::uint32_t texture_played = 0;     ///< Characters played from bone textures.
+    std::uint32_t characters_evaluated = 0; ///< Pose programs the evaluation pass ran (GPU_EVALUATION characters).
+    std::uint32_t blobs_uploaded = 0;     ///< Skeletons, skins and clips uploaded by the last prepare() (GPU_EVALUATION).
     std::uint32_t playback_writes = 0;    ///< Playback instances rewritten (clip, rate or phase changed).
 };
 
@@ -164,6 +174,13 @@ public:
                          float clip_time,
                          float rate,
                          std::span<const float> morph_weights) noexcept -> bool override;
+    auto register_evaluation(CharacterHandle character,
+                             SkeletonHandle skeleton,
+                             std::span<const ClipHandle> clips) -> bool override;
+    auto submit_program(CharacterHandle character,
+                        SkinningPath path,
+                        const PoseProgram& program,
+                        std::span<const float> morph_weights) noexcept -> bool override;
     void end_update() noexcept override;
 
 private:

@@ -1,0 +1,28 @@
+#version 460
+// Test helper: copies `count` words of a bindless storage buffer from `source_first` into another, from 0 (a readback of a
+// region the test cannot name by buffer handle, such as the GPU resolver's frame region).
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 3, std430) buffer Words
+{
+    uint words[];
+} buffers[];
+
+layout(push_constant) uniform Push
+{
+    uint source;
+    uint source_first;
+    uint destination;
+    uint count;
+} push;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index < push.count)
+    {
+        buffers[push.destination].words[index] = buffers[push.source].words[push.source_first + index];
+    }
+}

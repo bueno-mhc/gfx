@@ -99,4 +99,58 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
 
 ## 6. As built
 
-(Appended phase by phase.)
+### AG0 as built (2026-11-26)
+
+- **The program.** `gfx.animation.graph`: `PoseCommand` (16 bytes, the GPU's layout: kind, output register, input register or
+  count, operand, value), `PoseProgram` (commands, BLEND weights and the register each applies to, masks, the snapshot, registers
+  used), `AnimationGraphInstance::emit_program()` — `evaluate()`'s recursion with the same registers (a blend's input i in output
+  + i, a layer in output + 1, a crossfade's source in output + 1), each pose operation a command: CLIP → SAMPLE (slot, time),
+  BLEND / blend spaces → their weighing inputs then BLEND (fewer than two: none), LAYERS → OVERRIDE (`override_layer()`) or
+  ADDITIVE (`blend_poses()` of the base and the layer), ADDITIVE → ADDITIVE, POSE_SNAPSHOT → SNAPSHOT, crossfades → the source
+  then BLEND (source first, as `evaluate_machine()`); false for an inertializing machine (AG1) or past `MAXIMUM_POSE_COMMANDS`
+  128, `MAXIMUM_POSE_WEIGHTS` 256, `MAXIMUM_POSE_REGISTERS` 16. `evaluate_pose()` evaluates the last update's pose on the CPU
+  (the fallback). Enumeration `PoseCommandKind`, `JointSource::GPU_EVALUATION`, constant `NO_POSE_MASK`.
+- **The system** (D1, D2). `GpuSkinningConnection::register_evaluation(character, skeleton, slot clips)` (after
+  `register_character()`, at creation and when a resolver is attached) and `submit_program(character, path, program, morph
+  weights) noexcept`, both defaulted to "no" (other connections compile unchanged). GPU_EVALUATION characters are worked on
+  the **calling thread** (their graph's control only: `update(…, evaluate = false)`, `emit_program()`, `submit_program()`); the
+  others on the scheduler as before. Refused (an inertializing transition, a full frame, stale clips after a reload): the pose is
+  evaluated on the CPU and goes the CPU path, counted in `fallbacks`. `AnimationFrameReport::gpu_evaluated`;
+  `CharacterView::gpu_evaluation`; `DefaultExecutionPolicyDescription::gpu_evaluation` (true: where the bands evaluate,
+  characters the resolver can evaluate, skinned on the GPU, whose pose is not read on the CPU are GPU_EVALUATION every frame);
+  `CharacterDescription::needs_cpu_pose` + `Character::set_needs_cpu_pose()` (procedural layers imply it). A GPU_EVALUATION
+  character's `local_pose()` / `model_pose()` / `palette()` are not updated (documented): `palette_of()` says where the GPU
+  wrote its palette.
+- **The resolver** (`gfx.animation.gpu`). Blobs (one device-local buffer each, staged and copied by `prepare()`): skeletons
+  (parents, depth levels, rest pose), skins (joints, inverse binds), clips (per joint a translation / rotation / scale channel:
+  key count, first time, first value, interpolation | quantized | range; the times, exact values, 16-bit words and ranges as the
+  clip stores them). Per frame in the frame region: a job (16 words) per character and its program with operands (weights,
+  register bytes, mask weights per joint, the snapshot, the slot → clip buffer table); registers in a device-local scratch
+  buffer (registers × 10 floats × joints per character). Description: `evaluation_words` (2^20) and `evaluation_registers`
+  (2^22 floats); statistics `characters_evaluated`, `blobs_uploaded`. `record()`: the evaluation dispatch (one workgroup per
+  job), a compute barrier, the skinning dispatch (unchanged, its palettes read where the evaluation wrote them).
+- **The shader** `pose_evaluation.comp`: workgroups of 64 looping over the joints; each invocation runs the whole program for
+  its joints (a command touches its joint of its registers only: no barrier between commands); keys found by binary search
+  (the CPU's cursors only speed up its search: same key); then register 0 → `to_affine()` into 12 KiB of shared memory, model
+  space by depth levels (a barrier per level), the palette (model × inverse bind) written into the frame region. Every
+  operation in the CPU's order with `precise`, cglm's quaternion product and normalization order included.
+- **Deviations.** (1) **Not bit for bit** (§2 said "bit for bit where the CPU does the same math"): Vulkan does not require
+  square roots and divisions to be correctly rounded, and quaternion normalization, key fractions and blend averages use them —
+  measured palettes within 4.8e-7 (Intel) and 8.3e-7 (RTX 5060), 64–67 % of elements equal bit for bit, skinned positions
+  within 6.5e-7 m (the tests allow 2e-5 and 5e-5). (2) Inertializing transitions are evaluated on the CPU until AG1, and since
+  GPU-evaluated characters keep no pose history their offsets are zero there (a cut): AG1 keeps the histories on the GPU. (3)
+  A hot reload costs GPU-evaluated characters one frame on the CPU (the resolver sees the library's new generation in
+  `begin_update()`, refuses programs, and `prepare()` makes the clips' blobs again, the old buffers kept for the frames in
+  flight).
+- **Measured** (500 characters of 23 joints, 5 000 vertices, two clips blended; profile build, validation on): the update on
+  the CPU 0.30 ms on 6 worker threads for CPU evaluation → 0.19 ms on the calling thread alone for GPU evaluation; the GPU
+  passes (evaluation + skinning) 0.54 → 0.79 ms on the RTX 5060 (evaluation ≈ 0.25 ms), 8.1 → 7.9 ms on the Intel GPU
+  (skinning-bound).
+- **Tests** (`gfx_animation_gpu_tests`, × 2 GPUs): `GpuEvaluationTest.PosesOfEveryNodeKindAreTheCpusWithinRounding` (exact,
+  quantized, step, linear and cubic keys, additive clips, 1D and 2D blend spaces, a masked override layer, an additive layer
+  and node, two crossfades, a snapshot, an inertializing transition counted as fallbacks; palettes and skinned positions vs
+  the CPU reference over 95 frames), `ClipsReloadedFromDiskAreEvaluatedFromTheirNewData` (Debug),
+  `ThePolicyChoosesTheGpuUnlessThePoseIsReadOnTheCpu`, `MeasurementOfAGpuEvaluatedCrowd`;
+  `GpuSkinningTest.FramesAllocateNothingAfterTheFirst` now with two GPU-evaluated characters (0 allocations). Test shader
+  `copy_words.comp` reads the frame region back.
+

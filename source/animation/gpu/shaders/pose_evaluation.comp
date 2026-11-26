@@ -1,0 +1,554 @@
+#version 460
+// The GPU resolver's evaluation pass (AG0): every GPU_EVALUATION character's pose program — the evaluation of its animation
+// graph as commands over pose registers (gfx::animation::PoseProgram) — run by one workgroup per character, each invocation
+// the program for its joints (a command reads and writes joint j of its registers only: no barrier between commands); then
+// register 0 to model space by depth levels in shared memory (parents first, a barrier per level) and the palette (model ×
+// inverse bind) written into the frame buffer where the skinning pass and GPU_VERTEX shaders read it.
+//
+// Every operation follows the CPU reference's order (sample_clip(), blend_poses(), override_layer(), apply_additive(),
+// to_affine(), multiply(), cglm's quaternion product and normalization) with `precise` (no fused multiply-add); square roots
+// and divisions are the GPU's (Vulkan does not require them correctly rounded), so results equal the CPU's within a few units
+// in the last place, not bit for bit.
+//
+// Job (16 words, in the frame buffer): skeleton buffer, skin buffer, first program word, commands, first blend weight, first
+// blend register byte word, first mask weight, first snapshot float (or 0xFFFFFFFF), first clip table word, first palette
+// float, first scratch float, registers. Command (4 words): kind | output << 8 | input register << 16, operand, value, 0.
+// Skeleton buffer: joints, levels, parents offset, depths offset, rest offset (10 floats per joint: t, r, s). Skin buffer:
+// entries, joints offset, inverse binds offset (12 floats each). Clip buffer: joints, flags (1: additive), channels offset (per
+// joint translation, rotation, scale: key count, first time, first value, interpolation | quantized << 2 | range << 8), times
+// offset, values offset, 16-bit words offset (two per word, low first), ranges offset (minimum, extent).
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "gfx/animation/skinning.glsl"
+
+layout(local_size_x = 64) in;
+
+// The character's model matrices: three rows per joint (MAXIMUM_JOINTS at most: 12 KiB).
+shared vec4 model_rows[256 * 3];
+
+layout(push_constant) uniform Push
+{
+    uint frame_buffer;   // this frame's transient buffer: jobs, programs, operands, palettes
+    uint jobs_first;     // first word of the jobs
+    uint job_count;      // jobs
+    uint scratch_buffer; // pose registers
+} push;
+
+const uint SAMPLE = 0U;
+const uint BLEND = 1U;
+const uint OVERRIDE = 2U;
+const uint ADDITIVE = 3U;
+const uint SNAPSHOT = 4U;
+const uint NO_MASK = 0xFFFFU;
+const uint NONE = 0xFFFFFFFFU;
+const uint WORKGROUP = 64U;
+
+// Constants with the CPU's float bits (1 / 65535, 2 / 65535, 1 / 1.41421356, BLEND_WEIGHT_EPSILON).
+float unit_step()
+{
+    return uintBitsToFloat(0x37800080U);
+}
+
+float signed_step()
+{
+    return uintBitsToFloat(0x38000080U);
+}
+
+float inverse_smallest_three_scale()
+{
+    return uintBitsToFloat(0x3f3504f3U);
+}
+
+float blend_epsilon()
+{
+    return uintBitsToFloat(0x3727c5acU);
+}
+
+uint frame_word(uint at)
+{
+    return gfx_animation_words[push.frame_buffer].words[at];
+}
+
+float frame_float(uint at)
+{
+    return uintBitsToFloat(gfx_animation_words[push.frame_buffer].words[at]);
+}
+
+uint buffer_word(uint buffer_index, uint at)
+{
+    return gfx_animation_words[buffer_index].words[at];
+}
+
+float buffer_float(uint buffer_index, uint at)
+{
+    return uintBitsToFloat(gfx_animation_words[buffer_index].words[at]);
+}
+
+struct JointValue
+{
+    vec3 translation;
+    vec4 rotation;
+    vec3 scale;
+};
+
+JointValue identity_value()
+{
+    return JointValue(vec3(0.0), vec4(0.0, 0.0, 0.0, 1.0), vec3(1.0));
+}
+
+// ===================================================================================================== quaternions
+
+// dot() of core math: x·x + y·y + z·z + w·w, left to right.
+float quaternion_dot(vec4 first, vec4 second)
+{
+    precise float value = first.x * second.x + first.y * second.y + first.z * second.z + first.w * second.w;
+    return value;
+}
+
+// normalized() of core math (cglm): the identity for a non-positive squared norm, else q / √((xx + yy) + (zz + ww)).
+vec4 quaternion_normalized(vec4 quaternion)
+{
+    precise float squared = (quaternion.x * quaternion.x + quaternion.y * quaternion.y) + (quaternion.z * quaternion.z + quaternion.w * quaternion.w);
+    if (squared <= 0.0)
+    {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    precise float size = sqrt(squared);
+    precise vec4 result = quaternion / size;
+    return result;
+}
+
+// The Hamilton product first ⊗ second in cglm's order: w·q, then the x, y and z terms added in turn.
+vec4 quaternion_product(vec4 p, vec4 q)
+{
+    precise float x = p.w * q.x + p.x * q.w + p.y * q.z - p.z * q.y;
+    precise float y = p.w * q.y - p.x * q.z + p.y * q.w + p.z * q.x;
+    precise float z = p.w * q.z + p.x * q.y - p.y * q.x + p.z * q.w;
+    precise float w = p.w * q.w - p.x * q.x - p.y * q.y - p.z * q.z;
+    return vec4(x, y, z, w);
+}
+
+// ===================================================================================================== registers
+
+uint scratch_index(uint scratch, uint joints, uint register_index, uint component, uint joint)
+{
+    return scratch + (register_index * 10U + component) * joints + joint;
+}
+
+JointValue load_register(uint scratch, uint joints, uint register_index, uint joint)
+{
+    float values[10];
+    for (uint component = 0U; component < 10U; ++component)
+    {
+        values[component] = buffer_float(push.scratch_buffer, scratch_index(scratch, joints, register_index, component, joint));
+    }
+    return JointValue(vec3(values[0], values[1], values[2]), vec4(values[3], values[4], values[5], values[6]), vec3(values[7], values[8], values[9]));
+}
+
+void store_register(uint scratch, uint joints, uint register_index, uint joint, JointValue value)
+{
+    float values[10] = float[10](value.translation.x, value.translation.y, value.translation.z, value.rotation.x, value.rotation.y, value.rotation.z,
+                                 value.rotation.w, value.scale.x, value.scale.y, value.scale.z);
+    for (uint component = 0U; component < 10U; ++component)
+    {
+        gfx_animation_words[push.scratch_buffer].words[scratch_index(scratch, joints, register_index, component, joint)] = floatBitsToUint(values[component]);
+    }
+}
+
+JointValue rest_value(uint skeleton, uint joint)
+{
+    uint at = buffer_word(skeleton, 4U) + joint * 10U;
+    return JointValue(vec3(buffer_float(skeleton, at), buffer_float(skeleton, at + 1U), buffer_float(skeleton, at + 2U)),
+                      vec4(buffer_float(skeleton, at + 3U), buffer_float(skeleton, at + 4U), buffer_float(skeleton, at + 5U), buffer_float(skeleton, at + 6U)),
+                      vec3(buffer_float(skeleton, at + 7U), buffer_float(skeleton, at + 8U), buffer_float(skeleton, at + 9U)));
+}
+
+// ===================================================================================================== sampling
+
+// The 16-bit word @p index of clip @p clip's quantized values.
+float clip_halfword(uint clip, uint index)
+{
+    uint word = buffer_word(clip, buffer_word(clip, 5U) + (index >> 1U));
+    return float((word >> ((index & 1U) * 16U)) & 0xFFFFU);
+}
+
+// Where between two keys @p time is (locate()): the key k with times[k] <= time < times[k + 1] (0 before the first, the last
+// after it) and the fraction toward the next (0 at or past either end); span in z.
+vec3 locate(uint clip, uint first_time, uint key_count, float time)
+{
+    uint times = buffer_word(clip, 3U) + first_time;
+    uint low = 0U;
+    uint high = key_count;
+    while (low < high)
+    {
+        uint middle = (low + high) / 2U;
+        if (time < buffer_float(clip, times + middle))
+        {
+            high = middle;
+        }
+        else
+        {
+            low = middle + 1U;
+        }
+    }
+    uint key = low == 0U ? 0U : low - 1U;
+    float key_time = buffer_float(clip, times + key);
+    if (key + 1U >= key_count || time <= key_time)
+    {
+        return vec3(float(key), 0.0, 0.0);
+    }
+    precise float span = buffer_float(clip, times + key + 1U) - key_time;
+    precise float fraction = min(1.0, (time - key_time) / span);
+    return vec3(float(key), fraction, span);
+}
+
+// The Hermite basis: h00, h10, h01, h11.
+vec4 hermite(float fraction)
+{
+    precise float square = fraction * fraction;
+    precise float cube = square * fraction;
+    precise vec4 basis = vec4(2.0 * cube - 3.0 * square + 1.0, cube - 2.0 * square + fraction, -2.0 * cube + 3.0 * square, cube - square);
+    return basis;
+}
+
+// Key @p key (part 0 in-tangent, 1 value, 2 out-tangent) of a translation or scale channel.
+vec3 vector_key(uint clip, uint first_value, uint bits, uint key, uint part)
+{
+    if ((bits & 4U) != 0U)
+    {
+        uint words = first_value + key * 3U;
+        uint range = buffer_word(clip, 6U) + (bits >> 8U) * 6U;
+        precise float x = buffer_float(clip, range) + buffer_float(clip, range + 3U) * (clip_halfword(clip, words) * unit_step());
+        precise float y = buffer_float(clip, range + 1U) + buffer_float(clip, range + 4U) * (clip_halfword(clip, words + 1U) * unit_step());
+        precise float z = buffer_float(clip, range + 2U) + buffer_float(clip, range + 5U) * (clip_halfword(clip, words + 2U) * unit_step());
+        return vec3(x, y, z);
+    }
+    uint at = buffer_word(clip, 4U) + first_value + ((bits & 3U) == 2U ? key * 9U + part * 3U : key * 3U);
+    return vec3(buffer_float(clip, at), buffer_float(clip, at + 1U), buffer_float(clip, at + 2U));
+}
+
+// Key @p key of a rotation channel (quantized: smallest three, dequantize_rotation()).
+vec4 rotation_key(uint clip, uint first_value, uint bits, uint key, uint part)
+{
+    if ((bits & 4U) != 0U)
+    {
+        uint words = first_value + key * 4U;
+        uint largest = uint(clip_halfword(clip, words + 3U)) & 3U;
+        float components[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        precise float sum = 0.0;
+        uint read = 0U;
+        for (uint index = 0U; index < 4U; ++index)
+        {
+            if (index != largest)
+            {
+                precise float value = (clip_halfword(clip, words + read) * signed_step() - 1.0) * inverse_smallest_three_scale();
+                ++read;
+                components[index] = value;
+                sum = sum + value * value;
+            }
+        }
+        precise float remaining = max(0.0, 1.0 - sum);
+        components[largest] = sqrt(remaining);
+        return quaternion_normalized(vec4(components[0], components[1], components[2], components[3]));
+    }
+    uint at = buffer_word(clip, 4U) + first_value + ((bits & 3U) == 2U ? key * 12U + part * 4U : key * 4U);
+    return vec4(buffer_float(clip, at), buffer_float(clip, at + 1U), buffer_float(clip, at + 2U), buffer_float(clip, at + 3U));
+}
+
+// evaluate_vector().
+vec3 evaluate_vector(uint clip, uint channel, float time)
+{
+    uint key_count = buffer_word(clip, channel);
+    uint first_time = buffer_word(clip, channel + 1U);
+    uint first_value = buffer_word(clip, channel + 2U);
+    uint bits = buffer_word(clip, channel + 3U);
+    vec3 position = locate(clip, first_time, key_count, time);
+    uint key = uint(position.x);
+    vec3 first = vector_key(clip, first_value, bits, key, 1U);
+    if (position.y <= 0.0 || (bits & 3U) == 0U)
+    {
+        return first;
+    }
+    vec3 second = vector_key(clip, first_value, bits, key + 1U, 1U);
+    if ((bits & 3U) == 1U)
+    {
+        precise vec3 value = first + (second - first) * position.y;
+        return value;
+    }
+    vec4 basis = hermite(position.y);
+    vec3 out_tangent = vector_key(clip, first_value, bits, key, 2U);
+    vec3 in_tangent = vector_key(clip, first_value, bits, key + 1U, 0U);
+    precise vec3 value = first * basis.x + out_tangent * (basis.y * position.z) + second * basis.z + in_tangent * (basis.w * position.z);
+    return value;
+}
+
+// evaluate_rotation().
+vec4 evaluate_rotation(uint clip, uint channel, float time)
+{
+    uint key_count = buffer_word(clip, channel);
+    uint first_time = buffer_word(clip, channel + 1U);
+    uint first_value = buffer_word(clip, channel + 2U);
+    uint bits = buffer_word(clip, channel + 3U);
+    vec3 position = locate(clip, first_time, key_count, time);
+    uint key = uint(position.x);
+    vec4 first = rotation_key(clip, first_value, bits, key, 1U);
+    if (position.y <= 0.0 || (bits & 3U) == 0U)
+    {
+        return (bits & 4U) == 0U ? quaternion_normalized(first) : first;
+    }
+    vec4 second = rotation_key(clip, first_value, bits, key + 1U, 1U);
+    if ((bits & 3U) == 1U)
+    {
+        if (quaternion_dot(first, second) < 0.0)
+        {
+            second = -second;
+        }
+        precise vec4 blended = first + (second - first) * position.y;
+        return quaternion_normalized(blended);
+    }
+    vec4 basis = hermite(position.y);
+    vec4 out_tangent = rotation_key(clip, first_value, bits, key, 2U);
+    vec4 in_tangent = rotation_key(clip, first_value, bits, key + 1U, 0U);
+    precise float out_factor = basis.y * position.z;
+    precise float in_factor = basis.w * position.z;
+    precise vec4 value = first * basis.x + out_tangent * out_factor + second * basis.z + in_tangent * in_factor;
+    return quaternion_normalized(value);
+}
+
+// sample_clip() for one joint: the rest pose (the identity for an additive clip) under the joint's channels.
+JointValue sample_joint(uint clip, uint skeleton, uint joint, float time)
+{
+    JointValue value = (buffer_word(clip, 1U) & 1U) != 0U ? identity_value() : rest_value(skeleton, joint);
+    uint channels = buffer_word(clip, 2U) + joint * 12U;
+    if (buffer_word(clip, channels) != 0U)
+    {
+        value.translation = evaluate_vector(clip, channels, time);
+    }
+    if (buffer_word(clip, channels + 4U) != 0U)
+    {
+        value.rotation = evaluate_rotation(clip, channels + 4U, time);
+    }
+    if (buffer_word(clip, channels + 8U) != 0U)
+    {
+        value.scale = evaluate_vector(clip, channels + 8U, time);
+    }
+    return value;
+}
+
+// ===================================================================================================== blending
+
+// apply_additive().
+JointValue apply_additive(JointValue base, JointValue delta, float weight)
+{
+    float sign = delta.rotation.w < 0.0 ? -1.0 : 1.0;
+    precise vec4 partial_raw = vec4(delta.rotation.x * sign * weight, delta.rotation.y * sign * weight, delta.rotation.z * sign * weight,
+                                    (1.0 - weight) + delta.rotation.w * sign * weight);
+    vec4 partial = quaternion_normalized(partial_raw);
+    JointValue result;
+    precise vec3 translation = base.translation + delta.translation * weight;
+    precise vec3 scale = base.scale * (vec3(1.0) + weight * (delta.scale - vec3(1.0)));
+    result.translation = translation;
+    result.rotation = quaternion_normalized(quaternion_product(partial, base.rotation));
+    result.scale = scale;
+    return result;
+}
+
+// ===================================================================================================== model space
+
+// to_affine(): three rows.
+void to_affine(JointValue value, out vec4 row_0, out vec4 row_1, out vec4 row_2)
+{
+    vec4 r = value.rotation;
+    vec3 s = value.scale;
+    vec3 t = value.translation;
+    precise float xx = r.x * r.x;
+    precise float yy = r.y * r.y;
+    precise float zz = r.z * r.z;
+    precise float xy = r.x * r.y;
+    precise float xz = r.x * r.z;
+    precise float yz = r.y * r.z;
+    precise float wx = r.w * r.x;
+    precise float wy = r.w * r.y;
+    precise float wz = r.w * r.z;
+    precise vec4 first = vec4((1.0 - 2.0 * (yy + zz)) * s.x, 2.0 * (xy - wz) * s.y, 2.0 * (xz + wy) * s.z, t.x);
+    precise vec4 second = vec4(2.0 * (xy + wz) * s.x, (1.0 - 2.0 * (xx + zz)) * s.y, 2.0 * (yz - wx) * s.z, t.y);
+    precise vec4 third = vec4(2.0 * (xz - wy) * s.x, 2.0 * (yz + wx) * s.y, (1.0 - 2.0 * (xx + yy)) * s.z, t.z);
+    row_0 = first;
+    row_1 = second;
+    row_2 = third;
+}
+
+// A row of multiply(): ((f.x·a + f.y·b) + f.z·c) + added per element.
+vec4 product_row(vec4 factors, vec4 second_0, vec4 second_1, vec4 second_2)
+{
+    precise vec4 value = factors.x * second_0;
+    value = value + factors.y * second_1;
+    value = value + factors.z * second_2;
+    value = value + vec4(0.0, 0.0, 0.0, factors.w);
+    return value;
+}
+
+void main()
+{
+    uint job = push.jobs_first + gl_WorkGroupID.x * 16U;
+    uint skeleton = frame_word(job);
+    uint skin = frame_word(job + 1U);
+    uint program = frame_word(job + 2U);
+    uint command_count = frame_word(job + 3U);
+    uint weights = frame_word(job + 4U);
+    uint registers = frame_word(job + 5U);
+    uint masks = frame_word(job + 6U);
+    uint snapshot = frame_word(job + 7U);
+    uint clips = frame_word(job + 8U);
+    uint palette = frame_word(job + 9U);
+    uint scratch = frame_word(job + 10U);
+    uint joints = buffer_word(skeleton, 0U);
+
+    // The program, joint by joint (each command touches its joint of its registers only).
+    for (uint joint = gl_LocalInvocationID.x; joint < joints; joint += WORKGROUP)
+    {
+        for (uint command = 0U; command < command_count; ++command)
+        {
+            uint at = program + command * 4U;
+            uint header = frame_word(at);
+            uint kind = header & 0xFFU;
+            uint output_register = (header >> 8U) & 0xFFU;
+            uint second_register = (header >> 16U) & 0xFFU;
+            uint operand = frame_word(at + 1U) & 0xFFFFU;
+            float value = frame_float(at + 2U);
+            if (kind == SAMPLE)
+            {
+                store_register(scratch, joints, output_register, joint, sample_joint(frame_word(clips + operand), skeleton, joint, value));
+            }
+            else if (kind == SNAPSHOT)
+            {
+                uint from = snapshot + joint * 10U;
+                store_register(scratch, joints, output_register, joint,
+                               JointValue(vec3(frame_float(from), frame_float(from + 1U), frame_float(from + 2U)),
+                                          vec4(frame_float(from + 3U), frame_float(from + 4U), frame_float(from + 5U), frame_float(from + 6U)),
+                                          vec3(frame_float(from + 7U), frame_float(from + 8U), frame_float(from + 9U))));
+            }
+            else if (kind == BLEND)
+            {
+                // blend_poses() of OVERRIDE layers without masks: averaged by weight, the rest pose where none reaches.
+                precise float total = 0.0;
+                precise vec3 translation = vec3(0.0);
+                precise vec3 scale = vec3(0.0);
+                precise vec4 rotation = vec4(0.0);
+                for (uint index = 0U; index < second_register; ++index)
+                {
+                    float weight = frame_float(weights + operand + index);
+                    if (weight <= 0.0)
+                    {
+                        continue;
+                    }
+                    uint byte_index = operand + index;
+                    uint source = (frame_word(registers + (byte_index >> 2U)) >> ((byte_index & 3U) * 8U)) & 0xFFU;
+                    JointValue layer = load_register(scratch, joints, source, joint);
+                    float sign = quaternion_dot(rotation, layer.rotation) < 0.0 ? -weight : weight;
+                    rotation = rotation + layer.rotation * sign;
+                    translation = translation + layer.translation * weight;
+                    scale = scale + layer.scale * weight;
+                    total = total + weight;
+                }
+                JointValue result;
+                if (total < blend_epsilon())
+                {
+                    result = rest_value(skeleton, joint);
+                }
+                else
+                {
+                    precise float inverse_total = 1.0 / total;
+                    precise vec3 averaged_translation = translation * inverse_total;
+                    precise vec3 averaged_scale = scale * inverse_total;
+                    result = JointValue(averaged_translation, quaternion_normalized(rotation), averaged_scale);
+                }
+                store_register(scratch, joints, output_register, joint, result);
+            }
+            else if (kind == OVERRIDE)
+            {
+                // override_layer(): the layer over the base by weight × mask, normalized linear interpolation.
+                precise float fraction = value * (operand != NO_MASK ? frame_float(masks + operand * joints + joint) : 1.0);
+                if (fraction > blend_epsilon())
+                {
+                    JointValue from = load_register(scratch, joints, output_register, joint);
+                    JointValue to = load_register(scratch, joints, second_register, joint);
+                    float sign = quaternion_dot(from.rotation, to.rotation) < 0.0 ? -1.0 : 1.0;
+                    precise vec4 rotation = from.rotation + (to.rotation * sign - from.rotation) * fraction;
+                    precise vec3 translation = from.translation + (to.translation - from.translation) * fraction;
+                    precise vec3 scale = from.scale + (to.scale - from.scale) * fraction;
+                    store_register(scratch, joints, output_register, joint, JointValue(translation, quaternion_normalized(rotation), scale));
+                }
+            }
+            else if (kind == ADDITIVE)
+            {
+                // blend_poses() of the base (alone, weight 1: its rotation normalized again) and an ADDITIVE layer.
+                JointValue base = load_register(scratch, joints, output_register, joint);
+                base.rotation = quaternion_normalized(base.rotation);
+                precise float weight = value * (operand != NO_MASK ? frame_float(masks + operand * joints + joint) : 1.0);
+                if (value > 0.0 && weight > 0.0)
+                {
+                    base = apply_additive(base, load_register(scratch, joints, second_register, joint), weight);
+                }
+                store_register(scratch, joints, output_register, joint, base);
+            }
+        }
+        // Register 0's local matrix.
+        vec4 row_0;
+        vec4 row_1;
+        vec4 row_2;
+        to_affine(load_register(scratch, joints, 0U, joint), row_0, row_1, row_2);
+        model_rows[joint * 3U] = row_0;
+        model_rows[joint * 3U + 1U] = row_1;
+        model_rows[joint * 3U + 2U] = row_2;
+    }
+    barrier();
+
+    // Model space by depth levels: a joint of level L reads its parent's finished matrix (level L − 1).
+    uint levels = buffer_word(skeleton, 1U);
+    uint parents = buffer_word(skeleton, 2U);
+    uint depths = buffer_word(skeleton, 3U);
+    for (uint level = 1U; level < levels; ++level)
+    {
+        for (uint joint = gl_LocalInvocationID.x; joint < joints; joint += WORKGROUP)
+        {
+            if (buffer_word(skeleton, depths + joint) == level)
+            {
+                uint parent = buffer_word(skeleton, parents + joint);
+                vec4 local_0 = model_rows[joint * 3U];
+                vec4 local_1 = model_rows[joint * 3U + 1U];
+                vec4 local_2 = model_rows[joint * 3U + 2U];
+                vec4 parent_0 = model_rows[parent * 3U];
+                vec4 parent_1 = model_rows[parent * 3U + 1U];
+                vec4 parent_2 = model_rows[parent * 3U + 2U];
+                model_rows[joint * 3U] = product_row(parent_0, local_0, local_1, local_2);
+                model_rows[joint * 3U + 1U] = product_row(parent_1, local_0, local_1, local_2);
+                model_rows[joint * 3U + 2U] = product_row(parent_2, local_0, local_1, local_2);
+            }
+        }
+        barrier();
+    }
+
+    // The palette: model × inverse bind of each skin entry, written as the CPU writes AffineMatrix (rows of 4 floats).
+    uint entries = buffer_word(skin, 0U);
+    uint skin_joints = buffer_word(skin, 1U);
+    uint inverse_binds = buffer_word(skin, 2U);
+    for (uint entry = gl_LocalInvocationID.x; entry < entries; entry += WORKGROUP)
+    {
+        uint joint = buffer_word(skin, skin_joints + entry);
+        uint bind = inverse_binds + entry * 12U;
+        vec4 bind_0 = vec4(buffer_float(skin, bind), buffer_float(skin, bind + 1U), buffer_float(skin, bind + 2U), buffer_float(skin, bind + 3U));
+        vec4 bind_1 = vec4(buffer_float(skin, bind + 4U), buffer_float(skin, bind + 5U), buffer_float(skin, bind + 6U), buffer_float(skin, bind + 7U));
+        vec4 bind_2 = vec4(buffer_float(skin, bind + 8U), buffer_float(skin, bind + 9U), buffer_float(skin, bind + 10U), buffer_float(skin, bind + 11U));
+        vec4 rows[3] = vec4[3](product_row(model_rows[joint * 3U], bind_0, bind_1, bind_2), product_row(model_rows[joint * 3U + 1U], bind_0, bind_1, bind_2),
+                               product_row(model_rows[joint * 3U + 2U], bind_0, bind_1, bind_2));
+        uint at = palette + entry * 12U;
+        for (uint row = 0U; row < 3U; ++row)
+        {
+            gfx_animation_words[push.frame_buffer].words[at + row * 4U] = floatBitsToUint(rows[row].x);
+            gfx_animation_words[push.frame_buffer].words[at + row * 4U + 1U] = floatBitsToUint(rows[row].y);
+            gfx_animation_words[push.frame_buffer].words[at + row * 4U + 2U] = floatBitsToUint(rows[row].z);
+            gfx_animation_words[push.frame_buffer].words[at + row * 4U + 3U] = floatBitsToUint(rows[row].w);
+        }
+    }
+}

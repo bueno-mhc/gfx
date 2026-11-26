@@ -56,7 +56,7 @@ endif()
 # fixtures in vulkan_test.hpp).
 if(GFX_BUILD_ANIMATION_GPU)
     gfx_add_test(gfx_animation_gpu_tests
-        SOURCES gpu_test.cpp texture_test.cpp
+        SOURCES gpu_test.cpp texture_test.cpp gpu_evaluation_test.cpp
         MODULES animation_test_support.cppm
         LIBRARIES gfx::animation_gpu
         GPU_TESTS ^Gpu/)
@@ -70,7 +70,7 @@ if(GFX_BUILD_ANIMATION_GPU)
         MODULE gfx.tests.animation_shaders
         NAMESPACE gfx::tests::animation_shaders
         INCLUDE_DIRECTORIES ${GFX_ANIMATION_SHADER_INCLUDE_DIRECTORY}
-        SHADERS shaders/vertex_skinning.comp shaders/texture_sampling.comp)
+        SHADERS shaders/vertex_skinning.comp shaders/texture_sampling.comp shaders/copy_words.comp)
 endif()
 
 # The animation libraries on real physics worlds (the CPU backends): ground probes (A7), ragdolls (A8, A9).

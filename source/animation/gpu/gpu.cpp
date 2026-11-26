@@ -2,7 +2,9 @@
 // prepare()), an output pool with two ranges per character (this frame's and the last), per frame one transient region
 // holding the work list, the palettes and the morph weights the system's jobs submit, bone textures baked per clip and skin,
 // and one playback instance per character; record() dispatches skinning.comp over the work list. Profiler scopes
-// "Animation GPU: ...".
+// "Animation GPU: ...". GPU_EVALUATION characters (AG0): their skeletons, skins and clips uploaded once as blobs (a header
+// and arrays in one device-local buffer each), per frame a job and the pose program with its operands in the frame region,
+// pose registers in a device-local scratch buffer; pose_evaluation.comp runs before skinning.comp and writes the palettes.
 module;
 
 #define GFX_PROFILE_CATEGORY ::gfx::profiler::ProfilerCategory::ANIMATION
@@ -51,6 +53,140 @@ constexpr double EPOCH_STEP = 1024.0;
 /// A playback instance is rewritten when its frame and the clip time's differ by more than this many frames.
 constexpr float PHASE_TOLERANCE = 0.01F;
 constexpr std::uint32_t VERTEX_WORDS = 5;
+
+/// Words of an evaluation job (pose_evaluation.comp's layout), invocations of its workgroups, "nothing" in its tables.
+constexpr std::uint32_t JOB_WORDS = 16;
+constexpr std::uint32_t EVALUATION_WORKGROUP_SIZE = 64;
+constexpr std::uint32_t NO_BLOB = 0xFFFFFFFFU;
+
+/// Words of the blobs' headers.
+constexpr std::uint32_t BLOB_HEADER_WORDS = 8;
+
+/// pose_evaluation.comp's push constants.
+struct EvaluationPush
+{
+    std::uint32_t frame_buffer = 0;
+    std::uint32_t jobs_first = 0;
+    std::uint32_t job_count = 0;
+    std::uint32_t scratch_buffer = 0;
+};
+
+/// @p values appended to @p words as their bits.
+void
+append_floats(std::vector<std::uint32_t>& words,
+              std::span<const float> values)
+{
+    for (const float value : values)
+    {
+        words.push_back(std::bit_cast<std::uint32_t>(value));
+    }
+}
+
+/// @p skeleton as pose_evaluation.comp reads it: joints, depth levels, then the offsets of the parents (0xFFFFFFFF for
+/// roots), the depths and the rest pose (10 floats per joint: translation, rotation, scale).
+auto
+skeleton_words(const SkeletonView& skeleton) -> std::vector<std::uint32_t>
+{
+    const std::uint32_t joints = skeleton.joint_count();
+    std::vector<std::uint32_t> words(BLOB_HEADER_WORDS, 0U);
+    words[0] = joints;
+    words[2] = static_cast<std::uint32_t>(words.size());
+    std::vector<std::uint32_t> depths(joints, 0U);
+    std::uint32_t levels = joints > 0 ? 1U : 0U;
+    for (std::uint32_t joint = 0; joint < joints; ++joint)
+    {
+        const JointIndex parent = skeleton.parents()[joint];
+        words.push_back(parent == NO_PARENT_JOINT ? NO_BLOB : parent);
+        depths[joint] = parent == NO_PARENT_JOINT ? 0U : depths[parent] + 1U;
+        levels = std::max(levels, depths[joint] + 1U);
+    }
+    words[1] = levels;
+    words[3] = static_cast<std::uint32_t>(words.size());
+    words.insert(words.end(), depths.begin(), depths.end());
+    words[4] = static_cast<std::uint32_t>(words.size());
+    for (std::uint32_t joint = 0; joint < joints; ++joint)
+    {
+        const JointTransform rest = soa_joint(skeleton.rest_pose()[joint / SOA_JOINTS], joint % SOA_JOINTS);
+        append_floats(words, std::array{rest.translation.x, rest.translation.y, rest.translation.z, rest.rotation.x, rest.rotation.y, rest.rotation.z,
+                                        rest.rotation.w, rest.scale.x, rest.scale.y, rest.scale.z});
+    }
+    words.push_back(0U);
+    return words;
+}
+
+/// @p skin as pose_evaluation.comp reads it: entries, the offsets of their joints and of their inverse binds (12 floats).
+auto
+skin_words(const SkinView& skin) -> std::vector<std::uint32_t>
+{
+    const SkinView::Parts& parts = skin.parts();
+    std::vector<std::uint32_t> words(BLOB_HEADER_WORDS, 0U);
+    words[0] = skin.size();
+    words[1] = static_cast<std::uint32_t>(words.size());
+    words.insert(words.end(), parts.joints.begin(), parts.joints.end());
+    words[2] = static_cast<std::uint32_t>(words.size());
+    for (const AffineMatrix& bind : parts.inverse_bind)
+    {
+        for (const Vector4& row : bind.rows)
+        {
+            append_floats(words, std::array{row.x, row.y, row.z, row.w});
+        }
+    }
+    words.push_back(0U);
+    return words;
+}
+
+/// @p clip's joint tracks as pose_evaluation.comp reads them: joints, flags (1: additive), then the offsets of the channels
+/// (per joint translation, rotation, scale: key count (0: none), first time, first value, interpolation | quantized << 2 |
+/// range << 8), the times, the exact values, the 16-bit words (two per word, the first low) and the ranges (minimum, extent).
+auto
+clip_words(const ClipView& clip,
+           std::uint32_t joints) -> std::vector<std::uint32_t>
+{
+    const ClipView::Parts& parts = clip.parts();
+    std::vector<std::uint32_t> words(BLOB_HEADER_WORDS + std::size_t{joints} * 12, 0U);
+    words[0] = joints;
+    words[1] = clip.is_additive() ? 1U : 0U;
+    words[2] = BLOB_HEADER_WORDS;
+    for (const ClipTrack& track : parts.tracks)
+    {
+        // Joint tracks come first (sample_clip() stops at the first other one).
+        const std::uint32_t channel = track.target == TrackTarget::TRANSLATION ? 0U
+                                      : track.target == TrackTarget::ROTATION  ? 1U
+                                      : track.target == TrackTarget::SCALE     ? 2U
+                                                                               : NO_BLOB;
+        if (channel == NO_BLOB)
+        {
+            break;
+        }
+        if (track.target_index >= joints)
+        {
+            continue;
+        }
+        const std::uint32_t interpolation = track.interpolation == Interpolation::STEP ? 0U : track.interpolation == Interpolation::LINEAR ? 1U : 2U;
+        const std::size_t at = BLOB_HEADER_WORDS + std::size_t{track.target_index} * 12 + std::size_t{channel} * 4;
+        words[at] = track.key_count;
+        words[at + 1] = track.first_time;
+        words[at + 2] = track.first_value;
+        words[at + 3] = interpolation | (track.encoding == KeyEncoding::QUANTIZED ? 4U : 0U) | (track.range << 8U);
+    }
+    words[3] = static_cast<std::uint32_t>(words.size());
+    append_floats(words, parts.times);
+    words[4] = static_cast<std::uint32_t>(words.size());
+    append_floats(words, parts.values);
+    words[5] = static_cast<std::uint32_t>(words.size());
+    for (std::size_t index = 0; index < parts.words.size(); index += 2)
+    {
+        const std::uint32_t second = index + 1 < parts.words.size() ? parts.words[index + 1] : 0U;
+        words.push_back(std::uint32_t{parts.words[index]} | (second << 16U));
+    }
+    words[6] = static_cast<std::uint32_t>(words.size());
+    for (const TrackRange& range : parts.ranges)
+    {
+        append_floats(words, std::array{range.minimum.x, range.minimum.y, range.minimum.z, range.extent.x, range.extent.y, range.extent.z});
+    }
+    words.push_back(0U);
+    return words;
+}
 
 /// skinning.comp's push constants.
 struct Push
@@ -126,6 +262,13 @@ constexpr GlobalMemoryBarrier PASS_TO_READERS{.source_stages = PipelineStage::CO
                                               .destination_access = MemoryAccess::VERTEX_ATTRIBUTE_READ | MemoryAccess::SHADER_STORAGE_READ
                                                                     | MemoryAccess::TRANSFER_READ};
 
+/// The evaluation pass's writes (palettes, registers) before the skinning pass reads them, and a frame's before the next
+/// frame's evaluation writes the registers again.
+constexpr GlobalMemoryBarrier EVALUATION_ORDER{.source_stages = PipelineStage::COMPUTE_SHADER,
+                                               .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
+                                               .destination_stages = PipelineStage::COMPUTE_SHADER,
+                                               .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE};
+
 /// Earlier reads of the outputs (two frames back) before the pass writes over them.
 constexpr GlobalMemoryBarrier READERS_TO_PASS{.source_stages = PipelineStage::VERTEX_INPUT | PipelineStage::VERTEX_SHADER | PipelineStage::FRAGMENT_SHADER
                                                                | PipelineStage::COMPUTE_SHADER | PipelineStage::TRANSFER,
@@ -164,6 +307,23 @@ struct GpuAnimationResolver::State
         ClipHandle playing{};
         const BoneTexture* texture = nullptr;
         std::uint64_t playback_frame = ~std::uint64_t{0};
+        bool evaluable = false;               ///< Its skeleton, skin and clips are blobs (GPU_EVALUATION).
+        std::uint32_t skeleton = 0;           ///< Its skeleton's blob.
+        std::uint32_t joint_count = 0;        ///< Its skeleton's joints.
+        std::uint32_t skin_entries = 0;       ///< Its skin's palette entries.
+        std::uint32_t skin_blob = 0;          ///< Its skin's blob.
+        std::vector<std::uint32_t> clips{};   ///< Per graph slot: the clip's blob, or NO_BLOB.
+    };
+
+    /// A skeleton, skin or clip on the GPU (GPU_EVALUATION): one buffer, uploaded by prepare().
+    struct GpuBlob
+    {
+        std::unique_ptr<Buffer> buffer{};
+        std::unique_ptr<Buffer> staging{};
+        std::uint64_t staged_frame = 0;
+        bool uploaded = false;
+        ClipHandle clip{};       ///< A clip's handle (made again after a hot reload).
+        std::uint32_t joints = 0; ///< A skeleton's joints; a clip's skeleton's.
     };
 
     State(Device& device_reference,
@@ -197,6 +357,18 @@ struct GpuAnimationResolver::State
     bool epoch_set = false;
     float now = 0.0F;
 
+    // GPU_EVALUATION: the pass, the blobs (by handle index), the scratch buffer.
+    std::unique_ptr<ShaderModule> evaluation_module{};
+    std::shared_ptr<ComputePipeline> evaluation_pipeline{};
+    std::unique_ptr<Buffer> scratch{};
+    std::vector<std::unique_ptr<GpuBlob>> skeletons{};
+    std::vector<std::unique_ptr<GpuBlob>> skins{};
+    std::vector<std::unique_ptr<GpuBlob>> clips{};
+    std::vector<GpuBlob*> pending_blobs{};
+    std::vector<std::pair<std::uint64_t, std::unique_ptr<Buffer>>> retired{};
+    std::uint64_t library_generation = 0;
+    bool clips_stale = false;
+
     // This frame.
     std::uint64_t frame_number = 0;
     TransientAllocation work{};
@@ -209,6 +381,12 @@ struct GpuAnimationResolver::State
     std::atomic<std::uint32_t> refused{0};
     std::atomic<std::uint32_t> texture_played{0};
     std::atomic<std::uint32_t> playback_writes{0};
+    TransientAllocation jobs{};
+    TransientAllocation evaluation{};
+    std::atomic<std::uint32_t> job_count{0};
+    std::atomic<std::uint32_t> evaluation_used{0};
+    std::atomic<std::uint32_t> scratch_used{0};
+    std::uint32_t evaluations = 0;
     std::uint32_t items = 0;
     std::uint32_t workgroups = 0;
     GpuAnimationStatistics statistics{};
@@ -227,6 +405,41 @@ struct GpuAnimationResolver::State
             }
         }
         return std::nullopt;
+    }
+
+    /// A blob of @p words named @p name, staged for the next prepare().
+    auto make_blob(std::span<const std::uint32_t> words,
+                   std::string_view name) -> std::unique_ptr<GpuBlob>
+    {
+        const std::span<const std::byte> bytes = std::as_bytes(words);
+        auto blob = std::make_unique<GpuBlob>();
+        blob->buffer = device->create_buffer({.size = bytes.size(), .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                              .debug_name = std::format("{} {}", description.debug_name, name)});
+        blob->staging = device->create_buffer({.size = bytes.size(), .usage = BufferUsage::TRANSFER_SOURCE, .location = MemoryLocation::HOST_UPLOAD,
+                                               .debug_name = "animation blob staging"});
+        std::ranges::copy(bytes, blob->staging->mapped_memory().begin());
+        blob->staging->flush_mapped_range();
+        pending_blobs.push_back(blob.get());
+        return blob;
+    }
+
+    /// The blob of clip @p clip (handle index @p index) of a skeleton of @p joints, made on first use.
+    auto clip_blob(ClipHandle clip,
+                   std::uint32_t index,
+                   std::uint32_t joints) -> std::uint32_t
+    {
+        if (clips.size() <= index)
+        {
+            clips.resize(index + 1U);
+        }
+        if (clips[index] == nullptr)
+        {
+            const ClipView view = library->clip(clip);
+            clips[index] = make_blob(clip_words(view, joints), std::format("clip '{}'", view.name()));
+            clips[index]->clip = clip;
+            clips[index]->joints = joints;
+        }
+        return index;
     }
 
     void free_range(std::uint32_t first,
@@ -257,20 +470,24 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
     // The capacities checked against the device; the frame region holds the work list, palettes and weights.
     description.frames_in_flight = std::max(1U, description.frames_in_flight);
     const std::uint64_t bytes_per_frame = std::uint64_t{description.maximum_characters} * ITEM_WORDS * 4
-                                          + std::uint64_t{description.maximum_palette_entries} * 48 + std::uint64_t{description.maximum_morph_weights} * 4 + 1024;
+                                          + std::uint64_t{description.maximum_palette_entries} * 48 + std::uint64_t{description.maximum_morph_weights} * 4
+                                          + std::uint64_t{description.maximum_characters} * JOB_WORDS * 4 + std::uint64_t{description.evaluation_words} * 4 + 1024;
     const std::uint64_t output_bytes = std::uint64_t{description.output_vertices} * VERTEX_WORDS * 4;
+    const std::uint64_t scratch_bytes = std::uint64_t{description.evaluation_registers} * 4;
     const std::uint64_t range = device.physical_device().properties().limits.maximum_storage_buffer_range;
-    if (bytes_per_frame * description.frames_in_flight > range || output_bytes > range)
+    if (bytes_per_frame * description.frames_in_flight > range || output_bytes > range || scratch_bytes > range)
     {
         throw BackendCapabilityError({.backend = AnimationSubsystem::GPU_RESOLVER,
                                       .operation = "GpuAnimationResolver::GpuAnimationResolver",
-                                      .capability = std::format("storage buffers of {} bytes", std::max(bytes_per_frame * description.frames_in_flight, output_bytes)),
+                                      .capability = std::format("storage buffers of {} bytes",
+                                                                std::max({bytes_per_frame * description.frames_in_flight, output_bytes, scratch_bytes})),
                                       .reason = std::format("'{}' lets shaders address {} bytes of a storage buffer", device.physical_device().properties().name, range),
-                                      .suggestion = "lower the description's capacities (characters, palette entries, morph weights, output vertices)"});
+                                      .suggestion = "lower the description's capacities (characters, palette entries, morph weights, output vertices, "
+                                                    "evaluation words and registers)"});
     }
     // The pass's workgroups: 256 invocations, the palette in 12 KiB of shared memory, one workgroup per 256 output vertices.
     const DeviceLimits& limits = device.physical_device().properties().limits;
-    const std::uint32_t workgroups = (description.output_vertices + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
+    const std::uint32_t workgroups = std::max((description.output_vertices + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE, description.maximum_characters);
     if (limits.maximum_compute_workgroup_invocations < WORKGROUP_SIZE || limits.maximum_compute_workgroup_size[0] < WORKGROUP_SIZE
         || limits.maximum_compute_shared_memory_size < PALETTE_CACHE_BYTES || limits.maximum_compute_workgroup_count[0] < workgroups)
     {
@@ -291,6 +508,11 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
                                           .usage = BufferUsage::STORAGE | BufferUsage::VERTEX | BufferUsage::TRANSFER_SOURCE,
                                           .debug_name = std::format("{} skinned vertices", description.debug_name)});
     state.free_ranges.emplace_back(0U, description.output_vertices);
+    state.library_generation = library.generation();
+    state.evaluation_module = device.create_shader_module(shaders::pose_evaluation_comp);
+    state.evaluation_pipeline = device.create_compute_pipeline({.shader = state.evaluation_module->handle(), .debug_name = "animation pose evaluation"});
+    state.scratch = device.create_buffer({.size = std::max<std::uint64_t>(scratch_bytes, 16), .usage = BufferUsage::STORAGE,
+                                          .debug_name = std::format("{} pose registers", description.debug_name)});
 }
 
 GpuAnimationResolver::~GpuAnimationResolver() = default;
@@ -410,6 +632,16 @@ GpuAnimationResolver::begin_update(const FrameContext& frame) noexcept
     state.work = state.frame.allocate(std::uint64_t{state.description.maximum_characters} * ITEM_WORDS * 4, 16);
     state.palettes = state.frame.allocate(std::uint64_t{state.description.maximum_palette_entries} * 48, 16);
     state.weights = state.frame.allocate(std::max<std::uint64_t>(std::uint64_t{state.description.maximum_morph_weights} * 4, 16), 16);
+    state.jobs = state.frame.allocate(std::uint64_t{state.description.maximum_characters} * JOB_WORDS * 4, 16);
+    state.evaluation = state.frame.allocate(std::max<std::uint64_t>(std::uint64_t{state.description.evaluation_words} * 4, 16), 16);
+    state.job_count.store(0, std::memory_order_relaxed);
+    state.evaluation_used.store(0, std::memory_order_relaxed);
+    state.scratch_used.store(0, std::memory_order_relaxed);
+    // A reload replaced clips: evaluated on the CPU until prepare() made their blobs again.
+    if (state.library->generation() != state.library_generation)
+    {
+        state.clips_stale = true;
+    }
     state.item_count.store(0, std::memory_order_relaxed);
     state.palette_used.store(0, std::memory_order_relaxed);
     state.weights_used.store(0, std::memory_order_relaxed);
@@ -510,6 +742,8 @@ GpuAnimationResolver::end_update() noexcept
         vertices += count;
     }
     state.workgroups = workgroups;
+    state.evaluations = std::min(state.job_count.load(std::memory_order_relaxed), state.description.maximum_characters);
+    state.statistics.characters_evaluated = state.evaluations;
     state.playback.begin_frame(state.frame_number);
     state.statistics.characters_skinned = state.items;
     state.statistics.vertices_skinned = vertices;
@@ -542,6 +776,55 @@ GpuAnimationResolver::prepare_on(Recorder<Q>& recorder)
         ++state.statistics.meshes_uploaded;
     }
     state.pending_uploads.clear();
+
+    // Clips made again after a reload (the old buffers kept while frames in flight read them), then the blobs made since.
+    if (state.clips_stale)
+    {
+        for (std::unique_ptr<State::GpuBlob>& blob : state.clips)
+        {
+            if (blob != nullptr)
+            {
+                const ClipHandle clip = blob->clip;
+                const std::uint32_t joints = blob->joints;
+                state.retired.emplace_back(state.frame_number, std::move(blob->buffer));
+                if (blob->staging != nullptr)
+                {
+                    state.retired.emplace_back(state.frame_number, std::move(blob->staging));
+                }
+                std::erase(state.pending_blobs, blob.get());
+                const ClipView view = state.library->clip(clip);
+                blob = state.make_blob(clip_words(view, joints), std::format("clip '{}'", view.name()));
+                blob->clip = clip;
+                blob->joints = joints;
+            }
+        }
+        state.library_generation = state.library->generation();
+        state.clips_stale = false;
+    }
+    state.statistics.blobs_uploaded = static_cast<std::uint32_t>(state.pending_blobs.size());
+    for (State::GpuBlob* blob : state.pending_blobs)
+    {
+        const std::array start{buffer_barrier(blob->buffer->handle(), ResourceState::UNDEFINED, ResourceState::TRANSFER_DESTINATION)};
+        recorder.barrier({.buffer_barriers = start});
+        const std::array region{BufferCopyRegion{.size = blob->buffer->size()}};
+        recorder.copy_buffer(blob->staging->handle(), blob->buffer->handle(), region);
+        const std::array finish{buffer_barrier(blob->buffer->handle(), ResourceState::TRANSFER_DESTINATION, ResourceState::COMPUTE_SHADER_STORAGE_READ)};
+        recorder.barrier({.buffer_barriers = finish});
+        blob->uploaded = true;
+        blob->staged_frame = state.frame_number;
+    }
+    state.pending_blobs.clear();
+    for (std::vector<std::unique_ptr<State::GpuBlob>>* blobs : {&state.skeletons, &state.skins, &state.clips})
+    {
+        for (const std::unique_ptr<State::GpuBlob>& blob : *blobs)
+        {
+            if (blob != nullptr && blob->uploaded && blob->staging != nullptr && state.frame_number > blob->staged_frame + state.description.frames_in_flight)
+            {
+                blob->staging.reset();
+            }
+        }
+    }
+    std::erase_if(state.retired, [&](const auto& retired) { return state.frame_number > retired.first + state.description.frames_in_flight; });
     state.statistics.textures_uploaded = static_cast<std::uint32_t>(state.pending_textures.size());
     for (BoneTexture* texture : state.pending_textures)
     {
@@ -564,11 +847,28 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
     // One dispatch over the work list, between the barriers ordering it with the outputs' readers.
     PROFILE_SCOPE("Animation GPU: record");
     State& state = *m_state;
-    if (state.items == 0)
+    if (state.items == 0 && state.evaluations == 0)
     {
         return;
     }
-    recorder.barrier({.memory_barriers = std::span{&READERS_TO_PASS, 1}});
+    const std::array before{READERS_TO_PASS, EVALUATION_ORDER};
+    recorder.barrier({.memory_barriers = before});
+    if (state.evaluations > 0)
+    {
+        // The pose programs, one workgroup each: palettes written where the skinning pass reads them.
+        recorder.bind_pipeline(state.evaluation_pipeline->handle());
+        recorder.push_constants(EvaluationPush{.frame_buffer = state.jobs.buffer_index.value(),
+                                               .jobs_first = static_cast<std::uint32_t>(state.jobs.offset / 4),
+                                               .job_count = state.evaluations,
+                                               .scratch_buffer = state.scratch->bindless_index().value()});
+        recorder.dispatch(state.evaluations);
+        recorder.barrier({.memory_barriers = std::span{&EVALUATION_ORDER, 1}});
+    }
+    if (state.items == 0)
+    {
+        recorder.barrier({.memory_barriers = std::span{&PASS_TO_READERS, 1}});
+        return;
+    }
     recorder.bind_pipeline(state.pipeline->handle());
     recorder.push_constants(Push{.frame_buffer = state.work.buffer_index.value(),
                                  .work_first = static_cast<std::uint32_t>(state.work.offset / 4),
@@ -722,6 +1022,170 @@ GpuAnimationResolver::submit_playback(CharacterHandle character,
         return true;
     }
     return add_work_item(&entry, entry.instance, texture.joint_count() | TEXTURE_PALETTE, morph_weights);
+}
+
+auto
+GpuAnimationResolver::register_evaluation(CharacterHandle character,
+                                          SkeletonHandle skeleton,
+                                          std::span<const ClipHandle> clips) -> bool
+{
+    // Its skeleton, skin and clips as blobs (made once each, uploaded by the next prepare()).
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index >= state.characters.size() || !state.characters[index].registered)
+    {
+        return false;
+    }
+    State::CharacterEntry& entry = state.characters[index];
+    const SkeletonView skeleton_view = state.library->skeleton(skeleton);
+    const SkinView skin_view = state.library->skin(entry.skin);
+    if (skeleton_view.joint_count() == 0 || skeleton_view.joint_count() > MAXIMUM_JOINTS || skin_view.size() > MAXIMUM_JOINTS)
+    {
+        return false;
+    }
+    const std::uint32_t skeleton_index = skeleton.index(handle_key());
+    if (state.skeletons.size() <= skeleton_index)
+    {
+        state.skeletons.resize(skeleton_index + 1U);
+    }
+    if (state.skeletons[skeleton_index] == nullptr)
+    {
+        state.skeletons[skeleton_index] = state.make_blob(skeleton_words(skeleton_view), std::format("skeleton '{}'", skeleton_view.name()));
+        state.skeletons[skeleton_index]->joints = skeleton_view.joint_count();
+    }
+    const std::uint32_t skin_index = entry.skin.index(handle_key());
+    if (state.skins.size() <= skin_index)
+    {
+        state.skins.resize(skin_index + 1U);
+    }
+    if (state.skins[skin_index] == nullptr)
+    {
+        state.skins[skin_index] = state.make_blob(skin_words(skin_view), std::format("skin '{}'", skin_view.parts().name));
+    }
+    std::vector<std::uint32_t> clip_blobs;
+    for (const ClipHandle clip : clips)
+    {
+        clip_blobs.push_back(clip.is_valid() ? state.clip_blob(clip, clip.index(handle_key()), skeleton_view.joint_count()) : NO_BLOB);
+    }
+    entry.evaluable = true;
+    entry.skeleton = skeleton_index;
+    entry.joint_count = skeleton_view.joint_count();
+    entry.skin_entries = skin_view.size();
+    entry.skin_blob = skin_index;
+    entry.clips = std::move(clip_blobs);
+    return true;
+}
+
+auto
+GpuAnimationResolver::submit_program(CharacterHandle character,
+                                     SkinningPath path,
+                                     const PoseProgram& program,
+                                     std::span<const float> morph_weights) noexcept -> bool
+{
+    // Room in the frame for the job, the program and its operands, the registers and the palette (atomic bumps).
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index >= state.characters.size() || !state.characters[index].evaluable || state.clips_stale
+        || (path != SkinningPath::GPU_COMPUTE && path != SkinningPath::GPU_VERTEX))
+    {
+        return false;
+    }
+    State::CharacterEntry& entry = state.characters[index];
+    const std::span<const PoseCommand> commands = std::span{program.commands}.first(program.command_count);
+    for (const PoseCommand& command : commands)
+    {
+        if (command.kind == PoseCommandKind::SAMPLE && (command.operand >= entry.clips.size() || entry.clips[command.operand] == NO_BLOB))
+        {
+            return false; // a slot without a clip
+        }
+    }
+    const std::uint32_t joints = entry.joint_count;
+    const bool snapshot = !program.snapshot.empty();
+    const std::uint32_t register_words = (program.weight_count + 3U) / 4U;
+    const std::uint32_t words = program.command_count * 4U + program.weight_count + register_words + program.mask_count * joints + (snapshot ? joints * 10U : 0U)
+                                + static_cast<std::uint32_t>(entry.clips.size());
+    const std::uint32_t first = state.evaluation_used.fetch_add(words, std::memory_order_relaxed);
+    const std::uint32_t registers = std::max(1U, program.registers) * 10U * joints;
+    const std::uint32_t scratch = state.scratch_used.fetch_add(registers, std::memory_order_relaxed);
+    const std::uint32_t palette_first = state.palette_used.fetch_add(entry.skin_entries, std::memory_order_relaxed);
+    if (first + words > state.description.evaluation_words || scratch + registers > state.description.evaluation_registers
+        || palette_first + entry.skin_entries > state.description.maximum_palette_entries)
+    {
+        state.refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const std::uint32_t job = state.job_count.fetch_add(1, std::memory_order_relaxed);
+    if (job >= state.description.maximum_characters)
+    {
+        state.refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    // The program and its operands, word after word (word indices in the frame buffer).
+    std::byte* const data = state.evaluation.memory.data();
+    const std::uint32_t base = static_cast<std::uint32_t>(state.evaluation.offset / 4) + first;
+    std::uint32_t at = 0;
+    const auto write = [&](const void* source, std::size_t bytes) {
+        std::memcpy(data + (std::size_t{first} + at) * 4, source, bytes);
+        at += static_cast<std::uint32_t>((bytes + 3) / 4);
+    };
+    const std::uint32_t program_word = base + at;
+    write(commands.data(), commands.size_bytes());
+    const std::uint32_t weights_word = base + at;
+    write(program.weights.data(), std::size_t{program.weight_count} * 4);
+    const std::uint32_t registers_word = base + at;
+    std::array<std::uint32_t, MAXIMUM_POSE_WEIGHTS / 4> register_bytes{};
+    std::memcpy(register_bytes.data(), program.blend_registers.data(), program.weight_count);
+    write(register_bytes.data(), std::size_t{register_words} * 4);
+    const std::uint32_t masks_word = base + at;
+    for (std::uint32_t mask = 0; mask < program.mask_count; ++mask)
+    {
+        for (std::uint32_t joint = 0; joint < joints; ++joint)
+        {
+            const float weight = program.masks[mask]->weight(static_cast<JointIndex>(joint));
+            write(&weight, 4);
+        }
+    }
+    const std::uint32_t snapshot_word = snapshot ? base + at : NO_BLOB;
+    if (snapshot)
+    {
+        for (std::uint32_t joint = 0; joint < joints; ++joint)
+        {
+            const JointTransform value = soa_joint(program.snapshot[joint / SOA_JOINTS], joint % SOA_JOINTS);
+            const std::array floats{value.translation.x, value.translation.y, value.translation.z, value.rotation.x, value.rotation.y, value.rotation.z,
+                                    value.rotation.w, value.scale.x, value.scale.y, value.scale.z};
+            write(floats.data(), sizeof(floats));
+        }
+    }
+    const std::uint32_t clips_word = base + at;
+    for (const std::uint32_t clip : entry.clips)
+    {
+        const std::uint32_t buffer = clip == NO_BLOB ? NO_BLOB : state.clips[clip]->buffer->bindless_index().value();
+        write(&buffer, 4);
+    }
+
+    // The palette's place, the job, then the skinning work.
+    entry.palette_first = static_cast<std::uint32_t>(state.palettes.offset / 4) + palette_first * 12U;
+    entry.palette_joints = entry.skin_entries;
+    entry.palette_frame = state.frame_number;
+    const std::array<std::uint32_t, JOB_WORDS> job_words{state.skeletons[entry.skeleton]->buffer->bindless_index().value(),
+                                                         state.skins[entry.skin_blob]->buffer->bindless_index().value(),
+                                                         program_word,
+                                                         program.command_count,
+                                                         weights_word,
+                                                         registers_word,
+                                                         masks_word,
+                                                         snapshot_word,
+                                                         clips_word,
+                                                         entry.palette_first,
+                                                         scratch,
+                                                         program.registers};
+    std::memcpy(state.jobs.memory.data() + std::size_t{job} * JOB_WORDS * 4, job_words.data(), sizeof(job_words));
+    if (path != SkinningPath::GPU_COMPUTE)
+    {
+        return true;
+    }
+    return add_work_item(&entry, entry.palette_first, entry.skin_entries, morph_weights);
 }
 
 auto
