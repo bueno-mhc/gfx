@@ -134,7 +134,7 @@ if(GFX_BUILD_ANIMATION_GPU AND GFX_BUILD_ANIMATION_PHYSICS AND GFX_PHYSICS_BACKE
         PRIVATE gpu_physics/gpu_physics.cpp)
     target_compile_features(gfx_animation_gpu_physics PUBLIC cxx_std_23)
     target_link_libraries(gfx_animation_gpu_physics
-        PUBLIC gfx::animation_gpu gfx::physics
+        PUBLIC gfx::animation_gpu gfx::animation_physics gfx::physics
         PRIVATE gfx::project_options)
     gfx_require_decoupled(gfx_animation_gpu_physics FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
 endif()

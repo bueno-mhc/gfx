@@ -137,6 +137,7 @@ struct RagdollInstance::State
         std::unique_ptr<physics::Joint> joint{};
         JointIndex joint_index = 0;
         float mass = 0.0F;
+        physics::MassProperties mass_properties{}; ///< In the body's frame (its collider's, as a dynamic body).
     };
 
     State() noexcept
@@ -222,6 +223,18 @@ RagdollInstance::part_mass(std::uint32_t part) const noexcept -> float
 }
 
 auto
+RagdollInstance::part_mass_properties(std::uint32_t part) const noexcept -> physics::MassProperties
+{
+    return m_state->parts[part].mass_properties;
+}
+
+auto
+RagdollInstance::part_center_of_mass(std::uint32_t part) const noexcept -> Vector3
+{
+    return m_state->parts[part].mass_properties.center_of_mass;
+}
+
+auto
 RagdollInstance::notes() const noexcept -> std::span<const RagdollNote>
 {
     return m_state->notes;
@@ -277,6 +290,18 @@ RagdollInstance::activate(const SkeletonView& skeleton,
         part.body->set_pose(now);
         part.body->set_linear_velocity((now.position - before.position) * inverse_seconds);
         part.body->set_angular_velocity(rotation_vector(normalized(now.orientation * conjugate(before.orientation))) * inverse_seconds);
+        part.body->wake_up();
+    }
+    m_state->simulated = true;
+}
+
+void
+RagdollInstance::activate_in_place()
+{
+    // Dynamic where they are: the bodies keep the poses and velocities the steps gave them.
+    for (State::Part& part : m_state->parts)
+    {
+        part.body->set_kind(physics::BodyKind::DYNAMIC);
         part.body->wake_up();
     }
     m_state->simulated = true;
@@ -453,7 +478,10 @@ RagdollBuilder::build(physics::PhysicsWorld& world,
                                              .linear_damping = profile.linear_damping,
                                              .angular_damping = profile.angular_damping,
                                              .user_data = index});
-        made.collider = made.body->add_collider({.shape = physics::make_shape(shape.shape),
+        const std::shared_ptr<const physics::Shape> part_shape = physics::make_shape(shape.shape);
+        const float density = mass / std::max(shape.volume, 1.0e-9F);
+        made.mass_properties = physics::transformed(part_shape->mass_properties(density), shape.pose);
+        made.collider = made.body->add_collider({.shape = part_shape,
                                                  .pose = shape.pose,
                                                  .material = profile.material,
                                                  .density = mass / std::max(shape.volume, 1.0e-9F),

@@ -4,6 +4,10 @@
 ///        the resolver's ground probes to a GPU XPBD world's query batch, so that GPU_EVALUATION characters with adaptive
 ///        layers are adapted on the GPU — their probes written by the evaluation pass from their final poses, answered by the
 ///        world at the end of its next step, read by the next evaluation pass —, with no CPU work and no readback.
+///        GpuRagdollFeed connects the resolver's ragdoll feed to the world's body feed (AG5): the evaluation pass writes each
+///        ragdoll's kinematic targets from its character's evaluated pose, the world drives the bodies at the start of its next
+///        step and exports their states at its end, the next pass blends them into the shown pose — no CPU ragdoll work per
+///        frame; activating a ragdoll makes its bodies dynamic where they are.
 /// @code
 /// gfx::animation::GpuAnimationResolver gpu{device, library, {.adaptive_characters = 64}};
 /// system.attach_gpu_resolver(&gpu);
@@ -24,6 +28,7 @@ import gfx.handles;
 import gfx.interface;
 import gfx.animation;
 import gfx.animation.gpu;
+import gfx.animation.physics;
 import gfx.physics.interface;
 import gfx.physics.gpu_xpbd;
 
@@ -59,6 +64,61 @@ public:
                      std::uint64_t value) noexcept;
 
     /// @brief What a frame reading the probes' results waits for (the world's last step): add it to its submission's waits.
+    [[nodiscard]] auto results_ready() const noexcept -> TimelineSemaphoreWait;
+
+private:
+    GpuAnimationResolver* m_resolver = nullptr;
+    physics::gpu_xpbd::GpuWorldServices* m_services = nullptr;
+};
+
+/// @brief The resolver's GPU ragdolls driven through a GPU XPBD world's body feed (both on one device) while it lives: each
+///        added ragdoll's kinematic bodies follow its character's GPU-evaluated pose (RagdollInstance::follow() on the GPU), its
+///        bodies' states, exported at the end of every step, are blended into the shown pose (read_pose() and
+///        RagdollBlendController::blend() on the GPU). Frames as GpuGroundProbes' (the same waits: one call of before_step() on
+///        either names the frame).
+class GpuRagdollFeed
+{
+public:
+    /// @brief Connects @p resolver's ragdoll feed to @p world (both must outlive it).
+    /// @throws AnimationError when @p world is not a GPU XPBD world or @p resolver holds no ragdoll parts.
+    GpuRagdollFeed(GpuAnimationResolver& resolver,
+                   physics::PhysicsWorld& world);
+
+    /// @brief Disconnects them (the ragdolls stay where they are). Between steps.
+    ~GpuRagdollFeed();
+
+    GpuRagdollFeed(const GpuRagdollFeed&) = delete;
+    auto operator=(const GpuRagdollFeed&) -> GpuRagdollFeed& = delete;
+
+    /// @brief GPU_EVALUATION @p character drives @p ragdoll (built in this feed's world, kinematic) from its next update on.
+    ///        @return false when the resolver's feed has no room for its parts.
+    /// @throws AnimationError when @p character is not GPU-evaluable or the ragdoll's joints are not its skeleton's.
+    auto add(CharacterHandle character,
+             const RagdollInstance& ragdoll) -> bool;
+
+    /// @brief @p character no longer drives a ragdoll (its bodies stay as they are).
+    void remove(CharacterHandle character) noexcept;
+
+    /// @brief Makes @p character's @p ragdoll dynamic where its bodies are, moving as they moved following the animation
+    ///        (RagdollInstance::activate_in_place()); its entries then only name its bodies. Between steps.
+    void activate(CharacterHandle character,
+                  RagdollInstance& ragdoll);
+
+    /// @brief Makes @p character's @p ragdoll kinematic again, following its pose. Between steps.
+    void deactivate(CharacterHandle character,
+                    RagdollInstance& ragdoll);
+
+    /// @brief @p character's shown pose moves toward its ragdoll's bodies by @p blend's weight × each part joint's weight.
+    void set_blend(CharacterHandle character,
+                   const RagdollInstance& ragdoll,
+                   const RagdollBlendController& blend) noexcept;
+
+    /// @brief The world's next step waits for @p semaphore to reach @p value: the submission of the frame whose evaluation
+    ///        pass wrote the feed's entries. Call between steps, after that submission.
+    void before_step(TimelineSemaphoreHandle semaphore,
+                     std::uint64_t value) noexcept;
+
+    /// @brief What a frame reading the bodies' states waits for (the world's last step): add it to its submission's waits.
     [[nodiscard]] auto results_ready() const noexcept -> TimelineSemaphoreWait;
 
 private:

@@ -53,6 +53,8 @@ struct GpuAnimationResolverDescription
     std::uint32_t evaluation_histories = 1U << 22; ///< Floats of the state machines' pose histories and inertialization offsets
                                                    ///< of the GPU_EVALUATION characters (38 per joint per state machine; kept
                                                    ///< from frame to frame in a device-local buffer).
+    std::uint32_t ragdoll_parts = 0;               ///< Bodies of GPU ragdolls at most (register_ragdoll(): their entries in the
+                                                   ///< body feed and their states; 0: none).
     std::string_view debug_name = "animation";     ///< Names its buffers.
 };
 
@@ -98,6 +100,24 @@ struct GpuProbeBuffers
     std::uint32_t capacity = 0;       ///< Requests (8 per adaptive character).
 };
 
+/// @brief A part of a ragdoll driven by the evaluation pass (register_ragdoll()).
+struct GpuRagdollPart
+{
+    JointIndex joint = 0;        ///< The skeleton joint its body carries (the body's frame is the joint's).
+    std::uint32_t body_slot = 0; ///< The body's slot in the GPU physics world (gpu_xpbd::GpuWorldServices::body_slot()).
+    Vector3 center_of_mass{};    ///< In the body's frame, as a dynamic body (RagdollInstance::part_center_of_mass()).
+};
+
+/// @brief The body feed of the GPU ragdolls (GpuAnimationResolverDescription::ragdoll_parts): the buffers a GPU physics world's
+///        body feed reads and writes (gfx.physics.gpu_xpbd's GpuBodyFeedDescription layout: a count word in a 16-byte header,
+///        then 128 bytes per entry; 64 bytes per state), both SharingMode::CONCURRENT.
+struct GpuFeedBuffers
+{
+    const Buffer* entries = nullptr; ///< Written by the evaluation pass (from offset 0).
+    const Buffer* states = nullptr;  ///< Read by the next frames' evaluation passes (from offset 0).
+    std::uint32_t capacity = 0;      ///< Entries (one per part).
+};
+
 /// @brief What the resolver did in its last frame.
 struct GpuAnimationStatistics
 {
@@ -111,6 +131,7 @@ struct GpuAnimationStatistics
     std::uint32_t texture_played = 0;     ///< Characters played from bone textures.
     std::uint32_t characters_evaluated = 0; ///< Pose programs the evaluation pass ran (GPU_EVALUATION characters).
     std::uint32_t characters_adapted = 0; ///< Of them, adapted to the ground on the GPU (ADAPT commands).
+    std::uint32_t ragdolls_driven = 0;    ///< Of them, driving a GPU ragdoll (register_ragdoll()).
     std::uint32_t blobs_uploaded = 0;     ///< Skeletons, skins and clips uploaded by the last prepare() (GPU_EVALUATION).
     std::uint32_t playback_writes = 0;    ///< Playback instances rewritten (clip, rate or phase changed).
 };
@@ -151,6 +172,33 @@ public:
 
     /// @brief Adaptive characters are evaluated on the CPU again.
     void disconnect_probes() noexcept;
+
+    /// @brief The GPU ragdolls' body feed (empty without ragdoll_parts).
+    [[nodiscard]] auto feed_buffers() const noexcept -> GpuFeedBuffers;
+
+    /// @brief From the next update on, the evaluation pass of GPU_EVALUATION @p character drives the ragdoll of @p parts (parents
+    ///        first; at most MAXIMUM_RAGDOLL_PARTS): each frame each part's feed entry — while kinematic (set_ragdoll_simulated()
+    ///        false, at first) its body's target, the joint's world transform from the evaluated pose (RagdollInstance::follow()),
+    ///        else its body alone —, and once a step exported its bodies' states, the shown pose moved toward theirs by the blend
+    ///        weight (RagdollInstance::read_pose() then RagdollBlendController::blend()). A frame @p character is evaluated on
+    ///        the CPU its ragdoll is not driven (kinematic bodies keep their velocities). @return false when the feed has no room
+    ///        for @p parts. @throws AnimationError when @p character is not GPU-evaluable, or for parts past the limit or joints
+    ///        past its skeleton.
+    auto register_ragdoll(CharacterHandle character,
+                          std::span<const GpuRagdollPart> parts) -> bool;
+
+    /// @brief @p character no longer drives a ragdoll (its entries given back).
+    void release_ragdoll(CharacterHandle character) noexcept;
+
+    /// @brief Whether @p character's ragdoll bodies are dynamic (their entries name them only) or kinematic (following its pose).
+    void set_ragdoll_simulated(CharacterHandle character,
+                               bool simulated) noexcept;
+
+    /// @brief How far @p character's shown pose moves toward its bodies' (RagdollBlendController::weight()), each part by
+    ///        @p part_weights too (its joint's weight; missing ones 1).
+    void set_ragdoll_blend(CharacterHandle character,
+                           float weight,
+                           std::span<const float> part_weights = {}) noexcept;
 
     /// @brief Records the uploads of the meshes registered and the clips baked since the last call (before record()).
     void prepare(ComputeRecorder& recorder);

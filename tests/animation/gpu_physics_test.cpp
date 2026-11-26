@@ -1,8 +1,10 @@
-// Adaptive movement on the GPU (AG4), on every GPU of the machine with the Vulkan validation layers: a character adapted to
-// the ground by the GPU resolver's evaluation pass — its probes written from its final pose, answered by a GPU XPBD world's
-// query batch at the end of the next step, read by the next pass — against a character adapted on the CPU over the same
-// world (its probes cast by the world's own queries between steps): the same palettes within rounding while they walk over a
-// step, a ramp and the floor, the same outputs read back frames later; refusals without a GPU world.
+// Adaptive movement (AG4) and ragdolls (AG5) on the GPU, on every GPU of the machine with the Vulkan validation layers: a
+// character adapted to the ground by the GPU resolver's evaluation pass — its probes written from its final pose, answered by
+// a GPU XPBD world's query batch at the end of the next step, read by the next pass — against a character adapted on the CPU
+// over the same world (its probes cast by the world's own queries between steps): the same palettes within rounding while
+// they walk over a step, a ramp and the floor, the same outputs read back frames later; refusals without a GPU world. A
+// ragdoll driven through the world's body feed — kinematic bodies following the GPU-evaluated pose, then dynamic where they
+// are, their states blended into the shown pose — against a ragdoll driven by the CPU's code over the same world.
 #include "gpu_test_support.hpp"
 
 import gfx.animation.physics;
@@ -33,12 +35,28 @@ constexpr ProceduralRig HUMANOID_RIG{.pelvis = 0,
 constexpr float ADAPT_TYPICAL = 1.0e-5F;
 constexpr float ADAPT_TOLERANCE = 1.0e-3F;
 
+/// Kinematic ragdoll bodies following the same animation through the CPU's edits and through the GPU's feed (the same targets
+/// within rounding, 12 m apart), and palettes of a GPU ragdoll's shown pose against the CPU's reconstruction from its bodies'
+/// states (exported on the GPU, read back on the CPU: origins from centers on either side).
+constexpr float FOLLOW_TOLERANCE = 1.0e-4F;
+constexpr float RAGDOLL_TOLERANCE = 1.0e-4F;
+
+/// The test humanoid's twelve ragdoll parts.
+auto
+humanoid_parts() -> std::vector<RagdollPartDescription>
+{
+    return humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
+}
+
 class GpuAdaptiveTest : public gfx::tests::AnimationGpuTest
 {
 protected:
     void release_device_objects() override
     {
         m_probes.reset();
+        m_feed.reset();
+        m_reference_ragdoll.reset();
+        m_driven_ragdoll.reset();
         m_characters.clear();
         m_system.reset();
         m_world_colliders.clear();
@@ -88,11 +106,24 @@ protected:
         return read_buffer<AffineMatrix>(*copy, location.joint_count, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
     }
 
-    /// One frame as an application makes it (the CPU-adapted characters' probes cast before): the update, the resolver's pass
-    /// on the graphics queue (waiting for the world's last step, signaling the frame), the world's step waiting for the frame.
+    /// One frame as an application makes it (the CPU-adapted characters' probes cast before): the update, then submit_frame().
     auto adaptive_frame(std::uint64_t number) -> AnimationFrameReport
     {
-        const AnimationFrameReport report = m_system->update({.time = static_cast<double>(number) * STEP, .delta_seconds = STEP, .frame = number});
+        const AnimationFrameReport report = update(number);
+        submit_frame();
+        return report;
+    }
+
+    /// The system's update of frame @p number.
+    auto update(std::uint64_t number) -> AnimationFrameReport
+    {
+        return m_system->update({.time = static_cast<double>(number) * STEP, .delta_seconds = STEP, .frame = number});
+    }
+
+    /// The resolver's pass on the graphics queue (waiting for the world's last step, signaling the frame), the world's step
+    /// waiting for the frame.
+    void submit_frame()
+    {
         m_frame_pool->reset();
         {
             GraphicsRecorder recorder{*m_frame_commands};
@@ -101,10 +132,10 @@ protected:
         }
         ++m_frame_value;
         const std::array command_buffers{m_frame_commands->handle()};
-        const std::array waits{m_probes != nullptr ? m_probes->results_ready() : TimelineSemaphoreWait{}};
+        const std::array waits{m_probes != nullptr ? m_probes->results_ready() : m_feed != nullptr ? m_feed->results_ready() : TimelineSemaphoreWait{}};
         const std::array signals{TimelineSemaphoreSignal{.semaphore = m_frames->handle(), .value = m_frame_value}};
         const std::array batches{SubmitDescription{.command_buffers = command_buffers,
-                                                   .timeline_waits = std::span{waits}.first(m_probes != nullptr && waits[0].value > 0 ? 1U : 0U),
+                                                   .timeline_waits = std::span{waits}.first(waits[0].value > 0 ? 1U : 0U),
                                                    .timeline_signals = signals}};
         m_device->queue(QueueType::GRAPHICS).submit(batches);
         EXPECT_EQ(m_frames->wait(m_frame_value), WaitStatus::SIGNALED);
@@ -112,8 +143,27 @@ protected:
         {
             m_probes->before_step(m_frames->handle(), m_frame_value);
         }
+        if (m_feed != nullptr)
+        {
+            m_feed->before_step(m_frames->handle(), m_frame_value);
+        }
         m_world->step(STEP);
-        return report;
+    }
+
+    /// The largest difference of two palettes' elements.
+    static auto largest_difference(std::span<const AffineMatrix> first,
+                                   std::span<const AffineMatrix> second) -> float
+    {
+        float largest = 0.0F;
+        for (std::size_t entry = 0; entry < first.size(); ++entry)
+        {
+            for (std::size_t row = 0; row < 3; ++row)
+            {
+                const Vector4 difference = first[entry].rows[row] - second[entry].rows[row];
+                largest = std::max({largest, std::abs(difference.x), std::abs(difference.y), std::abs(difference.z), std::abs(difference.w)});
+            }
+        }
+        return largest;
     }
 
     void make_frames()
@@ -129,6 +179,9 @@ protected:
     std::vector<std::unique_ptr<physics::RigidBody>> m_world_bodies{};
     std::vector<std::unique_ptr<physics::Collider>> m_world_colliders{};
     std::unique_ptr<GpuGroundProbes> m_probes{};
+    std::unique_ptr<GpuRagdollFeed> m_feed{};
+    std::optional<RagdollInstance> m_reference_ragdoll{};
+    std::optional<RagdollInstance> m_driven_ragdoll{};
     std::unique_ptr<TimelineSemaphore> m_frames{};
     std::unique_ptr<CommandPool> m_frame_pool{};
     std::unique_ptr<CommandBuffer> m_frame_commands{};
@@ -236,6 +289,150 @@ TEST_P(GpuAdaptiveTest, WithoutAGpuWorldAdaptiveCharactersStayOnTheCpu)
     GpuAnimationResolver without{*m_device, m_library, {.maximum_characters = 4}};
     make_world();
     EXPECT_THROW(GpuGroundProbes(without, *m_world), AnimationError);
+}
+
+TEST_P(GpuAdaptiveTest, RagdollsFollowTheGpuPoseAndAreShownFromTheirBodies)
+{
+    // Two characters playing the same graph 12 m apart: the reference evaluated on the CPU, its ragdoll driven by the CPU's code
+    // (RagdollInstance::follow(), activate(), read_pose(), RagdollBlendController::blend()); the other evaluated on the GPU, its
+    // ragdoll driven through the feed. While they follow: the same bodies' poses (12 m apart). Activated at ACTIVATION, the
+    // GPU-evaluated character's shown pose is the CPU's reconstruction from its bodies' states within rounding every frame;
+    // both ragdolls fall to the floor.
+    constexpr std::uint64_t ACTIVATION = 30;
+    constexpr std::uint64_t FRAMES = 200;
+    make_library(64);
+    make_world();
+    make_frames();
+    m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 8, .ragdoll_parts = 32});
+    m_system = std::make_unique<AnimationSystem>(m_library);
+    m_system->attach_gpu_resolver(m_resolver.get());
+    m_feed = std::make_unique<GpuRagdollFeed>(*m_resolver, *m_world);
+    const Transform reference_world{.position = {.x = -6.0F}};
+    const Transform driven_world{.position = {.x = 6.0F}};
+    for (const Transform& world : {reference_world, driven_world})
+    {
+        m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four, .world = world}));
+        m_characters.back().set_parameter("speed"_parameter, 0.5F);
+    }
+    Character& reference = m_characters[0];
+    Character& driven = m_characters[1];
+    reference.set_override(ExecutionChoice{.joints = JointSource::CPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    driven.set_override(ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+
+    // The ragdolls at the rest pose, kinematic.
+    const SkeletonView skeleton = m_library.skeleton(m_skeleton);
+    const SkinView skin = m_library.skin(m_skin);
+    const std::vector<RagdollPartDescription> parts = humanoid_parts();
+    const RagdollProfile profile{.parts = parts};
+    m_reference_ragdoll.emplace(RagdollBuilder::build(*m_world, skeleton, profile, skeleton.rest_pose(), reference_world));
+    m_driven_ragdoll.emplace(RagdollBuilder::build(*m_world, skeleton, profile, skeleton.rest_pose(), driven_world));
+    ASSERT_TRUE(m_feed->add(driven.handle(), *m_driven_ragdoll));
+    RagdollBlendController reference_blend;
+    RagdollBlendController driven_blend;
+    std::vector<SoaJointTransform> previous(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    std::vector<SoaJointTransform> ragdoll_pose(previous.size());
+    std::vector<SoaJointTransform> shown(previous.size());
+    std::vector<AffineMatrix> model(skeleton.joint_count());
+    float worst_follow = 0.0F;
+    float worst_shown = 0.0F;
+    float standing = 0.0F;
+    std::uint32_t shown_compared = 0;
+    for (std::uint64_t number = 0; number < FRAMES; ++number)
+    {
+        if (number == ACTIVATION)
+        {
+            // Both dynamic: the CPU's at the pose and velocity of the animation's last frame, the GPU-driven where the feed
+            // moved its bodies (the same pose), moving as they moved.
+            standing = m_driven_ragdoll->body(0).state().pose.position.y;
+            m_reference_ragdoll->activate(skeleton, previous, reference_world, reference.local_pose(), reference_world, STEP);
+            m_feed->activate(driven.handle(), *m_driven_ragdoll);
+            reference_blend.activate();
+            driven_blend.activate();
+        }
+        reference_blend.update(STEP);
+        driven_blend.update(STEP);
+        m_feed->set_blend(driven.handle(), *m_driven_ragdoll, driven_blend);
+        if (number > 0)
+        {
+            previous.assign(reference.local_pose().begin(), reference.local_pose().end());
+        }
+        const AnimationFrameReport report = update(number);
+        ASSERT_EQ(report.gpu_evaluated, 1U) << "frame " << number;
+        const std::span<const SoaJointTransform> animated = reference.local_pose();
+        if (!m_reference_ragdoll->simulated())
+        {
+            m_reference_ragdoll->follow(skeleton, animated, reference_world, STEP);
+        }
+
+        // What the GPU shows this frame: the evaluated pose (the reference's within rounding) moved toward the driven ragdoll's
+        // bodies as the last step left them.
+        std::ranges::copy(animated, ragdoll_pose.begin());
+        m_driven_ragdoll->read_pose(skeleton, ragdoll_pose, driven_world);
+        driven_blend.blend(skeleton, animated, ragdoll_pose, shown);
+        local_to_model(skeleton, shown, model);
+        std::vector<AffineMatrix> expected(reference.palette().size());
+        skinning_matrices(model, skin, expected);
+        submit_frame();
+        EXPECT_EQ(m_resolver->statistics().ragdolls_driven, 1U);
+        if (number > 0)
+        {
+            const std::vector<AffineMatrix> gpu = gpu_palette(m_resolver->palette_of(driven.handle()));
+            ASSERT_EQ(gpu.size(), expected.size());
+            const float largest = largest_difference(gpu, expected);
+            worst_shown = std::max(worst_shown, largest);
+            ++shown_compared;
+            ASSERT_LE(largest, RAGDOLL_TOLERANCE) << "frame " << number << ", blend weight " << driven_blend.weight();
+        }
+
+        // Following, the bodies moved by the CPU's edits and by the feed are where the animation put them, 12 m apart.
+        if (number < ACTIVATION)
+        {
+            for (std::uint32_t part = 0; part < m_driven_ragdoll->part_count(); ++part)
+            {
+                const Transform first = m_reference_ragdoll->body(part).state().pose;
+                const Transform second = m_driven_ragdoll->body(part).state().pose;
+                const Vector3 offset = second.position - first.position - Vector3{.x = 12.0F};
+                const float sign = dot(first.orientation, second.orientation) < 0.0F ? -1.0F : 1.0F;
+                const float largest = std::max({std::abs(offset.x), std::abs(offset.y), std::abs(offset.z),
+                                                std::abs(first.orientation.x - second.orientation.x * sign), std::abs(first.orientation.y - second.orientation.y * sign),
+                                                std::abs(first.orientation.z - second.orientation.z * sign), std::abs(first.orientation.w - second.orientation.w * sign)});
+                worst_follow = std::max(worst_follow, largest);
+                ASSERT_LE(largest, FOLLOW_TOLERANCE) << "frame " << number << ", part " << part;
+            }
+        }
+    }
+    const float reference_lying = m_reference_ragdoll->body(0).state().pose.position.y;
+    const float driven_lying = m_driven_ragdoll->body(0).state().pose.position.y;
+    EXPECT_LT(driven_lying, standing - 0.3F) << "the GPU-driven ragdoll fell";
+    EXPECT_LT(reference_lying, standing - 0.3F) << "the CPU-driven ragdoll fell";
+    EXPECT_GT(driven_lying, 0.0F) << "on the floor";
+    std::println("{}: ragdolls followed within {:.3g}, shown within {:.3g} over {} frames; pelvis from {:.2f} m to {:.2f} m (CPU-driven {:.2f} m)",
+                 physical_device().properties().name, worst_follow, worst_shown, shown_compared, standing, driven_lying, reference_lying);
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(GpuAdaptiveTest, GpuRagdollsNeedAGpuWorldAndRoomInTheFeed)
+{
+    // A CPU world and a resolver without ragdoll parts are refused; a feed too small for a ragdoll says so; the parts are checked.
+    make_library(64);
+    make_world();
+    m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 4, .ragdoll_parts = 8});
+    m_system = std::make_unique<AnimationSystem>(m_library);
+    m_system->attach_gpu_resolver(m_resolver.get());
+    const std::unique_ptr<physics::PhysicsWorld> cpu_world = physics::create_physics_world({}, physics::PhysicsBackendKind::REFERENCE);
+    EXPECT_THROW(GpuRagdollFeed(*m_resolver, *cpu_world), AnimationError);
+    GpuAnimationResolver without{*m_device, m_library, {.maximum_characters = 4}};
+    EXPECT_THROW(GpuRagdollFeed(without, *m_world), AnimationError);
+    m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four}));
+    m_feed = std::make_unique<GpuRagdollFeed>(*m_resolver, *m_world);
+    const SkeletonView skeleton = m_library.skeleton(m_skeleton);
+    const std::vector<RagdollPartDescription> parts = humanoid_parts();
+    m_driven_ragdoll.emplace(RagdollBuilder::build(*m_world, skeleton, {.parts = parts}, skeleton.rest_pose(), {}));
+    EXPECT_FALSE(m_feed->add(m_characters[0].handle(), *m_driven_ragdoll)) << "12 parts, room for 8";
+    const std::array too_far{GpuRagdollPart{.joint = static_cast<JointIndex>(skeleton.joint_count())}};
+    EXPECT_THROW(static_cast<void>(m_resolver->register_ragdoll(m_characters[0].handle(), too_far)), AnimationError);
+    const std::array fits{GpuRagdollPart{.joint = 0}, GpuRagdollPart{.joint = 1}};
+    EXPECT_TRUE(m_resolver->register_ragdoll(m_characters[0].handle(), fits));
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, GpuAdaptiveTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

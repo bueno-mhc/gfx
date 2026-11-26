@@ -244,6 +244,9 @@ public:
     /// @brief Every joint's weight to @p weight.
     void set_joint_weights(float weight) noexcept;
 
+    /// @brief Joint @p joint's weight (set_joint_weight(); 0 past the joints).
+    [[nodiscard]] auto joint_weight(JointIndex joint) const noexcept -> float;
+
     /// @brief Writes into @p output (local, @p skeleton's groups) the animated pose @p animated moved toward the ragdoll's
     ///        @p ragdoll by each joint's weight × the blend weight (translations lerped, rotations by the shorter way).
     void blend(const SkeletonView& skeleton,

@@ -1530,7 +1530,7 @@ GpuXpbdBackend::simulate(float seconds,
     // RESTING_STEPS: a world at rest — nothing moved in the last step, no edit since, no particle, no trigger — steps
     // without the GPU: every body stays asleep, every pair is carried over, no event (what a step on the GPU would give).
     const bool edited = std::exchange(m_edited, false);
-    if (has_all(m_capabilities.optimizations, GpuOptimization::RESTING_STEPS) && m_rested && !edited && !m_layouts_dirty && m_body_count == body_count &&
+    if (has_all(m_capabilities.optimizations, GpuOptimization::RESTING_STEPS) && m_rested && !edited && !m_layouts_dirty && m_body_count == body_count && m_feed.capacity == 0 &&
         m_particle_count == 0 && !soft_bodies && std::ranges::none_of(m_triggers, [](const TriggerEntry& trigger) { return trigger.handle.is_valid(); }))
     {
         PROFILE_SCOPE("GPU XPBD: a resting step");
@@ -1896,6 +1896,12 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
             PROFILE_GPU_SCOPE("patch_bodies", recorder, m_passes);
             pass(m_pipelines.patch_bodies(), patch_count);
         }
+        if (m_feed.capacity > 0 && body_count > 0)
+        {
+            // The body feed's targets, forces and torques (before the backup: a replay starts from them too).
+            PROFILE_GPU_SCOPE("body_feed", recorder, m_passes);
+            record_feed(recorder, 0, seconds);
+        }
         recorder.barrier({.memory_barriers = std::span{&COMPUTE_TO_TRANSFER, 1}});
         PROFILE_GPU_SCOPE("state backup", recorder, m_passes);
         copy_state(false);
@@ -1999,6 +2005,10 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     m_solver.record_reports(recorder, pending.configuration.report_contacts);
     m_solver.record_triggers(recorder);
     record_batch(recorder);
+    if (body_count > 0)
+    {
+        record_feed(recorder, 1, seconds);
+    }
 
     // COMPACT_READBACK: the bodies whose state may have changed (awake or kinematic now, woken, fallen asleep, patched),
     // listed in slot order and gathered; the step copies the last step's count and a margin of them, the reports the last

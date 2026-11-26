@@ -1,0 +1,127 @@
+#version 460
+// A GPU world's body feed (GpuWorldServices::set_body_feed(), AG5): bodies other GPU passes drive and read with no CPU work.
+//   mode 0, at the step's start (after the patches, before the backup a replay restores): each entry's pose set (a teleport,
+//     at rest), its velocities set (a clamp: the origin's linear velocity, the angular one), its kinematic target — the
+//     velocities that bring the body's center of mass and orientation to the target's over the step (as move_kinematic()) —
+//     and its force and torque (added to the step's: muscles, assists); the body's sleep timer restarted (kept awake) unless
+//     the entry has no flag (it only names the body whose state is exported);
+//   mode 1, at the step's end: each entry's body state — the pose of its frame (the center less the turned local center),
+//     its orientation, the velocity of its frame's origin, its angular velocity.
+// Entry (8 vectors): slot, flags (1 target, 2 force and torque, 4 angular velocity, 8 linear velocity, 16 pose), 0, 0; local
+// center; target (or pose) position; target (or pose) orientation; force; torque; linear velocity (of the frame's origin);
+// angular velocity. State (4 vectors): position, orientation, linear velocity, angular velocity. Entries past the count word
+// (the entries' first word) are left alone.
+#extension GL_GOOGLE_include_directive : require
+#define GPU_XPBD_SOLVER_PUSH
+#include "step.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint parameters;   // bindless index of the step's parameters
+    uint entries;      // the entries' buffer
+    uint entries_first; // the count word's vector (the entries follow it)
+    uint states;       // the states' buffer
+    uint states_first; // the first state's vector
+    uint capacity;     // entries at most
+    uint mode;         // 0 the step's start, 1 its end
+    float seconds;     // the step's duration
+} push;
+
+const uint FEED_TARGET = 1U;
+const uint FEED_FORCES = 2U;
+const uint FEED_ANGULAR = 4U;
+const uint FEED_LINEAR = 8U;
+const uint FEED_POSE = 16U;
+
+// rotation_vector(): axis × angle of a unit quaternion, the shorter way.
+vec3 feed_rotation_vector(vec4 rotation)
+{
+    if (rotation.w < 0.0)
+    {
+        rotation = -rotation;
+    }
+    const float sine_half = length(rotation.xyz);
+    if (sine_half < 1.0e-7)
+    {
+        return rotation.xyz * 2.0;
+    }
+    return rotation.xyz * (2.0 * atan(sine_half, rotation.w) / sine_half);
+}
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    const uint count = min(gpu_word_vectors[push.entries].values[push.entries_first].x, push.capacity);
+    if (index >= count)
+    {
+        return;
+    }
+    const uint at = push.entries_first + 1U + 8U * index;
+    const uvec4 head = gpu_word_vectors[push.entries].values[at];
+    const uint slot = head.x;
+    if (slot >= PARAMETERS.body_count)
+    {
+        return;
+    }
+    const vec3 local_center = gpu_vectors[push.entries].values[at + 1U].xyz;
+    if (push.mode == 0U)
+    {
+        if ((head.y & FEED_POSE) != 0U)
+        {
+            // A teleport, at rest.
+            const vec4 orientation = normalize(gpu_vectors[push.entries].values[at + 3U]);
+            const vec3 position = gpu_vectors[push.entries].values[at + 2U].xyz;
+            const vec4 center = gpu_vectors[PARAMETERS.body_centers].values[slot];
+            gpu_vectors[PARAMETERS.body_centers].values[slot] = vec4(position + rotate_by(orientation, local_center), center.w);
+            gpu_vectors[PARAMETERS.body_orientations].values[slot] = orientation;
+            gpu_vectors[PARAMETERS.body_linear_velocities].values[slot].xyz = vec3(0.0);
+            gpu_vectors[PARAMETERS.body_angular_velocities].values[slot].xyz = vec3(0.0);
+        }
+        if ((head.y & FEED_ANGULAR) != 0U)
+        {
+            gpu_vectors[PARAMETERS.body_angular_velocities].values[slot].xyz = gpu_vectors[push.entries].values[at + 7U].xyz;
+        }
+        if ((head.y & FEED_LINEAR) != 0U)
+        {
+            // The origin's velocity given: the center's adds the turn about the origin.
+            const vec3 offset = rotate_by(gpu_vectors[PARAMETERS.body_orientations].values[slot], local_center);
+            const vec3 angular = gpu_vectors[PARAMETERS.body_angular_velocities].values[slot].xyz;
+            gpu_vectors[PARAMETERS.body_linear_velocities].values[slot].xyz = gpu_vectors[push.entries].values[at + 6U].xyz + cross(angular, offset);
+        }
+        if ((head.y & FEED_TARGET) != 0U && push.seconds > 0.0)
+        {
+            const vec3 position = gpu_vectors[push.entries].values[at + 2U].xyz;
+            const vec4 orientation = normalize(gpu_vectors[push.entries].values[at + 3U]);
+            const vec3 center = position + rotate_by(orientation, local_center);
+            const vec4 current = gpu_vectors[PARAMETERS.body_orientations].values[slot];
+            const vec4 now = gpu_vectors[PARAMETERS.body_centers].values[slot];
+            const vec4 linear = gpu_vectors[PARAMETERS.body_linear_velocities].values[slot];
+            const vec4 angular = gpu_vectors[PARAMETERS.body_angular_velocities].values[slot];
+            gpu_vectors[PARAMETERS.body_linear_velocities].values[slot] = vec4((center - now.xyz) / push.seconds, linear.w);
+            gpu_vectors[PARAMETERS.body_angular_velocities].values[slot] =
+                vec4(feed_rotation_vector(quaternion_multiply(orientation, quaternion_conjugate(current))) / push.seconds, angular.w);
+        }
+        if ((head.y & FEED_FORCES) != 0U)
+        {
+            gpu_vectors[PARAMETERS.body_forces].values[slot] += vec4(gpu_vectors[push.entries].values[at + 4U].xyz, 0.0);
+            gpu_vectors[PARAMETERS.body_torques].values[slot] += vec4(gpu_vectors[push.entries].values[at + 5U].xyz, 0.0);
+        }
+        if (head.y != 0U)
+        {
+            // A driven body stays awake (an entry naming a body alone only exports its state).
+            gpu_words[PARAMETERS.sleep_timers].words[slot] = 0U;
+        }
+        return;
+    }
+    const vec4 orientation = gpu_vectors[PARAMETERS.body_orientations].values[slot];
+    const vec3 center = gpu_vectors[PARAMETERS.body_centers].values[slot].xyz;
+    const vec3 angular = gpu_vectors[PARAMETERS.body_angular_velocities].values[slot].xyz;
+    const vec3 offset = rotate_by(orientation, local_center);
+    const uint state = push.states_first + 4U * index;
+    gpu_vectors[push.states].values[state] = vec4(center - offset, 0.0);
+    gpu_vectors[push.states].values[state + 1U] = orientation;
+    gpu_vectors[push.states].values[state + 2U] = vec4(gpu_vectors[PARAMETERS.body_linear_velocities].values[slot].xyz - cross(angular, offset), 0.0);
+    gpu_vectors[push.states].values[state + 3U] = vec4(angular, 0.0);
+}

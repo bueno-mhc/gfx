@@ -793,6 +793,14 @@ inline constexpr std::uint32_t GPU_XPBD_BATCH_RESULT_BYTES = 48;
 ///        missed).
 inline constexpr std::uint32_t GPU_XPBD_BATCH_PAIRS_PER_REQUEST = 8;
 
+/// @brief Bodies a GPU world's body feed drives at most (gpu_xpbd::GpuBodyFeedDescription::capacity).
+inline constexpr std::uint32_t GPU_XPBD_MAXIMUM_FEED = 4096;
+
+/// @brief Bytes of a body feed's header (its entry count, then padding), of an entry and of an exported state.
+inline constexpr std::uint32_t GPU_XPBD_FEED_HEADER_BYTES = 16;
+inline constexpr std::uint32_t GPU_XPBD_FEED_ENTRY_BYTES = 128;
+inline constexpr std::uint32_t GPU_XPBD_FEED_STATE_BYTES = 64;
+
 } // namespace gfx::physics
 
 export namespace gfx::camera

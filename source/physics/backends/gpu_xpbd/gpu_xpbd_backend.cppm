@@ -441,8 +441,15 @@ private:
     /// left it), the template, the passes 10 to 14 of query.comp around the mid phase.
     void record_batch(ComputeRecorder& recorder);
 
+    /// Records the body feed's pass @p mode (0 the step's start, 1 its end; AG5).
+    void record_feed(ComputeRecorder& recorder,
+                     std::uint32_t mode,
+                     float seconds);
+
     // GpuWorldServices.
     void set_query_batch(const GpuQueryBatchDescription& batch) override;
+    void set_body_feed(const GpuBodyFeedDescription& feed) override;
+    [[nodiscard]] auto body_slot(RigidBodyHandle body) const noexcept -> std::uint32_t override;
     void wait_before_next_step(TimelineSemaphoreHandle semaphore,
                                std::uint64_t value) noexcept override;
     [[nodiscard]] auto step_signal() const noexcept -> TimelineSemaphoreWait override;
@@ -579,6 +586,7 @@ private:
     std::unique_ptr<Buffer> m_batch_keys{};
     HostBuffer m_batch_template{"query batch template", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     std::optional<TimelineSemaphoreWait> m_next_step_wait{};
+    GpuBodyFeedDescription m_feed{}; ///< The body feed (AG5).
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};

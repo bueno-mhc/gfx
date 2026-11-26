@@ -272,6 +272,45 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   read back two frames later equal the CPU's), `WithoutAGpuWorldAdaptiveCharactersStayOnTheCpu` (no world connected: CPU
   evaluation; a CPU world or a resolver without adaptive characters refused).
 
+### AG5 as built (2026-11-26)
+
+- **The GPU world's body feed** (`gfx.physics.gpu_xpbd`): `GpuWorldServices::set_body_feed(GpuBodyFeedDescription{entries,
+  states, capacity})` — buffers another GPU pass writes (a count word in a 16-byte header, then 128 bytes per entry: the body's
+  slot, flags (1 kinematic target, 2 force and torque, 4 angular velocity, 8 linear velocity of the frame's origin, 16 pose),
+  its center of mass in its frame, the target or pose, force, torque, velocities) and states it exports (64 bytes: the frame's
+  position, orientation, origin velocity, angular velocity). `body_feed.comp` mode 0 runs after the patches at the step's
+  start (before the backup a replay restores; a driven body's sleep timer restarted), mode 1 after the batch at its end; a
+  world with a feed takes no resting step. `GpuWorldServices::body_slot(RigidBodyHandle)`. Constants GPU_XPBD_MAXIMUM_FEED
+  4096, GPU_XPBD_FEED_HEADER/ENTRY/STATE_BYTES 16/128/64.
+- **The resolver** (`GpuAnimationResolverDescription::ragdoll_parts`): `feed_buffers()` (entries and states, CONCURRENT),
+  `register_ragdoll(character, parts)` (GpuRagdollPart: joint, body slot, center of mass as a dynamic body; feed entries by
+  first fit), `release_ragdoll()`, `set_ragdoll_simulated()`, `set_ragdoll_blend(weight, part weights)`; a ragdoll's block
+  in the frame (job word 14: parts, first entry, flags FOLLOW/READ, the blend weight, the character's world transform — the
+  system now sets `PoseProgram::world` —, per part joint, slot, center (0 while kinematic: the GPU world's kinematic bodies
+  have their centers at their origins) and weight); `record()` fills the entries with 0xFFFFFFFF each frame (no body named).
+- **The evaluation pass**: after the IK commands, each part's entry from the evaluated pose (`RagdollInstance::follow()`'s
+  `in_world()` target while kinematic, the body alone while simulated), then by the first invocation, once a step exported
+  the states and the blend weight is positive, `read_pose()` (parents first, each part's joint in its parent joint's frame
+  from its body's state) and `RagdollBlendController::blend()` into the final local pose, before model space and the palette.
+- **Ragdolls**: `RagdollInstance::part_mass_properties()` / `part_center_of_mass()` (the collider's, as a dynamic body: kept by
+  the builder), `activate_in_place()` (dynamic where the bodies are, moving as they moved: the GPU world's state read back is
+  what the activation patch sends); `RagdollBlendController::joint_weight()`.
+- **Bridge** `GpuRagdollFeed(resolver, world)` (gfx.animation.gpu_physics; links gfx::animation_physics now): `add(character,
+  ragdoll)` (slots through `body_slot()`), `remove()`, `activate()` / `deactivate()` (in place, the resolver told),
+  `set_blend(character, ragdoll, controller)`, `before_step()` / `results_ready()` (as GpuGroundProbes'). No CPU ragdoll work
+  per frame: the targets, the bodies' states and the blend never touch the CPU.
+- **Deviations**: activation keeps the bodies where the feed put them (the CPU's `activate()` puts them at the animated pose of
+  the frame, a frame of animation further); a frame the character is evaluated on the CPU (a refusal, a reload) its ragdoll is
+  not driven (kinematic bodies keep their velocities); the blend of joints without a part is skipped (the CPU interpolates
+  them with themselves: one unit in the last place).
+- **Test** `GpuAdaptiveTest.RagdollsFollowTheGpuPoseAndAreShownFromTheirBodies` (× 2 GPUs): a CPU-evaluated character with
+  its ragdoll driven by the CPU's code and a GPU-evaluated one driven through the feed, 12 m apart on one GPU world: while
+  following, every body within 1.9e-6 of the other's (12 m apart); activated at frame 30, the GPU-shown palette equals
+  the CPU's reconstruction from the driven ragdoll's bodies (read_pose + blend) within 9.5e-7 (Intel) and 1.2e-6
+  (RTX 5060) over 199 frames (with the read-back disabled it fails at the activation — checked); both ragdolls fall.
+  `GpuRagdollsNeedAGpuWorldAndRoomInTheFeed` (refusals, room, checks).
+
+
 
 
 

@@ -227,6 +227,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
         NAMESPACE gfx::physics::gpu_xpbd::shaders
         SHADERS
             backends/gpu_xpbd/shaders/patch_bodies.comp
+            backends/gpu_xpbd/shaders/body_feed.comp
             backends/gpu_xpbd/shaders/readback_compact.comp
             backends/gpu_xpbd/shaders/xpbd_integrate.comp
             backends/gpu_xpbd/shaders/xpbd_velocity_update.comp

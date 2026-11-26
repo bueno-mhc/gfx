@@ -86,6 +86,12 @@ public:
     /// @brief Each part's mass (kilograms).
     [[nodiscard]] auto part_mass(std::uint32_t part) const noexcept -> float;
 
+    /// @brief Part @p part's mass properties in its body's frame, as a dynamic body (its collider's).
+    [[nodiscard]] auto part_mass_properties(std::uint32_t part) const noexcept -> physics::MassProperties;
+
+    /// @brief Part @p part's center of mass in its body's frame, as a dynamic body (its collider's).
+    [[nodiscard]] auto part_center_of_mass(std::uint32_t part) const noexcept -> Vector3;
+
     /// @brief Substitutions made while building.
     [[nodiscard]] auto notes() const noexcept -> std::span<const RagdollNote>;
 
@@ -107,6 +113,10 @@ public:
                   std::span<const SoaJointTransform> local,
                   const Transform& world,
                   float seconds);
+
+    /// @brief Makes the bodies dynamic where they are, moving as they move (between steps): for bodies another pass drove —
+    ///        a GPU world's body feed following the animation on the GPU (gfx.animation.gpu_physics's GpuRagdollFeed).
+    void activate_in_place();
 
     /// @brief Makes the bodies kinematic again (they follow the animation from the next follow()).
     void deactivate();

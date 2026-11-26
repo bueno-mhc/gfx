@@ -7,6 +7,7 @@ import gfx.enums;
 import gfx.handles;
 import gfx.interface;
 import gfx.physics.enums;
+import gfx.physics.handles;
 
 export namespace gfx::physics::gpu_xpbd
 {
@@ -38,6 +39,28 @@ struct GpuQueryBatchDescription
     std::uint32_t capacity = 0;       ///< Requests at most (GPU_XPBD_MAXIMUM_BATCH at most; 0: no batch).
 };
 
+/// @brief Bodies of a GPU world other GPU passes drive and read (GpuWorldServices::set_body_feed(): ragdolls following an
+///        animation evaluated on the GPU, muscles): entries written before a step, states exported at its end.
+struct GpuBodyFeedDescription
+{
+    const Buffer* entries = nullptr; ///< At entries_offset: the entry count (a word; GPU_XPBD_FEED_HEADER_BYTES), then
+                                     ///< GPU_XPBD_FEED_ENTRY_BYTES per entry: the body's slot (its handle's index), flags (1: a
+                                     ///< kinematic target, 2: a force and a torque, 4: an angular velocity, 8: a linear velocity,
+                                     ///< 16: a pose), 2 unused words; the body's center of mass in its frame (3 floats, 0); the
+                                     ///< target's (or pose's) position (3 floats, 0) and orientation (4); the force at the center
+                                     ///< (3 floats, 0) and the torque (3 floats, 0), world space, added to the step's; the linear
+                                     ///< velocity of the frame's origin (3 floats, 0) and the angular velocity (3 floats, 0) set.
+                                     ///< In that order: a pose (a teleport at rest), velocities, a target (the velocities that
+                                     ///< bring the body there over the step, as move_kinematic(): for kinematic bodies), forces.
+                                     ///< Every fed body is kept awake.
+    std::uint64_t entries_offset = 0; ///< 16-byte aligned.
+    const Buffer* states = nullptr;  ///< At states_offset: GPU_XPBD_FEED_STATE_BYTES per entry, written at the step's end: the
+                                     ///< position of the body's frame (3 floats, 0), its orientation (4), the velocity of its
+                                     ///< frame's origin (3 floats, 0), its angular velocity (3 floats, 0).
+    std::uint64_t states_offset = 0; ///< 16-byte aligned.
+    std::uint32_t capacity = 0;      ///< Entries at most (GPU_XPBD_MAXIMUM_FEED at most; 0: no feed).
+};
+
 /// @brief What a GPU world offers the other users of its device (gpu_world_services()): backend-specific, between steps.
 class GpuWorldServices
 {
@@ -49,6 +72,14 @@ public:
     ///        another family than the world's writes or reads them. Call between steps.
     /// @throws PhysicsError for a capacity past GPU_XPBD_MAXIMUM_BATCH, a missing buffer or an offset not 16-byte aligned.
     virtual void set_query_batch(const GpuQueryBatchDescription& batch) = 0;
+
+    /// @brief Feeds @p feed's bodies at the start of every step and exports their states at its end from now on (a capacity of
+    ///        0: no more); its buffers as set_query_batch()'s. A world with a feed takes no resting step. Call between steps.
+    /// @throws PhysicsError for a capacity past GPU_XPBD_MAXIMUM_FEED, a missing buffer or an offset not 16-byte aligned.
+    virtual void set_body_feed(const GpuBodyFeedDescription& feed) = 0;
+
+    /// @brief The slot of @p body (a body of this world) in the world's body arrays: what a body feed's entries name.
+    [[nodiscard]] virtual auto body_slot(RigidBodyHandle body) const noexcept -> std::uint32_t = 0;
 
     /// @brief The next step's GPU work (its first submission) waits for @p semaphore to reach @p value — the submission that
     ///        wrote the batch's requests. Call between steps.

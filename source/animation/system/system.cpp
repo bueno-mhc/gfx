@@ -1120,6 +1120,7 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 if (gpu_evaluation)
                 {
                     // The graph's evaluation as a program for the GPU resolver: no pose here.
+                    character.program->world = character.world;
                     character.gpu_evaluated =
                         character.instance->emit_program(*character.program) && append_adaptive(*character.program, character, frame.delta_seconds)
                         && append_chains(*character.program, character)

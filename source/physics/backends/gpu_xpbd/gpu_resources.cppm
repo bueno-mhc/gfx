@@ -445,6 +445,7 @@ public:
     /// The pipelines of passes only some worlds run (COMPACT_READBACK, KERNEL_FUSION): made at their first use (through
     /// the device's library when the constructor had one), so the others never make them.
     [[nodiscard]] auto readback_compact() -> ComputePipelineHandle;
+    [[nodiscard]] auto body_feed() -> ComputePipelineHandle;
     [[nodiscard]] auto update_velocities_fused() -> ComputePipelineHandle;
 
 private:
@@ -455,6 +456,7 @@ private:
     std::shared_ptr<ComputePipeline> m_integrate{};
     std::shared_ptr<ComputePipeline> m_update_velocities{};
     std::shared_ptr<ComputePipeline> m_readback_compact{};
+    std::shared_ptr<ComputePipeline> m_body_feed{};
     std::shared_ptr<ComputePipeline> m_update_velocities_fused{};
 };
 

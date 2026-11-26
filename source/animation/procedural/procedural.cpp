@@ -459,6 +459,12 @@ RagdollBlendController::weight() const noexcept -> float
     return m_progress * m_progress * (3.0F - 2.0F * m_progress);
 }
 
+auto
+RagdollBlendController::joint_weight(JointIndex joint) const noexcept -> float
+{
+    return joint < m_joint_weights.size() ? m_joint_weights[joint] : 0.0F;
+}
+
 void
 RagdollBlendController::set_joint_weight(JointIndex joint,
                                          float weight) noexcept

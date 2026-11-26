@@ -445,6 +445,17 @@ GpuPipelines::readback_compact() -> ComputePipelineHandle
 }
 
 auto
+GpuPipelines::body_feed() -> ComputePipelineHandle
+{
+    if (m_body_feed == nullptr)
+    {
+        m_body_feed = m_library != nullptr ? m_library->pipeline(shaders::body_feed_comp)
+                                           : create_pipeline(*m_device, shaders::body_feed_comp, m_modules, {});
+    }
+    return m_body_feed->handle();
+}
+
+auto
 GpuPipelines::update_velocities_fused() -> ComputePipelineHandle
 {
     if (m_update_velocities_fused == nullptr)

@@ -351,6 +351,61 @@ GpuXpbdBackend::set_query_batch(const GpuQueryBatchDescription& batch)
 }
 
 void
+GpuXpbdBackend::set_body_feed(const GpuBodyFeedDescription& feed)
+{
+    if (feed.capacity > GPU_XPBD_MAXIMUM_FEED || (feed.capacity > 0 && (feed.entries == nullptr || feed.states == nullptr)) || feed.entries_offset % 16 != 0
+        || feed.states_offset % 16 != 0)
+    {
+        throw PhysicsError({.backend = identity(),
+                            .operation = "GpuWorldServices::set_body_feed",
+                            .problem = std::format("a feed of {} bodies (at most {}), {} buffers, offsets {} and {} (16-byte aligned)", feed.capacity,
+                                                   GPU_XPBD_MAXIMUM_FEED, feed.entries != nullptr && feed.states != nullptr ? "both" : "missing",
+                                                   feed.entries_offset, feed.states_offset),
+                            .suggestion = "give both buffers, 16-byte aligned offsets and at most GPU_XPBD_MAXIMUM_FEED bodies"});
+    }
+    m_feed = feed;
+}
+
+auto
+GpuXpbdBackend::body_slot(RigidBodyHandle body) const noexcept -> std::uint32_t
+{
+    return slot(body);
+}
+
+void
+GpuXpbdBackend::record_feed(ComputeRecorder& recorder,
+                            std::uint32_t mode,
+                            float seconds)
+{
+    struct FeedPush
+    {
+        std::uint32_t parameters = 0;
+        std::uint32_t entries = 0;
+        std::uint32_t entries_first = 0;
+        std::uint32_t states = 0;
+        std::uint32_t states_first = 0;
+        std::uint32_t capacity = 0;
+        std::uint32_t mode = 0;
+        float seconds = 0.0F;
+    };
+    if (m_feed.capacity == 0)
+    {
+        return;
+    }
+    recorder.bind_pipeline(m_pipelines.body_feed());
+    recorder.push_constants(FeedPush{.parameters = m_parameters.index(),
+                                     .entries = m_feed.entries->bindless_index().value(),
+                                     .entries_first = static_cast<std::uint32_t>(m_feed.entries_offset / 16),
+                                     .states = m_feed.states->bindless_index().value(),
+                                     .states_first = static_cast<std::uint32_t>(m_feed.states_offset / 16),
+                                     .capacity = m_feed.capacity,
+                                     .mode = mode,
+                                     .seconds = seconds});
+    recorder.dispatch(workgroups(m_feed.capacity));
+    recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+}
+
+void
 GpuXpbdBackend::wait_before_next_step(TimelineSemaphoreHandle semaphore,
                                       std::uint64_t value) noexcept
 {

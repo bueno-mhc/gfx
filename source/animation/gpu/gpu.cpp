@@ -69,6 +69,20 @@ constexpr std::uint32_t ADAPT_FILLED = 58;
 constexpr std::uint32_t PROBE_HEADER_BYTES = 16;
 constexpr std::uint32_t PROBE_REQUEST_BYTES = 64;
 constexpr std::uint32_t PROBE_RESULT_BYTES = 48;
+
+/// The body feed of the GPU ragdolls (gpu_xpbd's GPU_XPBD_FEED_HEADER/ENTRY/STATE_BYTES): a count word in a 16-byte header,
+/// 128 bytes per entry, 64 bytes per state.
+constexpr std::uint32_t FEED_HEADER_BYTES = 16;
+constexpr std::uint32_t FEED_ENTRY_BYTES = 128;
+constexpr std::uint32_t FEED_STATE_BYTES = 64;
+
+/// A ragdoll's block in the frame (job word 14): part count, first entry, flags, blend weight, the world's position and
+/// orientation; per part its joint, body slot, center of mass (0 while kinematic) and weight.
+constexpr std::uint32_t RAGDOLL_HEADER_WORDS = 11;
+constexpr std::uint32_t RAGDOLL_PART_WORDS = 6;
+constexpr std::uint32_t RAGDOLL_FOLLOW = 1;
+constexpr std::uint32_t RAGDOLL_READ = 2;
+constexpr std::uint32_t NO_RAGDOLL = 0xFFFFFFFFU;
 constexpr std::uint32_t EVALUATION_WORKGROUP_SIZE = 64;
 constexpr std::uint32_t NO_BLOB = 0xFFFFFFFFU;
 
@@ -89,6 +103,8 @@ struct EvaluationPush
     std::uint32_t adapt_state_buffer = 0;
     std::uint32_t probe_requests = 0;
     std::uint32_t probe_results = 0;
+    std::uint32_t feed_entries = 0;
+    std::uint32_t feed_states = 0;
 };
 
 /// [first, first + count) taken from @p ranges, first fit (nullopt: no room).
@@ -397,6 +413,12 @@ struct GpuAnimationResolver::State
         std::uint32_t history_floats = 0;     ///< Their floats (0: no state machine).
         std::uint32_t state_machines = 0;     ///< Its graph's state machines.
         std::vector<std::uint32_t> clips{};   ///< Per graph slot: the clip's blob, or NO_BLOB.
+        std::uint32_t ragdoll_first = NO_RAGDOLL; ///< Its ragdoll's first feed entry (none: no ragdoll).
+        std::vector<GpuRagdollPart> ragdoll_parts{}; ///< Its ragdoll's parts.
+        std::array<float, MAXIMUM_RAGDOLL_PARTS> ragdoll_part_weights{}; ///< Each part's blend weight.
+        float ragdoll_weight = 0.0F;          ///< The blend weight.
+        bool ragdoll_simulated = false;       ///< Dynamic bodies (else kinematic, following).
+        std::uint32_t ragdoll_frames = 0;     ///< Frames its entries were written since it was registered.
     };
 
     /// A skeleton, skin or clip on the GPU (GPU_EVALUATION): one buffer, uploaded by prepare().
@@ -468,6 +490,12 @@ struct GpuAnimationResolver::State
     bool probes_cleared = false;
     std::vector<std::vector<std::uint32_t>> job_characters{};
 
+    // GPU ragdolls: the body feed's entries and states, free entries.
+    std::unique_ptr<Buffer> feed_entries{};
+    std::unique_ptr<Buffer> feed_states{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> free_feed_ranges{};
+    bool feed_cleared = false;
+
     // This frame.
     std::uint64_t frame_number = 0;
     TransientAllocation work{};
@@ -483,6 +511,7 @@ struct GpuAnimationResolver::State
     TransientAllocation jobs{};
     TransientAllocation evaluation{};
     std::atomic<std::uint32_t> adapted{0};
+    std::atomic<std::uint32_t> ragdolls{0};
     std::atomic<std::uint32_t> job_count{0};
     std::atomic<std::uint32_t> evaluation_used{0};
     std::atomic<std::uint32_t> scratch_used{0};
@@ -629,6 +658,18 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
         }
         state.clear_adapt_slots.reserve(description.adaptive_characters);
     }
+    if (description.ragdoll_parts > 0)
+    {
+        state.feed_entries = device.create_buffer({.size = FEED_HEADER_BYTES + std::uint64_t{description.ragdoll_parts} * FEED_ENTRY_BYTES,
+                                                   .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                   .sharing = SharingMode::CONCURRENT,
+                                                   .debug_name = std::format("{} ragdoll feed", description.debug_name)});
+        state.feed_states = device.create_buffer({.size = std::uint64_t{description.ragdoll_parts} * FEED_STATE_BYTES,
+                                                  .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                  .sharing = SharingMode::CONCURRENT,
+                                                  .debug_name = std::format("{} ragdoll states", description.debug_name)});
+        state.free_feed_ranges.emplace_back(0U, description.ragdoll_parts);
+    }
 }
 
 GpuAnimationResolver::~GpuAnimationResolver() = default;
@@ -713,6 +754,10 @@ GpuAnimationResolver::release_character(CharacterHandle character) noexcept
         {
             state.free_adapt_slots.push_back(entry.adapt_slot);
         }
+        if (entry.ragdoll_first != NO_RAGDOLL)
+        {
+            give_range(state.free_feed_ranges, entry.ragdoll_first, static_cast<std::uint32_t>(entry.ragdoll_parts.size()));
+        }
         if (entry.instance != NO_INSTANCE)
         {
             state.playback.set(entry.instance, {});
@@ -778,6 +823,7 @@ GpuAnimationResolver::begin_update(const FrameContext& frame) noexcept
         }
     }
     state.adapted.store(0, std::memory_order_relaxed);
+    state.ragdolls.store(0, std::memory_order_relaxed);
     state.evaluation = state.frame.allocate(std::max<std::uint64_t>(std::uint64_t{state.description.evaluation_words} * 4, 16), 16);
     state.job_count.store(0, std::memory_order_relaxed);
     state.evaluation_used.store(0, std::memory_order_relaxed);
@@ -890,6 +936,7 @@ GpuAnimationResolver::end_update() noexcept
     state.evaluations = std::min(state.job_count.load(std::memory_order_relaxed), state.description.maximum_characters);
     state.statistics.characters_evaluated = state.evaluations;
     state.statistics.characters_adapted = state.adapted.load(std::memory_order_relaxed);
+    state.statistics.ragdolls_driven = state.ragdolls.load(std::memory_order_relaxed);
     state.playback.begin_frame(state.frame_number);
     state.statistics.characters_skinned = state.items;
     state.statistics.vertices_skinned = vertices;
@@ -1016,6 +1063,18 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
         }
         recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_PASS, 1}});
     }
+    if (state.feed_entries != nullptr && state.evaluations > 0)
+    {
+        // This frame's feed entries from scratch: those the ragdolls' characters write name their bodies, the rest none (a
+        // slot past every body; the count word past the capacity: every entry read).
+        recorder.fill_buffer(state.feed_entries->handle(), 0, state.feed_entries->size(), 0xFFFFFFFFU);
+        if (!state.feed_cleared)
+        {
+            recorder.fill_buffer(state.feed_states->handle(), 0, state.feed_states->size(), 0);
+            state.feed_cleared = true;
+        }
+        recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_PASS, 1}});
+    }
     const std::array before{READERS_TO_PASS, EVALUATION_ORDER};
     recorder.barrier({.memory_barriers = before});
     if (state.evaluations > 0)
@@ -1029,7 +1088,9 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
                                                .history_buffer = state.histories->bindless_index().value(),
                                                .adapt_state_buffer = state.adapt_state != nullptr ? state.adapt_state->bindless_index().value() : 0U,
                                                .probe_requests = state.probe_requests != nullptr ? state.probe_requests->bindless_index().value() : 0U,
-                                               .probe_results = state.probe_results != nullptr ? state.probe_results->bindless_index().value() : 0U});
+                                               .probe_results = state.probe_results != nullptr ? state.probe_results->bindless_index().value() : 0U,
+                                               .feed_entries = state.feed_entries != nullptr ? state.feed_entries->bindless_index().value() : 0U,
+                                               .feed_states = state.feed_states != nullptr ? state.feed_states->bindless_index().value() : 0U});
         recorder.dispatch(state.evaluations);
         recorder.barrier({.memory_barriers = std::span{&EVALUATION_ORDER, 1}});
     }
@@ -1287,8 +1348,10 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
     const std::uint32_t joints = entry.joint_count;
     const bool snapshot = !program.snapshot.empty();
     const std::uint32_t register_words = (program.weight_count + 3U) / 4U;
+    const std::uint32_t ragdoll_words =
+        entry.ragdoll_first != NO_RAGDOLL ? RAGDOLL_HEADER_WORDS + RAGDOLL_PART_WORDS * static_cast<std::uint32_t>(entry.ragdoll_parts.size()) : 0U;
     const std::uint32_t words = program.command_count * 4U + program.weight_count + register_words + program.mask_count * joints + (snapshot ? joints * 10U : 0U)
-                                + static_cast<std::uint32_t>(entry.clips.size());
+                                + static_cast<std::uint32_t>(entry.clips.size()) + ragdoll_words;
     const std::uint32_t first = state.evaluation_used.fetch_add(words, std::memory_order_relaxed);
     const std::uint32_t registers = std::max(1U, program.registers) * 10U * joints;
     const std::uint32_t scratch = state.scratch_used.fetch_add(registers, std::memory_order_relaxed);
@@ -1378,12 +1441,40 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
         const std::uint32_t buffer = clip == NO_BLOB ? NO_BLOB : state.clips[clip]->buffer->bindless_index().value();
         write(&buffer, 4);
     }
+    const std::uint32_t ragdoll_word = entry.ragdoll_first != NO_RAGDOLL ? base + at : NO_RAGDOLL;
+    if (entry.ragdoll_first != NO_RAGDOLL)
+    {
+        // The ragdoll: following (kinematic bodies: centers at their origins) or simulated, its states read once a step
+        // exported them; the character's world transform; each part.
+        const auto part_count = static_cast<std::uint32_t>(entry.ragdoll_parts.size());
+        const std::uint32_t flags = (entry.ragdoll_simulated ? 0U : RAGDOLL_FOLLOW) | (entry.ragdoll_frames > 0 ? RAGDOLL_READ : 0U);
+        const std::array<std::uint32_t, 4> header{part_count, entry.ragdoll_first, flags, std::bit_cast<std::uint32_t>(entry.ragdoll_weight)};
+        write(header.data(), sizeof(header));
+        const Transform& world = program.world;
+        const std::array<float, 7> transform{world.position.x,    world.position.y,    world.position.z,   world.orientation.x,
+                                             world.orientation.y, world.orientation.z, world.orientation.w};
+        write(transform.data(), sizeof(transform));
+        for (std::uint32_t part = 0; part < part_count; ++part)
+        {
+            const GpuRagdollPart& value = entry.ragdoll_parts[part];
+            const Vector3 center = entry.ragdoll_simulated ? value.center_of_mass : Vector3{};
+            const std::array<std::uint32_t, RAGDOLL_PART_WORDS> part_words{value.joint,
+                                                                      value.body_slot,
+                                                                      std::bit_cast<std::uint32_t>(center.x),
+                                                                      std::bit_cast<std::uint32_t>(center.y),
+                                                                      std::bit_cast<std::uint32_t>(center.z),
+                                                                      std::bit_cast<std::uint32_t>(entry.ragdoll_part_weights[part])};
+            write(part_words.data(), sizeof(part_words));
+        }
+        ++entry.ragdoll_frames;
+        state.ragdolls.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // The palette's place, the job, then the skinning work.
     entry.palette_first = static_cast<std::uint32_t>(state.palettes.offset / 4) + palette_first * 12U;
     entry.palette_joints = entry.skin_entries;
     entry.palette_frame = state.frame_number;
-    const std::array<std::uint32_t, JOB_WORDS> job_words{state.skeletons[entry.skeleton]->buffer->bindless_index().value(),
+    std::array<std::uint32_t, JOB_WORDS> job_words{state.skeletons[entry.skeleton]->buffer->bindless_index().value(),
                                                          state.skins[entry.skin_blob]->buffer->bindless_index().value(),
                                                          program_word,
                                                          program.command_count,
@@ -1397,6 +1488,7 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
                                                          program.registers,
                                                          entry.history_first,
                                                          entry.state_machines};
+    job_words[14] = ragdoll_word;
     std::memcpy(state.jobs.memory.data() + std::size_t{job} * JOB_WORDS * 4, job_words.data(), sizeof(job_words));
     if (path != SkinningPath::GPU_COMPUTE)
     {
@@ -1430,6 +1522,117 @@ void
 GpuAnimationResolver::disconnect_probes() noexcept
 {
     m_state->probes_connected = false;
+}
+
+auto
+GpuAnimationResolver::feed_buffers() const noexcept -> GpuFeedBuffers
+{
+    const State& state = *m_state;
+    if (state.feed_entries == nullptr)
+    {
+        return {};
+    }
+    return {.entries = state.feed_entries.get(), .states = state.feed_states.get(), .capacity = state.description.ragdoll_parts};
+}
+
+auto
+GpuAnimationResolver::register_ragdoll(CharacterHandle character,
+                                       std::span<const GpuRagdollPart> parts) -> bool
+{
+    // Checked as a whole, then entries taken (first fit).
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    std::vector<std::string> problems;
+    if (index >= state.characters.size() || !state.characters[index].evaluable)
+    {
+        problems.emplace_back("the character cannot be evaluated by the resolver (made with the resolver attached, its clips and skin on the GPU)");
+    }
+    if (parts.empty() || parts.size() > MAXIMUM_RAGDOLL_PARTS)
+    {
+        problems.push_back(std::format("{} parts: a ragdoll has 1 to {}", parts.size(), MAXIMUM_RAGDOLL_PARTS));
+    }
+    else if (problems.empty())
+    {
+        for (std::size_t part = 0; part < parts.size(); ++part)
+        {
+            if (parts[part].joint >= state.characters[index].joint_count)
+            {
+                problems.push_back(std::format("part {}: joint {} is past the skeleton's {} joints", part, parts[part].joint, state.characters[index].joint_count));
+            }
+        }
+    }
+    if (!problems.empty())
+    {
+        throw AnimationError({.subsystem = AnimationSubsystem::RAGDOLL,
+                              .operation = "GpuAnimationResolver::register_ragdoll",
+                              .problems = std::move(problems),
+                              .suggestion = "register a GPU-evaluable character's ragdoll (RagdollInstance's parts, parents first)"});
+    }
+    release_ragdoll(character);
+    if (state.feed_entries == nullptr)
+    {
+        return false;
+    }
+    const std::optional<std::uint32_t> first = take_range(state.free_feed_ranges, static_cast<std::uint32_t>(parts.size()));
+    if (!first)
+    {
+        return false;
+    }
+    State::CharacterEntry& entry = state.characters[index];
+    entry.ragdoll_first = *first;
+    entry.ragdoll_parts.assign(parts.begin(), parts.end());
+    entry.ragdoll_part_weights.fill(1.0F);
+    entry.ragdoll_weight = 0.0F;
+    entry.ragdoll_simulated = false;
+    entry.ragdoll_frames = 0;
+    return true;
+}
+
+void
+GpuAnimationResolver::release_ragdoll(CharacterHandle character) noexcept
+{
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index >= state.characters.size() || state.characters[index].ragdoll_first == NO_RAGDOLL)
+    {
+        return;
+    }
+    State::CharacterEntry& entry = state.characters[index];
+    give_range(state.free_feed_ranges, entry.ragdoll_first, static_cast<std::uint32_t>(entry.ragdoll_parts.size()));
+    entry.ragdoll_first = NO_RAGDOLL;
+    entry.ragdoll_parts.clear();
+    entry.ragdoll_frames = 0;
+}
+
+void
+GpuAnimationResolver::set_ragdoll_simulated(CharacterHandle character,
+                                            bool simulated) noexcept
+{
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index < state.characters.size() && state.characters[index].ragdoll_first != NO_RAGDOLL)
+    {
+        state.characters[index].ragdoll_simulated = simulated;
+    }
+}
+
+void
+GpuAnimationResolver::set_ragdoll_blend(CharacterHandle character,
+                                        float weight,
+                                        std::span<const float> part_weights) noexcept
+{
+    State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index >= state.characters.size() || state.characters[index].ragdoll_first == NO_RAGDOLL)
+    {
+        return;
+    }
+    State::CharacterEntry& entry = state.characters[index];
+    entry.ragdoll_weight = std::clamp(weight, 0.0F, 1.0F);
+    for (std::size_t part = 0; part < entry.ragdoll_parts.size(); ++part)
+    {
+        entry.ragdoll_part_weights[part] = part < part_weights.size() ? std::clamp(part_weights[part], 0.0F, 1.0F) : 1.0F;
+    }
 }
 
 auto

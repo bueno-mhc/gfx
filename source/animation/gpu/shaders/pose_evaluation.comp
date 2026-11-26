@@ -13,7 +13,9 @@
 // Job (16 words, in the frame buffer): skeleton buffer, skin buffer, first program word, commands, first blend weight, first
 // blend register byte word, first mask weight, first snapshot float (or 0xFFFFFFFF), first clip table word, first palette
 // float, first scratch float, registers, first history float, state machines (AG1: per state machine and joint 38 floats in the
-// history buffer, kept from frame to frame — its last pose, the one before, the inertialization's offsets and velocities). Command (4 words): kind | output << 8 | input register << 16, operand, value, 0.
+// history buffer, kept from frame to frame — its last pose, the one before, the inertialization's offsets and velocities),
+// 2 unused words, a GPU ragdoll's block (AG5) or 0xFFFFFFFF, a word unused, the ADAPT outputs (8 words). Command (4 words):
+// kind | output << 8 | input register << 16, operand, value, 0.
 // Skeleton buffer: joints, levels, parents offset, depths offset, rest offset (10 floats per joint: t, r, s). Skin buffer:
 // entries, joints offset, inverse binds offset (12 floats each). Clip buffer: joints, flags (1: additive), channels offset (per
 // joint translation, rotation, scale: key count, first time, first value, interpolation | quantized << 2 | range << 8), times
@@ -40,6 +42,8 @@ layout(push_constant) uniform Push
     uint adapt_state_buffer; // the adaptive layers' state (AG4)
     uint probe_requests;     // the ground probes' requests (a GPU physics world's query batch)
     uint probe_results;      // and its results
+    uint feed_entries;       // the GPU ragdolls' body feed entries (a GPU physics world's body feed, AG5)
+    uint feed_states;        // and the bodies' states it exports
 } push;
 
 // The bindless storage buffers as vectors (the probes' requests and results).
@@ -1623,6 +1627,106 @@ void gather_adapt_probes(uint skeleton, uint first)
     }
 }
 
+// ===================================================================================================== ragdolls (AG5)
+
+// A ragdoll's block (job word 14): part count, first feed entry, flags, blend weight, the world's position and orientation;
+// per part its joint, body slot, center of mass in the body's frame (0 while kinematic: the GPU world's kinematic bodies
+// have their centers at their origins) and weight.
+const uint RAGDOLL_FOLLOW = 1U;
+const uint RAGDOLL_READ = 2U;
+const uint RAGDOLL_HEADER_WORDS = 11U;
+const uint RAGDOLL_PART_WORDS = 6U;
+const uint FEED_ENTRY_VECTORS = 8U;
+const uint FEED_STATE_VECTORS = 4U;
+const uint FEED_TARGET = 1U;
+
+vec3 ragdoll_world_position(uint ragdoll)
+{
+    return vec3(frame_float(ragdoll + 4U), frame_float(ragdoll + 5U), frame_float(ragdoll + 6U));
+}
+
+vec4 ragdoll_world_orientation(uint ragdoll)
+{
+    return vec4(frame_float(ragdoll + 7U), frame_float(ragdoll + 8U), frame_float(ragdoll + 9U), frame_float(ragdoll + 10U));
+}
+
+// RagdollInstance::follow(): part @p part's feed entry — its body's slot, its center of mass, and while the ragdoll follows the
+// animation the joint's world transform from the evaluated pose (in_world(): the world's position plus the model translation
+// turned, the rotations' product normalized) as its body's kinematic target; a simulated part's entry only names its body (its
+// state is exported at the step's end).
+void write_ragdoll_entry(uint skeleton, uint ragdoll, uint part)
+{
+    uint at = ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS;
+    uint entry = 1U + (frame_word(ragdoll + 1U) + part) * FEED_ENTRY_VECTORS;
+    uint flags = 0U;
+    vec3 position = vec3(0.0);
+    vec4 orientation = vec4(0.0, 0.0, 0.0, 1.0);
+    if ((frame_word(ragdoll + 2U) & RAGDOLL_FOLLOW) != 0U)
+    {
+        JointValue model = model_value(skeleton, frame_word(at));
+        vec4 world_orientation = ragdoll_world_orientation(ragdoll);
+        precise vec3 placed = ragdoll_world_position(ragdoll) + rotate_vector(world_orientation, model.translation);
+        position = placed;
+        orientation = quaternion_normalized(quaternion_product(world_orientation, model.rotation));
+        flags = FEED_TARGET;
+    }
+    gfx_animation_word_vectors[push.feed_entries].values[entry] = uvec4(frame_word(at + 1U), flags, 0U, 0U);
+    gfx_animation_vectors[push.feed_entries].values[entry + 1U] = vec4(frame_float(at + 2U), frame_float(at + 3U), frame_float(at + 4U), 0.0);
+    gfx_animation_vectors[push.feed_entries].values[entry + 2U] = vec4(position, 0.0);
+    gfx_animation_vectors[push.feed_entries].values[entry + 3U] = orientation;
+}
+
+// RagdollInstance::read_pose() then RagdollBlendController::blend(): parents first, each part's joint in its parent joint's
+// frame (the parent's model transform from the pose as written so far) from its body's state after the last step; then each
+// part's joint moved from the evaluated pose toward that by the blend weight × the part's weight (translations and scales
+// interpolated linearly, rotations by interpolate()). Joints without a part keep their evaluated values. The evaluated values
+// wait in model_rows (written only after this: three vectors per part).
+void read_ragdoll_pose(uint skeleton, uint ragdoll)
+{
+    uint part_count = frame_word(ragdoll);
+    uint first_entry = frame_word(ragdoll + 1U);
+    float blend = frame_float(ragdoll + 3U);
+    vec3 world_position = ragdoll_world_position(ragdoll);
+    vec4 to_model = conjugated(ragdoll_world_orientation(ragdoll));
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        uint joint = frame_word(ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS);
+        uint state = (first_entry + part) * FEED_STATE_VECTORS;
+        vec3 state_position = gfx_animation_vectors[push.feed_states].values[state].xyz;
+        vec4 state_orientation = gfx_animation_vectors[push.feed_states].values[state + 1U];
+        vec4 model_rotation = quaternion_normalized(quaternion_product(to_model, state_orientation));
+        precise vec3 relative = state_position - world_position;
+        vec3 model_position = rotate_vector(to_model, relative);
+        JointValue parent_model = parent_value(skeleton, joint);
+        JointValue value = shared_local(joint);
+        model_rows[part * 3U] = vec4(value.translation, 0.0);
+        model_rows[part * 3U + 1U] = value.rotation;
+        model_rows[part * 3U + 2U] = vec4(value.scale, 0.0);
+        precise vec3 difference = model_position - parent_model.translation;
+        vec3 offset = rotate_vector(conjugated(parent_model.rotation), difference);
+        precise vec3 translation = offset / parent_model.scale;
+        value.translation = translation;
+        value.rotation = quaternion_normalized(quaternion_product(conjugated(parent_model.rotation), model_rotation));
+        set_shared_local(joint, value);
+    }
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        uint at = ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS;
+        uint joint = frame_word(at);
+        precise float amount = blend * frame_float(at + 5U);
+        JointValue from = JointValue(model_rows[part * 3U].xyz, model_rows[part * 3U + 1U], model_rows[part * 3U + 2U].xyz);
+        if (amount <= 0.0)
+        {
+            set_shared_local(joint, from);
+            continue;
+        }
+        JointValue to = shared_local(joint);
+        precise vec3 translation = from.translation + (to.translation - from.translation) * amount;
+        precise vec3 scale = from.scale + (to.scale - from.scale) * amount;
+        set_shared_local(joint, JointValue(translation, quaternion_interpolate(from.rotation, to.rotation, amount), scale));
+    }
+}
+
 // ===================================================================================================== model space
 
 // to_affine(): three rows.
@@ -1858,6 +1962,26 @@ void main()
         }
     }
     barrier();
+
+    // The ragdoll (AG5): its bodies' feed entries from the evaluated pose, then the pose they had after the last step blended
+    // in (the block is the job's: uniform across the workgroup).
+    uint ragdoll = frame_word(job + 14U);
+    if (ragdoll != NONE)
+    {
+        for (uint part = gl_LocalInvocationID.x; part < frame_word(ragdoll); part += WORKGROUP)
+        {
+            write_ragdoll_entry(skeleton, ragdoll, part);
+        }
+        if ((frame_word(ragdoll + 2U) & RAGDOLL_READ) != 0U && frame_float(ragdoll + 3U) > 0.0)
+        {
+            barrier();
+            if (gl_LocalInvocationID.x == 0U)
+            {
+                read_ragdoll_pose(skeleton, ragdoll);
+            }
+        }
+        barrier();
+    }
 
     // The local matrices.
     for (uint joint = gl_LocalInvocationID.x; joint < joints; joint += WORKGROUP)

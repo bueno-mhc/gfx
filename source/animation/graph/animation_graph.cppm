@@ -145,6 +145,8 @@ struct PoseProgram
     std::uint32_t registers = 0;                                ///< Registers the commands use.
     std::array<std::uint8_t, MAXIMUM_POSE_MACHINES> machines{}; ///< The state machines it evaluates (HISTORY commands).
     std::uint32_t machine_count = 0;                            ///< State machines in use.
+    Transform world{};                                          ///< The character's world transform (set by the system: the
+                                                                ///< resolver's work in world space, GPU ragdolls).
 };
 
 /// @brief One character's state of a graph.
