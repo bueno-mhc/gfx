@@ -827,6 +827,63 @@ AnimationSystem::append_chains(PoseProgram& program,
     return true;
 }
 
+auto
+AnimationSystem::append_adaptive(PoseProgram& program,
+                                 const CharacterState& character,
+                                 float seconds) noexcept -> bool
+{
+    // The rig, the settings, the world transform, the motion and the seconds as weights (pose_evaluation.comp's ADAPT
+    // operands), then 8 the resolver fills (its probe slots, filter, state slot, whether results exist).
+    if (character.procedural == nullptr)
+    {
+        return true;
+    }
+    constexpr std::size_t OPERANDS = 3 + 6 * MAXIMUM_FEET + 20 + 11 + 8;
+    if (program.weight_count + OPERANDS > MAXIMUM_POSE_WEIGHTS || program.command_count >= MAXIMUM_POSE_COMMANDS)
+    {
+        return false;
+    }
+    const ProceduralRig& rig = character.procedural->rig();
+    const AdaptiveSettings& settings = character.procedural->settings();
+    const auto first = static_cast<std::uint16_t>(program.weight_count);
+    const auto push = [&](float value) {
+        program.weights[program.weight_count] = value;
+        program.blend_registers[program.weight_count] = 0;
+        ++program.weight_count;
+    };
+    push(static_cast<float>(rig.pelvis));
+    push(static_cast<float>(rig.lean));
+    push(static_cast<float>(std::min(rig.foot_count, MAXIMUM_FEET)));
+    for (const FootDescription& foot : rig.feet)
+    {
+        for (const float value : {static_cast<float>(foot.thigh), static_cast<float>(foot.calf), static_cast<float>(foot.foot), foot.ankle_height, foot.sole_length,
+                                  foot.sole_width})
+        {
+            push(value);
+        }
+    }
+    for (const float value : {settings.place_feet ? 1.0F : 0.0F, settings.align_to_slopes ? 1.0F : 0.0F, settings.adapt_to_stairs ? 1.0F : 0.0F,
+                              settings.keep_balance ? 1.0F : 0.0F, settings.probe_height, settings.maximum_step_down, settings.maximum_step_up,
+                              settings.maximum_pelvis_drop, settings.pelvis_half_life, settings.planted_speed, settings.release_distance,
+                              settings.maximum_foot_tilt, settings.slope_lean, settings.maximum_lean, settings.minimum_step_height, settings.maximum_step_height,
+                              settings.stair_probe_distance, settings.balance_margin, settings.maximum_balance_shift, settings.gravity})
+    {
+        push(value);
+    }
+    const Transform& world = character.world;
+    for (const float value : {world.position.x, world.position.y, world.position.z, world.orientation.x, world.orientation.y, world.orientation.z,
+                              world.orientation.w, character.motion.velocity.x, character.motion.velocity.y, character.motion.velocity.z, seconds})
+    {
+        push(value);
+    }
+    for (int filled = 0; filled < 8; ++filled)
+    {
+        push(0.0F);
+    }
+    program.commands[program.command_count++] = {.kind = PoseCommandKind::ADAPT, .operand = first};
+    return true;
+}
+
 void
 AnimationSystem::register_with_gpu(GpuSkinningConnection& connection,
                                    CharacterHandle handle,
@@ -965,7 +1022,8 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                      .screen_coverage = distance > 1.0e-4F ? character.bounding_radius * frame.projection_scale / distance
                                                                            : std::numeric_limits<float>::max(),
                                      .distance = distance,
-                                     .needs_cpu_pose = character.procedural != nullptr || character.needs_cpu_pose || character.cpu_chains_only,
+                                     .needs_cpu_pose = (character.procedural != nullptr && (state.gpu == nullptr || !state.gpu->adapts_on_gpu()))
+                                                       || character.needs_cpu_pose || character.cpu_chains_only,
                                      .has_mesh = character.mesh.vertex_count() > 0,
                                      .gpu_evaluation = state.gpu != nullptr && character.gpu_evaluable,
                                      .joint_count = character.skeleton.joint_count(),
@@ -1063,7 +1121,8 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 {
                     // The graph's evaluation as a program for the GPU resolver: no pose here.
                     character.gpu_evaluated =
-                        character.instance->emit_program(*character.program) && append_chains(*character.program, character)
+                        character.instance->emit_program(*character.program) && append_adaptive(*character.program, character, frame.delta_seconds)
+                        && append_chains(*character.program, character)
                         && state.gpu->submit_program(CharacterHandle::create(handle_key(), slot, character.generation), character.choice.skinning,
                                                      *character.program, character.morph_weights);
                     if (character.gpu_evaluated)
@@ -1216,7 +1275,11 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
     }
     for (const std::uint32_t slot : state.active)
     {
-        report.adapted += state.slots[slot]->procedural != nullptr && state.slots[slot]->choice.joints == JointSource::CPU_EVALUATION ? 1U : 0U;
+        const CharacterState& adapted = *state.slots[slot];
+        report.adapted += adapted.procedural != nullptr
+                                  && (adapted.choice.joints == JointSource::CPU_EVALUATION || (adapted.choice.joints == JointSource::GPU_EVALUATION && adapted.gpu_evaluated))
+                              ? 1U
+                              : 0U;
     }
     report.probes_cast = state.probes_cast;
     state.last_delta = frame.delta_seconds > 0.0F ? frame.delta_seconds : state.last_delta;
@@ -1344,7 +1407,9 @@ AnimationSystem::run_probes(const GroundProbe* probe) noexcept
     state.adaptive.clear();
     for (std::uint32_t slot = 0; slot < state.slots.size(); ++slot)
     {
-        if (state.slots[slot]->alive && state.slots[slot]->procedural != nullptr)
+        const CharacterState& character = *state.slots[slot];
+        const bool on_gpu = character.choice.joints == JointSource::GPU_EVALUATION && state.gpu != nullptr && state.gpu->adapts_on_gpu();
+        if (character.alive && character.procedural != nullptr && !on_gpu)
         {
             state.adaptive.push_back(slot);
         }
@@ -1392,7 +1457,16 @@ Character::set_motion(const CharacterMotion& motion) noexcept
 auto
 Character::procedural_output() const noexcept -> ProceduralOutput
 {
-    return slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).procedural_output;
+    const AnimationSystem::State& state = *m_system->m_state;
+    const AnimationSystem::CharacterState& character = slot_of(state, m_handle.index(AnimationSystem::handle_key()));
+    if (character.choice.joints == JointSource::GPU_EVALUATION && state.gpu != nullptr)
+    {
+        if (const std::optional<ProceduralOutput> output = state.gpu->procedural_output(m_handle))
+        {
+            return *output;
+        }
+    }
+    return character.procedural_output;
 }
 
 void

@@ -236,6 +236,43 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   while writing it: the backend's GJK normals are not exactly unit length (a cylinder hit's 2e-4 short), so normals are
   compared component by component.
 
+### AG4 as built (2026-11-26)
+
+- **The command** `ADAPT` (`PoseCommandKind::ADAPT`): `AnimationSystem::append_adaptive()` writes the rig, the settings, the
+  world transform, the motion's velocity and the seconds as 58 program weights (then 8 the resolver fills: the character's
+  probe slots, the filter's words, its group, its state slot, whether results exist); appended before the IK chains (the CPU
+  order: adaptive layers, then chains). The evaluation pass's first invocation runs `ProceduralPosePipeline::apply()` ported
+  (feet by the ground's height relative to the base, planted locks and releases, the pelvis drop by what each leg lacks within
+  its firm reach, the critically damped springs, the capture point against the planted soles' convex hull, the lean, the feet's
+  tilt, the legs' two-bone IK — `two_bone()` now takes its arguments, `solve_two_bone()` reads operands —, stairs), then after
+  every command `gather_probes()` from the final pose into the probe requests.
+- **Per character on the GPU**: 70 floats of adaptive state (feet: planted, locked, ground point and normal, last animated
+  ankle; the pelvis and balance springs; stairs) in a device-local buffer, a slot taken on first use and cleared before the
+  pass; 8 probe requests and results. The ADAPT outputs (pelvis offset, stairs, step height, balance shift, feet planted and
+  on the ground) go into the job (job words 16–23: `JOB_WORDS` 24) and are read back when the frame region comes round
+  (`frames_in_flight` frames later; a HOST barrier after the passes): `GpuSkinningConnection::procedural_output()`, which
+  `Character::procedural_output()` returns for GPU-evaluated characters.
+- **Resolver**: `GpuAnimationResolverDescription::adaptive_characters`; `probe_buffers()` (requests and results, CONCURRENT);
+  `connect_probes(filter words, group)` / `disconnect_probes()`; `adapts_on_gpu()` (a new connection virtual, default false):
+  while it is true, characters with adaptive layers no longer count as needing a CPU pose (the default policy may choose
+  GPU_EVALUATION) and `run_probes()` skips those GPU-evaluated. Each frame `record()` clears the requests (the count word =
+  every slot; unanswered unless an ADAPT command flags them) and new slots' state before the pass.
+- **Bridge** `gfx::animation_gpu_physics` (`import gfx.animation.gpu_physics;`, D8; built with the GPU resolver, the physics
+  bridge and the GPU backend): `GpuGroundProbes(resolver, world, {layers})` registers the resolver's probe buffers as the
+  world's query batch (filter: every category, the layers as the mask — as `PhysicsGroundProbe`), `before_step(semaphore,
+  value)` makes the next step wait for the frame that wrote the probes, `results_ready()` is the wait of a frame reading them.
+- **Timing**: a GPU-adapted character's probes are written at the end of frame N from its final pose, its world transform and
+  its velocity over a frame, answered at the end of step N, read by frame N + 1 — what the CPU path does when `run_probes()` is
+  called before the characters move (it gathers from the last frame's pose); an application moving characters before
+  `run_probes()` casts the CPU path's probes a frame of motion further ahead.
+- **Test** `gfx_animation_gpu_physics_tests` (× 2 GPUs): `GpuAdaptiveTest.CharactersAdaptedOnTheGpuAreTheCpusWithinRounding`
+  (a CPU-adapted reference with `PhysicsGroundProbe` on the BACKEND engine and a GPU-adapted character walking over the floor
+  and a step on one GPU world, 240 frames: palettes within 1.4e-6 on Intel on every frame; on the RTX 5060 within 1e-6 but one
+  frame at 5.3e-4 — nearly straight legs, where the two-bone solver's arc cosine amplifies a difference of 1e-7 —; the outputs
+  read back two frames later equal the CPU's), `WithoutAGpuWorldAdaptiveCharactersStayOnTheCpu` (no world connected: CPU
+  evaluation; a CPU world or a resolver without adaptive characters refused).
+
+
 
 
 

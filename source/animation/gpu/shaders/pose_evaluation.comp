@@ -37,7 +37,21 @@ layout(push_constant) uniform Push
     uint job_count;      // jobs
     uint scratch_buffer; // pose registers
     uint history_buffer; // the state machines' histories and inertialization offsets
+    uint adapt_state_buffer; // the adaptive layers' state (AG4)
+    uint probe_requests;     // the ground probes' requests (a GPU physics world's query batch)
+    uint probe_results;      // and its results
 } push;
+
+// The bindless storage buffers as vectors (the probes' requests and results).
+layout(set = 0, binding = 3, std430) buffer GfxAnimationVectorBuffer
+{
+    vec4 values[];
+} gfx_animation_vectors[];
+
+layout(set = 0, binding = 3, std430) buffer GfxAnimationWordVectorBuffer
+{
+    uvec4 values[];
+} gfx_animation_word_vectors[];
 
 const uint SAMPLE = 0U;
 const uint BLEND = 1U;
@@ -705,22 +719,9 @@ vec4 rest_rotation(uint skeleton, uint joint)
 
 // TwoBoneSolver::solve(). Operands: root, middle, end, has pole, pole (3), minimum and maximum bend, softness, target (3),
 // position weight, has orientation, orientation (4), orientation weight, weight.
-void solve_two_bone(uint skeleton, uint first)
+void two_bone(uint skeleton, uint root_joint, uint middle_joint, uint end_joint, bool has_pole, vec3 pole, float minimum_bend, float maximum_bend,
+              float softness, vec3 target, float position_weight, bool has_orientation, vec4 orientation, float orientation_weight, float weight)
 {
-    uint root_joint = uint(frame_float(first));
-    uint middle_joint = uint(frame_float(first + 1U));
-    uint end_joint = uint(frame_float(first + 2U));
-    bool has_pole = frame_float(first + 3U) != 0.0;
-    vec3 pole = vec3(frame_float(first + 4U), frame_float(first + 5U), frame_float(first + 6U));
-    float minimum_bend = frame_float(first + 7U);
-    float maximum_bend = frame_float(first + 8U);
-    float softness = frame_float(first + 9U);
-    vec3 target = vec3(frame_float(first + 10U), frame_float(first + 11U), frame_float(first + 12U));
-    float position_weight = frame_float(first + 13U);
-    bool has_orientation = frame_float(first + 14U) != 0.0;
-    vec4 orientation = vec4(frame_float(first + 15U), frame_float(first + 16U), frame_float(first + 17U), frame_float(first + 18U));
-    float orientation_weight = frame_float(first + 19U);
-    float weight = frame_float(first + 20U);
     uint parents = buffer_word(skeleton, 2U);
     if (weight <= 0.0 || buffer_word(skeleton, parents + middle_joint) != root_joint || buffer_word(skeleton, parents + end_joint) != middle_joint)
     {
@@ -814,6 +815,15 @@ void solve_two_bone(uint skeleton, uint first)
     set_shared_local(root_joint, root_local);
     set_shared_local(middle_joint, middle_local);
     set_shared_local(end_joint, end_local);
+}
+
+void solve_two_bone(uint skeleton, uint first)
+{
+    two_bone(skeleton, uint(frame_float(first)), uint(frame_float(first + 1U)), uint(frame_float(first + 2U)), frame_float(first + 3U) != 0.0,
+             vec3(frame_float(first + 4U), frame_float(first + 5U), frame_float(first + 6U)), frame_float(first + 7U), frame_float(first + 8U),
+             frame_float(first + 9U), vec3(frame_float(first + 10U), frame_float(first + 11U), frame_float(first + 12U)), frame_float(first + 13U),
+             frame_float(first + 14U) != 0.0, vec4(frame_float(first + 15U), frame_float(first + 16U), frame_float(first + 17U), frame_float(first + 18U)),
+             frame_float(first + 19U), frame_float(first + 20U));
 }
 
 // LookAtSolver::solve(). Operands: count, maximum angle, forward (3), target (3), position weight, weight, then per joint its
@@ -1116,6 +1126,503 @@ void solve_fabrik(uint skeleton, uint first)
     }
 }
 
+// ===================================================================================================== adaptive movement
+// ProceduralPosePipeline::apply() and gather_probes() on the GPU (AG4), by the workgroup's first invocation on the local
+// pose in shared memory: the probes' answers the GPU world wrote at the end of its last step (its query batch), the
+// character's adaptive state kept in the state buffer from frame to frame, the next step's probes written into the batch's
+// requests; the outputs (pelvis offset, stairs, balance, feet) into the frame region for the CPU to read frames later.
+//
+// ADAPT operands (program weights): rig — pelvis, lean (0xFFFF: none), foot count, per foot (4) thigh, calf, foot, ankle
+// height, sole length, sole width; settings — place feet, align to slopes, adapt to stairs, keep balance (0/1), probe height,
+// maximum step down, maximum step up, maximum pelvis drop, pelvis half-life, planted speed, release distance, maximum foot
+// tilt, slope lean, maximum lean, minimum and maximum step height, stair probe distance, balance margin, maximum balance
+// shift, gravity; the world transform (position, orientation), the motion's velocity, the seconds; the first request slot,
+// the filter (category low, high, mask low, high as floats of 16-bit halves: see the CPU), group; state slot; output word.
+
+const uint ADAPT = 10U;
+const uint ADAPT_STATE_FLOATS = 70U;
+const uint ADAPT_PROBES = 8U;
+const float LEG_SOFTNESS = 0.02;
+
+// The batch's buffers (push constants): requests (count word + 16 words each), results (12 words each).
+float adapt_operand(uint first, uint index)
+{
+    return frame_float(first + index);
+}
+
+struct AdaptState
+{
+    // Per foot: planted, locked (3), ground point (3), ground normal (3), has ground, last animated (3), has last.
+    float feet[60];
+    float pelvis_offset;
+    float pelvis_velocity;
+    vec3 balance_shift;
+    vec3 balance_velocity;
+    float stair;
+    float step_height;
+};
+
+uint state_index(uint slot, uint component)
+{
+    return slot * ADAPT_STATE_FLOATS + component;
+}
+
+float state_float(uint slot, uint component)
+{
+    return buffer_float(push.adapt_state_buffer, state_index(slot, component));
+}
+
+void store_state_float(uint slot, uint component, float value)
+{
+    gfx_animation_words[push.adapt_state_buffer].words[state_index(slot, component)] = floatBitsToUint(value);
+}
+
+vec3 state_vector(uint slot, uint component)
+{
+    return vec3(state_float(slot, component), state_float(slot, component + 1U), state_float(slot, component + 2U));
+}
+
+void store_state_vector(uint slot, uint component, vec3 value)
+{
+    store_state_float(slot, component, value.x);
+    store_state_float(slot, component + 1U, value.y);
+    store_state_float(slot, component + 2U, value.z);
+}
+
+// plane_height().
+float plane_height(vec3 point, vec3 normal, float x, float z)
+{
+    if (abs(normal.y) < 1.0e-4)
+    {
+        return point.y;
+    }
+    precise float height = point.y - (normal.x * (x - point.x) + normal.z * (z - point.z)) / normal.y;
+    return height;
+}
+
+// spring() of a scalar: a critically damped spring toward @p goal over @p seconds.
+void spring_scalar(inout float value, inout float velocity, float goal, float half_life, float seconds)
+{
+    precise float rate = 0.69314718 * 2.0 / max(half_life, 1.0e-4);
+    precise float offset = value - goal;
+    precise float slope = velocity + offset * rate;
+    float decay = exp(-rate * seconds);
+    precise float next_value = (offset + slope * seconds) * decay + goal;
+    precise float next_velocity = (velocity - slope * (rate * seconds)) * decay;
+    value = next_value;
+    velocity = next_velocity;
+}
+
+void spring_vector(inout vec3 value, inout vec3 velocity, vec3 goal, float half_life, float seconds)
+{
+    precise float rate = 0.69314718 * 2.0 / max(half_life, 1.0e-4);
+    precise vec3 offset = value - goal;
+    precise vec3 slope = velocity + offset * rate;
+    float decay = exp(-rate * seconds);
+    precise vec3 next_value = (offset + slope * seconds) * decay + goal;
+    precise vec3 next_velocity = (velocity - slope * (rate * seconds)) * decay;
+    value = next_value;
+    velocity = next_velocity;
+}
+
+// The convex hull of @p count points (x, z), counter-clockwise (the CPU's monotone chain after sorting by x then z).
+uint convex_hull(inout vec2 points[16], uint count, out vec2 hull[17])
+{
+    // Insertion sort (16 points at most).
+    for (uint index = 1U; index < count; ++index)
+    {
+        vec2 value = points[index];
+        uint at = index;
+        while (at > 0U && (points[at - 1U].x > value.x || (points[at - 1U].x == value.x && points[at - 1U].y > value.y)))
+        {
+            points[at] = points[at - 1U];
+            --at;
+        }
+        points[at] = value;
+    }
+    uint size = 0U;
+    for (uint index = 0U; index < count; ++index)
+    {
+        while (size >= 2U)
+        {
+            precise float turn = (hull[size - 1U].x - hull[size - 2U].x) * (points[index].y - hull[size - 2U].y)
+                                 - (hull[size - 1U].y - hull[size - 2U].y) * (points[index].x - hull[size - 2U].x);
+            if (turn > 0.0)
+            {
+                break;
+            }
+            --size;
+        }
+        hull[size] = points[index];
+        ++size;
+    }
+    uint lower = size + 1U;
+    for (uint index = count - 1U; index-- > 0U;)
+    {
+        while (size >= lower)
+        {
+            precise float turn = (hull[size - 1U].x - hull[size - 2U].x) * (points[index].y - hull[size - 2U].y)
+                                 - (hull[size - 1U].y - hull[size - 2U].y) * (points[index].x - hull[size - 2U].x);
+            if (turn > 0.0)
+            {
+                break;
+            }
+            --size;
+        }
+        hull[size] = points[index];
+        ++size;
+    }
+    return size > 1U ? size - 1U : size;
+}
+
+// nearest_in_polygon().
+vec2 nearest_in_polygon(vec2 hull[17], uint size, vec2 point, float margin)
+{
+    if (size < 3U)
+    {
+        return size == 0U ? point : hull[0];
+    }
+    bool inside = true;
+    vec2 best = point;
+    float best_distance = 3.4e38;
+    for (uint index = 0U; index < size; ++index)
+    {
+        vec2 first = hull[index];
+        vec2 second = hull[(index + 1U) % size];
+        precise vec2 edge = second - first;
+        precise float edge_length = sqrt(edge.x * edge.x + edge.y * edge.y);
+        if (edge_length < 1.0e-6)
+        {
+            continue;
+        }
+        precise vec2 inward = vec2(-edge.y / edge_length, edge.x / edge_length);
+        precise float depth = (point.x - first.x) * inward.x + (point.y - first.y) * inward.y;
+        if (depth < margin)
+        {
+            inside = false;
+        }
+        precise float along = clamp(((point.x - first.x) * edge.x + (point.y - first.y) * edge.y) / (edge_length * edge_length), 0.0, 1.0);
+        precise vec2 candidate = vec2(first.x + edge.x * along + inward.x * margin, first.y + edge.y * along + inward.y * margin);
+        precise float distance_squared = (candidate.x - point.x) * (candidate.x - point.x) + (candidate.y - point.y) * (candidate.y - point.y);
+        if (distance_squared < best_distance)
+        {
+            best_distance = distance_squared;
+            best = candidate;
+        }
+    }
+    return inside ? point : best;
+}
+
+// Request slot @p slot of the batch: origin, length, unit direction, radius (0: a ray), the filter's words, group, flags.
+void write_request(uint slot, vec3 origin, float length_value, vec3 direction, float radius, uvec4 filter_words, int group)
+{
+    const uint at = (4U) / 4U + 4U * slot;
+    gfx_animation_vectors[push.probe_requests].values[at] = vec4(origin, length_value);
+    gfx_animation_vectors[push.probe_requests].values[at + 1U] = vec4(direction, radius);
+    gfx_animation_word_vectors[push.probe_requests].values[at + 2U] = filter_words;
+    gfx_animation_word_vectors[push.probe_requests].values[at + 3U] = uvec4(uint(group), 1U, 0U, 0U);
+}
+
+// Result of request slot @p slot: hit (x), point, normal, distance.
+bool read_result(uint slot, out vec3 point, out vec3 normal)
+{
+    const uint at = 0U + 3U * slot;
+    const uvec4 head = gfx_animation_word_vectors[push.probe_results].values[at];
+    point = gfx_animation_vectors[push.probe_results].values[at + 1U].xyz;
+    normal = gfx_animation_vectors[push.probe_results].values[at + 2U].xyz;
+    return head.x != 0U;
+}
+
+// The ADAPT command: apply() with the last step's probe results, the character's adaptive state, the outputs for the CPU.
+void solve_adapt(uint skeleton, uint first, uint output_word)
+{
+    // Operands.
+    const uint pelvis_joint = uint(adapt_operand(first, 0U));
+    const uint lean_joint = uint(adapt_operand(first, 1U));
+    const uint feet = min(uint(adapt_operand(first, 2U)), 4U);
+    const uint settings = first + 3U + 4U * 6U;
+    const bool place_feet = adapt_operand(settings, 0U) != 0.0;
+    const bool align_to_slopes = adapt_operand(settings, 1U) != 0.0;
+    const bool adapt_to_stairs = adapt_operand(settings, 2U) != 0.0;
+    const bool keep_balance = adapt_operand(settings, 3U) != 0.0;
+    const float maximum_step_down = adapt_operand(settings, 5U);
+    const float maximum_step_up = adapt_operand(settings, 6U);
+    const float maximum_pelvis_drop = adapt_operand(settings, 7U);
+    const float pelvis_half_life = adapt_operand(settings, 8U);
+    const float planted_speed = adapt_operand(settings, 9U);
+    const float release_distance = adapt_operand(settings, 10U);
+    const float maximum_foot_tilt = adapt_operand(settings, 11U);
+    const float slope_lean = adapt_operand(settings, 12U);
+    const float maximum_lean = adapt_operand(settings, 13U);
+    const float minimum_step_height = adapt_operand(settings, 14U);
+    const float maximum_step_height = adapt_operand(settings, 15U);
+    const float balance_margin = adapt_operand(settings, 17U);
+    const float maximum_balance_shift = adapt_operand(settings, 18U);
+    const float gravity = adapt_operand(settings, 19U);
+    const uint world_at = settings + 20U;
+    const vec3 world_position = vec3(adapt_operand(world_at, 0U), adapt_operand(world_at, 1U), adapt_operand(world_at, 2U));
+    const vec4 world_orientation = vec4(adapt_operand(world_at, 3U), adapt_operand(world_at, 4U), adapt_operand(world_at, 5U), adapt_operand(world_at, 6U));
+    const vec3 velocity = vec3(adapt_operand(world_at, 7U), adapt_operand(world_at, 8U), adapt_operand(world_at, 9U));
+    const float seconds = adapt_operand(world_at, 10U);
+    const uint probe_first = uint(adapt_operand(world_at, 11U));
+    const uint slot = uint(adapt_operand(world_at, 17U));
+    const bool has_results = adapt_operand(world_at, 18U) != 0.0;
+    const vec4 to_model = conjugated(world_orientation);
+    const vec3 up = vec3(0.0, 1.0, 0.0);
+
+    vec4 targets[4];
+    vec4 target_orientations[4];
+    bool has_target[4] = bool[4](false, false, false, false);
+    float largest_drop = 0.0;
+    vec3 normal_sum = vec3(0.0);
+    uint feet_on_ground = 0U;
+    uint feet_planted = 0U;
+
+    // Feet: the animated ankle moved by the ground's height relative to the base, planted feet locked in world space.
+    for (uint foot = 0U; foot < feet && place_feet; ++foot)
+    {
+        const uint leg = first + 3U + foot * 6U;
+        const uint thigh = uint(adapt_operand(leg, 0U));
+        const uint calf = uint(adapt_operand(leg, 1U));
+        const uint ankle_joint = uint(adapt_operand(leg, 2U));
+        const uint base = 15U * foot;
+        const JointValue ankle_model = model_value(skeleton, ankle_joint);
+        precise vec3 ankle = world_position + rotate_vector(world_orientation, ankle_model.translation);
+        const bool has_last = state_float(slot, base + 14U) != 0.0;
+        const vec3 last_animated = state_vector(slot, base + 11U);
+        precise float speed = has_last && seconds > 0.0 ? vector_length(ankle - last_animated) / seconds : 3.4e38;
+        store_state_vector(slot, base + 11U, ankle);
+        store_state_float(slot, base + 14U, 1.0);
+        vec3 ground_point;
+        vec3 ground_normal;
+        if (!has_results || !read_result(probe_first + foot, ground_point, ground_normal))
+        {
+            store_state_float(slot, base, 0.0);
+            continue;
+        }
+        ground_normal = vector_normalized(ground_normal);
+        store_state_vector(slot, base + 4U, ground_point);
+        store_state_vector(slot, base + 7U, ground_normal);
+        store_state_float(slot, base + 10U, 1.0);
+        ++feet_on_ground;
+        const float ground_height = plane_height(ground_point, ground_normal, ankle.x, ankle.z);
+        precise float delta = clamp(ground_height - world_position.y, -maximum_step_down, maximum_step_up);
+        precise vec3 target = ankle + up * delta;
+        if (speed < planted_speed)
+        {
+            const bool planted = state_float(slot, base) != 0.0;
+            if (!planted || vector_length(target - state_vector(slot, base + 1U)) > release_distance)
+            {
+                store_state_float(slot, base, 1.0);
+                store_state_vector(slot, base + 1U, target);
+            }
+            target = state_vector(slot, base + 1U);
+            ++feet_planted;
+        }
+        else
+        {
+            store_state_float(slot, base, 0.0);
+        }
+        {
+            // The pelvis comes down by what this leg lacks to reach its target within its firm reach.
+            const vec3 hip = model_value(skeleton, thigh).translation;
+            const vec3 knee = model_value(skeleton, calf).translation;
+            precise float reach = vector_length(knee - hip) + vector_length(ankle_model.translation - knee) - LEG_SOFTNESS;
+            precise vec3 target_model = rotate_vector(to_model, target - world_position);
+            largest_drop = max(largest_drop, vector_length(target_model - hip) - reach);
+        }
+        normal_sum = normal_sum + ground_normal;
+        targets[foot] = vec4(rotate_vector(to_model, target - world_position), 0.0);
+        target_orientations[foot] = vec4(0.0, 0.0, 0.0, 1.0);
+        if (align_to_slopes)
+        {
+            // The foot turned to the ground, its tilt limited.
+            const float tilt = min(acos(clamp(vector_dot(up, ground_normal), -1.0, 1.0)), maximum_foot_tilt);
+            const vec3 axis = cross_product(up, ground_normal);
+            const vec4 turn = vector_length(axis) > 1.0e-6 ? from_axis_angle(vector_normalized(axis), tilt) : vec4(0.0, 0.0, 0.0, 1.0);
+            const vec4 foot_world = quaternion_normalized(quaternion_product(world_orientation, ankle_model.rotation));
+            target_orientations[foot] = quaternion_normalized(quaternion_product(to_model, quaternion_product(turn, foot_world)));
+            targets[foot].w = 1.0;
+        }
+        has_target[foot] = true;
+    }
+
+    // The pelvis: lowered by the largest drop (limited, smoothed), shifted toward the support when the capture point leaves it.
+    float pelvis_offset = state_float(slot, 60U);
+    float pelvis_velocity = state_float(slot, 61U);
+    spring_scalar(pelvis_offset, pelvis_velocity, -min(largest_drop, maximum_pelvis_drop), pelvis_half_life, seconds);
+    vec3 balance_goal = vec3(0.0);
+    if (keep_balance && feet_planted > 0U)
+    {
+        vec2 corners[16];
+        uint corner_count = 0U;
+        for (uint foot = 0U; foot < feet; ++foot)
+        {
+            if (state_float(slot, 15U * foot) == 0.0)
+            {
+                continue;
+            }
+            const uint leg = first + 3U + foot * 6U;
+            const float sole_length = adapt_operand(leg, 4U);
+            const float sole_width = adapt_operand(leg, 5U);
+            const vec3 sole = rotate_vector(to_model, state_vector(slot, 15U * foot + 1U) - world_position);
+            for (uint corner = 0U; corner < 4U; ++corner)
+            {
+                const float along = corner < 2U ? 1.0 : -1.0;
+                const float across = corner % 2U == 0U ? 1.0 : -1.0;
+                precise vec2 point = vec2(sole.x + across * sole_width * 0.5, sole.z + along * sole_length * 0.5);
+                corners[corner_count] = point;
+                ++corner_count;
+            }
+        }
+        vec2 hull[17];
+        const uint hull_size = convex_hull(corners, corner_count, hull);
+        const vec3 pelvis = model_value(skeleton, pelvis_joint).translation;
+        const float height = max(pelvis.y, 0.1);
+        precise float frequency = sqrt(gravity / height);
+        const vec3 model_velocity = rotate_vector(to_model, velocity);
+        precise vec2 capture = vec2(pelvis.x + model_velocity.x / frequency, pelvis.z + model_velocity.z / frequency);
+        const vec2 nearest = nearest_in_polygon(hull, hull_size, capture, balance_margin);
+        vec3 shift = vec3(nearest.x - capture.x, 0.0, nearest.y - capture.y);
+        if (vector_length(shift) > maximum_balance_shift)
+        {
+            shift = vector_normalized(shift) * maximum_balance_shift;
+        }
+        balance_goal = shift;
+    }
+    vec3 balance_shift = state_vector(slot, 62U);
+    vec3 balance_velocity = state_vector(slot, 65U);
+    spring_vector(balance_shift, balance_velocity, balance_goal, pelvis_half_life * 2.0, seconds);
+    store_state_float(slot, 60U, pelvis_offset);
+    store_state_float(slot, 61U, pelvis_velocity);
+    store_state_vector(slot, 62U, balance_shift);
+    store_state_vector(slot, 65U, balance_velocity);
+    {
+        // Applied to the pelvis in its parent's frame.
+        JointValue pelvis = shared_local(pelvis_joint);
+        const uint parent = buffer_word(skeleton, buffer_word(skeleton, 2U) + pelvis_joint);
+        const vec4 parent_rotation = parent == NONE ? vec4(0.0, 0.0, 0.0, 1.0) : model_value(skeleton, parent).rotation;
+        precise vec3 moved = up * pelvis_offset + balance_shift;
+        const vec3 offset = rotate_vector(conjugated(parent_rotation), moved);
+        precise vec3 translation = pelvis.translation + offset;
+        pelvis.translation = translation;
+        set_shared_local(pelvis_joint, pelvis);
+    }
+
+    // The lean joint turned along the slope.
+    if (align_to_slopes && lean_joint != 0xFFFFU && feet_on_ground > 0U)
+    {
+        const vec3 normal = rotate_vector(to_model, vector_normalized(normal_sum));
+        const vec3 axis = cross_product(up, normal);
+        if (vector_length(axis) > 1.0e-6)
+        {
+            precise float angle = min(acos(clamp(vector_dot(up, normal), -1.0, 1.0)) * slope_lean, maximum_lean);
+            const JointValue model = model_value(skeleton, lean_joint);
+            const uint parent = buffer_word(skeleton, buffer_word(skeleton, 2U) + lean_joint);
+            const vec4 parent_rotation = parent == NONE ? vec4(0.0, 0.0, 0.0, 1.0) : model_value(skeleton, parent).rotation;
+            JointValue lean = shared_local(lean_joint);
+            lean.rotation =
+                quaternion_normalized(quaternion_product(conjugated(parent_rotation), quaternion_product(from_axis_angle(vector_normalized(axis), angle), model.rotation)));
+            set_shared_local(lean_joint, lean);
+        }
+    }
+
+    // The legs: two-bone IK toward the targets, the knee kept in its plane.
+    for (uint foot = 0U; foot < feet; ++foot)
+    {
+        if (!has_target[foot])
+        {
+            continue;
+        }
+        const uint leg = first + 3U + foot * 6U;
+        const uint thigh = uint(adapt_operand(leg, 0U));
+        const uint calf = uint(adapt_operand(leg, 1U));
+        const uint ankle_joint = uint(adapt_operand(leg, 2U));
+        const vec3 hip = model_value(skeleton, thigh).translation;
+        const vec3 knee = model_value(skeleton, calf).translation;
+        const vec3 ankle = model_value(skeleton, ankle_joint).translation;
+        precise vec3 line = ankle - hip;
+        precise vec3 off_line = (knee - hip) - (vector_length(line) > 1.0e-6 ? vector_normalized(line) * vector_dot(knee - hip, vector_normalized(line)) : vec3(0.0));
+        precise vec3 pole = knee + (vector_length(off_line) > 1.0e-4 ? vector_normalized(off_line) : vec3(0.0, 0.0, 1.0)) * 0.5;
+        two_bone(skeleton, thigh, calf, ankle_joint, true, pole, 0.0, 3.0, LEG_SOFTNESS, targets[foot].xyz, 1.0, targets[foot].w != 0.0,
+                 target_orientations[foot], targets[foot].w, 1.0);
+    }
+
+    // Stairs: a riser ahead and a tread at a step's height.
+    float stair = 0.0;
+    float step_height = state_float(slot, 69U);
+    if (adapt_to_stairs && has_results)
+    {
+        vec3 riser_point;
+        vec3 riser_normal;
+        vec3 tread_point;
+        vec3 tread_normal;
+        const bool riser = read_result(probe_first + feet, riser_point, riser_normal);
+        const bool tread = read_result(probe_first + feet + 1U, tread_point, tread_normal);
+        if (tread)
+        {
+            precise float height = tread_point.y - world_position.y;
+            if (abs(height) >= minimum_step_height && abs(height) <= maximum_step_height && (riser || height < 0.0))
+            {
+                stair = height > 0.0 ? 1.0 : 2.0;
+                step_height = height;
+            }
+        }
+    }
+    store_state_float(slot, 68U, stair);
+    store_state_float(slot, 69U, step_height);
+
+    // The outputs for the CPU (read frames later): pelvis offset, stairs, step height, balance shift, feet planted, on ground.
+    gfx_animation_words[push.frame_buffer].words[output_word] = floatBitsToUint(pelvis_offset);
+    gfx_animation_words[push.frame_buffer].words[output_word + 1U] = floatBitsToUint(stair);
+    gfx_animation_words[push.frame_buffer].words[output_word + 2U] = floatBitsToUint(step_height);
+    gfx_animation_words[push.frame_buffer].words[output_word + 3U] = floatBitsToUint(balance_shift.x);
+    gfx_animation_words[push.frame_buffer].words[output_word + 4U] = floatBitsToUint(balance_shift.y);
+    gfx_animation_words[push.frame_buffer].words[output_word + 5U] = floatBitsToUint(balance_shift.z);
+    gfx_animation_words[push.frame_buffer].words[output_word + 6U] = feet_planted;
+    gfx_animation_words[push.frame_buffer].words[output_word + 7U] = feet_on_ground;
+}
+
+// gather_probes() for the next step, from the final pose (after the chains): each foot down through its predicted ankle; the
+// stairs ahead while moving.
+void gather_adapt_probes(uint skeleton, uint first)
+{
+    const uint feet = min(uint(adapt_operand(first, 2U)), 4U);
+    const uint settings = first + 3U + 4U * 6U;
+    const bool adapt_to_stairs = adapt_operand(settings, 2U) != 0.0;
+    const float probe_height = adapt_operand(settings, 4U);
+    const float maximum_step_down = adapt_operand(settings, 5U);
+    const float minimum_step_height = adapt_operand(settings, 14U);
+    const float maximum_step_height = adapt_operand(settings, 15U);
+    const float stair_probe_distance = adapt_operand(settings, 16U);
+    const uint world_at = settings + 20U;
+    const vec3 world_position = vec3(adapt_operand(world_at, 0U), adapt_operand(world_at, 1U), adapt_operand(world_at, 2U));
+    const vec4 world_orientation = vec4(adapt_operand(world_at, 3U), adapt_operand(world_at, 4U), adapt_operand(world_at, 5U), adapt_operand(world_at, 6U));
+    const vec3 velocity = vec3(adapt_operand(world_at, 7U), adapt_operand(world_at, 8U), adapt_operand(world_at, 9U));
+    const float seconds = adapt_operand(world_at, 10U);
+    const uint probe_first = uint(adapt_operand(world_at, 11U));
+    const uvec4 filter_words = uvec4(floatBitsToUint(adapt_operand(world_at, 12U)), floatBitsToUint(adapt_operand(world_at, 13U)),
+                                     floatBitsToUint(adapt_operand(world_at, 14U)), floatBitsToUint(adapt_operand(world_at, 15U)));
+    const int group = int(floatBitsToUint(adapt_operand(world_at, 16U)));
+    const vec3 up = vec3(0.0, 1.0, 0.0);
+    for (uint foot = 0U; foot < feet; ++foot)
+    {
+        const uint leg = first + 3U + foot * 6U;
+        const float ankle_height = adapt_operand(leg, 3U);
+        precise vec3 ankle = world_position + rotate_vector(world_orientation, model_value(skeleton, uint(adapt_operand(leg, 2U))).translation) + velocity * seconds;
+        precise float length_value = probe_height + maximum_step_down + ankle_height;
+        write_request(probe_first + foot, ankle + up * probe_height, length_value, -up, 0.0, filter_words, group);
+    }
+    precise vec3 horizontal = velocity - up * vector_dot(velocity, up);
+    if (adapt_to_stairs && vector_length(horizontal) > 0.2)
+    {
+        const vec3 direction = vector_normalized(horizontal);
+        write_request(probe_first + feet, world_position + up * (minimum_step_height + 0.07), stair_probe_distance, direction, 0.05, filter_words, group);
+        write_request(probe_first + feet + 1U, world_position + direction * stair_probe_distance + up * (maximum_step_height + 0.1), 2.0 * maximum_step_height + 0.2,
+                      -up, 0.0, filter_words, group);
+    }
+}
+
 // ===================================================================================================== model space
 
 // to_affine(): three rows.
@@ -1153,7 +1660,7 @@ vec4 product_row(vec4 factors, vec4 second_0, vec4 second_1, vec4 second_2)
 
 void main()
 {
-    uint job = push.jobs_first + gl_WorkGroupID.x * 16U;
+    uint job = push.jobs_first + gl_WorkGroupID.x * 24U;
     uint skeleton = frame_word(job);
     uint skin = frame_word(job + 1U);
     uint program = frame_word(job + 2U);
@@ -1323,7 +1830,11 @@ void main()
             uint at = program + command * 4U;
             uint kind = frame_word(at) & 0xFFU;
             uint operands = weights + (frame_word(at + 1U) & 0xFFFFU);
-            if (kind == TWO_BONE)
+            if (kind == ADAPT)
+            {
+                solve_adapt(skeleton, operands, job + 16U);
+            }
+            else if (kind == TWO_BONE)
             {
                 solve_two_bone(skeleton, operands);
             }
@@ -1334,6 +1845,15 @@ void main()
             else if (kind == LOOK_AT)
             {
                 solve_look_at(skeleton, operands);
+            }
+        }
+        // The next step's ground probes, from the final pose.
+        for (uint command = 0U; command < command_count; ++command)
+        {
+            uint at = program + command * 4U;
+            if ((frame_word(at) & 0xFFU) == ADAPT)
+            {
+                gather_adapt_probes(skeleton, weights + (frame_word(at + 1U) & 0xFFFFU));
             }
         }
     }

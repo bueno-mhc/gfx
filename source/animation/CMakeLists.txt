@@ -122,6 +122,23 @@ if(GFX_BUILD_ANIMATION_PHYSICS)
     gfx_require_decoupled(gfx_animation_physics FORBIDDEN ${_gfx_animation_physics_forbidden})
 endif()
 
+if(GFX_BUILD_ANIMATION_GPU AND GFX_BUILD_ANIMATION_PHYSICS AND GFX_PHYSICS_BACKEND_GPU_XPBD)
+    # The GPU resolver and the GPU physics backend together (AG4: ground probes answered by a GPU world's query batch).
+    add_library(gfx_animation_gpu_physics)
+    add_library(gfx::animation_gpu_physics ALIAS gfx_animation_gpu_physics)
+    target_sources(gfx_animation_gpu_physics
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES gpu_physics/gpu_physics.cppm
+        PRIVATE gpu_physics/gpu_physics.cpp)
+    target_compile_features(gfx_animation_gpu_physics PUBLIC cxx_std_23)
+    target_link_libraries(gfx_animation_gpu_physics
+        PUBLIC gfx::animation_gpu gfx::physics
+        PRIVATE gfx::project_options)
+    gfx_require_decoupled(gfx_animation_gpu_physics FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
+endif()
+
 if(GFX_BUILD_ANIMATION_IMPORT)
     # The importers: three readers fetched and pinned (cgltf, ufbx, assimp), JSON settings through nlohmann.
     gfx_require_cgltf()

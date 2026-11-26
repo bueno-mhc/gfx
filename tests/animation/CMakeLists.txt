@@ -82,11 +82,31 @@ if(GFX_BUILD_ANIMATION_PHYSICS)
         GPU_TESTS ".*GPU_XPBD.*")
 endif()
 
+# GPU adaptive movement (AG4): the GPU resolver's ground probes answered by a GPU XPBD world, against the CPU path, on every
+# GPU of the machine with the validation layers.
+if(TARGET gfx_animation_gpu_physics)
+    gfx_add_test(gfx_animation_gpu_physics_tests
+        SOURCES gpu_physics_test.cpp
+        MODULES animation_test_support.cppm
+        LIBRARIES gfx::animation_gpu_physics gfx::animation_physics
+        GPU_TESTS ^Gpu/)
+    set(_gfx_animation_layer_directory "")
+    if(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY)
+        set(_gfx_animation_layer_directory "${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+    endif()
+    target_compile_definitions(gfx_animation_gpu_physics_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_animation_layer_directory}")
+    target_include_directories(gfx_animation_gpu_physics_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+    gfx_add_shaders(gfx_animation_gpu_physics_tests
+        MODULE gfx.tests.animation_physics_shaders
+        NAMESPACE gfx::tests::animation_physics_shaders
+        SHADERS shaders/copy_words.comp)
+endif()
+
 # The runtime's sources import only core, the profiler and the animation modules (the link check is
 # gfx_require_decoupled in source/animation/CMakeLists.txt).
 set(_gfx_import_check ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 add_test(NAME AnimationDecoupling.RuntimeImportsOnlyCoreAndAnimation
-         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" "-DEXCLUDE=gpu;physics"
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation "-DALLOWED=gfx.core;gfx.profiler;gfx.animation" "-DEXCLUDE=gpu;physics;gpu_physics"
                  -P ${_gfx_import_check})
 add_test(NAME AnimationDecoupling.PhysicsBridgeImportsOnlyPhysicsAndAnimation
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/animation/physics

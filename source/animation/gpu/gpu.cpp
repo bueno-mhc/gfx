@@ -57,8 +57,18 @@ constexpr double EPOCH_STEP = 1024.0;
 constexpr float PHASE_TOLERANCE = 0.01F;
 constexpr std::uint32_t VERTEX_WORDS = 5;
 
-/// Words of an evaluation job (pose_evaluation.comp's layout), invocations of its workgroups, "nothing" in its tables.
-constexpr std::uint32_t JOB_WORDS = 16;
+/// Words of an evaluation job (pose_evaluation.comp's layout: 16, then 8 the ADAPT command's outputs), invocations of its
+/// workgroups, "nothing" in its tables.
+constexpr std::uint32_t JOB_WORDS = 24;
+
+/// The adaptive layers on the GPU: floats of a character's state, probe requests per character, the ADAPT operands the
+/// resolver fills (after the system's 58), bytes of the batch's header, of a request and of a result.
+constexpr std::uint32_t ADAPT_STATE_FLOATS = 70;
+constexpr std::uint32_t ADAPT_PROBES = 8;
+constexpr std::uint32_t ADAPT_FILLED = 58;
+constexpr std::uint32_t PROBE_HEADER_BYTES = 16;
+constexpr std::uint32_t PROBE_REQUEST_BYTES = 64;
+constexpr std::uint32_t PROBE_RESULT_BYTES = 48;
 constexpr std::uint32_t EVALUATION_WORKGROUP_SIZE = 64;
 constexpr std::uint32_t NO_BLOB = 0xFFFFFFFFU;
 
@@ -76,6 +86,9 @@ struct EvaluationPush
     std::uint32_t job_count = 0;
     std::uint32_t scratch_buffer = 0;
     std::uint32_t history_buffer = 0;
+    std::uint32_t adapt_state_buffer = 0;
+    std::uint32_t probe_requests = 0;
+    std::uint32_t probe_results = 0;
 };
 
 /// [first, first + count) taken from @p ranges, first fit (nullopt: no room).
@@ -317,6 +330,22 @@ constexpr GlobalMemoryBarrier EVALUATION_ORDER{.source_stages = PipelineStage::C
                                                .destination_stages = PipelineStage::COMPUTE_SHADER,
                                                .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE};
 
+/// The evaluation pass's writes the CPU reads frames later (the ADAPT outputs in the frame region).
+constexpr GlobalMemoryBarrier PASS_TO_HOST{.source_stages = PipelineStage::COMPUTE_SHADER,
+                                           .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
+                                           .destination_stages = PipelineStage::HOST,
+                                           .destination_access = MemoryAccess::HOST_READ};
+
+/// Fills of the probe requests in order; then the fills before the evaluation pass reads and writes.
+constexpr GlobalMemoryBarrier TRANSFER_ORDER{.source_stages = PipelineStage::TRANSFER,
+                                             .source_access = MemoryAccess::TRANSFER_WRITE,
+                                             .destination_stages = PipelineStage::TRANSFER,
+                                             .destination_access = MemoryAccess::TRANSFER_WRITE};
+constexpr GlobalMemoryBarrier TRANSFER_TO_PASS{.source_stages = PipelineStage::TRANSFER,
+                                               .source_access = MemoryAccess::TRANSFER_WRITE,
+                                               .destination_stages = PipelineStage::COMPUTE_SHADER,
+                                               .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE};
+
 /// Earlier reads of the outputs (two frames back) before the pass writes over them.
 constexpr GlobalMemoryBarrier READERS_TO_PASS{.source_stages = PipelineStage::VERTEX_INPUT | PipelineStage::VERTEX_SHADER | PipelineStage::FRAGMENT_SHADER
                                                                | PipelineStage::COMPUTE_SHADER | PipelineStage::TRANSFER,
@@ -360,6 +389,10 @@ struct GpuAnimationResolver::State
         std::uint32_t joint_count = 0;        ///< Its skeleton's joints.
         std::uint32_t skin_entries = 0;       ///< Its skin's palette entries.
         std::uint32_t skin_blob = 0;          ///< Its skin's blob.
+        std::uint32_t adapt_slot = 0xFFFFFFFFU; ///< Its adaptive state and probe slots (none: not adapted on the GPU).
+        std::uint32_t adapt_frames = 0;       ///< Frames its probes were written since its slot was taken.
+        ProceduralOutput adapt_output{};      ///< What its adaptive layers did, as last read back.
+        bool adapt_output_valid = false;
         std::uint32_t history_first = 0;      ///< Its state machines' histories and offsets in the history buffer.
         std::uint32_t history_floats = 0;     ///< Their floats (0: no state machine).
         std::uint32_t state_machines = 0;     ///< Its graph's state machines.
@@ -422,6 +455,19 @@ struct GpuAnimationResolver::State
     std::uint64_t library_generation = 0;
     bool clips_stale = false;
 
+    // Adaptive layers on the GPU: state, probe requests and results, free slots, slots to clear, the filter; per frame in
+    // flight the character of each job (outputs read back when the region comes round again).
+    std::unique_ptr<Buffer> adapt_state{};
+    std::unique_ptr<Buffer> probe_requests{};
+    std::unique_ptr<Buffer> probe_results{};
+    std::vector<std::uint32_t> free_adapt_slots{};
+    std::vector<std::uint32_t> clear_adapt_slots{};
+    std::array<std::uint32_t, 4> probe_filter{};
+    std::int32_t probe_group = 0;
+    bool probes_connected = false;
+    bool probes_cleared = false;
+    std::vector<std::vector<std::uint32_t>> job_characters{};
+
     // This frame.
     std::uint64_t frame_number = 0;
     TransientAllocation work{};
@@ -436,6 +482,7 @@ struct GpuAnimationResolver::State
     std::atomic<std::uint32_t> playback_writes{0};
     TransientAllocation jobs{};
     TransientAllocation evaluation{};
+    std::atomic<std::uint32_t> adapted{0};
     std::atomic<std::uint32_t> job_count{0};
     std::atomic<std::uint32_t> evaluation_used{0};
     std::atomic<std::uint32_t> scratch_used{0};
@@ -557,6 +604,31 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
     state.histories = device.create_buffer({.size = std::max<std::uint64_t>(history_bytes, 16), .usage = BufferUsage::STORAGE,
                                             .debug_name = std::format("{} pose histories", description.debug_name)});
     state.free_history_ranges.emplace_back(0U, description.evaluation_histories);
+    state.job_characters.resize(description.frames_in_flight);
+    for (std::vector<std::uint32_t>& characters : state.job_characters)
+    {
+        characters.assign(description.maximum_characters, 0xFFFFFFFFU);
+    }
+    if (description.adaptive_characters > 0)
+    {
+        const std::uint32_t requests = description.adaptive_characters * ADAPT_PROBES;
+        state.adapt_state = device.create_buffer({.size = std::uint64_t{description.adaptive_characters} * ADAPT_STATE_FLOATS * 4,
+                                                  .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                  .debug_name = std::format("{} adaptive state", description.debug_name)});
+        state.probe_requests = device.create_buffer({.size = PROBE_HEADER_BYTES + std::uint64_t{requests} * PROBE_REQUEST_BYTES,
+                                                     .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                     .sharing = SharingMode::CONCURRENT,
+                                                     .debug_name = std::format("{} probe requests", description.debug_name)});
+        state.probe_results = device.create_buffer({.size = std::uint64_t{requests} * PROBE_RESULT_BYTES,
+                                                    .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                    .sharing = SharingMode::CONCURRENT,
+                                                    .debug_name = std::format("{} probe results", description.debug_name)});
+        for (std::uint32_t slot = description.adaptive_characters; slot-- > 0;)
+        {
+            state.free_adapt_slots.push_back(slot);
+        }
+        state.clear_adapt_slots.reserve(description.adaptive_characters);
+    }
 }
 
 GpuAnimationResolver::~GpuAnimationResolver() = default;
@@ -637,6 +709,10 @@ GpuAnimationResolver::release_character(CharacterHandle character) noexcept
         state.free_range(entry.first_vertex[0], entry.vertex_count);
         state.free_range(entry.first_vertex[1], entry.vertex_count);
         state.free_histories(entry);
+        if (entry.adapt_slot != 0xFFFFFFFFU)
+        {
+            state.free_adapt_slots.push_back(entry.adapt_slot);
+        }
         if (entry.instance != NO_INSTANCE)
         {
             state.playback.set(entry.instance, {});
@@ -678,6 +754,30 @@ GpuAnimationResolver::begin_update(const FrameContext& frame) noexcept
     state.palettes = state.frame.allocate(std::uint64_t{state.description.maximum_palette_entries} * 48, 16);
     state.weights = state.frame.allocate(std::max<std::uint64_t>(std::uint64_t{state.description.maximum_morph_weights} * 4, 16), 16);
     state.jobs = state.frame.allocate(std::uint64_t{state.description.maximum_characters} * JOB_WORDS * 4, 16);
+    {
+        // The ADAPT outputs this region's jobs got frames ago (the GPU is done with them: FrameTimeline::begin_frame() waited).
+        std::vector<std::uint32_t>& characters = state.job_characters[frame.frame % state.description.frames_in_flight];
+        for (std::uint32_t job = 0; job < characters.size() && characters[job] != 0xFFFFFFFFU; ++job)
+        {
+            const std::uint32_t index = characters[job];
+            characters[job] = 0xFFFFFFFFU;
+            if (index >= state.characters.size() || state.characters[index].adapt_slot == 0xFFFFFFFFU)
+            {
+                continue;
+            }
+            std::array<std::uint32_t, 8> words{};
+            std::memcpy(words.data(), state.jobs.memory.data() + (std::size_t{job} * JOB_WORDS + 16) * 4, sizeof(words));
+            const float stair = std::bit_cast<float>(words[1]);
+            state.characters[index].adapt_output = {.pelvis_offset = std::bit_cast<float>(words[0]),
+                                                    .stair = stair > 1.5F ? StairState::DOWN : stair > 0.5F ? StairState::UP : StairState::NONE,
+                                                    .step_height = std::bit_cast<float>(words[2]),
+                                                    .balance_shift = {.x = std::bit_cast<float>(words[3]), .y = std::bit_cast<float>(words[4]), .z = std::bit_cast<float>(words[5])},
+                                                    .feet_planted = words[6],
+                                                    .feet_on_ground = words[7]};
+            state.characters[index].adapt_output_valid = true;
+        }
+    }
+    state.adapted.store(0, std::memory_order_relaxed);
     state.evaluation = state.frame.allocate(std::max<std::uint64_t>(std::uint64_t{state.description.evaluation_words} * 4, 16), 16);
     state.job_count.store(0, std::memory_order_relaxed);
     state.evaluation_used.store(0, std::memory_order_relaxed);
@@ -789,6 +889,7 @@ GpuAnimationResolver::end_update() noexcept
     state.workgroups = workgroups;
     state.evaluations = std::min(state.job_count.load(std::memory_order_relaxed), state.description.maximum_characters);
     state.statistics.characters_evaluated = state.evaluations;
+    state.statistics.characters_adapted = state.adapted.load(std::memory_order_relaxed);
     state.playback.begin_frame(state.frame_number);
     state.statistics.characters_skinned = state.items;
     state.statistics.vertices_skinned = vertices;
@@ -896,6 +997,25 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
     {
         return;
     }
+    if (state.probe_requests != nullptr && state.probes_connected && state.evaluations > 0)
+    {
+        // This frame's requests from scratch (answered: flags set by the ADAPT commands), the count word; new slots' state.
+        const std::uint32_t requests = state.description.adaptive_characters * ADAPT_PROBES;
+        recorder.fill_buffer(state.probe_requests->handle(), 0, state.probe_requests->size(), 0);
+        recorder.barrier({.memory_barriers = std::span{&TRANSFER_ORDER, 1}});
+        recorder.fill_buffer(state.probe_requests->handle(), 0, 4, requests);
+        for (const std::uint32_t slot : state.clear_adapt_slots)
+        {
+            recorder.fill_buffer(state.adapt_state->handle(), std::uint64_t{slot} * ADAPT_STATE_FLOATS * 4, ADAPT_STATE_FLOATS * 4, 0);
+        }
+        state.clear_adapt_slots.clear();
+        if (!state.probes_cleared)
+        {
+            recorder.fill_buffer(state.probe_results->handle(), 0, state.probe_results->size(), 0);
+            state.probes_cleared = true;
+        }
+        recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_PASS, 1}});
+    }
     const std::array before{READERS_TO_PASS, EVALUATION_ORDER};
     recorder.barrier({.memory_barriers = before});
     if (state.evaluations > 0)
@@ -906,13 +1026,17 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
                                                .jobs_first = static_cast<std::uint32_t>(state.jobs.offset / 4),
                                                .job_count = state.evaluations,
                                                .scratch_buffer = state.scratch->bindless_index().value(),
-                                               .history_buffer = state.histories->bindless_index().value()});
+                                               .history_buffer = state.histories->bindless_index().value(),
+                                               .adapt_state_buffer = state.adapt_state != nullptr ? state.adapt_state->bindless_index().value() : 0U,
+                                               .probe_requests = state.probe_requests != nullptr ? state.probe_requests->bindless_index().value() : 0U,
+                                               .probe_results = state.probe_results != nullptr ? state.probe_results->bindless_index().value() : 0U});
         recorder.dispatch(state.evaluations);
         recorder.barrier({.memory_barriers = std::span{&EVALUATION_ORDER, 1}});
     }
     if (state.items == 0)
     {
-        recorder.barrier({.memory_barriers = std::span{&PASS_TO_READERS, 1}});
+        const std::array after{PASS_TO_READERS, PASS_TO_HOST};
+        recorder.barrier({.memory_barriers = after});
         return;
     }
     recorder.bind_pipeline(state.pipeline->handle());
@@ -924,7 +1048,8 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
                                  .playback_first = state.playback.first_word(),
                                  .now = state.now});
     recorder.dispatch(state.workgroups);
-    recorder.barrier({.memory_barriers = std::span{&PASS_TO_READERS, 1}});
+    const std::array after{PASS_TO_READERS, PASS_TO_HOST};
+    recorder.barrier({.memory_barriers = after});
 }
 
 void
@@ -1174,12 +1299,27 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
         state.refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    // An ADAPT command: a slot for its state and probes (taken on first use, cleared before the pass), probes connected.
+    const auto adapt = std::ranges::find(commands, PoseCommandKind::ADAPT, &PoseCommand::kind);
+    if (adapt != commands.end() && entry.adapt_slot == 0xFFFFFFFFU)
+    {
+        if (!state.probes_connected || state.free_adapt_slots.empty())
+        {
+            state.refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        entry.adapt_slot = state.free_adapt_slots.back();
+        state.free_adapt_slots.pop_back();
+        state.clear_adapt_slots.push_back(entry.adapt_slot);
+        entry.adapt_frames = 0;
+    }
     const std::uint32_t job = state.job_count.fetch_add(1, std::memory_order_relaxed);
     if (job >= state.description.maximum_characters)
     {
         state.refused.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    state.job_characters[state.frame_number % state.description.frames_in_flight][job] = index;
 
     // The program and its operands, word after word (word indices in the frame buffer).
     std::byte* const data = state.evaluation.memory.data();
@@ -1193,6 +1333,21 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
     write(commands.data(), commands.size_bytes());
     const std::uint32_t weights_word = base + at;
     write(program.weights.data(), std::size_t{program.weight_count} * 4);
+    if (adapt != commands.end())
+    {
+        // The operands the resolver knows: probe slots, the filter (as float bits), the group, the state slot, results ready.
+        const std::array<float, 8> filled{static_cast<float>(entry.adapt_slot * ADAPT_PROBES),
+                                          std::bit_cast<float>(state.probe_filter[0]),
+                                          std::bit_cast<float>(state.probe_filter[1]),
+                                          std::bit_cast<float>(state.probe_filter[2]),
+                                          std::bit_cast<float>(state.probe_filter[3]),
+                                          std::bit_cast<float>(state.probe_group),
+                                          static_cast<float>(entry.adapt_slot),
+                                          entry.adapt_frames > 0 ? 1.0F : 0.0F};
+        std::memcpy(data + (std::size_t{first} + (weights_word - base) + adapt->operand + ADAPT_FILLED) * 4, filled.data(), sizeof(filled));
+        ++entry.adapt_frames;
+        state.adapted.fetch_add(1, std::memory_order_relaxed);
+    }
     const std::uint32_t registers_word = base + at;
     std::array<std::uint32_t, MAXIMUM_POSE_WEIGHTS / 4> register_bytes{};
     std::memcpy(register_bytes.data(), program.blend_registers.data(), program.weight_count);
@@ -1248,6 +1403,51 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
         return true;
     }
     return add_work_item(&entry, entry.palette_first, entry.skin_entries, morph_weights);
+}
+
+auto
+GpuAnimationResolver::probe_buffers() const noexcept -> GpuProbeBuffers
+{
+    const State& state = *m_state;
+    if (state.probe_requests == nullptr)
+    {
+        return {};
+    }
+    return {.requests = state.probe_requests.get(), .results = state.probe_results.get(), .capacity = state.description.adaptive_characters * ADAPT_PROBES};
+}
+
+void
+GpuAnimationResolver::connect_probes(std::array<std::uint32_t, 4> filter_words,
+                                     std::int32_t group) noexcept
+{
+    State& state = *m_state;
+    state.probe_filter = filter_words;
+    state.probe_group = group;
+    state.probes_connected = state.probe_requests != nullptr;
+}
+
+void
+GpuAnimationResolver::disconnect_probes() noexcept
+{
+    m_state->probes_connected = false;
+}
+
+auto
+GpuAnimationResolver::adapts_on_gpu() const noexcept -> bool
+{
+    return m_state->probes_connected;
+}
+
+auto
+GpuAnimationResolver::procedural_output(CharacterHandle character) const noexcept -> std::optional<ProceduralOutput>
+{
+    const State& state = *m_state;
+    const std::uint32_t index = character.index(handle_key());
+    if (index >= state.characters.size() || !state.characters[index].adapt_output_valid)
+    {
+        return std::nullopt;
+    }
+    return state.characters[index].adapt_output;
 }
 
 auto

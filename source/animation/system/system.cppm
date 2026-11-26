@@ -293,6 +293,21 @@ public:
         return false;
     }
 
+    /// @brief Whether the connection adapts GPU_EVALUATION characters to the ground on the GPU (their adaptive layers as a
+    ///        program command, their probes answered by a GPU physics world): by default false (adaptive characters are then
+    ///        evaluated on the CPU).
+    [[nodiscard]] virtual auto adapts_on_gpu() const noexcept -> bool
+    {
+        return false;
+    }
+
+    /// @brief What @p character's adaptive layers did on the GPU, as last read back (frames late), or nothing: by default
+    ///        nothing.
+    [[nodiscard]] virtual auto procedural_output([[maybe_unused]] CharacterHandle character) const noexcept -> std::optional<ProceduralOutput>
+    {
+        return std::nullopt;
+    }
+
     /// @brief Whether registered @p character can be played from bone textures whichever of @p clips (the clips bound to its
     ///        graph's slots) it shows: called by update() while choosing paths (false: it is evaluated on the CPU instead).
     [[nodiscard]] virtual auto can_play(CharacterHandle character,
@@ -441,7 +456,8 @@ public:
     /// @brief How the game's controller moves it (the adaptive layers: predicted feet, stairs ahead, balance).
     void set_motion(const CharacterMotion& motion) noexcept;
 
-    /// @brief What its adaptive layers did in the last update (nothing without a pipeline).
+    /// @brief What its adaptive layers did in the last update (nothing without a pipeline; GPU_EVALUATION: what the GPU
+    ///        resolver read back, frames late).
     [[nodiscard]] auto procedural_output() const noexcept -> ProceduralOutput;
 
     /// @brief Stores @p pose (local, its skeleton's groups) as its graph's POSE_SNAPSHOT pose.
@@ -535,6 +551,9 @@ private:
     static void solve_chains(CharacterState& character) noexcept;
     static auto append_chains(PoseProgram& program,
                               const CharacterState& character) noexcept -> bool;
+    static auto append_adaptive(PoseProgram& program,
+                                const CharacterState& character,
+                                float seconds) noexcept -> bool;
     std::unique_ptr<State> m_state;
 };
 

@@ -47,6 +47,9 @@ struct GpuAnimationResolverDescription
                                                    ///< clip tables) per frame, at most (GPU_EVALUATION).
     std::uint32_t evaluation_registers = 1U << 22; ///< Floats of pose registers of a frame's GPU_EVALUATION characters (10 per
                                                    ///< joint per register; a device-local scratch buffer).
+    std::uint32_t adaptive_characters = 0;         ///< GPU_EVALUATION characters adapted to the ground on the GPU at most (their
+                                                   ///< probe slots and adaptive state; 0: adaptive characters are evaluated on the
+                                                   ///< CPU). Their probes are answered once connect_probes() was called.
     std::uint32_t evaluation_histories = 1U << 22; ///< Floats of the state machines' pose histories and inertialization offsets
                                                    ///< of the GPU_EVALUATION characters (38 per joint per state machine; kept
                                                    ///< from frame to frame in a device-local buffer).
@@ -85,6 +88,16 @@ struct PlaybackLocation
     bool playing = false;              ///< The character is texture-played this frame.
 };
 
+/// @brief The ground probes of the GPU-adapted characters (GpuAnimationResolverDescription::adaptive_characters): the
+///        buffers a GPU physics world's query batch answers (gfx.physics.gpu_xpbd's GpuQueryBatchDescription layout: a count
+///        word in a 16-byte header, then 64 bytes per request; 48 bytes per result), both SharingMode::CONCURRENT.
+struct GpuProbeBuffers
+{
+    const Buffer* requests = nullptr; ///< Written by the evaluation pass (from offset 0).
+    const Buffer* results = nullptr;  ///< Read by the next frames' evaluation passes (from offset 0).
+    std::uint32_t capacity = 0;       ///< Requests (8 per adaptive character).
+};
+
 /// @brief What the resolver did in its last frame.
 struct GpuAnimationStatistics
 {
@@ -97,6 +110,7 @@ struct GpuAnimationStatistics
     std::uint32_t textures_uploaded = 0;  ///< Bone textures uploaded by the last prepare().
     std::uint32_t texture_played = 0;     ///< Characters played from bone textures.
     std::uint32_t characters_evaluated = 0; ///< Pose programs the evaluation pass ran (GPU_EVALUATION characters).
+    std::uint32_t characters_adapted = 0; ///< Of them, adapted to the ground on the GPU (ADAPT commands).
     std::uint32_t blobs_uploaded = 0;     ///< Skeletons, skins and clips uploaded by the last prepare() (GPU_EVALUATION).
     std::uint32_t playback_writes = 0;    ///< Playback instances rewritten (clip, rate or phase changed).
 };
@@ -125,6 +139,18 @@ public:
     /// @brief The bone texture of @p clip for @p mesh's skin (null: not baked).
     [[nodiscard]] auto bone_texture(ClipHandle clip,
                                     SkinnedMeshHandle mesh) const noexcept -> const BoneTexture*;
+
+    /// @brief The ground probes' buffers (empty without adaptive_characters).
+    [[nodiscard]] auto probe_buffers() const noexcept -> GpuProbeBuffers;
+
+    /// @brief From now on GPU_EVALUATION characters with adaptive layers are adapted on the GPU: their probes, with the filter
+    ///        @p filter_words (category low and high, mask low and high) and @p group, are answered by what reads
+    ///        probe_buffers() (a GPU physics world's query batch). Without adaptive_characters: nothing changes.
+    void connect_probes(std::array<std::uint32_t, 4> filter_words,
+                        std::int32_t group) noexcept;
+
+    /// @brief Adaptive characters are evaluated on the CPU again.
+    void disconnect_probes() noexcept;
 
     /// @brief Records the uploads of the meshes registered and the clips baked since the last call (before record()).
     void prepare(ComputeRecorder& recorder);
@@ -186,6 +212,8 @@ public:
                         const PoseProgram& program,
                         std::span<const float> morph_weights) noexcept -> bool override;
     void end_update() noexcept override;
+    [[nodiscard]] auto adapts_on_gpu() const noexcept -> bool override;
+    [[nodiscard]] auto procedural_output(CharacterHandle character) const noexcept -> std::optional<ProceduralOutput> override;
 
 private:
     struct State;

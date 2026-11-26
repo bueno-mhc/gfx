@@ -238,6 +238,8 @@ enum class PoseCommandKind : std::uint8_t
     TWO_BONE, ///< Two-bone IK on the final pose (after the program's other commands; operands: the chain and its target).
     FABRIK,   ///< FABRIK on the final pose (operands: the chain, its limits and its target).
     LOOK_AT,  ///< Look-at on the final pose (operands: the chain and its target).
+    ADAPT,    ///< The adaptive layers (feet, pelvis, slopes, stairs, balance, legs) on the pose before the chains, from the ground
+              ///< probes a GPU physics world answered; the next step's probes written from the final pose.
 };
 
 /// @brief Where a character's vertices are skinned this frame.
@@ -723,6 +725,7 @@ struct EnumerationTraits<animation::PoseCommandKind>
         EnumeratorName{animation::PoseCommandKind::TWO_BONE, "TWO_BONE"},
         EnumeratorName{animation::PoseCommandKind::FABRIK, "FABRIK"},
         EnumeratorName{animation::PoseCommandKind::LOOK_AT, "LOOK_AT"},
+        EnumeratorName{animation::PoseCommandKind::ADAPT, "ADAPT"},
     };
 };
 
