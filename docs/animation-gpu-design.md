@@ -1,0 +1,102 @@
+# Animation on the GPU — design
+
+Request (user, 2026-11-24): *"After everything is finished, I want to move most of the things to the GPU: animations shall be
+handled by GPU (no CPU threads usage, if possible), IK should be on the GPU, adaptative animation also on the GPU and active
+ragdolls there as well."* With it: *"the default for the project should always be XPBD on the GPU"* and *"always select the
+recommended approach"* — the decisions below are taken as recommended (§3), and the phases (§5) are built in order.
+
+## 1. Where the request meets the code (2026-11-26)
+
+| Part | Today | On the GPU |
+|---|---|---|
+| Graph control (state machines, transitions, parameters, sync groups, root motion, events) | `AnimationGraphInstance::update()` on the job scheduler, per character | stays on the CPU: microseconds per character, branchy, and the events and root motion the game reads are made there; one thread is enough for thousands (§3 D1) |
+| Pose evaluation (clip sampling, blends, layers, additives, crossfades, inertialization, snapshots) | `evaluate()` recursion on pose buffers (SoA), per character, on jobs | a **pose program** per character (the graph's evaluation as a list of commands) run by a GPU interpreter: a workgroup per character, an invocation per joint (§4.1) |
+| Local to model, palette | `local_to_model()` (SIMD), palette written by the CPU jobs into the resolver's per-frame region | GPU: by depth levels in the same workgroup, the palette written where the skinning pass reads it — no CPU pose at all |
+| Skinning | GPU compute pass (A4), palettes from the CPU | unchanged, its palettes from the evaluation pass |
+| Texture playback (A5) | GPU, no CPU work | unchanged |
+| IK (two-bone, FABRIK, full-body DLS) | CPU (`gfx.animation.inverse_kinematics`) | two-bone and FABRIK chains and look-at in a GPU pass on the local pose; full-body DLS stays on the CPU (§3 D5) |
+| Adaptive movement (probes, feet, pelvis, slopes, stairs, balance) | CPU (`ProceduralPosePipeline`), probes through `PhysicsGroundProbe` (CPU queries) | probes as **GPU batch queries** of the GPU physics world (no readback), the layers in a GPU pass, legs by GPU two-bone IK |
+| Ragdolls (kinematic follow, activation, read back) and active ragdolls (stable PD muscles, root assist, guards) | CPU, through the physics interface (edits, then the world's step) | a bridge between the animation's GPU poses and the GPU physics world's body buffers: kinematic targets written and poses read on the GPU; muscles computed on the GPU from the bodies' states, their torques written into the world's torque arrays before its step |
+| Physics default | Box3D in the examples, the factory's caller choosing | GPU XPBD everywhere a default is made (after the rest: §5 AG7) |
+
+## 2. Goals and non-goals
+
+- **The CPU's work per GPU-evaluated character is its graph's control only**: no sampling, blending, palette, IK, probe or
+  ragdoll math on the CPU, no readback in a frame. Measured: a crowd's CPU time per frame and its GPU time.
+- **Bit for bit with the CPU reference** where the CPU does the same math (sampling, blends, local to model, two-bone IK): the
+  same operations in the same order, `precise`, as A4's skinning and G2's trees reached; where the GPU's floating point
+  differs (transcendentals), the tolerance is measured and documented.
+- **Every path keeps working**: CPU evaluation stays the reference and the fallback (devices without the GPU path, characters
+  the game reads poses of on the CPU, the full-body DLS solver); the execution policy picks per character.
+- Not a goal: running the graph's state machines on the GPU (they are tiny, branchy and produce what the game reads).
+
+## 3. Decisions (recommended, taken)
+
+- **D1 Control on the CPU, math on the GPU.** `AnimationGraphInstance::update(seconds, …, evaluate_pose = false)` already
+  advances transitions, weights, times, root motion and events without a pose; a new `emit_program()` writes the evaluation
+  as commands. The system runs the control of GPU-evaluated characters on the calling thread (no jobs) — "no CPU threads".
+- **D2 A new joint source**, `JointSource::GPU_EVALUATION`, chosen by the policy (or forced) when a GPU evaluator is attached,
+  the character is skinned on the GPU and no CPU consumer needs its pose (ragdoll on the CPU path, CPU IK, CPU procedural
+  layers, pose readers). Its palette comes from the evaluation pass; `Character::local_pose()` is not updated (documented).
+- **D3 The pose program**: per character a list of 16-byte commands over pose registers (per-character scratch in a device
+  buffer: joints × registers × 48 bytes): `SAMPLE(clip, time, register)`, `BLEND(first, count, weights, register)`,
+  `OVERRIDE(base, layer, weight, mask)`, `ADD(base, additive, weight, mask)`, `INERTIALIZE(register, offsets, time,
+  duration)`, `SNAPSHOT(register)`, `HISTORY(register, machine)` — the CPU recursion's operations in its order. Weights,
+  times and masks are the command's operands; the program and its operands are written into a per-frame region.
+- **D4 Clips on the GPU**: each clip's records (ClipTrack 24 B, keys, the smallest-three rotations) uploaded once into a
+  device buffer (the `.gfxanim` sections as they are); sampling by binary search of the key (no cursors: the result is the
+  same, cursors only speed up the CPU's search).
+- **D5 IK on the GPU**: two-bone (closed form, pole, bend limits, softness), FABRIK chains (≤ MAXIMUM_FABRIK_JOINTS, with
+  limits projected) and look-at, as commands after the pose (`TWO_BONE`, `FABRIK`, `LOOK_AT`) with targets in the per-frame
+  region; the full-body DLS solver (dense systems, Cholesky, active sets) stays on the CPU.
+- **D6 GPU probes**: `gfx.physics.gpu_xpbd` gains **batch queries recorded into the application's command buffer** (rays and
+  sphere casts against the world's trees, results in a device buffer, optionally copied back) — the batch API follow-up of
+  G8 §D7; the animation's GPU probes record them between the world's steps and read the results on the GPU. Other backends:
+  the CPU probes stay.
+- **D7 Adaptive movement on the GPU**: the procedural pipeline's math per character (feet by the ground's height, planted
+  locks, pelvis, slope lean, stairs, balance) as commands reading the probe results, legs by the GPU two-bone IK.
+- **D8 Ragdolls on the GPU**: a bridge target **`gfx::animation_gpu_physics`** (animation GPU + the GPU physics backend, the
+  one place both meet): kinematic follow targets written from the GPU pose into the world's kinematic targets, the ragdoll's
+  pose read from the world's bodies into a pose register; requires the GPU world to expose its body buffers and a hook
+  recording passes before its step (`GpuXpbdWorld` access, documented as backend-specific).
+- **D9 Active ragdolls on the GPU**: the stable PD muscles (reduced inertia gains, weight carried, root assist, guards) as a
+  pass reading the bodies' states and writing torques into the world's torque arrays before its step (the step's own
+  integration applies them); falls and resets reported back through a small counts buffer read with the world's readback.
+- **D10 Measured, not assumed**: each phase measures CPU time per character and GPU time per pass against the CPU path, and
+  keeps the CPU path as the reference in tests (bit for bit where D2's reference allows).
+
+## 4. Design
+
+### 4.1 The evaluation pass (`gfx.animation.gpu:evaluation`)
+
+- `GpuPoseEvaluator` (owned by the GPU resolver when attached): static clip data per `AnimationLibrary` clip (uploaded on first
+  use, replaced on hot reload), skeleton data (parents, rest pose, inverse binds, depth levels), per character registers and
+  histories (inertialization offsets, the last two poses) in device buffers, a per-frame region with programs and operands.
+- `evaluate.comp`: workgroup = character, invocation = joint (≤ 256 joints: the skinning pass's limit), loop over the program
+  (barrier after each command: registers are written by joint and read by joint, so only commands reading other joints —
+  local to model, IK — need more), then local to model by depth levels (parents first, a barrier per level), then the palette
+  (model × inverse bind) where the skinning pass reads it and the model pose where IK and the ragdoll bridge read it.
+- The CPU writes per GPU character: program, operands, root transform; the system's report counts GPU-evaluated characters.
+
+### 4.2 IK, adaptive movement, ragdolls
+
+Commands after the pose (IK, adaptive layers) read the model pose and write the local pose, then the local-to-model and
+palette stage runs again for the joints they moved (by depth levels). Probes (D6) are recorded before the evaluation pass in
+the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU world's step through its hook.
+
+## 5. Phases
+
+| Phase | Content | Done when |
+|---|---|---|
+| AG0 | Clips and skeletons on the GPU; `GpuPoseEvaluator` with SAMPLE / BLEND / OVERRIDE / ADD / SNAPSHOT, local to model, palette; `JointSource::GPU_EVALUATION` in the system and the policy; the graph's `emit_program()` | GPU poses = CPU poses bit for bit for every node kind but inertialization; a crowd on the GPU path skinned with no CPU pose |
+| AG1 | INERTIALIZE and HISTORY (per-character offsets and histories on the GPU); crossfades | state machine transitions bit for bit |
+| AG2 | GPU IK: TWO_BONE, FABRIK, LOOK_AT commands | equal to the CPU solvers within measured tolerances |
+| AG3 | GPU batch queries in the GPU physics backend (rays, sphere casts recorded into a command buffer) | equal to the backend's own queries |
+| AG4 | Adaptive movement on the GPU (probes → feet, pelvis, slopes, stairs, balance → legs) | the street's walkers adapted on the GPU, ankles over the ground |
+| AG5 | Ragdolls on the GPU (bridge target, kinematic follow, activation, pose read back) | the street's knocks with no CPU ragdoll work |
+| AG6 | Active ragdolls on the GPU (muscles, root assist, guards, falls) | the street's staggers with no CPU muscle work; random hits never break a ragdoll |
+| AG7 | GPU XPBD the default physics backend (examples, launch configurations, docs); the street on the GPU path measured | every default names GPU XPBD; measurements in PERFORMANCE.md |
+
+## 6. As built
+
+(Appended phase by phase.)
