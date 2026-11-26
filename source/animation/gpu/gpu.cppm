@@ -47,6 +47,9 @@ struct GpuAnimationResolverDescription
                                                    ///< clip tables) per frame, at most (GPU_EVALUATION).
     std::uint32_t evaluation_registers = 1U << 22; ///< Floats of pose registers of a frame's GPU_EVALUATION characters (10 per
                                                    ///< joint per register; a device-local scratch buffer).
+    std::uint32_t evaluation_histories = 1U << 22; ///< Floats of the state machines' pose histories and inertialization offsets
+                                                   ///< of the GPU_EVALUATION characters (38 per joint per state machine; kept
+                                                   ///< from frame to frame in a device-local buffer).
     std::string_view debug_name = "animation";     ///< Names its buffers.
 };
 
@@ -176,7 +179,8 @@ public:
                          std::span<const float> morph_weights) noexcept -> bool override;
     auto register_evaluation(CharacterHandle character,
                              SkeletonHandle skeleton,
-                             std::span<const ClipHandle> clips) -> bool override;
+                             std::span<const ClipHandle> clips,
+                             std::uint32_t state_machines) -> bool override;
     auto submit_program(CharacterHandle character,
                         SkinningPath path,
                         const PoseProgram& program,

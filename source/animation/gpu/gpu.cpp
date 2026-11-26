@@ -62,6 +62,9 @@ constexpr std::uint32_t NO_BLOB = 0xFFFFFFFFU;
 /// Words of the blobs' headers.
 constexpr std::uint32_t BLOB_HEADER_WORDS = 8;
 
+/// Floats a state machine keeps per joint on the GPU: its last two poses (10 each) and its inertialization offsets (18).
+constexpr std::uint32_t HISTORY_FLOATS = 38;
+
 /// pose_evaluation.comp's push constants.
 struct EvaluationPush
 {
@@ -69,7 +72,49 @@ struct EvaluationPush
     std::uint32_t jobs_first = 0;
     std::uint32_t job_count = 0;
     std::uint32_t scratch_buffer = 0;
+    std::uint32_t history_buffer = 0;
 };
+
+/// [first, first + count) taken from @p ranges, first fit (nullopt: no room).
+auto
+take_range(std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges,
+           std::uint32_t count) -> std::optional<std::uint32_t>
+{
+    for (auto& [first, size] : ranges)
+    {
+        if (size >= count)
+        {
+            const std::uint32_t at = first;
+            first += count;
+            size -= count;
+            return at;
+        }
+    }
+    return std::nullopt;
+}
+
+/// [first, first + count) given back to @p ranges (neighbors merged).
+void
+give_range(std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges,
+           std::uint32_t first,
+           std::uint32_t count)
+{
+    ranges.emplace_back(first, count);
+    std::ranges::sort(ranges);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> merged;
+    for (const auto& range : ranges)
+    {
+        if (!merged.empty() && merged.back().first + merged.back().second == range.first)
+        {
+            merged.back().second += range.second;
+        }
+        else if (range.second > 0)
+        {
+            merged.push_back(range);
+        }
+    }
+    ranges = std::move(merged);
+}
 
 /// @p values appended to @p words as their bits.
 void
@@ -312,6 +357,9 @@ struct GpuAnimationResolver::State
         std::uint32_t joint_count = 0;        ///< Its skeleton's joints.
         std::uint32_t skin_entries = 0;       ///< Its skin's palette entries.
         std::uint32_t skin_blob = 0;          ///< Its skin's blob.
+        std::uint32_t history_first = 0;      ///< Its state machines' histories and offsets in the history buffer.
+        std::uint32_t history_floats = 0;     ///< Their floats (0: no state machine).
+        std::uint32_t state_machines = 0;     ///< Its graph's state machines.
         std::vector<std::uint32_t> clips{};   ///< Per graph slot: the clip's blob, or NO_BLOB.
     };
 
@@ -361,6 +409,8 @@ struct GpuAnimationResolver::State
     std::unique_ptr<ShaderModule> evaluation_module{};
     std::shared_ptr<ComputePipeline> evaluation_pipeline{};
     std::unique_ptr<Buffer> scratch{};
+    std::unique_ptr<Buffer> histories{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> free_history_ranges{};
     std::vector<std::unique_ptr<GpuBlob>> skeletons{};
     std::vector<std::unique_ptr<GpuBlob>> skins{};
     std::vector<std::unique_ptr<GpuBlob>> clips{};
@@ -394,17 +444,7 @@ struct GpuAnimationResolver::State
     /// Vertices [first, first + count) of the output pool, first fit (nullopt: no room).
     auto allocate_range(std::uint32_t count) -> std::optional<std::uint32_t>
     {
-        for (auto& [first, size] : free_ranges)
-        {
-            if (size >= count)
-            {
-                const std::uint32_t at = first;
-                first += count;
-                size -= count;
-                return at;
-            }
-        }
-        return std::nullopt;
+        return take_range(free_ranges, count);
     }
 
     /// A blob of @p words named @p name, staged for the next prepare().
@@ -445,21 +485,17 @@ struct GpuAnimationResolver::State
     void free_range(std::uint32_t first,
                     std::uint32_t count)
     {
-        free_ranges.emplace_back(first, count);
-        std::ranges::sort(free_ranges);
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> merged;
-        for (const auto& range : free_ranges)
+        give_range(free_ranges, first, count);
+    }
+
+    /// A character's histories given back (it is released or registered again).
+    void free_histories(CharacterEntry& entry)
+    {
+        if (entry.history_floats > 0)
         {
-            if (!merged.empty() && merged.back().first + merged.back().second == range.first)
-            {
-                merged.back().second += range.second;
-            }
-            else if (range.second > 0)
-            {
-                merged.push_back(range);
-            }
+            give_range(free_history_ranges, entry.history_first, entry.history_floats);
+            entry.history_floats = 0;
         }
-        free_ranges = std::move(merged);
     }
 };
 
@@ -474,16 +510,17 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
                                           + std::uint64_t{description.maximum_characters} * JOB_WORDS * 4 + std::uint64_t{description.evaluation_words} * 4 + 1024;
     const std::uint64_t output_bytes = std::uint64_t{description.output_vertices} * VERTEX_WORDS * 4;
     const std::uint64_t scratch_bytes = std::uint64_t{description.evaluation_registers} * 4;
+    const std::uint64_t history_bytes = std::uint64_t{description.evaluation_histories} * 4;
     const std::uint64_t range = device.physical_device().properties().limits.maximum_storage_buffer_range;
-    if (bytes_per_frame * description.frames_in_flight > range || output_bytes > range || scratch_bytes > range)
+    if (bytes_per_frame * description.frames_in_flight > range || output_bytes > range || scratch_bytes > range || history_bytes > range)
     {
         throw BackendCapabilityError({.backend = AnimationSubsystem::GPU_RESOLVER,
                                       .operation = "GpuAnimationResolver::GpuAnimationResolver",
                                       .capability = std::format("storage buffers of {} bytes",
-                                                                std::max({bytes_per_frame * description.frames_in_flight, output_bytes, scratch_bytes})),
+                                                                std::max({bytes_per_frame * description.frames_in_flight, output_bytes, scratch_bytes, history_bytes})),
                                       .reason = std::format("'{}' lets shaders address {} bytes of a storage buffer", device.physical_device().properties().name, range),
                                       .suggestion = "lower the description's capacities (characters, palette entries, morph weights, output vertices, "
-                                                    "evaluation words and registers)"});
+                                                    "evaluation words, registers and histories)"});
     }
     // The pass's workgroups: 256 invocations, the palette in 12 KiB of shared memory, one workgroup per 256 output vertices.
     const DeviceLimits& limits = device.physical_device().properties().limits;
@@ -513,6 +550,9 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
     state.evaluation_pipeline = device.create_compute_pipeline({.shader = state.evaluation_module->handle(), .debug_name = "animation pose evaluation"});
     state.scratch = device.create_buffer({.size = std::max<std::uint64_t>(scratch_bytes, 16), .usage = BufferUsage::STORAGE,
                                           .debug_name = std::format("{} pose registers", description.debug_name)});
+    state.histories = device.create_buffer({.size = std::max<std::uint64_t>(history_bytes, 16), .usage = BufferUsage::STORAGE,
+                                            .debug_name = std::format("{} pose histories", description.debug_name)});
+    state.free_history_ranges.emplace_back(0U, description.evaluation_histories);
 }
 
 GpuAnimationResolver::~GpuAnimationResolver() = default;
@@ -592,6 +632,7 @@ GpuAnimationResolver::release_character(CharacterHandle character) noexcept
         State::CharacterEntry& entry = state.characters[index];
         state.free_range(entry.first_vertex[0], entry.vertex_count);
         state.free_range(entry.first_vertex[1], entry.vertex_count);
+        state.free_histories(entry);
         if (entry.instance != NO_INSTANCE)
         {
             state.playback.set(entry.instance, {});
@@ -860,7 +901,8 @@ GpuAnimationResolver::record_on(Recorder<Q>& recorder)
         recorder.push_constants(EvaluationPush{.frame_buffer = state.jobs.buffer_index.value(),
                                                .jobs_first = static_cast<std::uint32_t>(state.jobs.offset / 4),
                                                .job_count = state.evaluations,
-                                               .scratch_buffer = state.scratch->bindless_index().value()});
+                                               .scratch_buffer = state.scratch->bindless_index().value(),
+                                               .history_buffer = state.histories->bindless_index().value()});
         recorder.dispatch(state.evaluations);
         recorder.barrier({.memory_barriers = std::span{&EVALUATION_ORDER, 1}});
     }
@@ -1027,7 +1069,8 @@ GpuAnimationResolver::submit_playback(CharacterHandle character,
 auto
 GpuAnimationResolver::register_evaluation(CharacterHandle character,
                                           SkeletonHandle skeleton,
-                                          std::span<const ClipHandle> clips) -> bool
+                                          std::span<const ClipHandle> clips,
+                                          std::uint32_t state_machines) -> bool
 {
     // Its skeleton, skin and clips as blobs (made once each, uploaded by the next prepare()).
     State& state = *m_state;
@@ -1039,8 +1082,18 @@ GpuAnimationResolver::register_evaluation(CharacterHandle character,
     State::CharacterEntry& entry = state.characters[index];
     const SkeletonView skeleton_view = state.library->skeleton(skeleton);
     const SkinView skin_view = state.library->skin(entry.skin);
-    if (skeleton_view.joint_count() == 0 || skeleton_view.joint_count() > MAXIMUM_JOINTS || skin_view.size() > MAXIMUM_JOINTS)
+    if (skeleton_view.joint_count() == 0 || skeleton_view.joint_count() > MAXIMUM_JOINTS || skin_view.size() > MAXIMUM_JOINTS
+        || state_machines > MAXIMUM_POSE_MACHINES)
     {
+        return false;
+    }
+    // Its state machines' histories (kept from frame to frame), started over.
+    state.free_histories(entry);
+    const std::uint32_t history_floats = state_machines * skeleton_view.joint_count() * HISTORY_FLOATS;
+    std::optional<std::uint32_t> history_first = history_floats > 0 ? take_range(state.free_history_ranges, history_floats) : std::optional<std::uint32_t>{0U};
+    if (!history_first)
+    {
+        entry.evaluable = false;
         return false;
     }
     const std::uint32_t skeleton_index = skeleton.index(handle_key());
@@ -1072,6 +1125,9 @@ GpuAnimationResolver::register_evaluation(CharacterHandle character,
     entry.joint_count = skeleton_view.joint_count();
     entry.skin_entries = skin_view.size();
     entry.skin_blob = skin_index;
+    entry.history_first = *history_first;
+    entry.history_floats = history_floats;
+    entry.state_machines = state_machines;
     entry.clips = std::move(clip_blobs);
     return true;
 }
@@ -1179,7 +1235,9 @@ GpuAnimationResolver::submit_program(CharacterHandle character,
                                                          clips_word,
                                                          entry.palette_first,
                                                          scratch,
-                                                         program.registers};
+                                                         program.registers,
+                                                         entry.history_first,
+                                                         entry.state_machines};
     std::memcpy(state.jobs.memory.data() + std::size_t{job} * JOB_WORDS * 4, job_words.data(), sizeof(job_words));
     if (path != SkinningPath::GPU_COMPUTE)
     {

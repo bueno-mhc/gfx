@@ -12,7 +12,8 @@
 //
 // Job (16 words, in the frame buffer): skeleton buffer, skin buffer, first program word, commands, first blend weight, first
 // blend register byte word, first mask weight, first snapshot float (or 0xFFFFFFFF), first clip table word, first palette
-// float, first scratch float, registers. Command (4 words): kind | output << 8 | input register << 16, operand, value, 0.
+// float, first scratch float, registers, first history float, state machines (AG1: per state machine and joint 38 floats in the
+// history buffer, kept from frame to frame — its last pose, the one before, the inertialization's offsets and velocities). Command (4 words): kind | output << 8 | input register << 16, operand, value, 0.
 // Skeleton buffer: joints, levels, parents offset, depths offset, rest offset (10 floats per joint: t, r, s). Skin buffer:
 // entries, joints offset, inverse binds offset (12 floats each). Clip buffer: joints, flags (1: additive), channels offset (per
 // joint translation, rotation, scale: key count, first time, first value, interpolation | quantized << 2 | range << 8), times
@@ -32,6 +33,7 @@ layout(push_constant) uniform Push
     uint jobs_first;     // first word of the jobs
     uint job_count;      // jobs
     uint scratch_buffer; // pose registers
+    uint history_buffer; // the state machines' histories and inertialization offsets
 } push;
 
 const uint SAMPLE = 0U;
@@ -39,6 +41,9 @@ const uint BLEND = 1U;
 const uint OVERRIDE = 2U;
 const uint ADDITIVE = 3U;
 const uint SNAPSHOT = 4U;
+const uint INERTIALIZE = 5U;
+const uint HISTORY = 6U;
+const uint HISTORY_FLOATS = 38U;
 const uint NO_MASK = 0xFFFFU;
 const uint NONE = 0xFFFFFFFFU;
 const uint WORKGROUP = 64U;
@@ -353,6 +358,136 @@ JointValue apply_additive(JointValue base, JointValue delta, float weight)
     return result;
 }
 
+// ===================================================================================================== state machines
+
+// Float @p component of state machine @p machine's history for @p joint: 0-9 the last pose, 10-19 the one before, 20-37 the
+// offsets (translation, its velocity, rotation, its velocity, scale, its velocity).
+uint history_index(uint history, uint joints, uint machine, uint component, uint joint)
+{
+    return history + (machine * HISTORY_FLOATS + component) * joints + joint;
+}
+
+JointValue load_history_pose(uint history, uint joints, uint machine, uint first, uint joint)
+{
+    float values[10];
+    for (uint component = 0U; component < 10U; ++component)
+    {
+        values[component] = buffer_float(push.history_buffer, history_index(history, joints, machine, first + component, joint));
+    }
+    return JointValue(vec3(values[0], values[1], values[2]), vec4(values[3], values[4], values[5], values[6]), vec3(values[7], values[8], values[9]));
+}
+
+void store_history_floats(uint history, uint joints, uint machine, uint first, uint joint, float values[18], uint count)
+{
+    for (uint component = 0U; component < count; ++component)
+    {
+        gfx_animation_words[push.history_buffer].words[history_index(history, joints, machine, first + component, joint)] = floatBitsToUint(values[component]);
+    }
+}
+
+vec3 load_history_vector(uint history, uint joints, uint machine, uint first, uint joint)
+{
+    return vec3(buffer_float(push.history_buffer, history_index(history, joints, machine, first, joint)),
+                buffer_float(push.history_buffer, history_index(history, joints, machine, first + 1U, joint)),
+                buffer_float(push.history_buffer, history_index(history, joints, machine, first + 2U, joint)));
+}
+
+// length() of core math: √(x·x + y·y + z·z).
+float vector_length(vec3 vector)
+{
+    precise float squared = vector.x * vector.x + vector.y * vector.y + vector.z * vector.z;
+    precise float size = sqrt(squared);
+    return size;
+}
+
+float vector_dot(vec3 first, vec3 second)
+{
+    precise float value = first.x * second.x + first.y * second.y + first.z * second.z;
+    return value;
+}
+
+// rotation_vector(): axis × angle of a unit quaternion, the shorter way.
+vec3 rotation_vector(vec4 rotation)
+{
+    if (rotation.w < 0.0)
+    {
+        rotation = -rotation;
+    }
+    vec3 axis = rotation.xyz;
+    float sine_half = vector_length(axis);
+    if (sine_half < 1.0e-7)
+    {
+        precise vec3 small = axis * 2.0;
+        return small;
+    }
+    precise float factor = 2.0 * atan(sine_half, rotation.w) / sine_half;
+    precise vec3 value = axis * factor;
+    return value;
+}
+
+// from_rotation_vector().
+vec4 from_rotation_vector(vec3 vector)
+{
+    float angle = vector_length(vector);
+    if (angle < 1.0e-7)
+    {
+        precise vec4 small = vec4(vector.x * 0.5, vector.y * 0.5, vector.z * 0.5, 1.0);
+        return quaternion_normalized(small);
+    }
+    precise float factor = sin(angle * 0.5) / angle;
+    precise vec3 axis = vector * factor;
+    precise float w = cos(angle * 0.5);
+    return vec4(axis, w);
+}
+
+// inertialize(): Bollo's quintic decay of an offset moving at a velocity, in the CPU's order.
+float inertialize(float offset, float velocity, float duration, float time)
+{
+    if (duration <= 0.0 || offset == 0.0)
+    {
+        return 0.0;
+    }
+    float v0 = velocity;
+    precise float toward = v0 * offset;
+    if (toward > 0.0)
+    {
+        v0 = 0.0;
+    }
+    float t1 = duration;
+    if (v0 != 0.0)
+    {
+        precise float stop = -5.0 * offset / v0;
+        t1 = min(t1, stop);
+    }
+    if (time >= t1 || t1 <= 0.0)
+    {
+        return 0.0;
+    }
+    precise float a0 = (-8.0 * v0 * t1 - 20.0 * offset) / (t1 * t1);
+    precise float t1_2 = t1 * t1;
+    precise float t1_3 = t1_2 * t1;
+    precise float t1_4 = t1_3 * t1;
+    precise float t1_5 = t1_4 * t1;
+    precise float a = -(a0 * t1_2 + 6.0 * v0 * t1 + 12.0 * offset) / (2.0 * t1_5);
+    precise float b = (3.0 * a0 * t1_2 + 16.0 * v0 * t1 + 30.0 * offset) / (2.0 * t1_4);
+    precise float c = -(3.0 * a0 * t1_2 + 12.0 * v0 * t1 + 20.0 * offset) / (2.0 * t1_3);
+    precise float value = (((((a * time + b) * time + c) * time + a0 * 0.5) * time + v0) * time) + offset;
+    return value;
+}
+
+// inertialize_vector(): along the offset's own direction.
+vec3 inertialize_vector(vec3 offset, vec3 velocity, float duration, float time)
+{
+    float magnitude = vector_length(offset);
+    if (magnitude < 1.0e-9)
+    {
+        return vec3(0.0);
+    }
+    precise vec3 direction = offset * (1.0 / magnitude);
+    precise vec3 value = direction * inertialize(magnitude, vector_dot(velocity, direction), duration, time);
+    return value;
+}
+
 // ===================================================================================================== model space
 
 // to_affine(): three rows.
@@ -402,6 +537,7 @@ void main()
     uint clips = frame_word(job + 8U);
     uint palette = frame_word(job + 9U);
     uint scratch = frame_word(job + 10U);
+    uint history = frame_word(job + 12U);
     uint joints = buffer_word(skeleton, 0U);
 
     // The program, joint by joint (each command touches its joint of its registers only).
@@ -491,6 +627,59 @@ void main()
                     base = apply_additive(base, load_register(scratch, joints, second_register, joint), weight);
                 }
                 store_register(scratch, joints, output_register, joint, base);
+            }
+            else if (kind == INERTIALIZE)
+            {
+                // evaluate_machine()'s inertialization: the offsets of the last pose shown from the new state's pose and the
+                // velocity of the last two (taken when the transition starts), decayed to the time since that pose.
+                uint machine = second_register;
+                float time = frame_float(weights + operand);
+                float duration = frame_float(weights + operand + 1U);
+                float rate = frame_float(weights + operand + 2U);
+                uint flags = uint(frame_float(weights + operand + 3U));
+                JointValue pose = load_register(scratch, joints, output_register, joint);
+                if ((flags & 1U) != 0U)
+                {
+                    float offsets[18] = float[18](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                    if ((flags & 2U) != 0U)
+                    {
+                        JointValue from = load_history_pose(history, joints, machine, 0U, joint);
+                        JointValue earlier = load_history_pose(history, joints, machine, 10U, joint);
+                        precise vec3 translation = from.translation - pose.translation;
+                        precise vec3 translation_velocity = (from.translation - earlier.translation) * rate;
+                        vec3 rotation = rotation_vector(quaternion_product(from.rotation, vec4(-pose.rotation.xyz, pose.rotation.w)));
+                        precise vec3 rotation_velocity = rotation_vector(quaternion_product(from.rotation, vec4(-earlier.rotation.xyz, earlier.rotation.w))) * rate;
+                        precise vec3 scale = from.scale - pose.scale;
+                        precise vec3 scale_velocity = (from.scale - earlier.scale) * rate;
+                        offsets = float[18](translation.x, translation.y, translation.z, translation_velocity.x, translation_velocity.y, translation_velocity.z,
+                                            rotation.x, rotation.y, rotation.z, rotation_velocity.x, rotation_velocity.y, rotation_velocity.z, scale.x, scale.y,
+                                            scale.z, scale_velocity.x, scale_velocity.y, scale_velocity.z);
+                    }
+                    store_history_floats(history, joints, machine, 20U, joint, offsets, 18U);
+                }
+                precise vec3 translation = pose.translation
+                                           + inertialize_vector(load_history_vector(history, joints, machine, 20U, joint),
+                                                                load_history_vector(history, joints, machine, 23U, joint), duration, time);
+                vec4 turn = from_rotation_vector(inertialize_vector(load_history_vector(history, joints, machine, 26U, joint),
+                                                                    load_history_vector(history, joints, machine, 29U, joint), duration, time));
+                precise vec3 scale = pose.scale
+                                     + inertialize_vector(load_history_vector(history, joints, machine, 32U, joint),
+                                                          load_history_vector(history, joints, machine, 35U, joint), duration, time);
+                store_register(scratch, joints, output_register, joint,
+                               JointValue(translation, quaternion_normalized(quaternion_product(turn, pose.rotation)), scale));
+            }
+            else if (kind == HISTORY)
+            {
+                // The last pose becomes the one before; the register becomes the last.
+                uint machine = second_register;
+                JointValue last = load_history_pose(history, joints, machine, 0U, joint);
+                JointValue shown = load_register(scratch, joints, output_register, joint);
+                float values[18] = float[18](last.translation.x, last.translation.y, last.translation.z, last.rotation.x, last.rotation.y, last.rotation.z,
+                                             last.rotation.w, last.scale.x, last.scale.y, last.scale.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                store_history_floats(history, joints, machine, 10U, joint, values, 10U);
+                values = float[18](shown.translation.x, shown.translation.y, shown.translation.z, shown.rotation.x, shown.rotation.y, shown.rotation.z,
+                                   shown.rotation.w, shown.scale.x, shown.scale.y, shown.scale.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                store_history_floats(history, joints, machine, 0U, joint, values, 10U);
             }
         }
         // Register 0's local matrix.

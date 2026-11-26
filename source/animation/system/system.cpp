@@ -666,7 +666,8 @@ AnimationSystem::register_with_gpu(GpuSkinningConnection& connection,
 {
     // Skinned there, then (when it can) evaluated there: its program's storage made now (updates allocate nothing).
     character.gpu_registered = connection.register_character(handle, character.mesh_handle);
-    character.gpu_evaluable = character.gpu_registered && connection.register_evaluation(handle, character.skeleton_handle, character.slot_clips);
+    character.gpu_evaluable = character.gpu_registered
+                              && connection.register_evaluation(handle, character.skeleton_handle, character.slot_clips, character.instance->state_machine_count());
     if (character.gpu_evaluable && character.program == nullptr)
     {
         character.program = std::make_unique<PoseProgram>();
@@ -887,7 +888,8 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 AnimationEventQueue* events = character.wants_events ? &character.events : nullptr;
                 const bool gpu_evaluation = character.choice.joints == JointSource::GPU_EVALUATION;
                 const bool evaluate = character.choice.joints == JointSource::CPU_EVALUATION;
-                character.result = character.instance->update(frame.delta_seconds, events, slot, evaluate);
+                character.result = gpu_evaluation ? character.instance->update_for_program(frame.delta_seconds, events, slot)
+                                                  : character.instance->update(frame.delta_seconds, events, slot, evaluate);
                 character.root_motion = character.result.root_motion;
                 if (gpu_evaluation)
                 {
@@ -898,11 +900,12 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                                      *character.program, character.morph_weights);
                     if (character.gpu_evaluated)
                     {
+                        character.instance->program_accepted(*character.program);
                         character.ever_evaluated = true;
                         character.gpu_skinned = true;
                         return;
                     }
-                    // Not this time (an inertializing state machine, a full frame): evaluated on the CPU.
+                    // Not this time (a program past its limits, a full frame, clips being made again): evaluated on the CPU.
                     character.evaluation_refused = true;
                     character.result.clips_sampled += character.instance->evaluate_pose();
                 }

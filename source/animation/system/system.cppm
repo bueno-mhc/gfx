@@ -268,12 +268,14 @@ public:
     /// @brief Called by update() after the characters' work.
     virtual void end_update() noexcept = 0;
 
-    /// @brief Called after register_character() returned true, with what @p character plays: @p skeleton and @p clips (the
-    ///        clips bound to its graph's slots, in slot order; null handles for unbound slots). @return Whether the connection
-    ///        can evaluate its pose (JointSource::GPU_EVALUATION): by default false.
+    /// @brief Called after register_character() returned true, with what @p character plays: @p skeleton, @p clips (the
+    ///        clips bound to its graph's slots, in slot order; null handles for unbound slots) and its graph's
+    ///        @p state_machines (each keeps a pose history and inertialization offsets where the pose is evaluated).
+    ///        @return Whether the connection can evaluate its pose (JointSource::GPU_EVALUATION): by default false.
     virtual auto register_evaluation([[maybe_unused]] CharacterHandle character,
                                      [[maybe_unused]] SkeletonHandle skeleton,
-                                     [[maybe_unused]] std::span<const ClipHandle> clips) -> bool
+                                     [[maybe_unused]] std::span<const ClipHandle> clips,
+                                     [[maybe_unused]] std::uint32_t state_machines) -> bool
     {
         return false;
     }

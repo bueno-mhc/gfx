@@ -1,10 +1,10 @@
 // GPU pose evaluation (AG0) on every GPU of the machine, with the Vulkan validation layers: characters whose graphs are
 // evaluated by the GPU resolver's evaluation pass — clips sampled (exact, quantized, step, linear, cubic, additive), blend
-// spaces in one and two dimensions, masked override layers, additive layers and nodes, crossfades, pose snapshots — give the
-// CPU reference's palettes within a measured tolerance (the GPU's square roots and divisions are not correctly rounded), and
-// their vertices skinned by the skinning pass the CPU's within the same; an inertializing transition (AG1) is evaluated on the
-// CPU and counted as a fallback; the default policy chooses the GPU unless the pose is read on the CPU; a measurement of a
-// crowd (printed, not judged).
+// spaces in one and two dimensions, masked override layers, additive layers and nodes, crossfades, pose snapshots,
+// inertialization from the state machines' histories kept on the GPU (AG1) — give the CPU reference's palettes within a
+// measured tolerance (the GPU's square roots, divisions and transcendental functions are not correctly rounded), and their
+// vertices skinned by the skinning pass the CPU's within the same; clips reloaded from disk are made again; the default policy
+// chooses the GPU unless the pose is read on the CPU; a measurement of a crowd (printed, not judged).
 #include "gpu_test_support.hpp"
 
 import gfx.core.jobs;
@@ -201,7 +201,7 @@ TEST_P(GpuEvaluationTest, PosesOfEveryNodeKindAreTheCpusWithinRounding)
 {
     // A CPU reference and two GPU-evaluated characters (a palette for vertex shaders, vertices skinned by the pass) played the
     // same way: blend spaces moving, a crossfade into the 2D blend space, a crossfade into a snapshot, an inertializing
-    // transition back (evaluated on the CPU: AG1), then the GPU again.
+    // transition back (its offsets taken from the history the GPU kept).
     make_every_node_library();
     m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 16});
     m_system = std::make_unique<AnimationSystem>(m_library);
@@ -248,20 +248,10 @@ TEST_P(GpuEvaluationTest, PosesOfEveryNodeKindAreTheCpusWithinRounding)
             snapshot.assign(reference.local_pose().begin(), reference.local_pose().end());
         }
         fallbacks += report.fallbacks;
-        if (report.gpu_evaluated != 2)
-        {
-            // The inertializing transition: both evaluated on the CPU, with no history (AG1 keeps histories on the GPU).
-            EXPECT_GE(number, 80U) << "only the inertializing transition goes to the CPU";
-            EXPECT_EQ(report.evaluated, 3U);
-            continue;
-        }
+        ASSERT_EQ(report.gpu_evaluated, 2U) << "frame " << number;
         EXPECT_EQ(report.evaluated, 1U);
         EXPECT_EQ(m_resolver->statistics().characters_evaluated, 2U);
         EXPECT_EQ(m_resolver->statistics().characters_skinned, 1U);
-        if (number > 80 && number < 95)
-        {
-            continue; // the reference inertializes from its history; the others cut
-        }
         const std::vector<AffineMatrix> gpu = gpu_palette(m_resolver->palette_of(palette_only.handle()));
         ASSERT_EQ(gpu.size(), reference.palette().size());
         const PaletteDifference difference = palette_difference(gpu, reference.palette());
@@ -282,8 +272,8 @@ TEST_P(GpuEvaluationTest, PosesOfEveryNodeKindAreTheCpusWithinRounding)
         }
         ++compared;
     }
-    EXPECT_GE(fallbacks, 4U) << "the inertializing transition's frames were evaluated on the CPU";
-    EXPECT_GE(compared, 80U);
+    EXPECT_EQ(fallbacks, 0U);
+    EXPECT_EQ(compared, 110U);
     std::println("{}: {} frames compared, palettes within {:.3g} ({:.1f} % of elements equal bit for bit), positions within {:.3g} m",
                  physical_device().properties().name, compared, worst.largest, 100.0 * static_cast<double>(worst.equal) / static_cast<double>(worst.total),
                  worst_position);

@@ -119,9 +119,11 @@ struct PoseCommand
 {
     PoseCommandKind kind = PoseCommandKind::SAMPLE; ///< What it does.
     std::uint8_t output = 0;      ///< The register it writes (OVERRIDE, ADDITIVE: the base it also reads).
-    std::uint8_t input = 0;       ///< OVERRIDE, ADDITIVE: the layer's register; BLEND: how many registers it averages.
+    std::uint8_t input = 0;       ///< OVERRIDE, ADDITIVE: the layer's register; BLEND: how many registers it averages;
+                                  ///< INERTIALIZE, HISTORY: the state machine.
     std::uint8_t reserved = 0;    ///< 0.
-    std::uint16_t operand = 0;    ///< SAMPLE: the clip slot; BLEND: its first weight; OVERRIDE, ADDITIVE: the mask (or NO_POSE_MASK).
+    std::uint16_t operand = 0;    ///< SAMPLE: the clip slot; BLEND: its first weight; OVERRIDE, ADDITIVE: the mask (or NO_POSE_MASK);
+                                  ///< INERTIALIZE: its first weight (time, duration, velocity rate, flags: 1 starting, 2 history).
     std::uint16_t reserved_2 = 0; ///< 0.
     float value = 0.0F;           ///< SAMPLE: the clip's time; OVERRIDE, ADDITIVE: the layer's weight.
     std::uint32_t reserved_3 = 0; ///< 0.
@@ -141,6 +143,8 @@ struct PoseProgram
     std::uint32_t mask_count = 0;                               ///< Masks in use.
     std::span<const SoaJointTransform> snapshot{};             ///< SNAPSHOT's pose (the instance's stored snapshot).
     std::uint32_t registers = 0;                                ///< Registers the commands use.
+    std::array<std::uint8_t, MAXIMUM_POSE_MACHINES> machines{}; ///< The state machines it evaluates (HISTORY commands).
+    std::uint32_t machine_count = 0;                            ///< State machines in use.
 };
 
 /// @brief One character's state of a graph.
@@ -196,13 +200,31 @@ public:
                 std::uint32_t source,
                 bool evaluate_pose) noexcept -> GraphUpdateResult;
 
+    /// @brief update() for a pose evaluated elsewhere as a program (emit_program(), program_accepted()): no pose here, the
+    ///        state machines' histories kept where the programs keep them (started over when the evaluation moved there).
+    auto update_for_program(float seconds,
+                            AnimationEventQueue* events,
+                            std::uint32_t source) noexcept -> GraphUpdateResult;
+
+    /// @brief Records that the program emit_program() wrote into @p program ran (its state machines' histories were shifted,
+    ///        their inertializations started): what evaluating the pose here would have recorded.
+    void program_accepted(const PoseProgram& program) noexcept;
+
+    /// @brief State machines of the graph (each keeps a history and offsets when evaluated elsewhere).
+    [[nodiscard]] auto state_machine_count() const noexcept -> std::uint32_t
+    {
+        return static_cast<std::uint32_t>(m_machines.size());
+    }
+
     /// @brief Writes the pose evaluation of the last update (made with or without a pose) into @p program: the same
     ///        samples, blends, layers and crossfades the CPU's evaluation makes, in its order. @return false when the pose
-    ///        cannot be a program this time — a state machine inertializing (AG1), more than MAXIMUM_POSE_REGISTERS registers,
-    ///        commands or weights — (evaluate it on the CPU: evaluate_pose()). Allocates nothing.
+    ///        cannot be a program this time — more than MAXIMUM_POSE_REGISTERS registers, MAXIMUM_POSE_COMMANDS commands,
+    ///        MAXIMUM_POSE_WEIGHTS weights or MAXIMUM_POSE_MACHINES state machines — (evaluate it on the CPU: evaluate_pose()).
+    ///        Allocates nothing.
     [[nodiscard]] auto emit_program(PoseProgram& program) const noexcept -> bool;
 
-    /// @brief Evaluates the pose of the last update (made without one) on the CPU: pose() is then current.
+    /// @brief Evaluates the pose of the last update (made without one) on the CPU: pose() is then current (the state
+    ///        machines' histories start over here when they were kept by programs).
     /// @return The CLIP nodes it sampled.
     auto evaluate_pose() noexcept -> std::uint32_t;
 
@@ -277,6 +299,11 @@ private:
     };
 
     void reset_subtree(GraphIndex node) noexcept;
+    auto advance(float seconds,
+                 AnimationEventQueue* events,
+                 std::uint32_t source) noexcept -> GraphUpdateResult;
+    void finish_update(float seconds) noexcept;
+    void reset_histories() noexcept;
     void update_machines(GraphIndex node,
                          float seconds,
                          GraphUpdateResult& result) noexcept;
@@ -321,6 +348,8 @@ private:
     std::vector<float> m_scratch_weights{};
     std::vector<BlendLayer> m_scratch_layers{};
     float m_last_seconds = 0.0F;
+    float m_evaluation_seconds = 0.0F; ///< The previous update's seconds: what the pose of the current one is evaluated with.
+    bool m_program_histories = false;  ///< The state machines' histories are kept by programs (evaluated elsewhere).
 };
 
 // ================================================================================================= Inertialization

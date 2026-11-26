@@ -1555,6 +1555,13 @@ Original hard requirements (from the user's initial specification):
   4.8e-7 Intel / 8.3e-7 RTX (64–67 % of floats equal), positions 6.5e-7 m. Measured 500 chars: update 0.30 ms on 6 threads →
   0.19 ms calling thread; RTX passes 0.54 → 0.79 ms. Tests GpuEvaluationTest (4 × 2 GPUs; test shader copy_words.comp reads the
   frame region back), allocation test with 2 GPU-evaluated characters.
+- **Animation on the GPU AG1 as built (2026-11-26)** — design doc §6 "AG1 as built". Commands INERTIALIZE (input = machine slot,
+  operand = 4 weights: time, duration, velocity rate, flags 1 starting / 2 has history) and HISTORY; emit() mirrors
+  evaluate_machine() whole; PoseProgram::machines (MAXIMUM_POSE_MACHINES 32). Graph: update() split into advance() + pose +
+  finish_update(); `update_for_program()`, `program_accepted()`, `reset_histories()`, `m_program_histories`, `m_evaluation_seconds`
+  (evaluate_machine() reads it: fixes a CPU fallback after the update using the new seconds), `state_machine_count()`. GPU: history
+  buffer (`evaluation_histories` 2^22 floats, 38 per joint per machine, first-fit ranges via take_range/give_range), job words
+  12–13, push history_buffer. Every-node test: no fallback, 110 frames within 1.2e-6.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain

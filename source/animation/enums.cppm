@@ -233,6 +233,8 @@ enum class PoseCommandKind : std::uint8_t
     OVERRIDE, ///< A register blended over another at a weight, per joint by a mask.
     ADDITIVE, ///< A register's deltas applied to another at a weight, per joint by a mask.
     SNAPSHOT, ///< The character's stored pose snapshot into a register.
+    INERTIALIZE, ///< A state machine's inertialization offsets (taken from its history when the transition starts) decayed onto a register.
+    HISTORY,  ///< A register shifted into a state machine's last two poses (what inertialization starts from).
 };
 
 /// @brief Where a character's vertices are skinned this frame.
@@ -416,6 +418,9 @@ inline constexpr std::uint32_t MAXIMUM_POSE_WEIGHTS = 256;
 
 /// @brief Pose registers a pose program uses, at most (its graph's pose buffers: deeper graphs are evaluated on the CPU).
 inline constexpr std::uint32_t MAXIMUM_POSE_REGISTERS = 16;
+
+/// @brief State machines one pose program evaluates, at most.
+inline constexpr std::uint32_t MAXIMUM_POSE_MACHINES = 32;
 
 /// @brief "No mask" in a pose command.
 inline constexpr std::uint16_t NO_POSE_MASK = 0xFFFF;
@@ -704,6 +709,8 @@ struct EnumerationTraits<animation::PoseCommandKind>
         EnumeratorName{animation::PoseCommandKind::OVERRIDE, "OVERRIDE"},
         EnumeratorName{animation::PoseCommandKind::ADDITIVE, "ADDITIVE"},
         EnumeratorName{animation::PoseCommandKind::SNAPSHOT, "SNAPSHOT"},
+        EnumeratorName{animation::PoseCommandKind::INERTIALIZE, "INERTIALIZE"},
+        EnumeratorName{animation::PoseCommandKind::HISTORY, "HISTORY"},
     };
 };
 

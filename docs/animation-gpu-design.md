@@ -154,3 +154,24 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   `GpuSkinningTest.FramesAllocateNothingAfterTheFirst` now with two GPU-evaluated characters (0 allocations). Test shader
   `copy_words.comp` reads the frame region back.
 
+### AG1 as built (2026-11-26)
+
+- **Commands** `INERTIALIZE` (a state machine's offsets: taken from its history when the transition starts — flags "starting"
+  and "has a history", the velocity rate from the previous update's seconds — then decayed onto the register at the time since
+  the last pose shown) and `HISTORY` (the register shifted into the machine's last two poses). `emit()` of a state machine now
+  mirrors `evaluate_machine()` whole: the current state, the crossfade or the inertialization, the history; `PoseProgram::
+  machines` lists the machines it evaluated (`MAXIMUM_POSE_MACHINES` 32).
+- **Histories follow the evaluation.** `AnimationGraphInstance::update_for_program()` (no pose here; the machines' history flags
+  kept while programs keep the histories, started over when the evaluation moved to the GPU) and `program_accepted(program)`
+  (the flags `evaluate_machine()` would set: pending inertializations started, histories valid). `update(…, true)` and
+  `evaluate_pose()` start the histories over when programs kept them (the CPU's copies are stale); the previous update's
+  seconds are kept for the evaluation (`m_evaluation_seconds`: `evaluate_pose()` after an update uses what an evaluating update
+  would have used). `state_machine_count()`.
+- **GPU storage.** `register_evaluation(…, state_machines)`; per character 38 floats per joint per state machine (last pose,
+  the one before, offsets and velocities) in a device-local history buffer kept from frame to frame (`evaluation_histories`,
+  2^22 floats; ranges first fit, freed when the character is released or registered again); job words 12–13; the shader ports
+  `rotation_vector()`, `from_rotation_vector()`, Bollo's `inertialize()` and `inertialize_vector()` in the CPU's order.
+- **Measured**: the every-node test now evaluates the inertializing transition on the GPU too (no fallback): palettes within
+  1.2e-6 (Intel) and 9.2e-7 (RTX 5060), positions within 1.3e-6 m over all 110 frames.
+
+

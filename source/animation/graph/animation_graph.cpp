@@ -909,8 +909,88 @@ AnimationGraphInstance::update(float seconds,
                                std::uint32_t source,
                                bool evaluate_pose) noexcept -> GraphUpdateResult
 {
+    GraphUpdateResult result = advance(seconds, events, source);
+
+    // The pose (the histories start over here when programs kept them); without it, histories of inertialization go stale.
+    if (!evaluate_pose || m_program_histories)
+    {
+        reset_histories();
+    }
+    m_program_histories = false;
+    if (evaluate_pose)
+    {
+        evaluate(m_graph->definition().root, 0, result);
+    }
+    finish_update(seconds);
+    return result;
+}
+
+auto
+AnimationGraphInstance::update_for_program(float seconds,
+                                           AnimationEventQueue* events,
+                                           std::uint32_t source) noexcept -> GraphUpdateResult
+{
+    // No pose here; the histories the programs keep go on (none yet: they start over).
+    GraphUpdateResult result = advance(seconds, events, source);
+    if (!m_program_histories)
+    {
+        reset_histories();
+    }
+    finish_update(seconds);
+    return result;
+}
+
+void
+AnimationGraphInstance::program_accepted(const PoseProgram& program) noexcept
+{
+    // What evaluate_machine() records for each machine it evaluates.
+    const AnimationGraphDefinition& definition = m_graph->definition();
+    for (std::uint32_t index = 0; index < program.machine_count; ++index)
+    {
+        MachineState& machine = m_machines[program.machines[index]];
+        if (machine.transition != NO_GRAPH_NODE && definition.transitions[machine.transition].blend == TransitionBlend::INERTIALIZATION)
+        {
+            machine.inertialization_pending = false;
+        }
+        machine.has_velocity_history = machine.has_history;
+        machine.has_history = true;
+    }
+    m_program_histories = true;
+}
+
+void
+AnimationGraphInstance::reset_histories() noexcept
+{
+    for (MachineState& machine : m_machines)
+    {
+        machine.has_history = false;
+        machine.has_velocity_history = false;
+    }
+}
+
+void
+AnimationGraphInstance::finish_update(float seconds) noexcept
+{
+    // Triggers last only one update.
+    const AnimationGraphDefinition& definition = m_graph->definition();
+    for (std::size_t index = 0; index < definition.parameter_count; ++index)
+    {
+        if (definition.parameters[index].kind == ParameterKind::TRIGGER)
+        {
+            m_parameters[index] = 0.0F;
+        }
+    }
+    m_last_seconds = seconds;
+}
+
+auto
+AnimationGraphInstance::advance(float seconds,
+                                AnimationEventQueue* events,
+                                std::uint32_t source) noexcept -> GraphUpdateResult
+{
     const AnimationGraphDefinition& definition = m_graph->definition();
     GraphUpdateResult result;
+    m_evaluation_seconds = m_last_seconds;
 
     // Transitions, weights, clip times.
     update_machines(definition.root, seconds, result);
@@ -951,36 +1031,17 @@ AnimationGraphInstance::update(float seconds,
     {
         result.root_motion = {.position = translation * (1.0F / total), .orientation = normalized(rotation)};
     }
-
-    // The pose; without it, histories of inertialization go stale.
-    if (evaluate_pose)
-    {
-        evaluate(definition.root, 0, result);
-    }
-    else
-    {
-        for (MachineState& machine : m_machines)
-        {
-            machine.has_history = false;
-            machine.has_velocity_history = false;
-        }
-    }
-
-    // Triggers last only one update.
-    for (std::size_t index = 0; index < definition.parameter_count; ++index)
-    {
-        if (definition.parameters[index].kind == ParameterKind::TRIGGER)
-        {
-            m_parameters[index] = 0.0F;
-        }
-    }
-    m_last_seconds = seconds;
     return result;
 }
 
 auto
 AnimationGraphInstance::evaluate_pose() noexcept -> std::uint32_t
 {
+    if (m_program_histories)
+    {
+        reset_histories();
+        m_program_histories = false;
+    }
     GraphUpdateResult result{};
     evaluate(m_graph->definition().root, 0, result);
     return result.clips_sampled;
@@ -994,6 +1055,7 @@ AnimationGraphInstance::emit_program(PoseProgram& program) const noexcept -> boo
     program.mask_count = 0;
     program.snapshot = {};
     program.registers = 0;
+    program.machine_count = 0;
     return emit(m_graph->definition().root, 0, program);
 }
 
@@ -1146,37 +1208,67 @@ AnimationGraphInstance::emit(GraphIndex node_index,
         }
         case GraphNodeKind::STATE_MACHINE:
         {
-            const MachineState& machine = m_machines[m_machine_slots[node_index]];
+            // evaluate_machine(): the current state, then the transition (a crossfade, or the inertialization's offsets from
+            // the machine's history), then the history shifted.
+            const std::uint32_t slot = m_machine_slots[node_index];
+            const MachineState& machine = m_machines[slot];
             if (!emit(definition.states[node.first_state + machine.current].node, output, program))
             {
                 return false;
             }
-            if (machine.transition == NO_GRAPH_NODE)
+            if (machine.transition != NO_GRAPH_NODE)
             {
-                return true;
+                const GraphTransition& transition = definition.transitions[machine.transition];
+                if (transition.blend == TransitionBlend::CROSSFADE && machine.source != NO_GRAPH_NODE && machine.source != machine.current)
+                {
+                    const float fade = curve_weight(transition.curve, machine.transition_elapsed / transition.duration);
+                    if (fade < 1.0F - BLEND_WEIGHT_EPSILON)
+                    {
+                        // The source in output + 1, then both blended in evaluate_machine()'s order: the source first.
+                        if (!emit(definition.states[node.first_state + machine.source].node, output + 1, program))
+                        {
+                            return false;
+                        }
+                        const std::array<std::uint32_t, 2> registers{output + 1, output};
+                        const std::array<float, 2> weights{1.0F - fade, fade};
+                        if (!blend(registers, weights))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else if (transition.blend == TransitionBlend::INERTIALIZATION)
+                {
+                    // Time and duration, the velocity rate and the flags (1: the offsets taken now, 2: from a history) as
+                    // four weights.
+                    if (program.weight_count + 4 > MAXIMUM_POSE_WEIGHTS)
+                    {
+                        return false;
+                    }
+                    const auto first = static_cast<std::uint16_t>(program.weight_count);
+                    const float rate = machine.has_velocity_history && m_evaluation_seconds > 0.0F ? 1.0F / m_evaluation_seconds : 0.0F;
+                    const float flags = (machine.inertialization_pending ? 1.0F : 0.0F) + (machine.has_history ? 2.0F : 0.0F);
+                    for (const float value : {machine.transition_elapsed + m_evaluation_seconds, transition.duration, rate, flags})
+                    {
+                        program.weights[program.weight_count] = value;
+                        program.blend_registers[program.weight_count] = 0;
+                        ++program.weight_count;
+                    }
+                    if (!command({.kind = PoseCommandKind::INERTIALIZE,
+                                  .output = static_cast<std::uint8_t>(output),
+                                  .input = static_cast<std::uint8_t>(slot),
+                                  .operand = first}))
+                    {
+                        return false;
+                    }
+                }
             }
-            const GraphTransition& transition = definition.transitions[machine.transition];
-            if (transition.blend == TransitionBlend::INERTIALIZATION)
-            {
-                return false; // AG1: inertialization offsets and histories on the GPU
-            }
-            if (transition.blend != TransitionBlend::CROSSFADE || machine.source == NO_GRAPH_NODE || machine.source == machine.current)
-            {
-                return true;
-            }
-            const float fade = curve_weight(transition.curve, machine.transition_elapsed / transition.duration);
-            if (fade >= 1.0F - BLEND_WEIGHT_EPSILON)
-            {
-                return true;
-            }
-            // The source in output + 1, then both blended in evaluate_machine()'s order: the source first.
-            if (!emit(definition.states[node.first_state + machine.source].node, output + 1, program))
+            if (program.machine_count >= MAXIMUM_POSE_MACHINES)
             {
                 return false;
             }
-            const std::array<std::uint32_t, 2> registers{output + 1, output};
-            const std::array<float, 2> weights{1.0F - fade, fade};
-            return blend(registers, weights);
+            program.machines[program.machine_count++] = static_cast<std::uint8_t>(slot);
+            return command({.kind = PoseCommandKind::HISTORY, .output = static_cast<std::uint8_t>(output), .input = static_cast<std::uint8_t>(slot)});
         }
     }
     return false;
@@ -1336,7 +1428,7 @@ AnimationGraphInstance::evaluate_machine(GraphIndex node_index,
             {
                 // The offset of the last pose shown from the new state's pose, and the velocity the last two showed.
                 machine.inertialization_pending = false;
-                const float rate = machine.has_velocity_history && m_last_seconds > 0.0F ? 1.0F / m_last_seconds : 0.0F;
+                const float rate = machine.has_velocity_history && m_evaluation_seconds > 0.0F ? 1.0F / m_evaluation_seconds : 0.0F;
                 for (std::uint32_t joint = 0; joint < joints; ++joint)
                 {
                     const auto index = static_cast<JointIndex>(joint);
@@ -1357,7 +1449,7 @@ AnimationGraphInstance::evaluate_machine(GraphIndex node_index,
                 }
             }
             // The offsets decayed to the time since the last pose shown.
-            const float time = machine.transition_elapsed + m_last_seconds;
+            const float time = machine.transition_elapsed + m_evaluation_seconds;
             for (std::uint32_t joint = 0; joint < joints; ++joint)
             {
                 const JointOffset& offset = offsets[joint];
