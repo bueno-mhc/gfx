@@ -13,15 +13,37 @@
 //      closest_point_on_shape() find them (conservative advancement on GJK distances; triangles by Möller–Trumbore; one-sided
 //      triangles hit from the front only);
 //   2. one invocation per pair: its best piece (the nearest; any for an overlap) into the results the CPU reads.
+// A batch (GpuWorldServices::set_query_batch(), AG3): rays and sphere casts the application's requests hold, answered at the
+// end of a step with the same passes — the query (`push.query`) is then a template giving the buffers, each request its own
+// region instance and record (after the single query's) and its sphere's record —:
+//   10. one invocation per request: its nearest distance and collider cleared, its result "no hit";
+//   11. one invocation per request: mode 0 for it (its pairs appended to the batch's);
+//   12. one invocation per pair (after the mid phase over every request's pairs): its pieces tested (mode 1), its best
+//       (mode 2), its request's nearest distance lowered to it (atomicMin of the float's bits: distances are not negative);
+//   13. one invocation per pair hitting at its request's nearest distance: the request's nearest collider lowered to it;
+//   14. one invocation per pair: the one at both writes its request's result (distance in meters, point, normal) — the
+//       nearest hit, ties to the smaller collider slot, as the CPU's queries pick.
 #extension GL_GOOGLE_include_directive : require
 #include "epa.glsl"
 #include "bvh.glsl"
 
 layout(push_constant) uniform Push
 {
-    uint query; // the GpuQuery's buffer
+    uint query; // the GpuQuery's buffer (a batch's template)
     uint mode;
+    uint requests;       // a batch: the requests' buffer,
+    uint requests_first; // its count's word (the requests follow 4 words later: 16 words each),
+    uint outputs;        // the results' buffer,
+    uint outputs_first;  // the first result's word (12 words each),
+    uint keys;           // per request: the nearest distance's bits, the nearest collider,
+    uint capacity;       // requests at most.
 } push;
+
+const uint BATCH_CLEAR = 10U;
+const uint BATCH_WALK = 11U;
+const uint BATCH_PAIRS = 12U;
+const uint BATCH_TIES = 13U;
+const uint BATCH_WRITE = 14U;
 
 // Query kinds (QueryKind in gpu_queries.cpp).
 const uint QUERY_RAY = 0U;
@@ -106,6 +128,68 @@ void load_query()
                   buffers3.z, buffers3.w, sizes.x, sizes.y, sizes.z, int(sizes.w), origin.xyz, origin.w, gpu_vectors[push.query].values[base + 8U].xyz,
                   gpu_vectors[push.query].values[base + 9U], gpu_vectors[push.query].values[base + 10U].xyz, gpu_vectors[push.query].values[base + 11U].xyz,
                   gpu_word_vectors[push.query].values[base + 12U].x);
+}
+
+// ===================================================================================================== a batch's request
+
+// The requests the application wrote (at most the capacity).
+uint request_count()
+{
+    return min(gpu_words[push.requests].words[push.requests_first], push.capacity);
+}
+
+// Request @p request as the query: the template's buffers; its own region instance (after the single query's) and region
+// record, its sphere's record; a ray (a radius of 0: maximum = its length) or a sphere cast (its translation: the direction
+// times the length; maximum 1) with the box it sweeps.
+void load_request(uint request)
+{
+    load_query();
+    const uint at = (push.requests_first + 4U) / 4U + 4U * request;
+    const vec4 origin = gpu_vectors[push.requests].values[at];
+    const vec4 direction = gpu_vectors[push.requests].values[at + 1U];
+    const uvec4 filter_words = gpu_word_vectors[push.requests].values[at + 2U];
+    const uvec4 group = gpu_word_vectors[push.requests].values[at + 3U];
+    query.filter_words = filter_words;
+    query.group = int(group.x);
+    query.region_instance = query.region_instance + 1U + request;
+    query.region_record = query.region_record + request;
+    query.origin = origin.xyz;
+    query.orientation = vec4(0.0, 0.0, 0.0, 1.0);
+    if (direction.w > 0.0)
+    {
+        query.kind = QUERY_CAST;
+        query.shape = query.shape + request;
+        query.direction = direction.xyz * origin.w;
+        query.maximum = 1.0;
+        const vec3 end = origin.xyz + query.direction;
+        query.region_minimum = min(origin.xyz, end) - vec3(direction.w);
+        query.region_maximum = max(origin.xyz, end) + vec3(direction.w);
+    }
+    else
+    {
+        query.kind = QUERY_RAY;
+        query.direction = direction.xyz;
+        query.maximum = origin.w;
+    }
+}
+
+// Whether request @p request asks anything (its flags' bit 0).
+bool request_active(uint request)
+{
+    const uint at = (push.requests_first + 4U) / 4U + 4U * request;
+    return (gpu_word_vectors[push.requests].values[at + 3U].y & 1U) != 0U;
+}
+
+// Request @p request's sphere into its record (kind, radius as the size and the margin, its box).
+void write_sphere(uint record, float radius)
+{
+    const uint base = 6U * record;
+    gpu_word_vectors[shape_records].values[base] = uvec4(SHAPE_SPHERE, 0U, 0U, 0U);
+    gpu_word_vectors[shape_records].values[base + 1U] = uvec4(0U);
+    gpu_word_vectors[shape_records].values[base + 2U] = uvec4(0U);
+    gpu_vectors[shape_records].values[base + 3U] = vec4(radius, 0.0, 0.0, radius);
+    gpu_vectors[shape_records].values[base + 4U] = vec4(-vec3(radius), 0.0);
+    gpu_vectors[shape_records].values[base + 5U] = vec4(vec3(radius), 0.0);
 }
 
 // ===================================================================================================== mode 0: candidates
@@ -667,11 +751,100 @@ void reduce_pair(uint pair)
     gpu_vectors[query.results].values[result + 2U] = gpu_vectors[query.piece_results].values[RESULT_VECTORS * best + 2U];
 }
 
+// A batch's modes (see the file's description).
+void run_batch(uint index)
+{
+    if (push.mode == BATCH_CLEAR)
+    {
+        if (index < push.capacity)
+        {
+            gpu_words[push.keys].words[2U * index] = 0xFFFFFFFFU;
+            gpu_words[push.keys].words[2U * index + 1U] = 0xFFFFFFFFU;
+            gpu_word_vectors[push.outputs].values[push.outputs_first / 4U + 3U * index] = uvec4(0U, 0xFFFFFFFFU, 0U, NO_SUB_SHAPE);
+        }
+        return;
+    }
+    if (push.mode == BATCH_WALK)
+    {
+        if (index >= request_count() || !request_active(index))
+        {
+            return;
+        }
+        load_request(index);
+        if (query.kind == QUERY_CAST)
+        {
+            const uint at = (push.requests_first + 4U) / 4U + 4U * index;
+            write_sphere(query.shape, gpu_vectors[push.requests].values[at + 1U].w);
+        }
+        ray_reach = 0.0;
+        walk_trees(WALK_COLLECT);
+        if (query.kind == QUERY_RAY)
+        {
+            const vec3 end = query.origin + query.direction * ray_reach;
+            query.region_minimum = min(query.origin, end);
+            query.region_maximum = max(query.origin, end);
+        }
+        write_region(query.region_minimum, query.region_maximum);
+        return;
+    }
+    load_query();
+    if (index >= min(gpu_words[query.results].words[RESULT_PAIRS], query.pair_capacity))
+    {
+        return;
+    }
+    const uint request = gpu_words[query.pairs].words[2U * index] - (query.region_instance + 1U);
+    const uint result = RESULT_FIRST + RESULT_VECTORS * index;
+    if (push.mode == BATCH_PAIRS)
+    {
+        load_request(request);
+        const uint first = gpu_words[query.piece_offsets].words[index];
+        const uint count = gpu_words[query.piece_counts].words[index];
+        for (uint slot = first; slot < first + count && slot < query.piece_capacity; ++slot)
+        {
+            test_piece(slot);
+        }
+        reduce_pair(index);
+        const uvec4 head = gpu_word_vectors[query.results].values[result];
+        if (head.w != 0U)
+        {
+            atomicMin(gpu_words[push.keys].words[2U * request], head.z);
+        }
+        return;
+    }
+    const uvec4 head = gpu_word_vectors[query.results].values[result];
+    if (head.w == 0U || head.z != gpu_words[push.keys].words[2U * request])
+    {
+        return;
+    }
+    if (push.mode == BATCH_TIES)
+    {
+        atomicMin(gpu_words[push.keys].words[2U * request + 1U], head.x);
+        return;
+    }
+    if (head.x == gpu_words[push.keys].words[2U * request + 1U])
+    {
+        // The nearest: its distance in meters (a cast's fraction times its length).
+        const uint at = (push.requests_first + 4U) / 4U + 4U * request;
+        const vec4 origin = gpu_vectors[push.requests].values[at];
+        const vec4 direction = gpu_vectors[push.requests].values[at + 1U];
+        const float distance = direction.w > 0.0 ? uintBitsToFloat(head.z) * origin.w : uintBitsToFloat(head.z);
+        const uint answer = push.outputs_first / 4U + 3U * request;
+        gpu_word_vectors[push.outputs].values[answer] = uvec4(1U, head.x, floatBitsToUint(distance), head.y);
+        gpu_vectors[push.outputs].values[answer + 1U] = gpu_vectors[query.results].values[result + 1U];
+        gpu_vectors[push.outputs].values[answer + 2U] = gpu_vectors[query.results].values[result + 2U];
+    }
+}
+
 void main()
 {
     load_query();
     const uint index = gl_GlobalInvocationID.x;
     load_tables(query.tables);
+    if (push.mode >= BATCH_CLEAR)
+    {
+        run_batch(index);
+        return;
+    }
     if (push.mode == 0U)
     {
         if (index != 0U)

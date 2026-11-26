@@ -58,6 +58,19 @@ struct QueryPush
     std::uint32_t mode = 0;
 };
 
+/// The push constants of query.comp's batch modes (10 to 14).
+struct BatchPush
+{
+    std::uint32_t query = 0;
+    std::uint32_t mode = 0;
+    std::uint32_t requests = 0;
+    std::uint32_t requests_first = 0;
+    std::uint32_t outputs = 0;
+    std::uint32_t outputs_first = 0;
+    std::uint32_t keys = 0;
+    std::uint32_t capacity = 0;
+};
+
 /// The results' header: pairs found, pieces, box results, overflow flags (one vector), a closest point's reach (a second
 /// vector), then the results.
 constexpr std::uint32_t RESULT_HEADER_WORDS = 4;
@@ -147,7 +160,11 @@ GpuXpbdBackend::run_commands(CommandBuffer* commands)
     // One submission signaling the next timeline value, waited for on the calling thread.
     const std::array command_buffers{(commands != nullptr ? commands : m_command_buffer.get())->handle()};
     const std::array signals{TimelineSemaphoreSignal{.semaphore = m_timeline->handle(), .value = m_submitted + 1}};
-    const std::array batches{SubmitDescription{.command_buffers = command_buffers, .timeline_signals = signals}};
+    const std::array waits{m_next_step_wait.value_or(TimelineSemaphoreWait{})};
+    const std::array batches{SubmitDescription{.command_buffers = command_buffers,
+                                               .timeline_waits = std::span{waits}.first(m_next_step_wait ? 1U : 0U),
+                                               .timeline_signals = signals}};
+    m_next_step_wait.reset();
     {
         PROFILE_SCOPE("GPU XPBD: submit");
         m_queue->submit(batches);
@@ -164,7 +181,9 @@ void
 GpuXpbdBackend::submit_part(CommandBuffer& commands)
 {
     const std::array command_buffers{commands.handle()};
-    const std::array batches{SubmitDescription{.command_buffers = command_buffers}};
+    const std::array waits{m_next_step_wait.value_or(TimelineSemaphoreWait{})};
+    const std::array batches{SubmitDescription{.command_buffers = command_buffers, .timeline_waits = std::span{waits}.first(m_next_step_wait ? 1U : 0U)}};
+    m_next_step_wait.reset();
     PROFILE_SCOPE("GPU XPBD: submit a part");
     m_queue->submit(batches);
 }
@@ -284,6 +303,132 @@ GpuXpbdBackend::query_results() noexcept -> std::span<const GpuQueryResult>
     std::memcpy(header.data(), bytes.data(), sizeof(header));
     const auto* results = reinterpret_cast<const GpuQueryResult*>(bytes.data() + RESULT_HEADER_BYTES);
     return {results, std::min(std::max(header[0], header[2]), GPU_XPBD_QUERY_PAIRS)};
+}
+
+// ===================================================================================================== the query batch
+
+void
+GpuXpbdBackend::set_query_batch(const GpuQueryBatchDescription& batch)
+{
+    // Checked; records for the requests' regions and spheres (consecutive: a larger batch adds a new run of them); the
+    // instances its regions take; its pairs, answers and keys.
+    if (batch.capacity > GPU_XPBD_MAXIMUM_BATCH || (batch.capacity > 0 && (batch.requests == nullptr || batch.results == nullptr))
+        || batch.requests_offset % 16 != 0 || batch.results_offset % 16 != 0)
+    {
+        throw PhysicsError({.backend = identity(),
+                            .operation = "GpuWorldServices::set_query_batch",
+                            .problem = std::format("a batch of {} requests (at most {}), {} buffers, offsets {} and {} (16-byte aligned)", batch.capacity,
+                                                   GPU_XPBD_MAXIMUM_BATCH, batch.requests != nullptr && batch.results != nullptr ? "both" : "missing",
+                                                   batch.requests_offset, batch.results_offset),
+                            .suggestion = "give both buffers, 16-byte aligned offsets and at most GPU_XPBD_MAXIMUM_BATCH requests"});
+    }
+    const std::scoped_lock lock{m_query_mutex};
+    m_batch = batch;
+    if (batch.capacity == 0)
+    {
+        return;
+    }
+    if (batch.capacity > m_batch_records_capacity)
+    {
+        const std::shared_ptr<const Shape> placeholder = make_shape(BoxShape{});
+        GpuNarrowPhase& narrow_phase = m_solver.narrow_phase();
+        m_batch_records = narrow_phase.add_shape(*placeholder);
+        for (std::uint32_t record = 1; record < 2 * batch.capacity; ++record)
+        {
+            (void)narrow_phase.add_shape(*placeholder);
+        }
+        m_batch_records_capacity = batch.capacity;
+    }
+    m_solver.reserve_query_regions(1 + batch.capacity);
+    const std::uint32_t pairs = batch.capacity * GPU_XPBD_BATCH_PAIRS_PER_REQUEST;
+    m_batch_pairs = m_device.create_buffer({.size = std::uint64_t{pairs} * sizeof(GpuPair), .usage = BufferUsage::STORAGE, .debug_name = "GPU physics: batch pairs"});
+    m_batch_answers = m_device.create_buffer({.size = 2 * sizeof(GpuVector) + std::uint64_t{pairs} * sizeof(GpuQueryResult),
+                                              .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                              .debug_name = "GPU physics: batch answers"});
+    m_batch_keys = m_device.create_buffer({.size = std::uint64_t{batch.capacity} * 8, .usage = BufferUsage::STORAGE, .debug_name = "GPU physics: batch keys"});
+    m_batch_template.reserve(m_device, sizeof(GpuQuery), m_retired);
+    m_layouts_dirty = true; // the next step lays the instances out again (and is not a resting one)
+}
+
+void
+GpuXpbdBackend::wait_before_next_step(TimelineSemaphoreHandle semaphore,
+                                      std::uint64_t value) noexcept
+{
+    m_next_step_wait = TimelineSemaphoreWait{.semaphore = semaphore, .value = value};
+}
+
+auto
+GpuXpbdBackend::step_signal() const noexcept -> TimelineSemaphoreWait
+{
+    return {.semaphore = m_timeline->handle(), .value = m_submitted};
+}
+
+void
+GpuXpbdBackend::record_batch(ComputeRecorder& recorder)
+{
+    // The tree of the step's poses (the triggers' passes rebuilt it when there are triggers), the template, the passes.
+    PROFILE_SCOPE("GPU XPBD: record the query batch");
+    GpuNarrowPhase& narrow_phase = m_solver.narrow_phase();
+    if (m_batch.capacity == 0 || m_query_pipeline == nullptr || !narrow_phase.uploaded())
+    {
+        return;
+    }
+    recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+    if (m_solver.trigger_capacity() == 0)
+    {
+        m_solver.record_query_tree(recorder);
+    }
+    const GpuQueryLayout layout = m_solver.query_layout();
+    const std::uint32_t pairs = m_batch.capacity * GPU_XPBD_BATCH_PAIRS_PER_REQUEST;
+    const std::uint32_t pieces = std::min(narrow_phase.reserved_manifolds(), std::max(pairs, GPU_XPBD_QUERY_PIECES));
+    const GpuPieceSpans spans = narrow_phase.piece_spans();
+    const GpuQuery query{.kind = std::to_underlying(QueryKind::RAY),
+                         .pair_capacity = pairs,
+                         .region_instance = layout.region_instance,
+                         .trees = layout.trees,
+                         .tables = layout.tables,
+                         .colliders = layout.colliders,
+                         .collider_list = layout.collider_list,
+                         .instances = layout.instances,
+                         .boxes = layout.boxes,
+                         .moving_header = layout.moving_header,
+                         .moving_nodes = layout.moving_nodes,
+                         .static_header = layout.static_header,
+                         .static_nodes = layout.static_nodes,
+                         .pairs = m_batch_pairs->bindless_index().value(),
+                         .results = m_batch_answers->bindless_index().value(),
+                         .sub_pairs = spans.sub_pairs.buffer,
+                         .piece_counts = spans.counts.buffer,
+                         .piece_offsets = spans.offsets.buffer,
+                         .piece_results = m_query_pieces->bindless_index().value(),
+                         .piece_capacity = std::min(pieces, GPU_XPBD_QUERY_PIECES),
+                         .moving_count = layout.moving_count,
+                         .static_count = layout.static_count,
+                         .shape = m_batch_records + m_batch.capacity,
+                         .region = {m_batch_records, 0, 0, 0}};
+    std::memcpy(m_batch_template.bytes().data(), &query, sizeof(query));
+    m_batch_template.buffer().flush_mapped_range();
+    recorder.fill_buffer(m_batch_answers->handle(), 0, 2 * sizeof(GpuVector), 0);
+    recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+    const BatchPush base{.query = m_batch_template.index(),
+                         .requests = m_batch.requests->bindless_index().value(),
+                         .requests_first = static_cast<std::uint32_t>(m_batch.requests_offset / 4),
+                         .outputs = m_batch.results->bindless_index().value(),
+                         .outputs_first = static_cast<std::uint32_t>(m_batch.results_offset / 4),
+                         .keys = m_batch_keys->bindless_index().value(),
+                         .capacity = m_batch.capacity};
+    const auto batch_pass = [&](std::uint32_t mode, std::uint32_t count) {
+        BatchPush push = base;
+        push.mode = mode;
+        record_pass(recorder, *m_query_pipeline, push, workgroups(count));
+    };
+    batch_pass(10, m_batch.capacity);
+    batch_pass(11, m_batch.capacity);
+    narrow_phase.pieces(recorder, GpuSpan{.buffer = layout.instances, .first = 0}, span_of(*m_batch_pairs), {.maximum = pairs, .word = span_of(*m_batch_answers, 0)},
+                        span_of(*m_batch_answers, 1), query.piece_capacity, 0.0F);
+    batch_pass(12, pairs);
+    batch_pass(13, pairs);
+    batch_pass(14, pairs);
 }
 
 // ===================================================================================================== the collider trees

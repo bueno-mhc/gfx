@@ -220,6 +220,13 @@ unavailable_reason() -> std::string
 }
 
 auto
+gpu_world_services(PhysicsWorld& world) noexcept -> GpuWorldServices*
+{
+    auto* stepped = dynamic_cast<SteppedWorld*>(&world);
+    return stepped != nullptr ? dynamic_cast<GpuWorldServices*>(&stepped->world_backend()) : nullptr;
+}
+
+auto
 create_physics_world(const PhysicsWorldDescription& description,
                      const GpuXpbdDescription& settings) -> std::unique_ptr<PhysicsWorld>
 {

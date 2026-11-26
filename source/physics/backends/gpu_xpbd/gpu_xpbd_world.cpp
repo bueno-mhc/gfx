@@ -1534,6 +1534,17 @@ GpuXpbdBackend::simulate(float seconds,
         m_particle_count == 0 && !soft_bodies && std::ranges::none_of(m_triggers, [](const TriggerEntry& trigger) { return trigger.handle.is_valid(); }))
     {
         PROFILE_SCOPE("GPU XPBD: a resting step");
+        if (m_batch.capacity > 0)
+        {
+            // The query batch still answers (its requests move with the characters).
+            m_command_pool->reset();
+            {
+                ComputeRecorder recorder{*m_command_buffer};
+                record_batch(recorder);
+            }
+            run_commands();
+            m_query_tree_current = true;
+        }
         pending.statistics.pairs = 0;
         pending.statistics.contacts = pending.configuration.report_contacts ? read_contacts(pending, 0) : 0;
         if (!pending.configuration.report_contacts)
@@ -1716,7 +1727,7 @@ GpuXpbdBackend::simulate(float seconds,
             PROFILE_SCOPE("GPU XPBD: trigger events");
             read_triggers(pending, counts.trigger_overlaps);
         }
-        m_query_tree_current = m_solver.trigger_capacity() > 0;
+        m_query_tree_current = m_solver.trigger_capacity() > 0 || m_batch.capacity > 0;
         m_solver.complete_step(counts);
         m_lists_changed = false;
         pending.statistics.pairs = counts.candidates;
@@ -1987,6 +1998,7 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     m_phases.mark(recorder, StepPhase::EVENTS);
     m_solver.record_reports(recorder, pending.configuration.report_contacts);
     m_solver.record_triggers(recorder);
+    record_batch(recorder);
 
     // COMPACT_READBACK: the bodies whose state may have changed (awake or kinematic now, woken, fallen asleep, patched),
     // listed in slot order and gathered; the step copies the last step's count and a margin of them, the reports the last

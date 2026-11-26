@@ -781,6 +781,18 @@ inline constexpr std::uint32_t GPU_XPBD_QUERY_PAIRS = 4096;
 ///        abstraction answers).
 inline constexpr std::uint32_t GPU_XPBD_QUERY_PIECES = 16384;
 
+/// @brief Requests a GPU world's query batch holds at most (gpu_xpbd::GpuQueryBatchDescription::capacity).
+inline constexpr std::uint32_t GPU_XPBD_MAXIMUM_BATCH = 4096;
+
+/// @brief Bytes of a query batch's header (its request count, then padding), of a request and of a result.
+inline constexpr std::uint32_t GPU_XPBD_BATCH_HEADER_BYTES = 16;
+inline constexpr std::uint32_t GPU_XPBD_BATCH_REQUEST_BYTES = 64;
+inline constexpr std::uint32_t GPU_XPBD_BATCH_RESULT_BYTES = 48;
+
+/// @brief Colliders a query batch's request meets on average, at most (its pairs: this times its capacity; past them, hits are
+///        missed).
+inline constexpr std::uint32_t GPU_XPBD_BATCH_PAIRS_PER_REQUEST = 8;
+
 } // namespace gfx::physics
 
 export namespace gfx::camera

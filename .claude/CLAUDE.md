@@ -1571,6 +1571,15 @@ Original hard requirements (from the user's initial specification):
   swing_twist, project_onto_limit, two-bone, FABRIK + 3×3 single-precision DLS refinement, look-at). Two-bone 3.6e-6, look-at 6e-7;
   FABRIK may take another equally good path on threshold frames (test checks reach within 1 mm, ≤ 10 % such frames). 500 chars
   ×3 chains: RTX +0.04 ms GPU; Intel +4 ms. Gotcha: a test loop variable named `run` hides the fixture's run<>().
+- **Animation on the GPU AG3 as built (2026-11-26)** — design doc §6 "AG3 as built" (3 deviations). gfx.physics.gpu_xpbd
+  `:settings`: `GpuQueryBatchDescription`, abstract `GpuWorldServices` (set_query_batch / wait_before_next_step / step_signal),
+  `gpu_world_services(PhysicsWorld&)` (dynamic_cast via SteppedWorld::world_backend()); physics enums GPU_XPBD_MAXIMUM_BATCH 4096,
+  GPU_XPBD_BATCH_HEADER/REQUEST/RESULT_BYTES 16/64/48, GPU_XPBD_BATCH_PAIRS_PER_REQUEST 8. Backend: `record_batch()` after
+  record_triggers() in record_step() and alone in resting steps; query.comp modes 10–14 (BatchPush 8 words; load_request()
+  merges the template + the request; region instance = region_instance + 1 + request, records m_batch_records + request,
+  spheres after them); solver `reserve_query_regions()`; m_next_step_wait consumed by run_commands()/submit_part(). Request/result
+  buffers must be CONCURRENT across queue families. Test: batch = backend single queries exactly (GJK normals not unit length:
+  compare components). Avoided CMakeLists edits (VS Code's CMake Tools resets build/debug on them): new API in existing files.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain

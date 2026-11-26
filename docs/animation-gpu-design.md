@@ -206,5 +206,36 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   spine with swing-twist and hinge limits and targets in and out of reach, a look-at; each alone then together, 180 frames);
   the crowd measurement with chains.
 
+### AG3 as built (2026-11-26)
+
+- **API** (`gfx.physics.gpu_xpbd`, exported partition `:settings`): `GpuQueryBatchDescription` {requests buffer and
+  offset (a count word in a 16-byte header, then 64 bytes per request: origin, length, unit direction, radius — 0 a ray, else
+  a sphere cast —, the filter's category and mask (64 bits each), group, flags bit 0 "answered"), results buffer and offset
+  (48 bytes each: hit, collider slot, distance along the direction, sub-shape; point; normal), capacity ≤
+  `GPU_XPBD_MAXIMUM_BATCH` 4096}; abstract `GpuWorldServices` {`set_query_batch()`, `wait_before_next_step(semaphore,
+  value)`, `step_signal()`}; `gpu_world_services(PhysicsWorld&)` (null for other backends: `dynamic_cast` through
+  `SteppedWorld::world_backend()`). `GpuXpbdBackend` implements it. Constants `GPU_XPBD_BATCH_HEADER_BYTES` 16,
+  `_REQUEST_BYTES` 64, `_RESULT_BYTES` 48, `_PAIRS_PER_REQUEST` 8.
+- **In the step** (not recorded into the application's command buffer as D6 said: the world's buffers stay on its own
+  queue and thread): `record_step()` records the batch after the triggers' passes — the moving tree of the step's poses
+  (unless the triggers rebuilt it), a template query (the buffers, the first region instance and record, the first sphere
+  record), `query.comp`'s new modes 10 (clear the per-request keys and results), 11 (per request: mode 0's tree walk, its
+  sphere's record written), the narrow phase's mid phase over every request's pairs, 12 (per pair: its pieces tested,
+  its best, `atomicMin` of the request's nearest distance bits), 13 (ties: the smaller collider slot) and 14 (the winner
+  writes the request's result, a cast's fraction times its length). A resting step (RESTING_STEPS) runs the batch alone.
+  Per request a region instance (the solver reserves `1 + capacity` instances after the triggers': `reserve_query_regions()`)
+  and two shape records (region, sphere) added once per capacity. The first submission after `wait_before_next_step()`
+  waits for the given value.
+- **Deviations.** (1) Run by the world at its steps' end, not recorded by the application (D6). (2) Requests and results
+  buffers written or read by another queue family must be made `SharingMode::CONCURRENT` (documented). (3) Past
+  `capacity × GPU_XPBD_BATCH_PAIRS_PER_REQUEST` pairs or the narrow phase's pieces, hits are missed (no per-request
+  overflow flag yet: ground probes need few).
+- **Test** `GpuXpbdEventTest.QueryBatchesAnswerAtTheEndOfEachStepAsTheBackendsQueries` (× 2 GPUs × 2 solver modes): 256
+  rays and sphere casts over the query scene of every shape kind (some filtered to LAYER_3, some not answered), twice:
+  every result equals the backend's own query (hit, collider, distance within 1e-5, sub-shape, normal within 1e-5). Found
+  while writing it: the backend's GJK normals are not exactly unit length (a cylinder hit's 2e-4 short), so normals are
+  compared component by component.
+
+
 
 

@@ -377,6 +377,7 @@ struct GpuConstraintSolver::State
     GpuArray colliders{"GPU physics: colliders", sizeof(GpuCollider)};
     GpuArray collider_list{"GPU physics: collider lists", sizeof(std::uint32_t)};
     GpuArray instances{"GPU physics: instances", sizeof(GpuInstance)};
+    std::uint32_t query_regions = 1; ///< Instances after the colliders' and triggers' for queries' regions.
     GpuArray boxes{"GPU physics: boxes", 2 * sizeof(GpuVector)};
     GpuArray raw_pairs{"GPU physics: tree pairs", sizeof(GpuPair)};
     GpuArray pair_flags{"GPU physics: pair flags", sizeof(std::uint32_t)};
@@ -602,7 +603,7 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
     {
         grow(state.reach_boxes, instances);
     }
-    grow(state.instances, instances + 1);
+    grow(state.instances, instances + state.query_regions);
     grow(state.boxes, instances);
     for (GpuArray* array : {&state.raw_pairs, &state.pair_flags, &state.pair_indices})
     {
@@ -1307,6 +1308,12 @@ GpuConstraintSolver::query_layout() const -> GpuQueryLayout
             .static_count = state.statics,
             .region_instance = state.moving + state.statics + state.triggers,
             .trees = (moving ? 1U : 0U) | (statics ? 2U : 0U)};
+}
+
+void
+GpuConstraintSolver::reserve_query_regions(std::uint32_t regions) noexcept
+{
+    m_state->query_regions = std::max(regions, 1U);
 }
 
 auto

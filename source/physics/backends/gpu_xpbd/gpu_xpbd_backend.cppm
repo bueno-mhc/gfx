@@ -228,7 +228,7 @@ private:
 };
 
 /// The GPU backend.
-class GpuXpbdBackend final : public SteppedWorldBackend, private HandleIssuer
+class GpuXpbdBackend final : public SteppedWorldBackend, public GpuWorldServices, private HandleIssuer
 {
 public:
     /// @param owned     The instance and device the world owns (or nothing).
@@ -437,6 +437,16 @@ private:
     /// The results run_query() left (the header's counts, then the results).
     [[nodiscard]] auto query_results() noexcept -> std::span<const GpuQueryResult>;
 
+    /// Records the query batch's passes (AG3) at the end of a step: the tree of the step's poses (unless the triggers'
+    /// left it), the template, the passes 10 to 14 of query.comp around the mid phase.
+    void record_batch(ComputeRecorder& recorder);
+
+    // GpuWorldServices.
+    void set_query_batch(const GpuQueryBatchDescription& batch) override;
+    void wait_before_next_step(TimelineSemaphoreHandle semaphore,
+                               std::uint64_t value) noexcept override;
+    [[nodiscard]] auto step_signal() const noexcept -> TimelineSemaphoreWait override;
+
 
     /// Reads the @p reported contacts of the step: the touching pairs and their contacts into @p pending (with last step's
     /// pairs whose bodies all rest: the GPU skipped them), BEGIN and HIT for the pairs that began, END for those that ended.
@@ -558,6 +568,17 @@ private:
     HostBuffer m_query_results{"query results", MemoryLocation::HOST_READBACK, BufferUsage::TRANSFER_DESTINATION};
     std::array<std::uint32_t, 2> m_query_records{};
     bool m_query_tree_current = false;
+
+    // The query batch (AG3): its description, its records (the requests' regions, then their spheres), its pairs, answers
+    // and per-request keys, its template; the wait the next step's first submission makes.
+    GpuQueryBatchDescription m_batch{};
+    std::uint32_t m_batch_records = 0;          ///< The first region record (capacity of them, then capacity spheres).
+    std::uint32_t m_batch_records_capacity = 0; ///< Requests the records were added for.
+    std::unique_ptr<Buffer> m_batch_pairs{};
+    std::unique_ptr<Buffer> m_batch_answers{};
+    std::unique_ptr<Buffer> m_batch_keys{};
+    HostBuffer m_batch_template{"query batch template", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
+    std::optional<TimelineSemaphoreWait> m_next_step_wait{};
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};

@@ -71,6 +71,9 @@ export namespace gfx::physics::gpu_xpbd
 ///        least, has them all).
 [[nodiscard]] auto stage_coverage() noexcept -> std::span<const profiler::StageCoverage>;
 
+/// @brief The GPU world services of @p world (a world of this backend), or null for another backend's world.
+[[nodiscard]] auto gpu_world_services(PhysicsWorld& world) noexcept -> GpuWorldServices*;
+
 /// @brief What the GPU worlds made on @p device with GpuOptimization::SHARED_PIPELINES share now: how many hold the
 ///        device's pipelines, how many pipelines were made, whether they came from a cache file.
 [[nodiscard]] auto shared_pipeline_statistics(const Device& device) -> SharedPipelineStatistics;

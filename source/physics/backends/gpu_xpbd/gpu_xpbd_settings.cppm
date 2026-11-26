@@ -4,6 +4,8 @@ export module gfx.physics.gpu_xpbd:settings;
 
 import std;
 import gfx.enums;
+import gfx.handles;
+import gfx.interface;
 import gfx.physics.enums;
 
 export namespace gfx::physics::gpu_xpbd
@@ -16,6 +18,46 @@ struct GpuXpbdVariants
     GpuVariantChoice integer64_atomics = GpuVariantChoice::AUTOMATIC; ///< 64-bit atomics on the factory's device when the GPU has
                                                                       ///< them. Reported only: no pass uses them (queries pick their
                                                                       ///< nearest hit on the CPU).
+};
+
+/// @brief Rays and sphere casts a GPU world answers at the end of each of its steps (GpuWorldServices::set_query_batch()):
+///        requests written before the step — by the application's GPU passes (the animation's ground probes) or its CPU —,
+///        results read after it, with no CPU work and no readback. Each result is the nearest hit as the backend's own
+///        queries (QueryEngine::BACKEND) find it, ties to the smaller collider slot.
+struct GpuQueryBatchDescription
+{
+    const Buffer* requests = nullptr; ///< At requests_offset: the request count (a word; GPU_XPBD_BATCH_HEADER_BYTES), then
+                                      ///< GPU_XPBD_BATCH_REQUEST_BYTES per request: origin (3 floats), length; unit direction
+                                      ///< (3 floats), radius (0: a ray, else a sphere cast); the filter's category and mask (64
+                                      ///< bits each, low words first); its group (int), flags (bit 0: answered), 2 unused words.
+    std::uint64_t requests_offset = 0; ///< 16-byte aligned.
+    const Buffer* results = nullptr;  ///< At results_offset: GPU_XPBD_BATCH_RESULT_BYTES per request: hit (a word: 0 or 1), the
+                                      ///< collider's slot (its handle's index), the distance along the direction (float bits),
+                                      ///< the sub-shape; the point (3 floats, 0); the surface's normal (3 floats, 0).
+    std::uint64_t results_offset = 0; ///< 16-byte aligned.
+    std::uint32_t capacity = 0;       ///< Requests at most (GPU_XPBD_MAXIMUM_BATCH at most; 0: no batch).
+};
+
+/// @brief What a GPU world offers the other users of its device (gpu_world_services()): backend-specific, between steps.
+class GpuWorldServices
+{
+public:
+    virtual ~GpuWorldServices() = default;
+
+    /// @brief Answers @p batch's requests at the end of every step from now on (a capacity of 0: no more). Its buffers must be
+    ///        storage buffers of the world's device that outlive the batch, made with SharingMode::CONCURRENT when a queue of
+    ///        another family than the world's writes or reads them. Call between steps.
+    /// @throws PhysicsError for a capacity past GPU_XPBD_MAXIMUM_BATCH, a missing buffer or an offset not 16-byte aligned.
+    virtual void set_query_batch(const GpuQueryBatchDescription& batch) = 0;
+
+    /// @brief The next step's GPU work (its first submission) waits for @p semaphore to reach @p value — the submission that
+    ///        wrote the batch's requests. Call between steps.
+    virtual void wait_before_next_step(TimelineSemaphoreHandle semaphore,
+                                       std::uint64_t value) noexcept = 0;
+
+    /// @brief The world's timeline semaphore and the value its last step signaled: work reading the batch's results waits
+    ///        for it.
+    [[nodiscard]] virtual auto step_signal() const noexcept -> TimelineSemaphoreWait = 0;
 };
 
 /// @brief The backend's own settings (those PhysicsWorldDescription has no place for); worlds made by the factory use

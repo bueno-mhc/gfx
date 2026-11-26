@@ -3,7 +3,8 @@
 // scene on both backends begins the same pairs within a step or two), contacts_of() from the body's side for awake and
 // sleeping bodies, a destroyed collider's touches ended, hits bouncing off within a step reported, collider flags turning
 // events off; trigger ENTER, STAY and EXIT as the reference backend reports them; the step's phases timed on the GPU; every
-// BACKEND query against the abstraction's answer on a scene of every shape kind, and the queries' filters.
+// BACKEND query against the abstraction's answer on a scene of every shape kind, and the queries' filters; query batches
+// (AG3: rays and sphere casts answered at the end of each step, as the backend's queries answer them).
 #include "vulkan_test.hpp"
 
 import gfx.physics;
@@ -670,6 +671,158 @@ TEST_P(GpuXpbdEventTest, ShapeQueriesMatchTheAbstractions)
     EXPECT_GT(overlaps, 10);
     EXPECT_GT(casts_rounded_otherwise, 0) << "every cast bit for bit the abstraction's";
     EXPECT_GT(closest_rounded_otherwise, 0) << "every closest point bit for bit the abstraction's";
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+/// A query batch's request (GPU_XPBD_BATCH_REQUEST_BYTES) and result (GPU_XPBD_BATCH_RESULT_BYTES).
+struct BatchRequest
+{
+    std::array<float, 4> origin{};
+    std::array<float, 4> direction{};
+    std::array<std::uint32_t, 4> filter{};
+    std::array<std::uint32_t, 4> flags{};
+};
+static_assert(sizeof(BatchRequest) == GPU_XPBD_BATCH_REQUEST_BYTES);
+
+struct BatchResult
+{
+    std::array<std::uint32_t, 4> head{};
+    std::array<float, 4> point{};
+    std::array<float, 4> normal{};
+};
+static_assert(sizeof(BatchResult) == GPU_XPBD_BATCH_RESULT_BYTES);
+
+/// The slot (handle index) of @p collider, as its text names it.
+auto
+slot_of(ColliderHandle collider) -> std::uint32_t
+{
+    const std::string text = std::format("{}", collider);
+    const std::size_t at = text.find("index ");
+    return at == std::string::npos ? 0xFFFFFFFFU : static_cast<std::uint32_t>(std::stoul(text.substr(at + 6)));
+}
+
+TEST_P(GpuXpbdEventTest, QueryBatchesAnswerAtTheEndOfEachStepAsTheBackendsQueries)
+{
+    // 256 requests — rays and sphere casts from random points toward random targets, some seeing only LAYER_3, some not
+    // answered — written by the CPU before a step, answered by the GPU at its end with no CPU work: each result is the
+    // backend's own query's (the same collider, distance, sub-shape, normal: the same passes); twice, the requests moved
+    // between the steps.
+    QueryScene scene = query_scene(this->scene());
+    PhysicsWorld& world = *scene.world.world;
+    gpu::GpuWorldServices* services = gpu::gpu_world_services(world);
+    ASSERT_NE(services, nullptr);
+    constexpr std::uint32_t COUNT = 256;
+    std::unique_ptr<gfx::Buffer> requests = m_device->create_buffer({.size = GPU_XPBD_BATCH_HEADER_BYTES + COUNT * GPU_XPBD_BATCH_REQUEST_BYTES,
+                                                                     .usage = gfx::BufferUsage::STORAGE,
+                                                                     .location = gfx::MemoryLocation::HOST_UPLOAD,
+                                                                     .sharing = gfx::SharingMode::CONCURRENT,
+                                                                     .debug_name = "batch requests"});
+    std::unique_ptr<gfx::Buffer> results = m_device->create_buffer({.size = COUNT * GPU_XPBD_BATCH_RESULT_BYTES,
+                                                                    .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::TRANSFER_SOURCE,
+                                                                    .sharing = gfx::SharingMode::CONCURRENT,
+                                                                    .debug_name = "batch results"});
+    services->set_query_batch({.requests = requests.get(), .results = results.get(), .capacity = COUNT});
+    const std::shared_ptr<const Shape> sphere = sphere_shape(0.15F);
+    std::mt19937 generator{11};
+    std::uniform_real_distribution<float> coordinate{-8.0F, 8.0F};
+    std::uniform_real_distribution<float> height{-0.5F, 4.0F};
+    int hits = 0;
+    int casts = 0;
+    for (int round = 0; round < 2; ++round)
+    {
+        // The requests, then the step.
+        std::vector<BatchRequest> list(COUNT);
+        std::vector<QueryOptions> options(COUNT);
+        for (std::uint32_t index = 0; index < COUNT; ++index)
+        {
+            const Vector3 start{.x = coordinate(generator), .y = height(generator) + 2.0F, .z = coordinate(generator) * 0.6F};
+            const Vector3 target{.x = coordinate(generator), .y = height(generator), .z = coordinate(generator) * 0.6F};
+            const Ray ray = Ray::from_points(start, target);
+            const float length = gfx::length(target - start) * 1.2F;
+            const float radius = index % 3 == 0 ? 0.15F : 0.0F;
+            options[index] = index % 9 == 0 ? QueryOptions{.filter = {.category = ALL_LAYERS, .mask = LayerMask::LAYER_3}} : QueryOptions{};
+            const auto category = std::to_underlying(options[index].filter.category);
+            const auto mask = std::to_underlying(options[index].filter.mask);
+            list[index] = {.origin = {ray.origin.x, ray.origin.y, ray.origin.z, length},
+                           .direction = {ray.direction.x, ray.direction.y, ray.direction.z, radius},
+                           .filter = {static_cast<std::uint32_t>(category), static_cast<std::uint32_t>(category >> 32U), static_cast<std::uint32_t>(mask),
+                                      static_cast<std::uint32_t>(mask >> 32U)},
+                           .flags = {static_cast<std::uint32_t>(options[index].filter.group), index % 31 == 5 ? 0U : 1U, 0U, 0U}};
+        }
+        const std::span<std::byte> mapped = requests->mapped_memory();
+        const std::uint32_t count = COUNT;
+        std::memcpy(mapped.data(), &count, sizeof(count));
+        std::memcpy(mapped.data() + GPU_XPBD_BATCH_HEADER_BYTES, list.data(), list.size() * sizeof(BatchRequest));
+        requests->flush_mapped_range();
+        const std::uint64_t before = services->step_signal().value;
+        world.step(STEP);
+        EXPECT_GT(services->step_signal().value, before);
+        const std::vector<BatchResult> answers = read_buffer<BatchResult>(*results, COUNT, gfx::ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+
+        // Each against the backend's own query at the step's poses.
+        for (std::uint32_t index = 0; index < COUNT; ++index)
+        {
+            const BatchRequest& request = list[index];
+            const BatchResult& answer = answers[index];
+            if (request.flags[1] == 0)
+            {
+                EXPECT_EQ(answer.head[0], 0U) << "request " << index << " was not to be answered";
+                continue;
+            }
+            const Vector3 origin{.x = request.origin[0], .y = request.origin[1], .z = request.origin[2]};
+            const Vector3 direction{.x = request.direction[0], .y = request.direction[1], .z = request.direction[2]};
+            const float length = request.origin[3];
+            QueryOptions query = options[index];
+            query.engine = QueryEngine::BACKEND;
+            bool expected_hit = false;
+            ColliderHandle collider{};
+            float distance = 0.0F;
+            Vector3 normal{};
+            std::uint32_t sub_shape = NO_SUB_SHAPE;
+            if (request.direction[3] > 0.0F)
+            {
+                ++casts;
+                const QueryResult<ShapeCastHit> hit = world.shape_cast(*sphere, {.position = origin}, direction * length, query);
+                expected_hit = hit.has_value();
+                if (hit)
+                {
+                    collider = hit->collider;
+                    distance = hit->fraction * length;
+                    normal = hit->normal;
+                    sub_shape = hit->sub_shape;
+                }
+            }
+            else
+            {
+                const QueryResult<RayHit> hit = world.ray_cast({.origin = origin, .direction = direction}, length, query);
+                expected_hit = hit.has_value();
+                if (hit)
+                {
+                    collider = hit->collider;
+                    distance = hit->distance;
+                    normal = hit->normal;
+                    sub_shape = hit->sub_shape;
+                }
+            }
+            ASSERT_EQ(answer.head[0] != 0U, expected_hit) << "request " << index << ", round " << round;
+            if (!expected_hit)
+            {
+                continue;
+            }
+            ++hits;
+            EXPECT_EQ(answer.head[1], slot_of(collider)) << "request " << index;
+            EXPECT_NEAR(std::bit_cast<float>(answer.head[2]), distance, 1.0e-5F * std::max(1.0F, distance)) << "request " << index;
+            EXPECT_EQ(answer.head[3], sub_shape) << "request " << index;
+            EXPECT_TRUE(gfx::approximately_equal(Vector3{.x = answer.normal[0], .y = answer.normal[1], .z = answer.normal[2]}, normal, 1.0e-5F))
+                << "request " << index;
+        }
+    }
+    EXPECT_GT(hits, 100);
+    EXPECT_GT(casts, 100);
+
+    // No more batch: steps leave the results alone.
+    services->set_query_batch({});
+    world.step(STEP);
     EXPECT_TRUE(take_validation_messages().empty());
 }
 

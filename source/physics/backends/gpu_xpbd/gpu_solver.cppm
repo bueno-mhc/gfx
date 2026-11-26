@@ -439,6 +439,10 @@ public:
     /// at its final pose, their boxes (no growth), the moving tree rebuilt from them.
     void record_query_tree(ComputeRecorder& recorder);
 
+    /// @brief Instances queries' regions take after the colliders' and triggers' (1 for the single query, 1 + a batch's
+    ///        capacity with one): reserved by the next record_uploads().
+    void reserve_query_regions(std::uint32_t regions) noexcept;
+
     /// What queries read (between steps).
     [[nodiscard]] auto query_layout() const -> GpuQueryLayout;
 

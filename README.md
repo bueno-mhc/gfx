@@ -1293,6 +1293,11 @@ of the step runs on the GPU. Its worlds are the interface's: the same objects, e
 other backends' (the [design](docs/gpu-xpbd-design.md) records the decisions and what each phase built). It is the
 only part of the physics library that depends on graphics; the rest still does not (the build checks it).
 
+A world made on the application's device also offers `gpu_xpbd::gpu_world_services(world)`: **query batches** — rays
+and sphere casts whose requests another GPU pass writes (the animation's ground probes) answered at the end of every
+step by the backend's own query passes, results left in a buffer of the application's with no CPU work or readback —,
+a timeline wait for the next step's first submission and the signal of the last step.
+
 ```cpp
 import std;
 import gfx;
