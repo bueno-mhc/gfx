@@ -29,6 +29,7 @@ import gfx.animation.runtime;
 import gfx.animation.format;
 import gfx.animation.graph;
 import gfx.animation.procedural;
+import gfx.animation.inverse_kinematics;
 
 export namespace gfx::animation
 {
@@ -326,6 +327,11 @@ struct ClipSlotBinding
     ClipHandle clip{};   ///< A clip of the library (of the character's skeleton).
 };
 
+/// @brief An inverse kinematics chain the system solves for a character every update, after its graph's pose and its
+///        adaptive layers, toward the target Character::set_ik_target() gives (on the CPU by its solver; for GPU_EVALUATION
+///        by the GPU resolver's evaluation pass). A FABRIK chain with a collision check is solved on the CPU only.
+using InverseKinematicsChain = std::variant<TwoBoneDescription, FabrikDescription, LookAtDescription>;
+
 /// @brief What a character plays.
 struct CharacterDescription
 {
@@ -341,6 +347,8 @@ struct CharacterDescription
                                                         ///< characters of a rig; outlives them). Evaluated every frame.
     bool needs_cpu_pose = false;             ///< Its pose (local_pose(), model_pose(), palette()) is read on the CPU: never
                                              ///< GPU_EVALUATION (whose pose exists on the GPU only).
+    std::span<const InverseKinematicsChain> inverse_kinematics{}; ///< Chains solved after its pose, in order (at most
+                                                                  ///< MAXIMUM_CHARACTER_CHAINS; copied).
 };
 
 /// @brief What an update did.
@@ -423,6 +431,12 @@ public:
 
     /// @brief Its mesh's morph weights from now on (one per morph target; extra values ignored, missing ones 0).
     void set_morph_weights(std::span<const float> weights) noexcept;
+
+    /// @brief Inverse kinematics chain @p chain (an index of CharacterDescription::inverse_kinematics) reaches @p target (model
+    ///        space) by @p weight from the next update on (0: not solved).
+    void set_ik_target(std::uint32_t chain,
+                       const EffectorTarget& target,
+                       float weight) noexcept;
 
     /// @brief How the game's controller moves it (the adaptive layers: predicted feet, stairs ahead, balance).
     void set_motion(const CharacterMotion& motion) noexcept;
@@ -518,6 +532,9 @@ private:
     static void register_with_gpu(GpuSkinningConnection& connection,
                                   CharacterHandle handle,
                                   CharacterState& character);
+    static void solve_chains(CharacterState& character) noexcept;
+    static auto append_chains(PoseProgram& program,
+                              const CharacterState& character) noexcept -> bool;
     std::unique_ptr<State> m_state;
 };
 

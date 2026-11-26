@@ -34,6 +34,9 @@ constexpr std::uint32_t WORKGROUP_SIZE = 256;
 /// Shared memory of skinning.comp: three rows of MAXIMUM_JOINTS palette entries.
 constexpr std::uint32_t PALETTE_CACHE_BYTES = MAXIMUM_JOINTS * 3 * 16;
 
+/// Shared memory of pose_evaluation.comp: the model rows and the final local pose (10 floats) of MAXIMUM_JOINTS joints.
+constexpr std::uint32_t EVALUATION_SHARED_BYTES = MAXIMUM_JOINTS * 3 * 16 + MAXIMUM_JOINTS * 10 * 4;
+
 /// Words of a work item and of a mesh header (skinning.comp's layouts).
 constexpr std::uint32_t ITEM_WORDS = 8;
 constexpr std::uint32_t HEADER_WORDS = 16;
@@ -526,12 +529,13 @@ GpuAnimationResolver::GpuAnimationResolver(Device& device,
     const DeviceLimits& limits = device.physical_device().properties().limits;
     const std::uint32_t workgroups = std::max((description.output_vertices + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE, description.maximum_characters);
     if (limits.maximum_compute_workgroup_invocations < WORKGROUP_SIZE || limits.maximum_compute_workgroup_size[0] < WORKGROUP_SIZE
-        || limits.maximum_compute_shared_memory_size < PALETTE_CACHE_BYTES || limits.maximum_compute_workgroup_count[0] < workgroups)
+        || limits.maximum_compute_shared_memory_size < std::max(PALETTE_CACHE_BYTES, EVALUATION_SHARED_BYTES)
+        || limits.maximum_compute_workgroup_count[0] < workgroups)
     {
         throw BackendCapabilityError({.backend = AnimationSubsystem::GPU_RESOLVER,
                                       .operation = "GpuAnimationResolver::GpuAnimationResolver",
                                       .capability = std::format("compute workgroups of {} invocations with {} bytes of shared memory, {} workgroups per dispatch",
-                                                                WORKGROUP_SIZE, PALETTE_CACHE_BYTES, workgroups),
+                                                                WORKGROUP_SIZE, std::max(PALETTE_CACHE_BYTES, EVALUATION_SHARED_BYTES), workgroups),
                                       .reason = std::format("'{}' allows {} invocations, {} bytes of shared memory and {} workgroups",
                                                             device.physical_device().properties().name, limits.maximum_compute_workgroup_invocations,
                                                             limits.maximum_compute_shared_memory_size, limits.maximum_compute_workgroup_count[0]),

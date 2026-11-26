@@ -1498,7 +1498,7 @@ the same libraries. The runtime depends on the core library and the profiler onl
 | Target | Import | Adds |
 |---|---|---|
 | `gfx::animation_import` | `import gfx.animation.import;` | importers (glTF through cgltf, FBX and OBJ through ufbx, BVH, Collada and more through assimp) and the asset compiler; `gfx_add_animation_assets()` imports at build time into a `.gfxanim` file or a module holding it |
-| `gfx::animation_gpu` | `import gfx.animation.gpu;` | the GPU resolver: pose evaluation on the GPU (clips, blends, layers, additives, crossfades, snapshots; no CPU pose), compute skinning bit-exact with the CPU, palettes for vertex shaders, bone, vertex-animation and morph textures, crowds played from textures |
+| `gfx::animation_gpu` | `import gfx.animation.gpu;` | the GPU resolver: pose evaluation on the GPU (clips, blends, layers, additives, crossfades, inertialization, snapshots, two-bone, FABRIK and look-at IK; no CPU pose), compute skinning bit-exact with the CPU, palettes for vertex shaders, bone, vertex-animation and morph textures, crowds played from textures |
 | `gfx::animation_physics` | `import gfx.animation.physics;` | ground probes answered by a physics world, ragdolls, active ragdolls (stable PD muscles, a root assist, stagger and recovery) |
 
 ```cpp

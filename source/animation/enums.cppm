@@ -235,6 +235,9 @@ enum class PoseCommandKind : std::uint8_t
     SNAPSHOT, ///< The character's stored pose snapshot into a register.
     INERTIALIZE, ///< A state machine's inertialization offsets (taken from its history when the transition starts) decayed onto a register.
     HISTORY,  ///< A register shifted into a state machine's last two poses (what inertialization starts from).
+    TWO_BONE, ///< Two-bone IK on the final pose (after the program's other commands; operands: the chain and its target).
+    FABRIK,   ///< FABRIK on the final pose (operands: the chain, its limits and its target).
+    LOOK_AT,  ///< Look-at on the final pose (operands: the chain and its target).
 };
 
 /// @brief Where a character's vertices are skinned this frame.
@@ -414,7 +417,7 @@ inline constexpr float DEFAULT_EVENT_WEIGHT_THRESHOLD = 0.5F;
 inline constexpr std::uint32_t MAXIMUM_POSE_COMMANDS = 128;
 
 /// @brief Blend weights of a pose program, at most.
-inline constexpr std::uint32_t MAXIMUM_POSE_WEIGHTS = 256;
+inline constexpr std::uint32_t MAXIMUM_POSE_WEIGHTS = 1024;
 
 /// @brief Pose registers a pose program uses, at most (its graph's pose buffers: deeper graphs are evaluated on the CPU).
 inline constexpr std::uint32_t MAXIMUM_POSE_REGISTERS = 16;
@@ -427,6 +430,12 @@ inline constexpr std::uint16_t NO_POSE_MASK = 0xFFFF;
 
 /// @brief Joints of a FABRIK chain, at most.
 inline constexpr std::uint32_t MAXIMUM_FABRIK_JOINTS = 16;
+
+/// @brief Joints of a look-at chain, at most.
+inline constexpr std::uint32_t MAXIMUM_LOOK_AT_JOINTS = 4;
+
+/// @brief Inverse kinematics chains of a character the system solves, at most.
+inline constexpr std::uint32_t MAXIMUM_CHARACTER_CHAINS = 8;
 
 /// @brief Effectors of a full-body inverse kinematics problem, at most.
 inline constexpr std::uint32_t MAXIMUM_FULL_BODY_EFFECTORS = 8;
@@ -711,6 +720,9 @@ struct EnumerationTraits<animation::PoseCommandKind>
         EnumeratorName{animation::PoseCommandKind::SNAPSHOT, "SNAPSHOT"},
         EnumeratorName{animation::PoseCommandKind::INERTIALIZE, "INERTIALIZE"},
         EnumeratorName{animation::PoseCommandKind::HISTORY, "HISTORY"},
+        EnumeratorName{animation::PoseCommandKind::TWO_BONE, "TWO_BONE"},
+        EnumeratorName{animation::PoseCommandKind::FABRIK, "FABRIK"},
+        EnumeratorName{animation::PoseCommandKind::LOOK_AT, "LOOK_AT"},
     };
 };
 

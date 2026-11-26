@@ -174,4 +174,37 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
 - **Measured**: the every-node test now evaluates the inertializing transition on the GPU too (no fallback): palettes within
   1.2e-6 (Intel) and 9.2e-7 (RTX 5060), positions within 1.3e-6 m over all 110 frames.
 
+### AG2 as built (2026-11-26)
+
+- **IK in the system** (it had none: applications ran the solvers on CPU poses). `InverseKinematicsChain` = `std::variant<
+  TwoBoneDescription, FabrikDescription, LookAtDescription>`; `CharacterDescription::inverse_kinematics` (at most
+  `MAXIMUM_CHARACTER_CHAINS` 8, joints checked at creation) and `Character::set_ik_target(chain, target, weight)` (model space;
+  weight 0: off). After the graph's pose and the adaptive layers, the chains with a weight are solved in order: on the CPU by
+  their solvers on the adapted pose (`local_pose()` returns it), for GPU_EVALUATION as program commands `TWO_BONE`, `FABRIK`,
+  `LOOK_AT` whose operands (the description and the target) are program weights (`MAXIMUM_POSE_WEIGHTS` now 1024). A FABRIK
+  chain with a collision check keeps its character on the CPU (it counts as a CPU pose need).
+- **New CPU solver** `LookAtSolver` (`LookAtDescription`: up to `MAXIMUM_LOOK_AT_JOINTS` 4 joints with weights, a forward axis
+  of the last joint, a maximum angle): joint after joint, the direction to the target — kept within the maximum angle of where
+  the last joint looked before the solve — measured from the current pose, the joint taking its weight's fraction of the turn
+  in model space; the solve's weight blends the rotations. (A first version limited each joint's turn on its own: a target
+  behind turned 2.2 rad for a 1.2 rad limit — caught by its unit test.)
+- **The shader**: the final local pose goes to shared memory (10 more KiB: 22 KiB with the model rows, checked against the
+  device), the first invocation runs the IK commands in order — the CPU's `compose()`, `model_transform()`, `rotate()`,
+  `from_rotation_between()`, `interpolate()` (slerp), `swing_twist()`, `project_onto_limit()`, the two-bone law of cosines with
+  pole and soft reach, FABRIK's passes and rebuilds, look-at — then the local matrices and model space as before.
+- **Deviations.** (1) FABRIK's refinement of limited chains (`FullBodySolver` over the chain, one position effector: a 3 × 3
+  damped system) solves in single precision on the GPU (the CPU in double). (2) Iterations stop on the reach threshold, which
+  the GPU's rounding may cross an iteration apart from the CPU: both then reach the target equally well by different poses (a
+  2.6 cm difference on one frame in 90 on the RTX 5060, none on Intel); the test checks FABRIK by the effector's distance to
+  the target (within 1 mm of the CPU's) and allows such frames (≤ 10 %).
+- **Measured** (tests, × 2 GPUs): two-bone within 3.6e-6 of the CPU's palettes, look-at within 6e-7, FABRIK within 5.9e-4
+  but those frames. 500 characters with two-bone legs and a look-at head: the update 0.46 ms on 6 worker threads (CPU
+  evaluation and IK) → 0.25 ms on the calling thread (GPU), the RTX 5060's passes 0.82 → 0.86 ms (the IK of 1 500 chains:
+  0.04 ms); the Intel GPU's 6.1 → 10.1 ms (one invocation per character solving its chains in turn is slow there).
+- **Tests**: `InverseKinematicsTest.LookAtChainsTurnTheirLastJointTowardTheTargetWithinTheirAngle`;
+  `GpuEvaluationTest.InverseKinematicsChainsAreTheCpusWithinRounding` (two-bone toward a pole with an orientation, a FABRIK
+  spine with swing-twist and hinge limits and targets in and out of reach, a look-at; each alone then together, 180 frames);
+  the crowd measurement with chains.
+
+
 

@@ -27,6 +27,9 @@ layout(local_size_x = 64) in;
 // The character's model matrices: three rows per joint (MAXIMUM_JOINTS at most: 12 KiB).
 shared vec4 model_rows[256 * 3];
 
+// The final local pose (10 floats per joint: 10 KiB), where the inverse kinematics commands solve (AG2).
+shared float local_values[256 * 10];
+
 layout(push_constant) uniform Push
 {
     uint frame_buffer;   // this frame's transient buffer: jobs, programs, operands, palettes
@@ -44,6 +47,9 @@ const uint SNAPSHOT = 4U;
 const uint INERTIALIZE = 5U;
 const uint HISTORY = 6U;
 const uint HISTORY_FLOATS = 38U;
+const uint TWO_BONE = 7U;
+const uint FABRIK = 8U;
+const uint LOOK_AT = 9U;
 const uint NO_MASK = 0xFFFFU;
 const uint NONE = 0xFFFFFFFFU;
 const uint WORKGROUP = 64U;
@@ -488,6 +494,628 @@ vec3 inertialize_vector(vec3 offset, vec3 velocity, float duration, float time)
     return value;
 }
 
+// ===================================================================================================== inverse kinematics
+// The CPU solvers of gfx.animation.inverse_kinematics on the local pose in shared memory (local_values: 10 floats per
+// joint), run by the workgroup's first invocation, command after command: model transforms composed as the CPU composes them
+// (translation, rotation, scale), every operation in the CPU's order with `precise`.
+
+const float PI = 3.14159265;
+const float LIMIT_TOLERANCE = 1.0e-4;
+
+JointValue shared_local(uint joint)
+{
+    uint at = joint * 10U;
+    return JointValue(vec3(local_values[at], local_values[at + 1U], local_values[at + 2U]),
+                      vec4(local_values[at + 3U], local_values[at + 4U], local_values[at + 5U], local_values[at + 6U]),
+                      vec3(local_values[at + 7U], local_values[at + 8U], local_values[at + 9U]));
+}
+
+void set_shared_local(uint joint, JointValue value)
+{
+    uint at = joint * 10U;
+    local_values[at] = value.translation.x;
+    local_values[at + 1U] = value.translation.y;
+    local_values[at + 2U] = value.translation.z;
+    local_values[at + 3U] = value.rotation.x;
+    local_values[at + 4U] = value.rotation.y;
+    local_values[at + 5U] = value.rotation.z;
+    local_values[at + 6U] = value.rotation.w;
+    local_values[at + 7U] = value.scale.x;
+    local_values[at + 8U] = value.scale.y;
+    local_values[at + 9U] = value.scale.z;
+}
+
+vec3 cross_product(vec3 first, vec3 second)
+{
+    precise vec3 value = vec3(first.y * second.z - first.z * second.y, first.z * second.x - first.x * second.z, first.x * second.y - first.y * second.x);
+    return value;
+}
+
+vec3 vector_normalized(vec3 vector)
+{
+    float size = vector_length(vector);
+    precise vec3 value = vector / size;
+    return size > 0.0 ? value : vec3(0.0);
+}
+
+// rotate(): v + 2w (u × v) + 2u × (u × v).
+vec3 rotate_vector(vec4 rotation, vec3 vector)
+{
+    precise vec3 twice_cross = cross_product(rotation.xyz, vector) * 2.0;
+    precise vec3 value = vector + twice_cross * rotation.w + cross_product(rotation.xyz, twice_cross);
+    return value;
+}
+
+vec4 conjugated(vec4 rotation)
+{
+    return vec4(-rotation.xyz, rotation.w);
+}
+
+// compose(): parent then child.
+JointValue compose(JointValue parent, JointValue child)
+{
+    precise vec3 scaled = parent.scale * child.translation;
+    precise vec3 translation = parent.translation + rotate_vector(parent.rotation, scaled);
+    precise vec3 scale = parent.scale * child.scale;
+    return JointValue(translation, quaternion_normalized(quaternion_product(parent.rotation, child.rotation)), scale);
+}
+
+// model_transform(): the root's local composed down to the joint.
+JointValue model_value(uint skeleton, uint joint)
+{
+    uint parents = buffer_word(skeleton, 2U);
+    uint path[64];
+    uint count = 0U;
+    for (uint current = joint; current != NONE && count < 64U; current = buffer_word(skeleton, parents + current))
+    {
+        path[count] = current;
+        ++count;
+    }
+    JointValue model = identity_value();
+    while (count > 0U)
+    {
+        --count;
+        model = compose(model, shared_local(path[count]));
+    }
+    return model;
+}
+
+// parent_transform().
+JointValue parent_value(uint skeleton, uint joint)
+{
+    uint parent = buffer_word(skeleton, buffer_word(skeleton, 2U) + joint);
+    return parent == NONE ? identity_value() : model_value(skeleton, parent);
+}
+
+// local_rotation(): the local rotation giving model rotation @p model under a parent of model rotation @p parent.
+vec4 local_rotation(vec4 parent, vec4 model)
+{
+    return quaternion_normalized(quaternion_product(conjugated(parent), model));
+}
+
+// Quaternion::from_axis_angle().
+vec4 from_axis_angle(vec3 axis, float angle)
+{
+    precise float half_angle = angle * 0.5;
+    float half_sine = sin(half_angle);
+    precise vec3 vector = axis * half_sine;
+    return vec4(vector, cos(half_angle));
+}
+
+// any_perpendicular().
+vec3 any_perpendicular(vec3 vector)
+{
+    vec3 size = abs(vector);
+    vec3 axis = size.x <= size.y && size.x <= size.z ? vec3(1.0, 0.0, 0.0) : size.y <= size.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    return vector_normalized(cross_product(vector, axis));
+}
+
+// Quaternion::from_rotation_between() of unit vectors.
+vec4 from_rotation_between(vec3 from_vector, vec3 to_vector)
+{
+    float cosine_of_angle = vector_dot(from_vector, to_vector);
+    if (cosine_of_angle < -0.999999)
+    {
+        return vec4(any_perpendicular(from_vector), 0.0);
+    }
+    precise float w = 1.0 + cosine_of_angle;
+    return quaternion_normalized(vec4(cross_product(from_vector, to_vector), w));
+}
+
+// interpolate() of quaternions: spherical, the shorter way (linear when nearly equal), normalized.
+vec4 quaternion_interpolate(vec4 first, vec4 second, float fraction)
+{
+    float cosine_of_angle = quaternion_dot(first, second);
+    float sign = cosine_of_angle < 0.0 ? -1.0 : 1.0;
+    precise float cosine_value = cosine_of_angle * sign;
+    precise vec4 target = second * sign;
+    precise float first_weight = 1.0 - fraction;
+    precise float second_weight = fraction;
+    if (cosine_value < 0.9995)
+    {
+        float angle = acos(cosine_value);
+        float sine_of_angle = sin(angle);
+        first_weight = sin(first_weight * angle) / sine_of_angle;
+        second_weight = sin(second_weight * angle) / sine_of_angle;
+    }
+    precise vec4 value = first * first_weight + target * second_weight;
+    return quaternion_normalized(value);
+}
+
+// rotation_angle().
+float rotation_angle(vec4 rotation)
+{
+    precise float value = 2.0 * acos(abs(rotation.w));
+    return value;
+}
+
+// angle_between().
+float angle_between(vec3 first, vec3 second)
+{
+    return atan(vector_length(cross_product(first, second)), vector_dot(first, second));
+}
+
+// swing_twist(): swing in xyzw of the first, twist of the second.
+void swing_twist(vec4 rotation, vec3 axis, out vec4 swing, out vec4 twist)
+{
+    precise vec3 projected = axis * vector_dot(rotation.xyz, axis);
+    twist = vec4(projected, rotation.w);
+    precise float size = sqrt(quaternion_dot(twist, twist));
+    precise vec4 normalized_twist = twist / size;
+    twist = size < 1.0e-9 ? vec4(0.0, 0.0, 0.0, 1.0) : normalized_twist;
+    swing = quaternion_normalized(quaternion_product(rotation, conjugated(twist)));
+}
+
+// project_onto_limit(): kind 0 none, 1 hinge, 2 swing and twist.
+vec4 project_onto_limit(vec4 rotation, vec4 rest, uint kind, vec3 limit_axis, float minimum, float maximum, float swing_limit, inout bool limited)
+{
+    if (kind == 0U)
+    {
+        return rotation;
+    }
+    vec3 axis = vector_normalized(limit_axis);
+    vec4 relative = quaternion_normalized(quaternion_product(conjugated(rest), rotation));
+    vec4 swing;
+    vec4 twist;
+    swing_twist(relative, axis, swing, twist);
+    precise float twist_angle = 2.0 * atan(vector_dot(twist.xyz, axis), twist.w);
+    precise float wrapped = twist_angle > PI ? twist_angle - 2.0 * PI : twist_angle < -PI ? twist_angle + 2.0 * PI : twist_angle;
+    float clamped = clamp(wrapped, minimum, maximum);
+    if (kind == 1U)
+    {
+        limited = limited || abs(clamped - wrapped) > LIMIT_TOLERANCE || rotation_angle(swing) > 1.0e-4;
+        return quaternion_normalized(quaternion_product(rest, from_axis_angle(axis, clamped)));
+    }
+    float swing_angle = rotation_angle(swing);
+    if (swing_angle > swing_limit + LIMIT_TOLERANCE)
+    {
+        vec3 swing_axis = vector_normalized(swing.xyz);
+        swing = from_axis_angle(swing_axis, swing_limit * (swing.w < 0.0 ? -1.0 : 1.0));
+        limited = true;
+    }
+    limited = limited || abs(clamped - wrapped) > LIMIT_TOLERANCE;
+    return quaternion_normalized(quaternion_product(rest, quaternion_product(swing, from_axis_angle(axis, clamped))));
+}
+
+// The rest rotation of @p joint (project_onto_limit's reference).
+vec4 rest_rotation(uint skeleton, uint joint)
+{
+    return rest_value(skeleton, joint).rotation;
+}
+
+// TwoBoneSolver::solve(). Operands: root, middle, end, has pole, pole (3), minimum and maximum bend, softness, target (3),
+// position weight, has orientation, orientation (4), orientation weight, weight.
+void solve_two_bone(uint skeleton, uint first)
+{
+    uint root_joint = uint(frame_float(first));
+    uint middle_joint = uint(frame_float(first + 1U));
+    uint end_joint = uint(frame_float(first + 2U));
+    bool has_pole = frame_float(first + 3U) != 0.0;
+    vec3 pole = vec3(frame_float(first + 4U), frame_float(first + 5U), frame_float(first + 6U));
+    float minimum_bend = frame_float(first + 7U);
+    float maximum_bend = frame_float(first + 8U);
+    float softness = frame_float(first + 9U);
+    vec3 target = vec3(frame_float(first + 10U), frame_float(first + 11U), frame_float(first + 12U));
+    float position_weight = frame_float(first + 13U);
+    bool has_orientation = frame_float(first + 14U) != 0.0;
+    vec4 orientation = vec4(frame_float(first + 15U), frame_float(first + 16U), frame_float(first + 17U), frame_float(first + 18U));
+    float orientation_weight = frame_float(first + 19U);
+    float weight = frame_float(first + 20U);
+    uint parents = buffer_word(skeleton, 2U);
+    if (weight <= 0.0 || buffer_word(skeleton, parents + middle_joint) != root_joint || buffer_word(skeleton, parents + end_joint) != middle_joint)
+    {
+        return;
+    }
+    JointValue base = parent_value(skeleton, root_joint);
+    JointValue root_local = shared_local(root_joint);
+    JointValue middle_local = shared_local(middle_joint);
+    JointValue end_local = shared_local(end_joint);
+    JointValue root = compose(base, root_local);
+    JointValue middle = compose(root, middle_local);
+    JointValue end = compose(middle, end_local);
+    vec3 a = root.translation;
+    vec3 b = middle.translation;
+    vec3 c = end.translation;
+    precise vec3 goal = c + (target - c) * clamp(position_weight, 0.0, 1.0);
+    float upper = vector_length(b - a);
+    float lower = vector_length(c - b);
+    if (upper < 1.0e-6 || lower < 1.0e-6)
+    {
+        return;
+    }
+
+    // The reach: eased over the last `softness` meters, within what the chain spans.
+    precise float total = upper + lower;
+    float goal_distance = vector_length(goal - a);
+    precise float reach = goal_distance;
+    if (softness > 0.0 && goal_distance > total - softness)
+    {
+        precise float hard = total - softness;
+        reach = hard + softness * (1.0 - exp(-(goal_distance - hard) / softness));
+    }
+    reach = clamp(reach, abs(upper - lower) + 1.0e-5, total - 1.0e-5);
+
+    // The middle joint bent to the interior angle the law of cosines gives (within the bend limits).
+    float current_interior = angle_between(a - b, c - b);
+    precise float cosine_rule = (upper * upper + lower * lower - reach * reach) / (2.0 * upper * lower);
+    float interior = acos(clamp(cosine_rule, -1.0, 1.0));
+    float bend = clamp(PI - interior, minimum_bend, maximum_bend);
+    if (abs((PI - interior) - bend) > 1.0e-5)
+    {
+        interior = PI - bend;
+    }
+    vec3 axis = cross_product(a - b, c - b);
+    if (vector_length(axis) < 1.0e-6)
+    {
+        vec3 along = vector_normalized(c - a);
+        axis = has_pole ? cross_product(pole - a, along) : cross_product(along, abs(along.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0));
+        if (vector_length(axis) < 1.0e-6)
+        {
+            axis = cross_product(along, vec3(0.0, 0.0, 1.0));
+        }
+    }
+    axis = vector_normalized(axis);
+    precise float bend_angle = interior - current_interior;
+    vec4 bend_rotation = from_axis_angle(axis, bend_angle);
+    precise vec3 bent_end = b + rotate_vector(bend_rotation, c - b);
+
+    // The root turned so the end points at the goal, then about that line toward the pole.
+    vec4 aim = vec4(0.0, 0.0, 0.0, 1.0);
+    if (vector_length(goal - a) > 1.0e-6 && vector_length(bent_end - a) > 1.0e-6)
+    {
+        aim = from_rotation_between(vector_normalized(bent_end - a), vector_normalized(goal - a));
+    }
+    vec4 swivel = vec4(0.0, 0.0, 0.0, 1.0);
+    if (has_pole && vector_length(goal - a) > 1.0e-6)
+    {
+        vec3 direction = vector_normalized(goal - a);
+        vec3 aimed_middle = rotate_vector(aim, b - a);
+        precise vec3 middle_side = aimed_middle - direction * vector_dot(aimed_middle, direction);
+        precise vec3 pole_side = (pole - a) - direction * vector_dot(pole - a, direction);
+        if (vector_length(middle_side) > 1.0e-6 && vector_length(pole_side) > 1.0e-6)
+        {
+            swivel = from_axis_angle(direction, atan(vector_dot(cross_product(middle_side, pole_side), direction), vector_dot(middle_side, pole_side)));
+        }
+    }
+    vec4 turn = quaternion_normalized(quaternion_product(swivel, aim));
+    vec4 root_rotation = quaternion_normalized(quaternion_product(turn, root.rotation));
+    vec4 middle_rotation = quaternion_normalized(quaternion_product(quaternion_product(turn, bend_rotation), middle.rotation));
+    vec4 end_rotation = quaternion_normalized(quaternion_product(quaternion_product(turn, bend_rotation), end.rotation));
+    if (has_orientation && orientation_weight > 0.0)
+    {
+        end_rotation = quaternion_interpolate(end_rotation, orientation, clamp(orientation_weight, 0.0, 1.0));
+    }
+
+    // The locals, by the weight.
+    float amount = clamp(weight, 0.0, 1.0);
+    root_local.rotation = quaternion_interpolate(root_local.rotation, local_rotation(base.rotation, root_rotation), amount);
+    middle_local.rotation = quaternion_interpolate(middle_local.rotation, local_rotation(root_rotation, middle_rotation), amount);
+    end_local.rotation = quaternion_interpolate(end_local.rotation, local_rotation(middle_rotation, end_rotation), amount);
+    set_shared_local(root_joint, root_local);
+    set_shared_local(middle_joint, middle_local);
+    set_shared_local(end_joint, end_local);
+}
+
+// LookAtSolver::solve(). Operands: count, maximum angle, forward (3), target (3), position weight, weight, then per joint its
+// index and weight.
+void solve_look_at(uint skeleton, uint first)
+{
+    uint count = min(uint(frame_float(first)), 4U);
+    float maximum_angle = frame_float(first + 1U);
+    vec3 forward = vector_normalized(vec3(frame_float(first + 2U), frame_float(first + 3U), frame_float(first + 4U)));
+    vec3 target = vec3(frame_float(first + 5U), frame_float(first + 6U), frame_float(first + 7U));
+    float position_weight = frame_float(first + 8U);
+    float weight = frame_float(first + 9U);
+    if (weight <= 0.0 || count == 0U || vector_length(forward) < 0.5)
+    {
+        return;
+    }
+    uint last = uint(frame_float(first + 10U + (count - 1U) * 2U));
+    vec4 originals[4];
+    for (uint index = 0U; index < count; ++index)
+    {
+        originals[index] = shared_local(uint(frame_float(first + 10U + index * 2U))).rotation;
+    }
+    vec3 original = rotate_vector(model_value(skeleton, last).rotation, forward);
+    for (uint index = 0U; index < count; ++index)
+    {
+        JointValue eye = model_value(skeleton, last);
+        vec3 looking = rotate_vector(eye.rotation, forward);
+        precise vec3 toward = target - eye.translation;
+        if (vector_length(toward) < 1.0e-6)
+        {
+            break;
+        }
+        vec3 desired = vector_normalized(toward);
+        vec4 whole = from_rotation_between(original, desired);
+        if (rotation_angle(whole) > maximum_angle && vector_length(whole.xyz) > 1.0e-7)
+        {
+            desired = rotate_vector(from_axis_angle(vector_normalized(whole.xyz), maximum_angle), original);
+        }
+        vec4 turn = from_rotation_between(looking, desired);
+        precise float share = clamp(frame_float(first + 11U + index * 2U), 0.0, 1.0) * clamp(position_weight, 0.0, 1.0);
+        vec4 part = quaternion_interpolate(vec4(0.0, 0.0, 0.0, 1.0), turn, share);
+        uint joint = uint(frame_float(first + 10U + index * 2U));
+        JointValue parent = parent_value(skeleton, joint);
+        JointValue current = shared_local(joint);
+        JointValue model = compose(parent, current);
+        current.rotation = local_rotation(parent.rotation, quaternion_normalized(quaternion_product(part, model.rotation)));
+        set_shared_local(joint, current);
+    }
+    float amount = clamp(weight, 0.0, 1.0);
+    for (uint index = 0U; index < count; ++index)
+    {
+        uint joint = uint(frame_float(first + 10U + index * 2U));
+        JointValue current = shared_local(joint);
+        current.rotation = quaternion_interpolate(originals[index], current.rotation, amount);
+        set_shared_local(joint, current);
+    }
+}
+
+// FabrikSolver::solve(). Operands: count, iterations, tolerance, target (3), position weight, has orientation, orientation
+// (4), orientation weight, weight, then per joint: its index, limit kind, axis (3), minimum, maximum, swing.
+uint fabrik_joint(uint first, uint index)
+{
+    return uint(frame_float(first + 14U + index * 8U));
+}
+
+uint fabrik_limit_kind(uint first, uint index)
+{
+    return uint(frame_float(first + 15U + index * 8U));
+}
+
+vec4 fabrik_limited(uint skeleton, uint first, uint index, vec4 rotation, inout bool limited)
+{
+    uint at = first + 14U + index * 8U;
+    return project_onto_limit(rotation, rest_rotation(skeleton, uint(frame_float(at))), uint(frame_float(at + 1U)),
+                              vec3(frame_float(at + 2U), frame_float(at + 3U), frame_float(at + 4U)), frame_float(at + 5U), frame_float(at + 6U),
+                              frame_float(at + 7U), limited);
+}
+
+// The DLS refinement FabrikSolver runs on limited chains it left short: FullBodySolver over the chain's joints but the last,
+// one position effector (the last joint), its three rows solved in closed form (the CPU solves them by Cholesky in double).
+void refine_fabrik(uint skeleton, uint first, uint count, vec3 goal, uint iterations, float tolerance)
+{
+    uint effector = fabrik_joint(first, count - 1U);
+    uint joint_count = count - 1U;
+    float damping = 0.05;
+    bool at_limit[16];
+    for (uint index = 0U; index < 16U; ++index)
+    {
+        at_limit[index] = false;
+    }
+    JointValue end = model_value(skeleton, effector);
+    precise vec3 residual = goal - end.translation;
+    precise float error = vector_dot(residual, residual);
+    float largest = vector_length(residual);
+    for (uint iteration = 0U; iteration < iterations && largest > tolerance; ++iteration)
+    {
+        // J S Jᵀ + λ² I (3 × 3) from each joint's axes at its pivot.
+        precise mat3 system = mat3(0.0);
+        vec3 pivots[16];
+        for (uint index = 0U; index < joint_count; ++index)
+        {
+            pivots[index] = model_value(skeleton, fabrik_joint(first, index)).translation;
+            precise vec3 arm = end.translation - pivots[index];
+            float inverse_stiffness = at_limit[index] ? 0.02 : 1.0;
+            for (uint axis = 0U; axis < 3U; ++axis)
+            {
+                vec3 direction = vec3(axis == 0U ? 1.0 : 0.0, axis == 1U ? 1.0 : 0.0, axis == 2U ? 1.0 : 0.0);
+                precise vec3 moved = cross_product(direction, arm);
+                system += outerProduct(moved, moved) * inverse_stiffness;
+            }
+        }
+        precise float damped = damping * damping;
+        system += mat3(damped);
+        precise vec3 solution = inverse(system) * residual;
+
+        // The step: each joint about its pivot (ancestors' steps composed after), limits projected.
+        JointValue saved[16];
+        vec4 parents[16];
+        vec4 rotations[16];
+        for (uint index = 0U; index < joint_count; ++index)
+        {
+            uint joint = fabrik_joint(first, index);
+            saved[index] = shared_local(joint);
+            parents[index] = parent_value(skeleton, joint).rotation;
+            rotations[index] = model_value(skeleton, joint).rotation;
+        }
+        for (uint index = 0U; index < joint_count; ++index)
+        {
+            uint joint = fabrik_joint(first, index);
+            precise vec3 arm = end.translation - pivots[index];
+            float inverse_stiffness = at_limit[index] ? 0.02 : 1.0;
+            vec3 delta = vec3(0.0);
+            for (uint axis = 0U; axis < 3U; ++axis)
+            {
+                vec3 direction = vec3(axis == 0U ? 1.0 : 0.0, axis == 1U ? 1.0 : 0.0, axis == 2U ? 1.0 : 0.0);
+                precise float value = vector_dot(cross_product(direction, arm), solution) * inverse_stiffness;
+                delta[axis] = value;
+            }
+            bool clipped = false;
+            JointValue updated = saved[index];
+            updated.rotation = fabrik_limited(skeleton, first, index,
+                                              local_rotation(parents[index], quaternion_product(from_rotation_vector(delta), rotations[index])), clipped);
+            at_limit[index] = clipped;
+            set_shared_local(joint, updated);
+        }
+
+        // Levenberg–Marquardt: a worse pose undone and damped more, a better one damped less.
+        end = model_value(skeleton, effector);
+        precise vec3 next_residual = goal - end.translation;
+        precise float next = vector_dot(next_residual, next_residual);
+        if (next > error)
+        {
+            for (uint index = 0U; index < joint_count; ++index)
+            {
+                set_shared_local(fabrik_joint(first, index), saved[index]);
+            }
+            end = model_value(skeleton, effector);
+            residual = goal - end.translation;
+            error = vector_dot(residual, residual);
+            damping = min(damping * 4.0, 10.0);
+        }
+        else
+        {
+            residual = next_residual;
+            error = next;
+            damping = max(damping * 0.5, 1.0e-4);
+        }
+        largest = vector_length(residual);
+    }
+}
+
+// FabrikSolver's rebuild(): rotations from the positions, limited, positions recomputed.
+void fabrik_rebuild(uint skeleton, uint first, uint count, JointValue base, inout JointValue locals[16], inout JointValue models[16], inout vec3 positions[16],
+                    inout bool limited)
+{
+    for (uint index = 0U; index + 1U < count; ++index)
+    {
+        JointValue parent = index == 0U ? base : models[index - 1U];
+        precise vec3 scaled = models[index].scale * locals[index + 1U].translation;
+        vec3 current = rotate_vector(models[index].rotation, scaled);
+        precise vec3 desired = positions[index + 1U] - positions[index];
+        if (vector_length(current) > 1.0e-7 && vector_length(desired) > 1.0e-7)
+        {
+            vec4 turned = quaternion_normalized(quaternion_product(from_rotation_between(vector_normalized(current), vector_normalized(desired)), models[index].rotation));
+            locals[index].rotation = fabrik_limited(skeleton, first, index, local_rotation(parent.rotation, turned), limited);
+        }
+        models[index] = compose(parent, locals[index]);
+        models[index + 1U] = compose(models[index], locals[index + 1U]);
+        positions[index + 1U] = models[index + 1U].translation;
+    }
+}
+
+void solve_fabrik(uint skeleton, uint first)
+{
+    uint count = min(uint(frame_float(first)), 16U);
+    uint iterations = uint(frame_float(first + 1U));
+    float tolerance = frame_float(first + 2U);
+    vec3 target = vec3(frame_float(first + 3U), frame_float(first + 4U), frame_float(first + 5U));
+    float position_weight = frame_float(first + 6U);
+    bool has_orientation = frame_float(first + 7U) != 0.0;
+    vec4 orientation = vec4(frame_float(first + 8U), frame_float(first + 9U), frame_float(first + 10U), frame_float(first + 11U));
+    float orientation_weight = frame_float(first + 12U);
+    float weight = frame_float(first + 13U);
+    if (weight <= 0.0 || count < 2U)
+    {
+        return;
+    }
+    uint parents_offset = buffer_word(skeleton, 2U);
+    for (uint index = 1U; index < count; ++index)
+    {
+        if (buffer_word(skeleton, parents_offset + fabrik_joint(first, index)) != fabrik_joint(first, index - 1U))
+        {
+            return;
+        }
+    }
+
+    // The chain's model transforms, positions, lengths; the originals kept for the weight.
+    JointValue locals[16];
+    vec4 originals[16];
+    JointValue models[16];
+    vec3 positions[16];
+    float lengths[16];
+    JointValue base = parent_value(skeleton, fabrik_joint(first, 0U));
+    for (uint index = 0U; index < count; ++index)
+    {
+        locals[index] = shared_local(fabrik_joint(first, index));
+        originals[index] = locals[index].rotation;
+        models[index] = compose(index == 0U ? base : models[index - 1U], locals[index]);
+        positions[index] = models[index].translation;
+    }
+    for (uint index = 0U; index + 1U < count; ++index)
+    {
+        lengths[index] = vector_length(positions[index + 1U] - positions[index]);
+    }
+    precise vec3 goal = positions[count - 1U] + (target - positions[count - 1U]) * clamp(position_weight, 0.0, 1.0);
+    vec3 anchor = positions[0];
+    bool limited = false;
+    uint ran = 0U;
+    for (uint iteration = 0U; iteration < iterations; ++iteration)
+    {
+        if (vector_length(positions[count - 1U] - goal) <= tolerance)
+        {
+            break;
+        }
+        ++ran;
+        positions[count - 1U] = goal;
+        for (uint index = count - 1U; index-- > 0U;)
+        {
+            vec3 direction = positions[index] - positions[index + 1U];
+            precise vec3 placed = positions[index + 1U] + (vector_length(direction) > 1.0e-7 ? vector_normalized(direction) : vec3(0.0, -1.0, 0.0)) * lengths[index];
+            positions[index] = placed;
+        }
+        positions[0] = anchor;
+        for (uint index = 0U; index + 1U < count; ++index)
+        {
+            vec3 direction = positions[index + 1U] - positions[index];
+            precise vec3 placed = positions[index] + (vector_length(direction) > 1.0e-7 ? vector_normalized(direction) : vec3(0.0, 1.0, 0.0)) * lengths[index];
+            positions[index + 1U] = placed;
+        }
+        fabrik_rebuild(skeleton, first, count, base, locals, models, positions, limited);
+    }
+    if (ran == 0U)
+    {
+        fabrik_rebuild(skeleton, first, count, base, locals, models, positions, limited);
+    }
+    for (uint index = 0U; index < count; ++index)
+    {
+        set_shared_local(fabrik_joint(first, index), locals[index]);
+    }
+
+    // Limited chains left short: the damped least squares refinement.
+    bool limited_chain = false;
+    for (uint index = 0U; index < count; ++index)
+    {
+        limited_chain = limited_chain || fabrik_limit_kind(first, index) != 0U;
+    }
+    if (limited_chain && vector_length(positions[count - 1U] - goal) > tolerance)
+    {
+        refine_fabrik(skeleton, first, count, goal, iterations, tolerance);
+    }
+
+    // The locals, by the weight; the last joint turned toward the orientation.
+    float amount = clamp(weight, 0.0, 1.0);
+    for (uint index = 0U; index < count; ++index)
+    {
+        uint joint = fabrik_joint(first, index);
+        JointValue current = shared_local(joint);
+        current.rotation = quaternion_interpolate(originals[index], current.rotation, amount);
+        set_shared_local(joint, current);
+    }
+    if (has_orientation && orientation_weight > 0.0)
+    {
+        uint last = fabrik_joint(first, count - 1U);
+        JointValue parent = parent_value(skeleton, last);
+        JointValue current = shared_local(last);
+        vec4 model = quaternion_interpolate(quaternion_normalized(quaternion_product(parent.rotation, current.rotation)), orientation,
+                                            clamp(orientation_weight * amount, 0.0, 1.0));
+        current.rotation = local_rotation(parent.rotation, model);
+        set_shared_local(last, current);
+    }
+}
+
 // ===================================================================================================== model space
 
 // to_affine(): three rows.
@@ -682,11 +1310,42 @@ void main()
                 store_history_floats(history, joints, machine, 0U, joint, values, 10U);
             }
         }
-        // Register 0's local matrix.
+        // Register 0: the final local pose, into shared memory.
+        set_shared_local(joint, load_register(scratch, joints, 0U, joint));
+    }
+    barrier();
+
+    // The inverse kinematics commands, in order, by the first invocation (each reads model transforms of whole chains).
+    if (gl_LocalInvocationID.x == 0U)
+    {
+        for (uint command = 0U; command < command_count; ++command)
+        {
+            uint at = program + command * 4U;
+            uint kind = frame_word(at) & 0xFFU;
+            uint operands = weights + (frame_word(at + 1U) & 0xFFFFU);
+            if (kind == TWO_BONE)
+            {
+                solve_two_bone(skeleton, operands);
+            }
+            else if (kind == FABRIK)
+            {
+                solve_fabrik(skeleton, operands);
+            }
+            else if (kind == LOOK_AT)
+            {
+                solve_look_at(skeleton, operands);
+            }
+        }
+    }
+    barrier();
+
+    // The local matrices.
+    for (uint joint = gl_LocalInvocationID.x; joint < joints; joint += WORKGROUP)
+    {
         vec4 row_0;
         vec4 row_1;
         vec4 row_2;
-        to_affine(load_register(scratch, joints, 0U, joint), row_0, row_1, row_2);
+        to_affine(shared_local(joint), row_0, row_1, row_2);
         model_rows[joint * 3U] = row_0;
         model_rows[joint * 3U + 1U] = row_1;
         model_rows[joint * 3U + 2U] = row_2;

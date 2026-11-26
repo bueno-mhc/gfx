@@ -20,6 +20,7 @@ import gfx.animation.errors;
 import gfx.animation.runtime;
 import gfx.animation.format;
 import gfx.animation.graph;
+import gfx.animation.inverse_kinematics;
 
 namespace gfx::animation
 {
@@ -482,6 +483,10 @@ struct AnimationSystem::CharacterState
     bool gpu_evaluated = false;                 ///< This update's pose was evaluated on the GPU.
     bool evaluation_refused = false;            ///< GPU_EVALUATION this update, evaluated on the CPU instead.
     std::unique_ptr<PoseProgram> program{};     ///< Its pose program (GPU_EVALUATION), made when registered.
+    std::vector<InverseKinematicsChain> chains{}; ///< Its inverse kinematics chains.
+    std::array<EffectorTarget, MAXIMUM_CHARACTER_CHAINS> ik_targets{}; ///< Their targets (model space).
+    std::array<float, MAXIMUM_CHARACTER_CHAINS> ik_weights{};          ///< Their weights (0: off).
+    bool cpu_chains_only = false;               ///< A chain the GPU cannot solve (a FABRIK collision check).
     bool texture_played = false;
     AnimationEventQueue events;
     Transform world{};
@@ -585,6 +590,60 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
         character->morph_weights.assign(character->mesh.parts().morph_target_count, 0.0F);
         character->mesh_handle = description.mesh;
     }
+    if (!description.inverse_kinematics.empty())
+    {
+        // The chains' joints must be the skeleton's; the adapted pose (where they are solved) allocated now.
+        std::vector<std::string> problems;
+        if (description.inverse_kinematics.size() > MAXIMUM_CHARACTER_CHAINS)
+        {
+            problems.push_back(std::format("{} inverse kinematics chains: at most {}", description.inverse_kinematics.size(), MAXIMUM_CHARACTER_CHAINS));
+        }
+        const auto check = [&](JointIndex joint, std::size_t chain) {
+            if (joint >= skeleton.joint_count())
+            {
+                problems.push_back(std::format("inverse kinematics chain {} names joint {}; '{}' has {}", chain, joint, skeleton.name(), skeleton.joint_count()));
+            }
+        };
+        for (std::size_t chain = 0; chain < description.inverse_kinematics.size(); ++chain)
+        {
+            std::visit(
+                [&](const auto& value) {
+                    using Chain = std::remove_cvref_t<decltype(value)>;
+                    if constexpr (std::is_same_v<Chain, TwoBoneDescription>)
+                    {
+                        check(value.root, chain);
+                        check(value.middle, chain);
+                        check(value.end, chain);
+                    }
+                    else
+                    {
+                        const std::uint32_t limit = std::is_same_v<Chain, FabrikDescription> ? MAXIMUM_FABRIK_JOINTS : MAXIMUM_LOOK_AT_JOINTS;
+                        if (value.joint_count == 0 || value.joint_count > limit)
+                        {
+                            problems.push_back(std::format("inverse kinematics chain {} has {} joints: 1 to {}", chain, value.joint_count, limit));
+                        }
+                        for (std::uint32_t joint = 0; joint < std::min(value.joint_count, limit); ++joint)
+                        {
+                            check(value.joints[joint], chain);
+                        }
+                        if constexpr (std::is_same_v<Chain, FabrikDescription>)
+                        {
+                            character->cpu_chains_only = character->cpu_chains_only || value.collision != nullptr;
+                        }
+                    }
+                },
+                description.inverse_kinematics[chain]);
+        }
+        if (!problems.empty())
+        {
+            throw AnimationError({.subsystem = AnimationSubsystem::INVERSE_KINEMATICS,
+                                  .operation = "AnimationSystem::create_character",
+                                  .problems = std::move(problems),
+                                  .suggestion = "make the chains from this skeleton's joints"});
+        }
+        character->chains.assign(description.inverse_kinematics.begin(), description.inverse_kinematics.end());
+        character->adapted.assign(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    }
     if (description.procedural != nullptr)
     {
         // The rig's joints must be the skeleton's; its state and the adapted pose allocated now.
@@ -657,6 +716,115 @@ AnimationSystem::create_character(const CharacterDescription& description) -> Ch
         register_with_gpu(*state.gpu, handle, *state.slots[slot]);
     }
     return Character{*this, handle};
+}
+
+void
+AnimationSystem::solve_chains(CharacterState& character) noexcept
+{
+    // Each chain with a weight, in order, by its CPU solver.
+    for (std::size_t chain = 0; chain < character.chains.size(); ++chain)
+    {
+        const float weight = character.ik_weights[chain];
+        if (weight <= 0.0F)
+        {
+            continue;
+        }
+        const std::span<const EffectorTarget> targets{&character.ik_targets[chain], 1};
+        std::visit(
+            [&](const auto& description) {
+                using Chain = std::remove_cvref_t<decltype(description)>;
+                if constexpr (std::is_same_v<Chain, TwoBoneDescription>)
+                {
+                    static_cast<void>(TwoBoneSolver{description}.solve(character.skeleton, character.adapted, targets, weight));
+                }
+                else if constexpr (std::is_same_v<Chain, FabrikDescription>)
+                {
+                    static_cast<void>(FabrikSolver{description}.solve(character.skeleton, character.adapted, targets, weight));
+                }
+                else
+                {
+                    static_cast<void>(LookAtSolver{description}.solve(character.skeleton, character.adapted, targets, weight));
+                }
+            },
+            character.chains[chain]);
+    }
+}
+
+auto
+AnimationSystem::append_chains(PoseProgram& program,
+                               const CharacterState& character) noexcept -> bool
+{
+    // Each chain with a weight as a command whose operands (its description and target) are weights of the program.
+    for (std::size_t chain = 0; chain < character.chains.size(); ++chain)
+    {
+        const float weight = character.ik_weights[chain];
+        if (weight <= 0.0F)
+        {
+            continue;
+        }
+        const EffectorTarget& target = character.ik_targets[chain];
+        std::array<float, 14 + 8 * MAXIMUM_FABRIK_JOINTS> operands{};
+        std::size_t count = 0;
+        const auto push = [&](std::initializer_list<float> values) {
+            for (const float value : values)
+            {
+                operands[count++] = value;
+            }
+        };
+        const bool has_orientation = target.orientation.has_value() && target.orientation_weight > 0.0F;
+        const Quaternion orientation = target.orientation.value_or(Quaternion{});
+        PoseCommandKind kind = PoseCommandKind::TWO_BONE;
+        std::visit(
+            [&](const auto& description) {
+                using Chain = std::remove_cvref_t<decltype(description)>;
+                if constexpr (std::is_same_v<Chain, TwoBoneDescription>)
+                {
+                    kind = PoseCommandKind::TWO_BONE;
+                    const Vector3 pole = description.pole.value_or(Vector3{});
+                    push({static_cast<float>(description.root), static_cast<float>(description.middle), static_cast<float>(description.end),
+                          description.pole ? 1.0F : 0.0F, pole.x, pole.y, pole.z, description.minimum_bend, description.maximum_bend, description.softness,
+                          target.position.x, target.position.y, target.position.z, target.position_weight, has_orientation ? 1.0F : 0.0F, orientation.x,
+                          orientation.y, orientation.z, orientation.w, target.orientation_weight, weight});
+                }
+                else if constexpr (std::is_same_v<Chain, FabrikDescription>)
+                {
+                    kind = PoseCommandKind::FABRIK;
+                    push({static_cast<float>(description.joint_count), static_cast<float>(description.iterations), description.tolerance, target.position.x,
+                          target.position.y, target.position.z, target.position_weight, has_orientation ? 1.0F : 0.0F, orientation.x, orientation.y,
+                          orientation.z, orientation.w, target.orientation_weight, weight});
+                    for (std::uint32_t joint = 0; joint < description.joint_count; ++joint)
+                    {
+                        const JointLimit& limit = description.limits[joint];
+                        push({static_cast<float>(description.joints[joint]), static_cast<float>(std::to_underlying(limit.kind)), limit.axis.x, limit.axis.y,
+                              limit.axis.z, limit.minimum, limit.maximum, limit.swing});
+                    }
+                }
+                else
+                {
+                    kind = PoseCommandKind::LOOK_AT;
+                    push({static_cast<float>(description.joint_count), description.maximum_angle, description.forward.x, description.forward.y,
+                          description.forward.z, target.position.x, target.position.y, target.position.z, target.position_weight, weight});
+                    for (std::uint32_t joint = 0; joint < description.joint_count; ++joint)
+                    {
+                        push({static_cast<float>(description.joints[joint]), description.weights[joint]});
+                    }
+                }
+            },
+            character.chains[chain]);
+        if (program.weight_count + count > MAXIMUM_POSE_WEIGHTS || program.command_count >= MAXIMUM_POSE_COMMANDS)
+        {
+            return false;
+        }
+        const auto first = static_cast<std::uint16_t>(program.weight_count);
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            program.weights[program.weight_count] = operands[index];
+            program.blend_registers[program.weight_count] = 0;
+            ++program.weight_count;
+        }
+        program.commands[program.command_count++] = {.kind = kind, .operand = first};
+    }
+    return true;
 }
 
 void
@@ -797,7 +965,7 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                                      .screen_coverage = distance > 1.0e-4F ? character.bounding_radius * frame.projection_scale / distance
                                                                            : std::numeric_limits<float>::max(),
                                      .distance = distance,
-                                     .needs_cpu_pose = character.procedural != nullptr || character.needs_cpu_pose,
+                                     .needs_cpu_pose = character.procedural != nullptr || character.needs_cpu_pose || character.cpu_chains_only,
                                      .has_mesh = character.mesh.vertex_count() > 0,
                                      .gpu_evaluation = state.gpu != nullptr && character.gpu_evaluable,
                                      .joint_count = character.skeleton.joint_count(),
@@ -895,7 +1063,7 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                 {
                     // The graph's evaluation as a program for the GPU resolver: no pose here.
                     character.gpu_evaluated =
-                        character.instance->emit_program(*character.program)
+                        character.instance->emit_program(*character.program) && append_chains(*character.program, character)
                         && state.gpu->submit_program(CharacterHandle::create(handle_key(), slot, character.generation), character.choice.skinning,
                                                      *character.program, character.morph_weights);
                     if (character.gpu_evaluated)
@@ -945,6 +1113,16 @@ AnimationSystem::update(const FrameContext& frame) noexcept -> const AnimationFr
                     std::ranges::copy(local, character.adapted.begin());
                     character.procedural_output = character.procedural->apply(*character.procedural_state, character.skeleton, character.adapted, character.world,
                                                                               character.motion, frame.delta_seconds);
+                    local = character.adapted;
+                }
+                if (!character.chains.empty())
+                {
+                    // The chains on the adapted pose (a copy of the graph's when no adaptive layer made one).
+                    if (character.procedural == nullptr)
+                    {
+                        std::ranges::copy(local, character.adapted.begin());
+                    }
+                    solve_chains(character);
                     local = character.adapted;
                 }
                 // Palettes on the CPU; vertices on the GPU when the resolver takes the palette, else on the CPU.
@@ -1187,6 +1365,19 @@ AnimationSystem::run_probes(const GroundProbe* probe) noexcept
 }
 
 void
+Character::set_ik_target(std::uint32_t chain,
+                         const EffectorTarget& target,
+                         float weight) noexcept
+{
+    AnimationSystem::CharacterState& character = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key()));
+    if (chain < character.chains.size())
+    {
+        character.ik_targets[chain] = target;
+        character.ik_weights[chain] = weight;
+    }
+}
+
+void
 Character::set_needs_cpu_pose(bool needed) noexcept
 {
     slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key())).needs_cpu_pose = needed;
@@ -1230,7 +1421,8 @@ auto
 Character::local_pose() const noexcept -> std::span<const SoaJointTransform>
 {
     const auto& character = slot_of(*m_system->m_state, m_handle.index(AnimationSystem::handle_key()));
-    return character.procedural != nullptr ? std::span<const SoaJointTransform>{character.adapted} : character.instance->pose();
+    return character.procedural != nullptr || !character.chains.empty() ? std::span<const SoaJointTransform>{character.adapted}
+                                                                        : character.instance->pose();
 }
 
 auto

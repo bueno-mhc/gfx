@@ -482,6 +482,84 @@ FabrikSolver::solve(const SkeletonView& skeleton,
     return result;
 }
 
+// ================================================================================================= Look-at
+
+auto
+LookAtSolver::solve(const SkeletonView& skeleton,
+                    std::span<SoaJointTransform> local,
+                    std::span<const EffectorTarget> targets,
+                    float weight) const noexcept -> SolveResult
+{
+    const LookAtDescription& chain = m_description;
+    const std::uint32_t count = std::min<std::uint32_t>(chain.joint_count, MAXIMUM_LOOK_AT_JOINTS);
+    if (targets.empty() || weight <= 0.0F || count == 0)
+    {
+        return {};
+    }
+    const EffectorTarget& target = targets[0];
+    const JointIndex last = chain.joints[count - 1];
+    const Vector3 forward = normalized(chain.forward);
+    if (length(forward) < 0.5F)
+    {
+        return {};
+    }
+    std::array<JointTransform, MAXIMUM_LOOK_AT_JOINTS> originals{};
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        originals[index] = pose_joint(local, chain.joints[index]);
+    }
+
+    // Joint after joint: the direction toward the target (limited to the angle from where the last joint looked before the
+    // solve) measured from the current pose; the joint takes its fraction of the turn to it.
+    SolveResult result;
+    const Vector3 original = rotate(model_transform(skeleton, local, last).rotation, forward);
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        const JointTransform eye = model_transform(skeleton, local, last);
+        const Vector3 looking = rotate(eye.rotation, forward);
+        const Vector3 toward = target.position - eye.translation;
+        if (length(toward) < 1.0e-6F)
+        {
+            break;
+        }
+        Vector3 desired = normalized(toward);
+        const Quaternion whole = Quaternion::from_rotation_between(original, desired);
+        if (rotation_angle(whole) > chain.maximum_angle)
+        {
+            const Vector3 axis{.x = whole.x, .y = whole.y, .z = whole.z};
+            if (length(axis) > 1.0e-7F)
+            {
+                desired = rotate(Quaternion::from_axis_angle(normalized(axis), chain.maximum_angle), original);
+                result.limited = true;
+            }
+        }
+        const Quaternion turn = Quaternion::from_rotation_between(looking, desired);
+        const float share = std::clamp(chain.weights[index], 0.0F, 1.0F) * std::clamp(target.position_weight, 0.0F, 1.0F);
+        const Quaternion part = interpolate(Quaternion{}, turn, share);
+        const JointIndex joint = chain.joints[index];
+        const JointTransform parent = parent_transform(skeleton, local, joint);
+        const JointTransform model = compose(parent, pose_joint(local, joint));
+        JointTransform updated = pose_joint(local, joint);
+        updated.rotation = local_rotation(parent.rotation, normalized(part * model.rotation));
+        set_pose_joint(local, joint, updated);
+        result.iterations = index + 1;
+    }
+
+    // The locals, by the weight; what is left of the turn.
+    const float amount = std::clamp(weight, 0.0F, 1.0F);
+    for (std::uint32_t index = 0; index < count; ++index)
+    {
+        JointTransform blended = originals[index];
+        blended.rotation = interpolate(originals[index].rotation, pose_joint(local, chain.joints[index]).rotation, amount);
+        set_pose_joint(local, chain.joints[index], blended);
+    }
+    const JointTransform eye = model_transform(skeleton, local, last);
+    const Vector3 toward = target.position - eye.translation;
+    result.error = length(toward) > 1.0e-6F ? angle_between(rotate(eye.rotation, forward), toward) : 0.0F;
+    result.reached = result.error <= 1.0e-3F;
+    return result;
+}
+
 // ================================================================================================= Full body
 
 auto

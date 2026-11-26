@@ -197,6 +197,13 @@ palette_difference(std::span<const AffineMatrix> gpu,
 constexpr float PALETTE_TOLERANCE = 2.0e-5F;
 constexpr float POSITION_TOLERANCE = 5.0e-5F;
 
+/// Palettes of poses the closed-form solvers (two-bone, look-at) changed: transcendental functions on top of the rest.
+constexpr float TWO_BONE_TOLERANCE = 1.0e-4F;
+
+/// Palettes of poses FABRIK changed: its iterations stop on a distance threshold, which the GPU's rounding may cross an
+/// iteration earlier or later than the CPU's, and its refinement solves in single precision (the CPU in double).
+constexpr float IK_TOLERANCE = 1.0e-3F;
+
 TEST_P(GpuEvaluationTest, PosesOfEveryNodeKindAreTheCpusWithinRounding)
 {
     // A CPU reference and two GPU-evaluated characters (a palette for vertex shaders, vertices skinned by the pass) played the
@@ -277,6 +284,82 @@ TEST_P(GpuEvaluationTest, PosesOfEveryNodeKindAreTheCpusWithinRounding)
     std::println("{}: {} frames compared, palettes within {:.3g} ({:.1f} % of elements equal bit for bit), positions within {:.3g} m",
                  physical_device().properties().name, compared, worst.largest, 100.0 * static_cast<double>(worst.equal) / static_cast<double>(worst.total),
                  worst_position);
+}
+
+TEST_P(GpuEvaluationTest, InverseKinematicsChainsAreTheCpusWithinRounding)
+{
+    // A CPU reference and a GPU-evaluated character with the same chains (two-bone arm toward a pole, a FABRIK spine with
+    // swing-and-twist and hinge limits, a look-at neck and head) and moving targets — reached, out of reach, behind.
+    make_every_node_library();
+    m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 4});
+    m_system = std::make_unique<AnimationSystem>(m_library);
+    m_system->attach_gpu_resolver(m_resolver.get());
+    FabrikDescription spine{.joints = {0, 1, 2, 3, 4}, .joint_count = 5, .iterations = 12};
+    spine.limits[1] = {.kind = JointLimitKind::SWING_TWIST, .axis = {.y = 1.0F}, .minimum = -0.3F, .maximum = 0.3F, .swing = 0.5F};
+    spine.limits[3] = {.kind = JointLimitKind::HINGE, .axis = {.x = 1.0F}, .minimum = -0.6F, .maximum = 0.6F};
+    const std::array chains{
+        InverseKinematicsChain{TwoBoneDescription{.root = 7, .middle = 8, .end = 9, .pole = Vector3{.x = 0.4F, .y = 1.0F, .z = -0.6F}, .softness = 0.03F}},
+        InverseKinematicsChain{spine},
+        InverseKinematicsChain{LookAtDescription{.joints = {4, 5}, .weights = {0.4F, 1.0F}, .joint_count = 2, .maximum_angle = 1.1F}},
+    };
+    for (int index = 0; index < 2; ++index)
+    {
+        m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four,
+                                                           .world = {.position = {.z = 2.0F}}, .inverse_kinematics = chains}));
+        m_characters.back().set_parameter("speed"_parameter, 0.4F);
+    }
+    Character& reference = m_characters[0];
+    Character& evaluated = m_characters[1];
+    reference.set_override(ExecutionChoice{.joints = JointSource::CPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    evaluated.set_override(ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    // Each chain alone (its own tolerance), then all three.
+    constexpr std::array<std::string_view, 4> NAMES{"two-bone", "FABRIK", "look-at", "all three"};
+    constexpr std::array<float, 4> TOLERANCES{TWO_BONE_TOLERANCE, IK_TOLERANCE, TWO_BONE_TOLERANCE, IK_TOLERANCE};
+    std::array<float, 4> worst{};
+    std::uint32_t different_paths = 0;
+    const SkeletonView view = m_library.skeleton(m_skeleton);
+    std::vector<AffineMatrix> rest_model(view.joint_count());
+    local_to_model(view, view.rest_pose(), rest_model);
+    for (std::uint64_t number = 0; number < 4 * 45; ++number)
+    {
+        const std::size_t active = number / 45;
+        const auto chain_weight = [&](std::size_t chain, float weight) { return active == 3 || active == chain ? weight : 0.0F; };
+        const float time = static_cast<float>(number) / 30.0F;
+        const EffectorTarget hand{.position = {.x = 0.5F + 0.2F * std::cos(time * 2.0F), .y = 1.3F + 0.25F * std::sin(time * 3.0F), .z = 0.3F},
+                                  .orientation = Quaternion::from_axis_angle({.y = 1.0F}, 0.4F),
+                                  .orientation_weight = 0.5F};
+        const EffectorTarget head_target{.position = {.x = 0.3F * std::sin(time), .y = 1.75F + 0.4F * std::cos(time * 1.3F), .z = 0.25F + (number % 20 < 10 ? 0.0F : 0.6F)}};
+        const EffectorTarget look{.position = {.x = 2.0F * std::sin(time * 1.5F), .y = 1.6F, .z = 2.0F * std::cos(time * 1.5F)}};
+        for (Character* character : {&reference, &evaluated})
+        {
+            character->set_ik_target(0, hand, chain_weight(0, 0.5F + 0.5F * std::sin(time)));
+            character->set_ik_target(1, head_target, chain_weight(1, 1.0F));
+            character->set_ik_target(2, look, chain_weight(2, 0.8F));
+        }
+        const AnimationFrameReport report = frame(number, static_cast<double>(time));
+        ASSERT_EQ(report.gpu_evaluated, 1U);
+        const std::vector<AffineMatrix> gpu = gpu_palette(m_resolver->palette_of(evaluated.handle()));
+        const PaletteDifference difference = palette_difference(gpu, reference.palette());
+        worst[active] = std::max(worst[active], difference.largest);
+        if (active == 0 || active == 2)
+        {
+            ASSERT_LE(difference.largest, TOLERANCES[active]) << NAMES[active] << ", frame " << number;
+            continue;
+        }
+        // FABRIK: the effector as far from the target on both (within the solver's tolerance); the poses the same but on frames
+        // where the iterations crossed the reach threshold a step apart (two poses that reach equally well).
+        const Vector3 at = translation_of(rest_model[4]);
+        const float cpu_distance = length(transform_point(reference.palette()[4], at) - head_target.position);
+        const float gpu_distance = length(transform_point(gpu[4], at) - head_target.position);
+        ASSERT_NEAR(gpu_distance, cpu_distance, 1.0e-3F) << NAMES[active] << ", frame " << number;
+        different_paths += difference.largest > IK_TOLERANCE ? 1U : 0U;
+    }
+    for (std::size_t active = 0; active < 4; ++active)
+    {
+        std::println("{}: {} on the GPU within {:.3g} of the CPU's palettes", physical_device().properties().name, NAMES[active], worst[active]);
+    }
+    std::println("{}: FABRIK took another path to an equally good pose on {} of 90 frames", physical_device().properties().name, different_paths);
+    EXPECT_LE(different_paths, 9U) << "the poses agree but where the iterations cross the reach threshold apart";
 }
 
 TEST_P(GpuEvaluationTest, ClipsReloadedFromDiskAreEvaluatedFromTheirNewData)
@@ -397,8 +480,8 @@ TEST_P(GpuEvaluationTest, ThePolicyChoosesTheGpuUnlessThePoseIsReadOnTheCpu)
 
 TEST_P(GpuEvaluationTest, MeasurementOfAGpuEvaluatedCrowd)
 {
-    // The A4 crowd (500 characters, 5 000 vertices) evaluated on the CPU's jobs and on the GPU: the system's update (CPU) and
-    // the resolver's passes between GPU timestamps.
+    // The A4 crowd (500 characters, 5 000 vertices) evaluated on the CPU's jobs and on the GPU, without and with inverse
+    // kinematics (two-bone legs, a look-at head): the system's update (CPU) and the resolver's passes between GPU timestamps.
     if (physical_device().properties().limits.timestamp_period_nanoseconds <= 0.0)
     {
         GTEST_SKIP() << "no timestamps";
@@ -411,14 +494,30 @@ TEST_P(GpuEvaluationTest, MeasurementOfAGpuEvaluatedCrowd)
     gfx::ThreadJobScheduler scheduler{6};
     m_system = std::make_unique<AnimationSystem>(m_library, AnimationSystemDescription{.scheduler = &scheduler});
     m_system->attach_gpu_resolver(m_resolver.get());
+    // Each with two-bone legs and a look-at head (solved in the last two runs).
+    const std::array chains{
+        InverseKinematicsChain{TwoBoneDescription{.root = 14, .middle = 15, .end = 16, .pole = Vector3{.x = 0.1F, .y = 0.5F, .z = 1.0F}, .softness = 0.02F}},
+        InverseKinematicsChain{TwoBoneDescription{.root = 18, .middle = 19, .end = 20, .pole = Vector3{.x = -0.1F, .y = 0.5F, .z = 1.0F}, .softness = 0.02F}},
+        InverseKinematicsChain{LookAtDescription{.joints = {4, 5}, .weights = {0.4F, 1.0F}, .joint_count = 2}},
+    };
     for (std::uint32_t index = 0; index < CHARACTERS; ++index)
     {
-        add_character(m_four, static_cast<float>(index % 10) / 10.0F);
+        m_characters.push_back(m_system->create_character(
+            {.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four, .world = {.position = {.z = 2.0F}}, .inverse_kinematics = chains}));
+        m_characters.back().set_parameter("speed"_parameter, static_cast<float>(index % 10) / 10.0F);
     }
     std::unique_ptr<QueryPool> timestamps = m_device->create_query_pool({.type = QueryType::TIMESTAMP, .count = 2});
     std::uint64_t number = 0;
-    for (const JointSource source : {JointSource::CPU_EVALUATION, JointSource::GPU_EVALUATION})
+    for (std::uint32_t pass = 0; pass < 4; ++pass)
     {
+        const JointSource source = pass % 2 == 0 ? JointSource::CPU_EVALUATION : JointSource::GPU_EVALUATION;
+        const bool solved = pass >= 2;
+        for (Character& character : m_characters)
+        {
+            character.set_ik_target(0, {.position = {.x = 0.1F, .y = 0.15F, .z = 0.1F}}, solved ? 1.0F : 0.0F);
+            character.set_ik_target(1, {.position = {.x = -0.1F, .y = 0.1F, .z = -0.05F}}, solved ? 1.0F : 0.0F);
+            character.set_ik_target(2, {.position = {.x = 1.0F, .y = 1.7F, .z = 2.0F}}, solved ? 1.0F : 0.0F);
+        }
         m_system->set_global_override(ExecutionChoice{.joints = source, .skinning = SkinningPath::GPU_COMPUTE});
         std::vector<double> update_times;
         std::vector<double> pass_times;
@@ -447,8 +546,8 @@ TEST_P(GpuEvaluationTest, MeasurementOfAGpuEvaluatedCrowd)
             std::ranges::sort(values);
             return values[values.size() / 2];
         };
-        std::println("{}: {} characters × {} vertices, {}: update {:.3f} ms ({}), GPU passes {:.3f} ms (medians, {})", physical_device().properties().name,
-                     CHARACTERS, VERTICES, source, median(update_times),
+        std::println("{}: {} characters × {} vertices, {}{}: update {:.3f} ms ({}), GPU passes {:.3f} ms (medians, {})", physical_device().properties().name,
+                     CHARACTERS, VERTICES, source, solved ? " with two-bone legs and a look-at" : "", median(update_times),
                      source == JointSource::GPU_EVALUATION ? "the graphs' control on the calling thread" : "graphs and palettes on 6 worker threads",
                      median(pass_times), DEBUG_BUILD ? "Debug with validation" : "Release");
     }

@@ -261,6 +261,44 @@ TEST(InverseKinematicsTest, LimitsSpringsAndGameplayTargets)
     EXPECT_NEAR(model->position.z, 0.0F, 1.0e-5F);
 }
 
+TEST(InverseKinematicsTest, LookAtChainsTurnTheirLastJointTowardTheTargetWithinTheirAngle)
+{
+    // The spine's top, the neck and the head share the turn (a third, a half of what is left, the rest); the head's +z then
+    // points at a target within the angle, and turns by the angle at most toward one behind.
+    const Skeleton skeleton = gfx::tests::humanoid();
+    const SkeletonView view = skeleton.view();
+    std::vector<SoaJointTransform> local(view.rest_pose().begin(), view.rest_pose().end());
+    const LookAtSolver solver{{.joints = {3, 4, 5}, .weights = {0.33F, 0.5F, 1.0F}, .joint_count = 3, .forward = {.z = 1.0F}, .maximum_angle = 1.2F}};
+    const JointTransform head = model_transform(view, local, 5);
+    const Vector3 target = head.translation + Vector3{.x = 0.8F, .y = 0.3F, .z = 1.0F};
+    const SolveResult result = solver.solve(view, local, std::array{EffectorTarget{.position = target}}, 1.0F);
+    const JointTransform turned = model_transform(view, local, 5);
+    const Vector3 looking = rotate(turned.rotation, Vector3{.z = 1.0F});
+    const Vector3 toward = normalized(target - turned.translation);
+    EXPECT_GT(dot(looking, toward), 0.99999F);
+    EXPECT_TRUE(result.reached) << result.error;
+    EXPECT_FALSE(result.limited);
+    for (const JointIndex joint : {JointIndex{3}, JointIndex{4}})
+    {
+        EXPECT_GT(rotation_angle(pose_joint(local, joint).rotation * conjugate(pose_joint(view.rest_pose(), joint).rotation)), 0.05F)
+            << "joint " << joint << " took part of the turn";
+    }
+
+    // Behind: limited to the angle.
+    std::vector<SoaJointTransform> behind(view.rest_pose().begin(), view.rest_pose().end());
+    const SolveResult limited = solver.solve(view, behind, std::array{EffectorTarget{.position = head.translation + Vector3{.z = -1.0F}}}, 1.0F);
+    EXPECT_TRUE(limited.limited);
+    const Vector3 after = rotate(model_transform(view, behind, 5).rotation, Vector3{.z = 1.0F});
+    EXPECT_NEAR(std::acos(std::clamp(dot(after, Vector3{.z = 1.0F}), -1.0F, 1.0F)), 1.2F, 0.02F);
+
+    // Half the weight: half way (the turn's angle).
+    std::vector<SoaJointTransform> half(view.rest_pose().begin(), view.rest_pose().end());
+    static_cast<void>(solver.solve(view, half, std::array{EffectorTarget{.position = target}}, 0.5F));
+    const float full_angle = std::acos(std::clamp(dot(looking, Vector3{.z = 1.0F}), -1.0F, 1.0F));
+    const float half_angle = std::acos(std::clamp(dot(rotate(model_transform(view, half, 5).rotation, Vector3{.z = 1.0F}), Vector3{.z = 1.0F}), -1.0F, 1.0F));
+    EXPECT_NEAR(half_angle, 0.5F * full_angle, 0.05F);
+}
+
 TEST(InverseKinematicsTest, MeasurementOfTheSolvers)
 {
     const Skeleton humanoid = gfx::tests::humanoid();

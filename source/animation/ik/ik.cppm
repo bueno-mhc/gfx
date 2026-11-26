@@ -113,6 +113,40 @@ private:
     TwoBoneDescription m_description{};
 };
 
+/// @brief A look-at chain: joints (first to last, each an ancestor of the next) turned so that the last one's forward axis
+///        points at the target, the turn shared among them by their weights (a spine, the neck, the head).
+struct LookAtDescription
+{
+    std::array<JointIndex, MAXIMUM_LOOK_AT_JOINTS> joints{}; ///< First to last (the one that looks).
+    std::array<float, MAXIMUM_LOOK_AT_JOINTS> weights{};     ///< The fraction of the turn left that each joint takes (0 to 1; the
+                                                             ///< last usually 1).
+    std::uint32_t joint_count = 0;                           ///< 1 to MAXIMUM_LOOK_AT_JOINTS.
+    Vector3 forward{.z = 1.0F};                              ///< The last joint's axis (its local frame) that should point at the target.
+    float maximum_angle = 1.3F;                              ///< The direction looked at stays within this angle (radians) of
+                                                             ///< the one before the solve.
+};
+
+/// @brief Look-at (one target): joint after joint, the turn taking the last joint's forward axis toward the target is
+///        measured again and the joint takes its weight's fraction of it, in model space; the direction looked at is kept
+///        within the maximum angle of where the last joint looked before the solve.
+class LookAtSolver final : public InverseKinematicsSolver
+{
+public:
+    /// @brief A solver of @p description's chain.
+    explicit LookAtSolver(const LookAtDescription& description) noexcept
+        : m_description{description}
+    {
+    }
+
+    auto solve(const SkeletonView& skeleton,
+               std::span<SoaJointTransform> local,
+               std::span<const EffectorTarget> targets,
+               float weight) const noexcept -> SolveResult override;
+
+private:
+    LookAtDescription m_description{};
+};
+
 /// @brief Something joints must stay out of: a point within @p radius of it is moved out (the point returned).
 class CollisionCheck
 {
