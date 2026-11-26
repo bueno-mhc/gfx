@@ -15,6 +15,13 @@
 // no velocity pass); mode 2 (after the coloring) the sums of the shares, positions' and velocities', for split_node().
 // Particles gather theirs too (moved, not turned).
 //
+// Mode 8, the contacts' warm start (before a substep's first position iteration, in either solver mode): each awake
+// dynamic node takes, at once, what the normal multipliers of all its contacts give it (λ n at its levers, in its graph
+// order) — the multipliers a substep starts from (the last substep's, the previous step's for the first: contact_prepare)
+// applied before any projection, so that a resting stack starts exactly where its last solution held it (applied by each
+// constraint at its own projection, its own correction would overwrite it). A lever depends on the node's own pose only:
+// the same bits whatever order the nodes run in.
+//
 // With the overflow lists (GpuOptimization::CHUNKED_GATHER, SOLVER.gather_lists), made once per step after the coloring:
 // mode 3 flags the graph's overflow entries; mode 4 copies the compacted ones' values and keys (in graph order); mode 5
 // counts each node's chunks (GATHER_CHUNK entries each) when it has more overflow entries than one chunk; mode 6 writes
@@ -61,6 +68,78 @@ bool add_entry(uint value, uint mode, float own, inout vec3 linear, inout vec3 a
     linear += gpu_vectors[SOLVER.corrections].values[4U * constraint + 2U * side].xyz;
     angular += gpu_vectors[SOLVER.corrections].values[4U * constraint + 2U * side + 1U].xyz;
     return true;
+}
+
+// Applies the position corrections `linear` and `angular` to the node `body` (a particle moves, a body also turns).
+void correct_node_position(uint body, vec3 linear, vec3 angular)
+{
+    if (is_particle(body))
+    {
+        const uint particle = particle_of(body);
+        gpu_vectors[PARAMETERS.particle_positions].values[particle].xyz += linear;
+        gpu_vectors[PARAMETERS.particle_displacements].values[particle].xyz += linear;
+        return;
+    }
+    vec4 center = gpu_vectors[PARAMETERS.body_centers].values[body];
+    center.xyz += linear;
+    gpu_vectors[PARAMETERS.body_centers].values[body] = center;
+    gpu_vectors[PARAMETERS.body_orientations].values[body] = turned(gpu_vectors[PARAMETERS.body_orientations].values[body], angular);
+    gpu_vectors[PARAMETERS.body_displacements].values[body].xyz += linear;
+    gpu_vectors[PARAMETERS.body_rotations].values[body].xyz += angular;
+}
+
+// The warm start of the node `body` (mode 8).
+void warm_start_node(uint body)
+{
+    if (body >= SOLVER.node_count || !body_is_dynamic_awake(body_flags_of(body)))
+    {
+        return;
+    }
+    const Body node = load_body(body);
+    vec3 linear = vec3(0.0);
+    vec3 angular = vec3(0.0);
+    bool moved = false;
+    const uint end = gpu_words[SOLVER.body_end].words[body];
+    for (uint entry = gpu_words[SOLVER.body_begin].words[body]; entry < end; ++entry)
+    {
+        const uint value = gpu_words[SOLVER.graph_sorted_values].words[entry];
+        const uint constraint = value >> 1U;
+        if (constraint < SOLVER.joint_count)
+        {
+            continue;
+        }
+        const uint slot = constraint - SOLVER.joint_count;
+        const uint base = contact_base(slot);
+        const uvec4 header = gpu_word_vectors[SOLVER.contacts].values[base];
+        if ((header.w & CONTACT_ACTIVE) == 0U || (header.w & CONTACT_SOFT) != 0U)
+        {
+            continue;
+        }
+        const vec4 multipliers = gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot];
+        const vec3 normal = gpu_vectors[SOLVER.contacts].values[base + 1U].xyz;
+        const vec2 margins = gpu_vectors[SOLVER.contacts].values[base + CONTACT_MARGINS].xy;
+        const bool second = (value & 1U) != 0U;
+        for (uint point = 0U; point < header.z; ++point)
+        {
+            if (!(multipliers[point] > 0.0))
+            {
+                continue;
+            }
+            // The node's lever (contact_levers()'s for its side) and its share of the positional impulse: +λ n on the
+            // second side, −λ n on the first.
+            const uint anchors = base + 3U + 4U * point;
+            const vec3 lever = second ? rotate_by(node.orientation, gpu_vectors[SOLVER.contacts].values[anchors + 1U].xyz) - normal * margins.y
+                                      : rotate_by(node.orientation, gpu_vectors[SOLVER.contacts].values[anchors].xyz) + normal * margins.x;
+            const vec3 impulse = (second ? multipliers[point] : -multipliers[point]) * normal;
+            linear += node.inverse_mass * impulse;
+            angular += node.inverse_inertia * cross(lever, impulse);
+            moved = true;
+        }
+    }
+    if (moved)
+    {
+        correct_node_position(body, linear, angular);
+    }
 }
 
 // The node pass.
@@ -166,6 +245,9 @@ void main()
         case 1U:
         case 2U:
             gather_node(index);
+            return;
+        case 8U:
+            warm_start_node(index);
             return;
         case 3U:
         {

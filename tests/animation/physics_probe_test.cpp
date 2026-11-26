@@ -106,7 +106,19 @@ TEST_P(PhysicsProbeTest, CharactersStandOnTheWorldThroughTheSystem)
     EXPECT_EQ(probe.refused(), 0U);
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, PhysicsProbeTest, testing::Values(physics::PhysicsBackendKind::BOX3D, physics::PhysicsBackendKind::REFERENCE),
+/// Box3D, the reference backend and, where a GPU runs it, the GPU backend (each world on a device of its own).
+auto
+tested_backends() -> std::vector<physics::PhysicsBackendKind>
+{
+    std::vector<physics::PhysicsBackendKind> backends{physics::PhysicsBackendKind::BOX3D, physics::PhysicsBackendKind::REFERENCE};
+    if (physics::physics_backend_availability(physics::PhysicsBackendKind::GPU_XPBD).available)
+    {
+        backends.push_back(physics::PhysicsBackendKind::GPU_XPBD);
+    }
+    return backends;
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, PhysicsProbeTest, testing::ValuesIn(tested_backends()),
                          [](const testing::TestParamInfo<physics::PhysicsBackendKind>& information) { return std::string{to_string(information.param)}; });
 
 } // namespace

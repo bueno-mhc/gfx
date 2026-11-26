@@ -220,6 +220,64 @@ TEST_P(GpuXpbdRigidTest, PyramidsStandStill)
     EXPECT_TRUE(take_validation_messages().empty());
 }
 
+TEST_P(GpuXpbdRigidTest, TallBrickWallsStandOnTheirWarmStartedContacts)
+{
+    // A wall of staggered bricks (0.6 × 0.3 × 0.4 m, 600 kg/m³, rows 2 mm apart: the physics comparison's wrecking scene) on
+    // the library's default solver, 40 rows of 12 bricks in the coloring mode (20 in the Jacobi mode, whose averaged
+    // corrections carry less): after 2 s its top row has sunk by its gaps' closing and the contacts' slop at most, and no
+    // brick has moved sideways more than 5 cm. Each contact starts from the multipliers that held it a substep (or a step)
+    // before: started from 0, three iterations cannot carry 40 rows' weight to the floor (it sank 1.2 m and fell); with
+    // compliance on the multipliers themselves, every contact was a spring under its load and the wall tipped over on
+    // that soft foundation.
+    const bool coloring = mode() == GpuSolverMode::GRAPH_COLORING;
+    Scene world = scene({.sleep = {.enabled = false}});
+    world.floor(material(0.7F));
+    const int rows = coloring ? 40 : 20;
+    constexpr int COLUMNS = 12;
+    constexpr Vector3 HALF{.x = 0.3F, .y = 0.15F, .z = 0.2F};
+    constexpr float PITCH = 2.0F * HALF.x + 0.01F;
+    constexpr float GAP = 0.002F;
+    const float length = static_cast<float>(COLUMNS) * PITCH;
+    const auto shape = box_shape(HALF);
+    std::vector<RigidBody*> bricks;
+    std::vector<Vector3> starts;
+    std::vector<int> brick_rows;
+    for (int row = 0; row < rows; ++row)
+    {
+        const bool odd = row % 2 == 1;
+        for (int column = 0; column < (odd ? COLUMNS - 1 : COLUMNS); ++column)
+        {
+            const Vector3 position{.x = -0.5F * length + (static_cast<float>(column) + (odd ? 1.0F : 0.5F)) * PITCH,
+                                   .y = HALF.y + static_cast<float>(row) * (2.0F * HALF.y + GAP)};
+            bricks.push_back(&world.add({.pose = {.position = position}}, {.shape = shape, .material = material(0.6F), .density = 600.0F}));
+            starts.push_back(position);
+            brick_rows.push_back(row);
+        }
+    }
+    world.run(2.0F);
+    float top_drop = 0.0F;
+    int top_count = 0;
+    float sideways = 0.0F;
+    for (std::size_t index = 0; index < bricks.size(); ++index)
+    {
+        const RigidBodyState state = bricks[index]->state();
+        ASSERT_TRUE(finite(state));
+        const Vector3 moved = state.pose.position - starts[index];
+        sideways = std::max(sideways, std::abs(moved.z));
+        if (brick_rows[index] == rows - 1)
+        {
+            top_drop -= moved.y;
+            ++top_count;
+        }
+    }
+    top_drop /= static_cast<float>(top_count);
+    const float settled = static_cast<float>(rows - 1) * (GAP + LINEAR_SLOP) + LINEAR_SLOP;
+    EXPECT_LT(top_drop, settled) << "the wall sank (its gaps and slop allow " << settled << " m)";
+    EXPECT_GT(top_drop, 0.0F) << "the wall rose";
+    EXPECT_LT(sideways, 0.05F) << "the wall leaned or buckled";
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
 /// A static ramp at @p angle (about z, rising along +x) and a box resting on it 1 mm above its surface; the box's
 /// downhill direction.
 struct Ramp

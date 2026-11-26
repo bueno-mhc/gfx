@@ -233,7 +233,19 @@ TEST_P(ActiveRagdollTest, MeasurementOfFiftyActiveRagdolls)
     std::println("{}: 50 active ragdolls × 12 parts: before_step {:.3f} ms on 1 thread (median)", to_string(GetParam()), times[times.size() / 2]);
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, ActiveRagdollTest, testing::Values(physics::PhysicsBackendKind::BOX3D, physics::PhysicsBackendKind::REFERENCE),
+/// Box3D, the reference backend and, where a GPU runs it, the GPU backend (each world on a device of its own).
+auto
+tested_backends() -> std::vector<physics::PhysicsBackendKind>
+{
+    std::vector<physics::PhysicsBackendKind> backends{physics::PhysicsBackendKind::BOX3D, physics::PhysicsBackendKind::REFERENCE};
+    if (physics::physics_backend_availability(physics::PhysicsBackendKind::GPU_XPBD).available)
+    {
+        backends.push_back(physics::PhysicsBackendKind::GPU_XPBD);
+    }
+    return backends;
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, ActiveRagdollTest, testing::ValuesIn(tested_backends()),
                          [](const testing::TestParamInfo<physics::PhysicsBackendKind>& information) { return std::string{to_string(information.param)}; });
 
 } // namespace

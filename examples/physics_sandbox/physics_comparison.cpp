@@ -28,10 +28,12 @@
 //                  own (converting its contacts for the interface was two thirds of it). On by default
 //   --real-time    each world steps on its own thread in real time, frames only drawing (default: one step each per
 //                  frame)
-//   --gpu-solver S/P/V  the GPU world's solver: substeps, position iterations, velocity iterations per substep (4/3/1 by
-//                  default: one velocity pass a substep, as XPBD prescribes; the library's defaults, 4/3/8, are the
-//                  sequential-impulse solver's and cost the GPU backend most; the panel switches it). Box3D has no
-//                  iterations to set (it makes about two passes a substep)
+//   --gpu-solver S/P/V  the GPU world's solver: substeps, position iterations, velocity iterations per substep (each
+//                  scene's own by default: 4/3/1 — one velocity pass a substep, as XPBD prescribes —, 8/3/1 for the
+//                  wrecking scene, whose wall of bricks only 0.4 m thick and up to 90 rows tall buckles within seconds on
+//                  four substeps; the library's defaults, 4/3/8, are the sequential-impulse solver's and cost the GPU
+//                  backend most; the panel switches it). Box3D has no iterations to set (it makes about two passes a
+//                  substep)
 //   --gpu-optimizations L  the GPU world's GpuOptimization flags, names joined by ' | ' or NONE (the library's defaults
 //                  otherwise): one flag's effect is the difference of two runs
 //   --no-sleep     bodies never sleep (the panel switches it): resting bodies keep being simulated, so a scene at rest
@@ -128,7 +130,19 @@ constexpr std::array GPU_SOLVER_CHOICES{SolverChoice{.sub_steps = 4, .position_i
                                         SolverChoice{},
                                         SolverChoice{.sub_steps = 4, .position_iterations = 3, .velocity_iterations = 2},
                                         SolverChoice{.sub_steps = 4, .position_iterations = 2, .velocity_iterations = 1},
-                                        SolverChoice{.sub_steps = 8, .position_iterations = 1, .velocity_iterations = 1}};
+                                        SolverChoice{.sub_steps = 8, .position_iterations = 1, .velocity_iterations = 1},
+                                        SolverChoice{.sub_steps = 8, .position_iterations = 3, .velocity_iterations = 1}};
+
+/// The GPU solver a scene starts with (unless --gpu-solver names one): the comparison's default, but eight substeps for the
+/// wrecking scene — a wall of single bricks 0.4 m thick and up to 90 rows tall (27 m at size 8) needs them on the GPU
+/// backend: on four, what its three iterations leave unconverged bends the wall until it buckles before the ball arrives;
+/// on eight it stands, takes the ball's hole as Box3D's does, and still buckles some seconds later (docs/gpu-xpbd-design.md
+/// §B "Fix after G10: tall walls").
+[[nodiscard]] constexpr auto
+default_gpu_solver(LargeScene scene) noexcept -> SolverChoice
+{
+    return scene == LargeScene::WRECKING ? GPU_SOLVER_CHOICES.back() : GPU_SOLVER_CHOICES[0];
+}
 
 /// The pipeline cache file of the GPU worlds (in the working directory): later runs make their pipelines from it (a world's
 /// first creation compiles every pipeline: up to 40 s when the driver's own cache is cold).
@@ -153,7 +167,7 @@ struct Options
     bool report_contacts = true;                         ///< --no-contacts: false.
     Stepping stepping = Stepping::LOCKSTEP;
     bool sleep = true;
-    SolverChoice gpu_solver = GPU_SOLVER_CHOICES[0];
+    std::optional<SolverChoice> gpu_solver{}; ///< --gpu-solver (else each scene's own: default_gpu_solver()).
     physics::GpuOptimization gpu_optimizations = physics::DEFAULT_GPU_OPTIMIZATIONS;
     std::optional<std::size_t> physical_device{};
     std::uint32_t threads = std::max(1U, std::thread::hardware_concurrency() / 2U);
@@ -947,13 +961,13 @@ run(const Options& options) -> int
     std::println("{} window on '{}': {}, {} scheduler threads, sleeping {}, {}, contacts {}, GPU solver {}", host->backend(),
                  physical_device.properties().name, placement, options.threads, options.sleep ? "on" : "off",
                  options.stepping == Stepping::LOCKSTEP ? "lockstep" : "real time", options.report_contacts ? "reported" : "not reported",
-                 solver_label(options.gpu_solver));
+                 solver_label(options.gpu_solver.value_or(default_gpu_solver(options.scene))));
 
     // A scene: built again into both worlds (the old ones finished and their meshes forgotten first).
     LargeScene scene = options.scene;
     float size = options.size;
     bool sleeping = options.sleep;
-    SolverChoice gpu_solver = options.gpu_solver;
+    SolverChoice gpu_solver = options.gpu_solver.value_or(default_gpu_solver(options.scene));
     const auto build = [&](LargeScene next,
                            float next_size)
     {
@@ -966,6 +980,11 @@ run(const Options& options) -> int
             }
         }
         device->wait_idle();
+        if (!options.gpu_solver)
+        {
+            // The scene's own GPU solver (the panel may change it until the next scene).
+            gpu_solver = default_gpu_solver(next);
+        }
         for (Side& side : sides)
         {
             side.scene.reset();

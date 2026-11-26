@@ -283,6 +283,19 @@
             "preLaunchTask": "gfx: Build Release (animation example)"
         },
         {
+            // The animation example's street (Release, no debugger, GPU XPBD): 40 walkers on lanes between two walls pushing
+            // crates and barrels aside, hands on the walls (two-bone IK toward the wall a ray finds), feet on a ramp, a platform
+            // and stairs, a wrecking ball knocking them over (passive ragdolls), light hits staggering them (active ragdolls:
+            // Space throws a ball). Presented at the display's rate: 240 frames a second on a 240 Hz panel (the panel shows
+            // the frame time; the summary at exit the percentiles).
+            "name": "gfx: Animation street at 240 fps (Release, GPU XPBD)",
+            "type": "node-terminal",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/build/release",
+            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_animation_example.exe' --scene street --physics gpu_xpbd --backend ${input:platformBackend}",
+            "preLaunchTask": "gfx: Build Release (animation example)"
+        },
+        {
             // The physics example (examples/physics): a headless scene stepped for four seconds, then checked
             // (each check printed; the exit code is 1 when one fails). Asks for the physics backend.
             "name": "gfx: Physics example",

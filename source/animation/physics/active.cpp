@@ -36,6 +36,14 @@ animated_world(const SkeletonView& skeleton,
     return {.position = world.position + rotate(world.orientation, model.translation), .orientation = normalized(world.orientation * model.rotation)};
 }
 
+/// The model transform @p model of a joint of the character at @p world, in world space (scale left out).
+auto
+in_world(const JointTransform& model,
+         const Transform& world) noexcept -> Transform
+{
+    return {.position = world.position + rotate(world.orientation, model.translation), .orientation = normalized(world.orientation * model.rotation)};
+}
+
 /// The rotation vector of @p rotation (the shorter way).
 auto
 rotation_vector_of(Quaternion rotation) noexcept -> Vector3
@@ -127,6 +135,8 @@ ActiveRagdollController::ActiveRagdollController(RagdollInstance& ragdoll,
     m_clamp.assign(parts, 0);
     m_clamped_velocity.assign(parts, Vector3{});
     m_clamped_linear.assign(parts, Vector3{});
+    m_model.assign(skeleton.joint_count(), JointTransform{});
+    m_previous_model.assign(skeleton.joint_count(), JointTransform{});
     m_description.muscles = {};
 }
 
@@ -145,6 +155,10 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
     {
         return;
     }
+
+    // The animated poses' model transforms, one pass each (the parts read their joints from them: no chain walked per part).
+    model_transforms(m_skeleton, local, m_model);
+    model_transforms(m_skeleton, previous_local, m_previous_model);
 
     // The strengths recover toward 1 (eased: slow at first).
     for (float& strength : m_strength)
@@ -223,8 +237,8 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
             continue;
         }
         // The child's joint where the parent body says it should be (its animated offset in the parent's frame).
-        const Transform parent_animated = animated_world(m_skeleton, local, m_ragdoll->skeleton_joint(parent), world);
-        const Transform child_animated = animated_world(m_skeleton, local, m_ragdoll->skeleton_joint(part), world);
+        const Transform parent_animated = in_world(m_model[m_ragdoll->skeleton_joint(parent)], world);
+        const Transform child_animated = in_world(m_model[m_ragdoll->skeleton_joint(part)], world);
         const Vector3 offset = rotate(conjugate(parent_animated.orientation), child_animated.position - parent_animated.position);
         const Vector3 expected = states[parent].pose.position + rotate(states[parent].pose.orientation, offset);
         separated = separated || length(states[part].pose.position - expected) > m_description.separation_limit;
@@ -239,7 +253,7 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
     }
 
     // The fall: the root part tilted past the limit, or sunk below a fraction of its animated height.
-    const Transform root_animated = animated_world(m_skeleton, local, m_ragdoll->skeleton_joint(0), world);
+    const Transform root_animated = in_world(m_model[m_ragdoll->skeleton_joint(0)], world);
     if (m_standing_height <= 0.0F)
     {
         m_standing_height = std::max(root_animated.position.y - world.position.y, 1.0e-3F);
@@ -305,10 +319,10 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
         }
         const JointIndex joint = m_ragdoll->skeleton_joint(part);
         const JointIndex parent_joint = m_ragdoll->skeleton_joint(parent);
-        const Transform child_now = animated_world(m_skeleton, local, joint, world);
-        const Transform parent_now = animated_world(m_skeleton, local, parent_joint, world);
-        const Transform child_before = animated_world(m_skeleton, previous_local, joint, world);
-        const Transform parent_before = animated_world(m_skeleton, previous_local, parent_joint, world);
+        const Transform child_now = in_world(m_model[joint], world);
+        const Transform parent_now = in_world(m_model[parent_joint], world);
+        const Transform child_before = in_world(m_previous_model[joint], world);
+        const Transform parent_before = in_world(m_previous_model[parent_joint], world);
         const Quaternion relative_target = normalized(conjugate(parent_now.orientation) * child_now.orientation);
         const Quaternion relative_before = normalized(conjugate(parent_before.orientation) * child_before.orientation);
         const Quaternion& parent_orientation = states[parent].pose.orientation;

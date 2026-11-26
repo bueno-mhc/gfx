@@ -206,6 +206,21 @@ model_transform(const SkeletonView& skeleton,
     return model;
 }
 
+void
+model_transforms(const SkeletonView& skeleton,
+                 std::span<const SoaJointTransform> local,
+                 std::span<JointTransform> model) noexcept
+{
+    // Parents come before their children: each joint composed onto its parent's (a root onto the identity).
+    const std::span<const JointIndex> parents = skeleton.parents();
+    const std::size_t count = std::min<std::size_t>(skeleton.joint_count(), model.size());
+    for (std::size_t joint = 0; joint < count; ++joint)
+    {
+        const JointIndex parent = parents[joint];
+        model[joint] = compose(parent == NO_PARENT_JOINT ? JointTransform{} : model[parent], pose_joint(local, static_cast<JointIndex>(joint)));
+    }
+}
+
 // ================================================================================================= Two bones
 
 auto

@@ -343,9 +343,9 @@ TEST_P(GpuXpbdSoftBodyTest, ParticlesRestOnEveryKindOfShape)
         EXPECT_LT(fastest(particle), 0.01F);
     }
 
-    // Overlapping a mesh from below: a two-sided one pushes the particle out below; a one-sided one does not touch it (its
-    // triangles collide from their front only, as with rigid shapes: the abstraction's soft-body solver would push it out
-    // above).
+    // Overlapping a mesh from below: a two-sided one pushes the particle out below, but for the contacts' linear slop
+    // (LINEAR_SLOP: an overlap the push-out leaves, as Box3D's does); a one-sided one does not touch it (its triangles
+    // collide from their front only, as with rigid shapes: the abstraction's soft-body solver would push it out above).
     for (const bool two_sided : {false, true})
     {
         SCOPED_TRACE(two_sided ? "two-sided" : "one-sided");
@@ -353,7 +353,8 @@ TEST_P(GpuXpbdSoftBodyTest, ParticlesRestOnEveryKindOfShape)
         world.add_static(make_shape(TriangleMeshShape{{.vertices = corners, .triangles = triangles, .two_sided = two_sided}}), {});
         SoftBody& particle = world.soft({.particles = {{.position = {.y = -0.02F}}}, .particle_radius = RADIUS, .damping = 1.0F});
         world.run(30);
-        EXPECT_NEAR(positions_of(particle)[0].y, two_sided ? -RADIUS : -0.02F, 1.0e-3F);
+        const float expected = two_sided ? -RADIUS + 0.5F * LINEAR_SLOP : -0.02F;
+        EXPECT_NEAR(positions_of(particle)[0].y, expected, two_sided ? 0.5F * LINEAR_SLOP + 1.0e-3F : 1.0e-3F) << "at " << positions_of(particle)[0].y;
     }
     EXPECT_TRUE(take_validation_messages().empty());
 }

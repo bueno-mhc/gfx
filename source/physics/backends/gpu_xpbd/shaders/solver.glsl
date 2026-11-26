@@ -127,6 +127,12 @@ struct SolverParameters
     // The contact cache of the contacts that pushed (PUSHED_CONTACT_CACHE):
     uint held_flags;         // a word per manifold slot: its contact pushed in this step,
     uint held_slots;         // those slots, compacted (the next step's cache)
+    // Warm starting (SolverDescription::warm_starting):
+    uint previous_multipliers;   // the previous step's multipliers (by its slots)
+    float warm_scale;            // (this step's substep / the previous step's)²: multipliers are forces × substep²
+    float contact_damping_ratio; // with contact_hertz: how fast an overlap is pushed out
+    uint jointed;                // a word per node an active joint holds (its contacts are soft),
+    uint jointed_count;          // for the nodes below this
 };
 
 layout(set = 0, binding = 3, std430) readonly buffer GpuSolverParameterBuffer
@@ -145,6 +151,10 @@ layout(push_constant) uniform Push
 #define SOLVER gpu_solver_parameters[push.solver].parameters
 
 #include "particles.glsl"
+
+// The vectors of a contact slot's multipliers: λ normal, λ tangential (positions), friction used, rolling used (velocities),
+// the overlap each point may keep at the substep's end (the push-out, set at its first iteration).
+const uint MULTIPLIER_VECTORS = 5U;
 
 // The words of the counts (GpuSolverCounts in gpu_solver.cppm).
 const uint COUNT_WITHIN_PAIRS = 0U;
@@ -284,6 +294,7 @@ const uint CONTACT_ACTIVE = 1U;
 const uint CONTACT_TOUCHING = 2U;
 const uint CONTACT_PUSHED = 4U;
 const uint CONTACT_DISTANT = 8U; // RELATIVE_SPEED_COLORING: cannot meet at its points' relative speed (the overflow set).
+const uint CONTACT_SOFT = 16U;   // an impact or a particle's contact: G7's compliant projection, no warm start (contact_prepare).
 
 uint contact_base(uint slot)
 {

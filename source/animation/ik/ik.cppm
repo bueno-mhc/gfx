@@ -62,6 +62,12 @@ struct JointLimit
                                    std::span<const SoaJointTransform> local,
                                    JointIndex joint) noexcept -> JointTransform;
 
+/// @brief Every joint's model transform in one pass, parents first, into @p model (at least the joint count): the same
+///        compositions as model_transform() makes for each joint (the same bits), without walking each joint's chain.
+void model_transforms(const SkeletonView& skeleton,
+                      std::span<const SoaJointTransform> local,
+                      std::span<JointTransform> model) noexcept;
+
 /// @brief A solver: changes the local pose so that its effectors reach their targets, by @p weight (0: unchanged).
 class InverseKinematicsSolver
 {

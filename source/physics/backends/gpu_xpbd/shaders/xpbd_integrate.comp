@@ -1,6 +1,6 @@
 #version 460
 // The prediction of an XPBD substep (Müller et al. 2020, Algorithm 2): each awake dynamic body's velocities take gravity,
-// its force and torque (with the gyroscopic term) and its damping, then its center and orientation move by them; a
+// its force and torque, the gyroscopic term (implicit) and its damping, then its center and orientation move by them; a
 // kinematic body moves by the velocities it was given. The substep's displacement and rotation vector are kept apart
 // (the constraint projections add to them too): the velocity update divides them by the substep's duration, where the
 // difference of two poses would lose most of its bits to cancellation (a body falling from 10 m gained 0.16 % of speed in
@@ -39,17 +39,35 @@ void main()
         linear.xyz += h * (PARAMETERS.gravity.xyz * gravity_scale + force * center.w);
         linear.xyz *= linear_freedom / (1.0 + h * linear.w);
 
-        // Angular: the world inverse inertia (0 about the locked axes), the torque less the gyroscopic term, the damping.
+        // Angular: the torque through the world inverse inertia (0 about the locked axes); the gyroscopic term implicit, one
+        // Newton step in the body's frame (Catto 2015): w2 = w1 - (I + h (skew(w1) I - skew(I w1)))^-1 h (w1 x I w1) — an
+        // explicit -w x Iw gains energy on thin bodies spinning fast (a ragdoll's forearm, inertias 0.0011 and 0.0123,
+        // gained about 400 rad/s a substep at 100 rad/s and diverged); the damping; the locks.
         const mat3 rotation = rotation_matrix(orientation);
         const vec3 angular_freedom = body_freedom(flags, true);
         const mat3 freedom = mat3(vec3(angular_freedom.x, 0.0, 0.0), vec3(0.0, angular_freedom.y, 0.0), vec3(0.0, 0.0, angular_freedom.z));
         const mat3 inverse_inertia = freedom * rotation * symmetric_matrix(inverse_diagonal.xyz, inverse_off) * transpose(rotation) * freedom;
         const vec4 inertia_diagonal = gpu_vectors[PARAMETERS.body_inertias].values[2U * slot];
         const vec3 inertia_off = gpu_vectors[PARAMETERS.body_inertias].values[2U * slot + 1U].xyz;
-        const mat3 inertia = rotation * symmetric_matrix(inertia_diagonal.xyz, inertia_off) * transpose(rotation);
         const vec3 torque = gpu_vectors[PARAMETERS.body_torques].values[slot].xyz;
-        angular.xyz += h * (inverse_inertia * (torque - cross(angular.xyz, inertia * angular.xyz)));
+        angular.xyz += h * (inverse_inertia * torque);
+        const mat3 body_inertia = symmetric_matrix(inertia_diagonal.xyz, inertia_off);
+        const vec3 body_spin = transpose(rotation) * angular.xyz;
+        const vec3 momentum = body_inertia * body_spin;
+        const mat3 jacobian = body_inertia + h * (cross_matrix(body_spin) * body_inertia - cross_matrix(momentum));
+        if (abs(determinant(jacobian)) > 1e-20)
+        {
+            angular.xyz = rotation * (body_spin - inverse(jacobian) * (h * cross(body_spin, momentum)));
+        }
         angular.xyz *= angular_freedom / (1.0 + h * angular.w);
+
+        // At most a quarter turn a substep (Box3D's B3_MAX_ROTATION): what a solve gone wrong could give stays bounded.
+        const float largest = 0.25 * 3.14159265 / h;
+        const float speed = length(angular.xyz);
+        if (speed > largest)
+        {
+            angular.xyz *= largest / speed;
+        }
     }
 
     // The predicted pose, and how far it moved.

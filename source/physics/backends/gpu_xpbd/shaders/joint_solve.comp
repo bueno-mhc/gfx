@@ -189,11 +189,7 @@ Row joint_row(uint part, Geometry geometry, float h)
     return row;
 }
 
-// The cross product's matrix: cross_matrix(r) v = r × v.
-mat3 cross_matrix(vec3 r)
-{
-    return mat3(vec3(0.0, r.z, -r.y), vec3(-r.z, 0.0, r.x), vec3(r.y, -r.x, 0.0));
-}
+// cross_matrix(r) v = r × v: step.glsl.
 
 // Projects a row: its multipliers' change applied to both bodies (the second along the axes, the first against them),
 // the impulse on the second summed (positional: a force at its lever; angular: a torque).

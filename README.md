@@ -1876,7 +1876,8 @@ build/profile/examples/physics_sandbox/gfx_physics_comparison.exe --scene pile -
 
 `--scene pyramid|pile|wrecking|chains|cloth` and `--size <factor>` pick the scene, `--left` and `--right` the backends
 (`box3d`, `reference`, `gpu_xpbd`: on the program's own device), `--gpu-solver S/P/V` the GPU world's substeps, position and
-velocity iterations (4/3/1 by default: one velocity pass a substep, as XPBD prescribes; the library's defaults, 4/3/8, are the
+velocity iterations (each scene's own by default: 4/3/1 — one velocity pass a substep, as XPBD prescribes —, 8/3/1 for the
+wrecking scene, whose 27 m wall of single bricks buckles within seconds on four; the library's defaults, 4/3/8, are the
 sequential-impulse solver's and cost the GPU backend most; the panel switches it), `--gpu-optimizations "A | B" | NONE` the GPU
 world's `GpuOptimization` flags (one flag's effect is the difference of two runs), `--no-sleep` keeps resting bodies simulated
 (a world at rest costs the GPU backend almost nothing: compare scenes in motion), `--trace <file.json>` writes a Chrome trace of every frame
@@ -1911,13 +1912,22 @@ floor, stairs along their path and a ridge, each character a graph (idle and wal
 its feet placed by the adaptive layers on the physics world's ground, the level of detail colored (every frame blue, every
 2nd green, every 4th yellow, skipped grey); each carries a ragdoll following its pose, so balls shot with Space knock walkers
 over — passive (limp, at rest, standing up where they lie) or, with M, active (muscles and a stagger) — and the pose blends
-back to the animation. `--characters`, `--physics box3d|reference`, `--script` (shots, then checks: knocked over, back on their
-feet, finite poses, ankles over the ground), launch configurations "gfx: Animation example" (Debug, validation layers) and
-"gfx: Animation example (Release, no debugger)". In Release, 48 characters run at the display's 240 frames a second, 200 at
-158.
+back to the animation. `--characters`, `--physics box3d|reference|gpu_xpbd` (the GPU backend on the example's own device, its
+steps on the world's thread while frames are drawn), `--script` (shots, then checks: knocked over, back on their feet, finite
+poses, ankles over the ground), `--trace <file.json>` (a profiler trace), `--unlocked` (presentation without waiting for the
+display), launch configurations "gfx: Animation example" (Debug, validation layers) and "gfx: Animation example (Release, no
+debugger)". On the GPU backend (profile build, RTX 5060), 48 characters run at 675 frames a second unpaced and 200 at 264
+([docs/PERFORMANCE.md §6.4](docs/PERFORMANCE.md)).
+
+`--scene street` is a street between two walls with a ramp, a platform and stairs across it: 40 walkers push crates and barrels
+aside, put a hand on the wall beside them (two-bone IK toward the wall a ray finds), get knocked over by a swinging wrecking ball
+(passive ragdolls) or staggered by light hits — a thrown ball, a flying crate — (active ragdolls), each frame one step of 1/240 s
+on GPU XPBD by default: real time at 240 frames a second (Release: 236 at the 95th percentile on a 240 Hz display, 557 unpaced);
+launch configuration "gfx: Animation street at 240 fps (Release, GPU XPBD)".
 
 ```bash
 build/release/examples/physics_sandbox/gfx_animation_example.exe --characters 200
+build/release/examples/physics_sandbox/gfx_animation_example.exe --scene street
 ```
 
 ## Requirements (Windows)

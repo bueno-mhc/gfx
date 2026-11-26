@@ -4,7 +4,11 @@
 //   - dynamic friction: an impulse against the tangential relative velocity of at most μd λ / h over the substep (the
 //     normal impulse; what earlier iterations of the substep applied counts against it), at most what stops the sliding;
 //   - restitution: the normal relative velocity set to −e times the approach speed the point had at the substep's start
-//     (e = 0 below restitution_threshold), which also removes the separation speed the projection gave;
+//     (e = 0 below restitution_threshold), which also removes the separation speed the projection gave — as Box3D's relax
+//     pass, the normal impulse joins the point's normal multiplier (λ += impulse × h, kept ≥ 0: it pulls back at most what
+//     the point pushed), so that the next substep's warm start carries the relaxed load and not the projections' push-out
+//     (re-applied in full, a column of bricks pushed out its overlaps faster each substep and oscillated: compressed,
+//     then rising at 0.4 m/s, ten steps a period);
 // the change applied as an impulse through the points' generalized inverse masses. Then rolling resistance: the relative
 // turn opposed by an angular impulse up to the rolling coefficient (a lever, as the reference solver has it) times the
 // manifold's normal impulse. Points that did not push are marked slipped (their friction anchors renew next step). Mode
@@ -75,10 +79,10 @@ void main()
     const vec4 normal_restitution = gpu_vectors[SOLVER.contacts].values[base + 1U];
     const vec3 normal = normal_restitution.xyz;
     const vec4 material = gpu_vectors[SOLVER.contacts].values[base + 2U];
-    const vec4 normal_multipliers = gpu_vectors[SOLVER.multipliers].values[4U * slot];
+    vec4 normal_multipliers = gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot];
     const bool reset = (push.mode & 1U) != 0U;
-    vec4 friction_used = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[4U * slot + 2U];
-    vec4 rolling_used = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[4U * slot + 3U];
+    vec4 friction_used = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 2U];
+    vec4 rolling_used = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 3U];
     const float h = PARAMETERS.gravity.w;
 
     float total_normal = 0.0;
@@ -118,13 +122,16 @@ void main()
             }
         }
 
-        // Restitution: the normal speed changed to what the approach speed and e give, through the normal mass.
+        // Restitution: the normal speed changed to what the approach speed and e give, through the normal mass; the
+        // impulse joins the multiplier (kept ≥ 0).
         const float restitution = -start_normal_speed > SOLVER.restitution_threshold ? normal_restitution.w : 0.0;
         const float normal_change = -normal_speed + max(-restitution * start_normal_speed, 0.0);
         const float normal_mass = generalized_inverse_mass(first, lever_first, normal) + generalized_inverse_mass(second, lever_second, normal);
         if (normal_mass > 0.0)
         {
-            impulse += normal * (normal_change / normal_mass);
+            const float multiplier = max(normal_multipliers[point] + h * normal_change / normal_mass, 0.0);
+            impulse += normal * ((multiplier - normal_multipliers[point]) / h);
+            normal_multipliers[point] = multiplier;
         }
         if (any(notEqual(impulse, vec3(0.0))))
         {
@@ -156,8 +163,9 @@ void main()
         }
     }
 
-    gpu_vectors[SOLVER.multipliers].values[4U * slot + 2U] = friction_used;
-    gpu_vectors[SOLVER.multipliers].values[4U * slot + 3U] = rolling_used;
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot] = normal_multipliers;
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 2U] = friction_used;
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 3U] = rolling_used;
     if ((push.mode & 2U) != 0U)
     {
         gpu_vectors[SOLVER.corrections].values[4U * constraint] = vec4((first.linear_velocity - first_linear) * first_weight, 0.0);

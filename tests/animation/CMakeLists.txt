@@ -78,7 +78,8 @@ if(GFX_BUILD_ANIMATION_PHYSICS)
     gfx_add_test(gfx_animation_physics_tests
         SOURCES physics_probe_test.cpp ragdoll_test.cpp active_ragdoll_test.cpp
         MODULES animation_test_support.cppm
-        LIBRARIES gfx::animation_physics)
+        LIBRARIES gfx::animation_physics
+        GPU_TESTS ".*GPU_XPBD.*")
 endif()
 
 # The runtime's sources import only core, the profiler and the animation modules (the link check is

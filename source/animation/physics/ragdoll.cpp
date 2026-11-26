@@ -26,6 +26,14 @@ joint_world(const SkeletonView& skeleton,
     return {.position = world.position + rotate(world.orientation, model.translation), .orientation = normalized(world.orientation * model.rotation)};
 }
 
+/// The model transform @p model of a joint of the character at @p world, in world space (scale left out).
+auto
+in_world(const JointTransform& model,
+         const Transform& world) noexcept -> Transform
+{
+    return {.position = world.position + rotate(world.orientation, model.translation), .orientation = normalized(world.orientation * model.rotation)};
+}
+
 /// The rotation turning +y onto the unit @p direction.
 auto
 from_up(Vector3 direction) noexcept -> Quaternion
@@ -158,6 +166,8 @@ struct RagdollInstance::State
     std::array<std::uint32_t, MAXIMUM_JOINTS> part_of{};
     bool simulated = false;
     Vector3 forward{.z = 1.0F};
+    std::vector<JointTransform> model{};          ///< Scratch: the pose's model transforms (sized when built).
+    std::vector<JointTransform> previous_model{}; ///< Scratch: the previous pose's.
 };
 
 RagdollInstance::RagdollInstance(std::unique_ptr<State> state) noexcept
@@ -233,9 +243,13 @@ RagdollInstance::follow(const SkeletonView& skeleton,
     {
         return;
     }
+    // Every joint's model transform in one pass (the parts' joints read from it), then each part moved.
+    std::vector<JointTransform>& model = m_state->model;
+    model.resize(skeleton.joint_count());
+    model_transforms(skeleton, local, model);
     for (State::Part& part : m_state->parts)
     {
-        part.body->move_kinematic(joint_world(skeleton, local, part.joint_index, world), seconds);
+        part.body->move_kinematic(in_world(model[part.joint_index], world), seconds);
     }
 }
 
@@ -249,10 +263,16 @@ RagdollInstance::activate(const SkeletonView& skeleton,
 {
     // Dynamic at the animated pose, moving as the animation moved over its last frame.
     const float inverse_seconds = seconds > 0.0F ? 1.0F / seconds : 0.0F;
+    std::vector<JointTransform>& model = m_state->model;
+    std::vector<JointTransform>& previous_model = m_state->previous_model;
+    model.resize(skeleton.joint_count());
+    previous_model.resize(skeleton.joint_count());
+    model_transforms(skeleton, local, model);
+    model_transforms(skeleton, previous_local, previous_model);
     for (State::Part& part : m_state->parts)
     {
-        const Transform before = joint_world(skeleton, previous_local, part.joint_index, previous_world);
-        const Transform now = joint_world(skeleton, local, part.joint_index, world);
+        const Transform before = in_world(previous_model[part.joint_index], previous_world);
+        const Transform now = in_world(model[part.joint_index], world);
         part.body->set_kind(physics::BodyKind::DYNAMIC);
         part.body->set_pose(now);
         part.body->set_linear_velocity((now.position - before.position) * inverse_seconds);
@@ -416,6 +436,8 @@ RagdollBuilder::build(physics::PhysicsWorld& world,
     filter.group = profile.self_collision ? 0 : -(1 + groups.fetch_add(1, std::memory_order_relaxed) % 0x3FFFFFFF);
 
     auto state = std::make_unique<RagdollInstance::State>();
+    state->model.resize(skeleton.joint_count());
+    state->previous_model.resize(skeleton.joint_count());
     state->forward = profile.forward;
     state->simulated = simulated;
     for (std::size_t index = 0; index < profile.parts.size(); ++index)

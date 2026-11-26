@@ -1,22 +1,31 @@
 #version 460
 // An iteration of the contact constraints' position projection for one color (or the overflow set), one invocation per
 // constraint (Müller et al. 2020, §3.5; XPBD, Macklin et al. 2016). Every point of the manifold first, then every point again:
-//   - non-penetration: C = the separation along the normal of the points on the surfaces (over the cores' anchors); the
-//     overlap the point started the step with is undone at most maximum_push_speed · h at a time (depenetration bounded),
-//     overlap the step's motion made is undone at once; Δλ = (−C − α̃λ) / (w + α̃), λ kept ≥ 0, with the contact's
-//     compliance from contact_hertz (k = m_eff ω², α̃ = w / (ω h)²; 0 Hz: rigid) for a point that started the step touching or
-//     within LINEAR_SLOP, rigid for one that started farther apart (a speculative contact: its bodies approach until they
-//     touch, as the reference backend's and Box3D's do; against a 30 Hz contact a ball at 150 m/s would sink 0.8 m, through
-//     a thin wall). contact_damping_ratio is not used: the velocity pass sets each contact's normal
-//     speed (restitution), which is the damping these contacts need — XPBD's damping term (γ = 2ζ / (ω h), 25 for the
-//     default ratio 10) left so little of each correction that columns of boxes leaned over and piles sank;
+//   - non-penetration, as Box3D's soft step in position form: C = the separation along the normal of the points on the
+//     surfaces (over the cores' anchors) plus the overlap the point may keep at the substep's end, Δλ = −C / w, λ kept
+//     ≥ 0 (a multiplier above 0 pulls back what it pushed too far). The overlap a point has at the substep's start (its
+//     separation then: now less the substep's motion of both points) is pushed out at Box3D's bias rate, ω / (2ζ + hω) of
+//     it a second from contact_hertz and contact_damping_ratio (twice the frequency against a side that does not move, at
+//     most a quarter of the substep rate; 0 Hz: at once), at most maximum_push_speed; the substep's new overlap is undone
+//     at once (rigid). A point that started the step farther apart than LINEAR_SLOP keeps none (a speculative contact:
+//     its bodies approach until they touch, as the reference backend's and Box3D's do; pushed out softly, a ball at
+//     150 m/s would sink through a thin wall). The velocity pass then sets each pushing point's normal speed (restitution;
+//     none below the threshold): the relax that removes the speed a push-out gave. The normal multipliers are not reset:
+//     each substep starts from the last one's, the first from the previous step's (the contact cache's predecessor:
+//     contact_prepare.comp), applied to the bodies before the first iteration (jacobi_gather.comp, mode 8) — the warm
+//     start a few iterations need to hold a tall stack. Found with a wall of 90 rows of bricks (27 m, 0.4 m thick): with
+//     compliance from contact_hertz on the multipliers (k = m_eff ω², α̃ = w / (ω h)²), a contact was a spring under its
+//     load, the wall sank 1.2 m in half a second and tipped over on that soft foundation; rigid contacts starting each
+//     substep from 0 could not carry 90 rows' weight to the floor in three iterations; warm-started ones that undid all of
+//     a substep's leftover overlap at once (Baumgarte's factor 1) launched the wall's top rows: what three sweeps of a
+//     long column leave unconverged came back as speed;
 //   - static friction at the points that push: the friction anchors' tangential drift corrected to zero (α = 0) as long
 //     as the manifold's tangential multipliers stay within μs times its whole push (Coulomb's cone over the contact patch:
 //     a face's first point removes the whole body's drift, which its share of the push alone could not hold); beyond, the
 //     point slips (its friction anchors are renewed next step) and dynamic friction acts in the velocity pass.
-// The multipliers reset at the substep's first iteration (mode bit 0). Colored constraints write their bodies at once (no
-// two of a color share one); the overflow set (mode bit 1) writes each side's correction for the Jacobi gather, computed
-// with the sides' parts (split_node()).
+// At the substep's first iteration (mode bit 0) the tangential multipliers reset and each point's allowed overlap is set.
+// Colored constraints write their bodies at once (no two of a color share one); the overflow set (mode bit 1) writes each
+// side's correction for the Jacobi gather, computed with the sides' parts (split_node()).
 #extension GL_GOOGLE_include_directive : require
 #include "solver.glsl"
 
@@ -59,18 +68,51 @@ void main()
     const vec3 normal = gpu_vectors[SOLVER.contacts].values[base + 1U].xyz;
     const float static_friction = gpu_vectors[SOLVER.contacts].values[base + 2U].x;
     const bool reset = (push.mode & 1U) != 0U;
-    vec4 normal_multipliers = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[4U * slot];
-    vec4 friction_multipliers = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[4U * slot + 1U];
-
-    // The contact's softness.
+    // A soft contact (CONTACT_SOFT: a particle's, or a body's an active joint holds) keeps G7's projection: compliant at
+    // contact_hertz on its multiplier, from 0 each substep (no warm start), the overlap it started the step with pushed out at
+    // maximum_push_speed. Rigid contacts fighting rigid joints over-determined ragdolls (a street of active ragdolls diverged);
+    // a cloth draped over boxes stretched 57 % on rigid contacts, 37 % on these (particles rest a few millimetres deep).
+    const bool particle_contact = (header.w & CONTACT_SOFT) != 0U;
+    const float omega_h = 2.0 * PI * SOLVER.contact_hertz * PARAMETERS.gravity.w;
+    const float compliance_factor = particle_contact && SOLVER.contact_hertz > 0.0 ? 1.0 / (omega_h * omega_h) : 0.0;
+    vec4 normal_multipliers = reset && particle_contact ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot];
+    vec4 friction_multipliers = reset ? vec4(0.0) : gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 1U];
+    // The overlap each point may keep at the substep's end: set at its first iteration from the overlap the point had at
+    // the substep's start (its separation now less the substep's motion of both points: the prediction and the warm start),
+    // pushed out at Box3D's bias rate, at most maximum_push_speed.
     const float h = PARAMETERS.gravity.w;
-    const float omega_h = 2.0 * PI * SOLVER.contact_hertz * h;
-    const float compliance_factor = SOLVER.contact_hertz > 0.0 ? 1.0 / (omega_h * omega_h) : 0.0;
+    vec4 allowed_overlaps = vec4(0.0);
+    if (reset)
+    {
+        const float hertz = min(SOLVER.contact_hertz, 0.25 / h) * (first.moves && second.moves ? 1.0 : 2.0);
+        const float omega = 2.0 * PI * hertz;
+        const float push_fraction = hertz > 0.0 ? min(h * omega / (2.0 * SOLVER.contact_damping_ratio + h * omega), 1.0) : 1.0;
+        for (uint point = 0U; point < header.z; ++point)
+        {
+            if (gpu_vectors[SOLVER.contacts].values[base + 3U + 4U * point].w > LINEAR_SLOP)
+            {
+                continue;
+            }
+            vec3 lever_first;
+            vec3 lever_second;
+            contact_levers(base, point, first, second, normal, lever_first, lever_second);
+            const vec3 moved = (second.displacement + cross(second.rotation, lever_second)) - (first.displacement + cross(first.rotation, lever_first));
+            const float start = dot((second.center + lever_second) - (first.center + lever_first), normal) - dot(moved, normal);
+            const float overlap = max(-start, 0.0);
+            allowed_overlaps[point] = overlap - min(max(overlap - LINEAR_SLOP, 0.0) * push_fraction, SOLVER.maximum_push_speed * h);
+        }
+        gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 4U] = allowed_overlaps;
+    }
+    else
+    {
+        allowed_overlaps = gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 4U];
+    }
+
 
     for (uint point = 0U; point < header.z; ++point)
     {
-        // Non-penetration, at the points on the surfaces over the cores' anchors: the start's overlap undone at the
-        // bounded speed, the step's new overlap at once.
+        // Non-penetration, at the points on the surfaces over the cores' anchors: the substep's starting overlap pushed
+        // out at the bias rate, its new overlap undone at once.
         vec3 lever_first;
         vec3 lever_second;
         contact_levers(base, point, first, second, normal, lever_first, lever_second);
@@ -80,12 +122,9 @@ void main()
         {
             const float start_separation = gpu_vectors[SOLVER.contacts].values[base + 3U + 4U * point].w;
             const float compliance = start_separation > LINEAR_SLOP ? 0.0 : inverse_mass * compliance_factor;
-            const float initial = max(-start_separation, 0.0);
-            const float penetration = -separation;
-            const float pushed = penetration <= initial ? min(penetration, SOLVER.maximum_push_speed * h)
-                                                        : penetration - initial + min(initial, SOLVER.maximum_push_speed * h);
-            const float bounded = penetration > 0.0 ? -pushed : separation;
-            const float delta = (-bounded - compliance * normal_multipliers[point]) / (inverse_mass + compliance);
+            const float allowed = particle_contact ? max(max(-start_separation, 0.0) - float(((push.mode >> 8U) & 0xFFU) + 1U) * SOLVER.maximum_push_speed * PARAMETERS.gravity.w, 0.0)
+                                                   : allowed_overlaps[point];
+            const float delta = (-(separation + allowed) - compliance * normal_multipliers[point]) / (inverse_mass + compliance);
             const float multiplier = max(normal_multipliers[point] + delta, 0.0);
             const float applied = multiplier - normal_multipliers[point];
             normal_multipliers[point] = multiplier;
@@ -140,8 +179,8 @@ void main()
         }
     }
 
-    gpu_vectors[SOLVER.multipliers].values[4U * slot] = normal_multipliers;
-    gpu_vectors[SOLVER.multipliers].values[4U * slot + 1U] = friction_multipliers;
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot] = normal_multipliers;
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot + 1U] = friction_multipliers;
     if ((header.w & CONTACT_PUSHED) == 0U && any(greaterThan(normal_multipliers, vec4(0.0))))
     {
         gpu_word_vectors[SOLVER.contacts].values[base].w = header.w | CONTACT_PUSHED;

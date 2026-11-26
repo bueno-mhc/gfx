@@ -36,8 +36,8 @@ namespace gfx::physics::gpu_xpbd
 struct GpuSolverParameters
 {
     float speculative_distance = 0.0F;    ///< Of the boxes and the narrow phase (the world's plus the step's motion).
-    float contact_hertz = 0.0F;           ///< SolverDescription::contact_hertz (0: rigid contacts; the damping ratio is not
-                                          ///< used: contact_solve.comp says why).
+    float contact_hertz = 0.0F;           ///< SolverDescription::contact_hertz: with the damping ratio, how fast an overlap is
+                                          ///< pushed out (contacts are rigid against new overlap: contact_solve.comp).
     float maximum_push_speed = 0.0F;      ///< SolverDescription::maximum_push_speed.
     float restitution_threshold = 0.0F;   ///< SolverDescription::restitution_threshold.
     float step_seconds = 0.0F;            ///< The step's duration.
@@ -64,7 +64,8 @@ struct GpuSolverParameters
     std::uint32_t predecessors = 0;       ///< each manifold point's predecessor (four words per slot),
     std::uint32_t contacts = 0;           ///< the contact constraints (GpuContact),
     std::uint32_t previous_contacts = 0;  ///< the previous step's,
-    std::uint32_t multipliers = 0;        ///< per slot: λ normal, λ tangential, friction used, rolling used (vectors),
+    std::uint32_t multipliers = 0;        ///< per slot: λ normal, λ tangential, friction used, rolling used, overlap allowed
+                                          ///< at the substep's end (vectors),
     std::uint32_t graph_keys = 0;         ///< the graph's entries: keys (bodies),
     std::uint32_t graph_values = 0;       ///< values (constraint × 2 + side),
     std::uint32_t graph_sorted_keys = 0;  ///< sorted keys,
@@ -132,8 +133,14 @@ struct GpuSolverParameters
     // The contact cache of the contacts that pushed (GpuOptimization::PUSHED_CONTACT_CACHE):
     std::uint32_t held_flags = 0;         ///< a word per manifold slot: its contact pushed in this step,
     std::uint32_t held_slots = 0;         ///< those slots, compacted (the next step's cache).
+    // Warm starting (SolverDescription::warm_starting): a contact's normal multipliers start from its predecessor's.
+    std::uint32_t previous_multipliers = 0; ///< The previous step's multipliers (by its slots).
+    float warm_scale = 0.0F;              ///< (This step's substep ÷ the previous step's)²: multipliers are forces × substep².
+    float contact_damping_ratio = 0.0F;   ///< SolverDescription::contact_damping_ratio (with contact_hertz: the push-out).
+    std::uint32_t jointed = 0;            ///< A word per node an active joint holds (1) or not (0): its contacts are soft,
+    std::uint32_t jointed_count = 0;      ///< for the nodes below this.
 };
-static_assert(sizeof(GpuSolverParameters) == 376 && offsetof(GpuSolverParameters, held_slots) == 372 && offsetof(GpuSolverParameters, reach_boxes) == 364 && offsetof(GpuSolverParameters, maxima_coloring) == 360 && offsetof(GpuSolverParameters, gather_lists) == 348 && offsetof(GpuSolverParameters, tables) == 304 && offsetof(GpuSolverParameters, reports) == 252 && offsetof(GpuSolverParameters, trigger_results) == 300 && offsetof(GpuSolverParameters, colliders) == 60 && offsetof(GpuSolverParameters, counts) == 76 &&
+static_assert(sizeof(GpuSolverParameters) == 396 && offsetof(GpuSolverParameters, jointed_count) == 392 && offsetof(GpuSolverParameters, contact_damping_ratio) == 384 && offsetof(GpuSolverParameters, held_slots) == 372 && offsetof(GpuSolverParameters, reach_boxes) == 364 && offsetof(GpuSolverParameters, maxima_coloring) == 360 && offsetof(GpuSolverParameters, gather_lists) == 348 && offsetof(GpuSolverParameters, tables) == 304 && offsetof(GpuSolverParameters, reports) == 252 && offsetof(GpuSolverParameters, trigger_results) == 300 && offsetof(GpuSolverParameters, colliders) == 60 && offsetof(GpuSolverParameters, counts) == 76 &&
               offsetof(GpuSolverParameters, corrections) == 184 && offsetof(GpuSolverParameters, joint_count) == 188 &&
               offsetof(GpuSolverParameters, joined_pairs) == 216 && offsetof(GpuSolverParameters, overflow_counts) == 224 &&
               offsetof(GpuSolverParameters, boxes) == 232);
@@ -381,10 +388,16 @@ public:
     void record_detection(ComputeRecorder& recorder,
                           const ContactStep& step);
 
-    /// Records an iteration of the position projection, joints and contacts (@p first: the substep's first,
-    /// multipliers reset).
+    /// Records the substep's warm start, before its first position iteration: every contact's normal multipliers (its
+    /// predecessor's in the first substep, the last substep's after) applied to its nodes at once.
+    void record_warm_start(ComputeRecorder& recorder);
+
+    /// Records an iteration of the position projection, joints and contacts (@p first: the substep's first, the joints'
+    /// and the friction multipliers reset; @p substep: its index in the step, the overlap a contact started the step
+    /// with pushed out by then).
     void record_positions(ComputeRecorder& recorder,
-                          bool first);
+                          bool first,
+                          std::uint32_t substep);
 
     /// Records an iteration of the contacts' velocity pass (@p first: the substep's first, budgets reset).
     void record_velocities(ComputeRecorder& recorder,

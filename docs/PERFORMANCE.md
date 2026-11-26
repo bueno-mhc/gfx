@@ -443,10 +443,32 @@ Two thirds of Box3D's step at size 6 were the wrapper converting Box3D's 285 000
 reports, the GPU world steps 1.4–1.6× faster than Box3D's from size 6, and Box3D falls behind real time from size 12. The
 launch configuration asks for contacts on (what an application reading them pays) or off.
 
-**A limit found on the way**: kept awake (`--no-sleep`), the GPU world's size-8 pyramid holds for about 45 s, then its top
-sags (17.7 m high at 45 s, 15.7 m at 59 s, 12.7 m at two minutes) whatever the solver settings tried (4/3/1, 4/3/2, 4/3/8,
-8/2/1: 12.7–14.5 m), where Box3D's stands; asleep, it never moves. Tall stacks are XPBD's known weakness at these iteration
-counts (§7, follow-up 6).
+**A limit found on the way**: kept awake (`--no-sleep`), the GPU world's size-8 pyramid held for about 45 s, then its top
+sagged (17.7 m high at 45 s, 15.7 m at 59 s, 12.7 m at two minutes) whatever the solver settings tried (4/3/1, 4/3/2, 4/3/8,
+8/2/1: 12.7–14.5 m), where Box3D's stands; asleep, it never moves. **Fixed 2026-11-26** with warm-started rigid contacts
+(gpu-xpbd-design.md §B "Fix after G10: tall walls"): its top is at 17.73 m after 60 s awake on 4/3/1 (17.76 m at the start).
+
+### 6.4 Animated characters on the GPU backend (2026-11-25)
+
+The animation system's sample (`gfx_animation_example --physics gpu_xpbd`: walkers with adaptive feet, a kinematic ragdoll each
+following its pose, balls knocking them over, active ragdolls) on the GPU backend, the world stepping on its own thread while
+the frame is drawn (`asynchronous_stepping`). Profile build, RTX 5060, after the animation performance pass
+([animation-design.md §10](animation-design.md), "Performance pass on the GPU physics backend"):
+
+(profile build, RTX 5060, 900 frames, the first 100 left out; presentation stalls of about 500 ms while the workstation was locked removed):
+
+| Characters | Frame, display at 240 Hz | Unpaced (`--unlocked`): mean, 95th percentile | Main thread: probes, update, ragdolls | Physics step (wall, its own thread) |
+|---:|---|---|---|---|
+| 48 | 4.16 ms (240 a second) | 1.48 ms (675 a second), 1.90 ms (527) | 0.41–0.45 ms | 0.9–1.2 ms |
+| 200 | 4.16 ms (240 a second) | 3.79 ms (264 a second), 4.99 ms (200) | 0.81–0.94 ms | 1.8–2.1 ms |
+
+The street (`--scene street`, 2026-11-26: 40 walkers, 48 crates and barrels, a wrecking ball, hands on the walls; one step of
+1/240 s a frame, one substep and one velocity pass), Release: at the display's 240 Hz, median 4.17 ms, 95th percentile 4.24 ms
+(236 a second); unpaced, median 1.51 ms (662 a second), 95th percentile 1.80 ms (557).
+
+Each walker's ragdoll is 12 kinematic bodies moved every frame (`move_kinematic`): at 200 characters, 2 400 bodies whose records
+the framework copies when the step is published (0.25 ms on the main thread) and whose boxes keep the query tree for the probes
+changing (0.15 ms). The GPU step itself costs about 0.6 ms of GPU time.
 
 ## 7. Follow-ups
 
@@ -464,8 +486,10 @@ counts (§7, follow-up 6).
    their own).
 5. **Queries on the GPU**: one submission and its wait per query (0.14 ms on the RTX 5060, 0.33–0.50 ms on the Intel GPU):
    a batch query API.
-6. **Tall stacks kept awake on the GPU** sag after tens of seconds (§6.3): stacking stability (shock propagation, a rest
-   stabilization of resting contacts, or more position iterations where stacks are deep).
+6. **Tall, thin walls on the GPU** (the comparison's wrecking wall: 90 rows of single bricks): since the warm-started
+   contacts (2026-11-26) pyramids and stacks hold indefinitely, but such a wall bends in an S that grows (it stands through the
+   ball on 8 substeps and buckles some seconds later; Box3D's stands): a velocity-level contact pass as Box3D's soft step, or
+   central friction (gpu-xpbd-design.md §B "Fix after G10: tall walls").
 
 ## 8. Reproducing
 

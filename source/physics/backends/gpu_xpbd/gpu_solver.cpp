@@ -334,6 +334,7 @@ struct GpuConstraintSolver::State
     std::vector<GpuJoint> joint_data{};
     std::vector<GpuJointPart> part_data{};
     std::vector<std::array<std::uint32_t, 2>> joined_data{};
+    std::vector<std::uint32_t> jointed_data{}; ///< A word per node an active joint holds (its contacts soft).
     std::uint32_t joint_count = 0;
     std::uint32_t results_kept = 0; ///< Joint slots whose results earlier steps wrote.
     bool joints_pending = false;
@@ -358,6 +359,8 @@ struct GpuConstraintSolver::State
     bool overflow_passes = true;         ///< The overflow set's passes and gathers are recorded (RECORDED_PASSES_BY_USE: after a step that had one).
     bool gather_lists = false;           ///< This step's gathers read the overflow lists (CHUNKED_GATHER).
     std::uint32_t island_rounds = 8;
+    float substep = 0.0F;          ///< This step's substep (seconds).
+    float previous_substep = 0.0F; ///< The last completed step's (0: none; its multipliers are not warm starts).
     std::uint32_t parity = 0;
     std::uint32_t step_parameters = 0;
     std::uint32_t report_capacity = 64;
@@ -384,7 +387,8 @@ struct GpuConstraintSolver::State
     std::array<GpuArray, 2> counts{GpuArray{"GPU physics: counts", sizeof(GpuSolverCounts)}, GpuArray{"GPU physics: counts", sizeof(GpuSolverCounts)}};
     std::array<GpuArray, 2> contacts{GpuArray{"GPU physics: contacts", GPU_CONTACT_BYTES}, GpuArray{"GPU physics: contacts", GPU_CONTACT_BYTES}};
     GpuArray predecessors{"GPU physics: predecessors", 4 * sizeof(std::uint32_t)};
-    GpuArray multipliers{"GPU physics: multipliers", 4 * sizeof(GpuVector)};
+    GpuArray jointed{"GPU physics: jointed nodes", sizeof(std::uint32_t)};
+    std::array<GpuArray, 2> multipliers{GpuArray{"GPU physics: multipliers", 5 * sizeof(GpuVector)}, GpuArray{"GPU physics: multipliers", 5 * sizeof(GpuVector)}};
     GpuArray corrections{"GPU physics: Jacobi corrections", 4 * sizeof(GpuVector)};
     GpuArray graph_keys{"GPU physics: graph keys", sizeof(std::uint32_t)};
     GpuArray graph_values{"GPU physics: graph values", sizeof(std::uint32_t)};
@@ -518,6 +522,27 @@ GpuConstraintSolver::set_joints(std::span<const GpuJoint> joints,
     state.part_data.assign(parts.begin(), parts.end());
     state.joined_data.assign(joined.begin(), joined.end());
     state.joint_count = static_cast<std::uint32_t>(joints.size());
+    // The nodes an active joint holds: their contacts are soft (contact_prepare.comp).
+    state.jointed_data.clear();
+    for (const GpuJoint& joint : joints)
+    {
+        if ((joint.flags & std::to_underlying(GpuJointFlag::ACTIVE)) == 0)
+        {
+            continue;
+        }
+        for (const std::uint32_t node : {joint.first, joint.second})
+        {
+            if (node == NO_SOLVER_BODY)
+            {
+                continue;
+            }
+            if (node >= state.jointed_data.size())
+            {
+                state.jointed_data.resize(std::size_t{node} + 1, 0U);
+            }
+            state.jointed_data[node] = 1U;
+        }
+    }
     state.joints_pending = true;
 }
 
@@ -592,7 +617,8 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
     grow(state.counts[current], 1);
     grow(state.counts[previous], 1, 1);
     grow(state.predecessors, slots);
-    grow(state.multipliers, slots);
+    grow(state.multipliers[current], slots);
+    grow(state.multipliers[previous], slots, state.previous_capacity);
     grow(state.report_flags, slots);
     grow(state.report_indices, slots);
     if (has_all(state.settings.optimizations, GpuOptimization::PUSHED_CONTACT_CACHE))
@@ -659,6 +685,7 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
     grow(state.joint_impulses, state.joint_count);
     grow(state.joint_results, state.joint_count, state.results_kept);
     grow(state.joined_pairs, joined_count);
+    grow(state.jointed, static_cast<std::uint32_t>(state.jointed_data.size()));
     state.results_kept = std::max(state.results_kept, state.joint_count);
     state.solver_parameters.reserve(device, sizeof(GpuSolverParameters), retired);
 
@@ -685,6 +712,7 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
         pieces.push_back({std::as_bytes(std::span{state.joint_data}), &state.joints});
         pieces.push_back({std::as_bytes(std::span{state.part_data}), &state.joint_parts});
         pieces.push_back({std::as_bytes(std::span{state.joined_data}), &state.joined_pairs});
+        pieces.push_back({std::as_bytes(std::span{state.jointed_data}), &state.jointed});
         state.joints_pending = false;
     }
     std::uint64_t total = 0;
@@ -738,6 +766,9 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
     const bool maxima = has_all(state.settings.optimizations, GpuOptimization::NODE_MAXIMA_COLORING);
     const bool reach = has_all(state.settings.optimizations, GpuOptimization::REACH_BOXES);
     const bool held = has_all(state.settings.optimizations, GpuOptimization::PUSHED_CONTACT_CACHE);
+    // Multipliers are forces × substep²: the previous step's scaled to this step's substep.
+    state.substep = step.step_seconds / static_cast<float>(std::max(step.solver.sub_steps, 1U));
+    const float substep_ratio = state.previous_substep > 0.0F ? state.substep / state.previous_substep : 0.0F;
     const GpuSolverParameters parameters{
         .speculative_distance = step.speculative_distance,
         .contact_hertz = step.solver.contact_hertz,
@@ -767,7 +798,7 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
         .predecessors = state.predecessors.index(),
         .contacts = state.contacts[current].index(),
         .previous_contacts = state.contacts[previous].index(),
-        .multipliers = state.multipliers.index(),
+        .multipliers = state.multipliers[current].index(),
         .graph_keys = state.graph_keys.index(),
         .graph_values = state.graph_values.index(),
         .graph_sorted_keys = state.graph_sorted_keys.index(),
@@ -833,6 +864,11 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
         .reach_boxes = reach ? state.reach_boxes.index() : 0U,
         .held_flags = held ? state.held_flags.index() : 0U,
         .held_slots = held ? state.held_slots[current].index() : 0U,
+        .previous_multipliers = state.multipliers[previous].index(),
+        .warm_scale = step.solver.warm_starting ? substep_ratio * substep_ratio : 0.0F,
+        .contact_damping_ratio = step.solver.contact_damping_ratio,
+        .jointed = state.jointed.index(),
+        .jointed_count = static_cast<std::uint32_t>(state.jointed_data.size()),
     };
     state.parameters = parameters;
     state.collision = step.collision;
@@ -1044,14 +1080,24 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
 }
 
 void
+GpuConstraintSolver::record_warm_start(ComputeRecorder& recorder)
+{
+    // One invocation per node: the normal multipliers of its contacts applied at once (jacobi_gather.comp, mode 8).
+    const State& state = *m_state;
+    PROFILE_GPU_SCOPE("warm start", recorder, state.passes);
+    state.pass(recorder, *state.jacobi_gather, 0, 8, state.node_count);
+}
+
+void
 GpuConstraintSolver::record_positions(ComputeRecorder& recorder,
-                                      bool first)
+                                      bool first,
+                                      std::uint32_t substep)
 {
     // The colors one after the other (Gauss-Seidel; a color's joints and contacts together), then the overflow set
-    // (Jacobi) and its gather.
+    // (Jacobi) and its gather. Mode bit 0: the substep's first iteration; bit 1: the overflow set; bits 8-15: the substep.
     const State& state = *m_state;
     PROFILE_GPU_SCOPE("position iteration", recorder, state.passes);
-    const std::uint32_t reset = first ? 1U : 0U;
+    const std::uint32_t reset = (first ? 1U : 0U) | (std::min(substep, 255U) << 8U);
     const std::uint32_t joint_colors = state.joint_colors();
     const std::uint32_t contact_colors = state.contact_colors();
     const bool joints = state.joint_count > 0;
@@ -1372,6 +1418,7 @@ GpuConstraintSolver::complete_step(const GpuSolverCounts& counts)
     State& state = *m_state;
     state.parity = 1 - state.parity;
     state.previous_capacity = state.manifold_capacity;
+    state.previous_substep = state.substep;
     state.static_dirty = false;
     state.recorded_colors = std::clamp(counts.colors + 2, GPU_XPBD_INITIAL_COLORS, MAXIMUM_GPU_XPBD_COLORS);
     // No spare colors when the next step records the overflow set's passes anyway (OVERFLOW_NEW_COLORS: a new color's

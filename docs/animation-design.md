@@ -2040,3 +2040,80 @@ PASS; GPU skinning and active ragdolls as measured by their tests (0.49–0.53 m
    mutations: a third-party defect left documented (import through the build-time tool, in its own process).
 3. **No Doxygen HTML target** (open question 4 of the project): the API reference is the Doxygen comments in the module
    interfaces.
+
+### Performance pass on the GPU physics backend (2026-11-25)
+
+The user asked (2026-11-24), after A11, for every animation flow to be profiled, tested and optimized, the profiling on the GPU
+XPBD backend. **Done**:
+
+- **The sample on the GPU backend**: `--physics gpu_xpbd` (a compute queue beside the graphics one, the world on the sample's
+  device through `gpu_xpbd::create_physics_world(description, device)`; the ground probes ask the framework's query engine,
+  `QueryEngine::ABSTRACTION`, since a query the GPU answers waits for a submission), **asynchronous steps**
+  (`asynchronous_stepping`: `begin_step()` at the end of a frame, `wait_step()` at the next frame's start, so the step runs on
+  the world's thread while the frame is drawn — before, a step ran inside `begin_step()` on the main thread), `--trace`
+  (profiler session, Chrome trace; scopes for the sample's sections), `--unlocked` (MAILBOX, else IMMEDIATE: the frame rate
+  the work allows).
+- **Traced** with 48 and 200 characters (profile build, RTX 5060): the main thread did the sample's own probes (four rays a
+  walker a frame: 1.05 ms at 200), the script's ankle checks every frame (0.51 ms), ragdolls following (0.53 ms), the probes'
+  query tree (0.15 ms), the framework copying the kinematic parts' records (0.25 ms), the update (0.15 ms) and drawing.
+- **`model_transforms()`** (gfx.animation.inverse_kinematics): every joint's model transform in one parents-first pass, the
+  same compositions as `model_transform()` makes per joint (the same bits). `RagdollInstance::follow()`/`activate()` and the
+  active ragdoll controller read their parts' joints from it instead of walking each joint's chain (the controller walked
+  about 72 chains a ragdoll a step): ragdolls following 0.53 → 0.33 ms for 200; **50 active ragdolls 0.53 → 0.27 ms**.
+- The sample: the walkers look ahead every 8 frames (staggered) and the ankle checks run in `--script` only (walkers 1.05 →
+  0.52 ms).
+- **GPU skinning is bandwidth-bound**: 2.5 million vertices read about 40 bytes and write 20 each, 150 MB in 0.55 ms ≈ 270 GB/s,
+  the RTX 5060 Laptop's memory bandwidth; loading each packed joint/weight word once (3 loads, not 8) and dropping
+  `nonuniformEXT` on the workgroup-uniform buffer indices left it unchanged. The 0.5 ms budget for that crowd needs smaller
+  vertex formats (not bit-exact with the CPU's).
+- **The physics bridge's tests run on the GPU backend too** (PhysicsProbeTest, RagdollTest, ActiveRagdollTest: + 12, each world
+  on a device of its own through the factory). **Found**: the GPU backend's integration took the gyroscopic term explicitly —
+  random 150 N·s hits on an active ragdoll set a forearm spinning, the term fed itself (about 400 rad/s more a substep at
+  100 rad/s for inertias 0.0011/0.0123) and the ragdoll reached infinite speeds; fixed in the GPU backend (gpu-xpbd-design.md
+  §B "Fix after G10: the gyroscopic term implicit").
+
+**Measured** (profile build, RTX 5060, 900 frames, the first 100 left out; presentation stalls of about 500 ms while the workstation was locked removed):
+
+| Characters | Frame, display at 240 Hz | Unpaced (`--unlocked`): mean, 95th percentile | Main thread: probes, update, ragdolls | Physics step (wall, its own thread) |
+|---:|---|---|---|---|
+| 48 | 4.16 ms (240 a second) | 1.48 ms (675 a second), 1.90 ms (527) | 0.41–0.45 ms | 0.9–1.2 ms |
+| 200 | 4.16 ms (240 a second) | 3.79 ms (264 a second), 4.99 ms (200) | 0.81–0.94 ms | 1.8–2.1 ms |
+
+### The street scene at 240 frames a second (2026-11-26)
+
+The user asked (2026-11-24) for "a real scene in the launch.json where animated actors interact with physics objects, with
+active ragdolls (GTA style), ragdoll, inverse kinematics on walls and the floor", running at 240 frames a second in Release,
+optimized further until it does. **Built**: `gfx_animation_example --scene street` and the launch configuration "gfx: Animation
+street at 240 fps (Release, GPU XPBD)" (no debugger, Release build task):
+
+- **The street**: two walls 3 m high along it (their inner faces at z = ±5.6), its ends closed, a ramp rising 0.6 m over 4 m, a
+  platform and three steps down across it; 40 walkers on lanes along it (a third beside a wall), turning back at its ends or
+  before ground rising or dropping more than a step (probed ahead under their middle and each foot); their feet on the ramp,
+  the platform and the stairs by the adaptive layers (probes on the physics world).
+- **Physics objects**: 48 crates and barrels (dynamic, `PUSHABLE_LAYER`: out of every ground probe) that the walkers'
+  kinematic ragdolls push aside; a wrecking ball (1.7 t, a rope joint from a pivot 10 m up) swinging across the street, kept
+  swinging by a crane (its speed at the bottom restored).
+- **Ragdolls, GTA style**: the wrecking ball knocks a walker over — a **passive** ragdoll (limp, at rest, standing up where it
+  lies); light hits — a ball thrown with Space, a crate or barrel meeting a walker at 2.5 m/s or more (HIT events) — stagger it:
+  an **active** ragdoll (muscles toward the animation, the root assist), blended back to the animation after the stagger.
+- **IK on the walls and the floor**: a walker beside a wall puts its wall-side hand on it — a ray from its shoulder toward the
+  wall (the physics world's query, ragdolls and props left out), the target a little ahead and below the shoulder on the
+  surface, two-bone IK of that arm (elbow bending back and down), the weight eased in and out (`WeightSpring`); feet by the
+  adaptive layers.
+- **Real time at 240 frames a second**: each frame takes one step of the world and of the animation; the street's step is
+  1/240 s (`--step-rate`, 60 in the park) with one substep and one velocity pass (the same substep as 60 steps of four, XPBD's
+  one velocity pass a substep). Stepping 1/60 s a frame ran the simulation four times too fast at 240 frames a second and the
+  frame waited 3.4 ms for a step the GPU spent mostly on the library default's 32 velocity passes.
+- `--script` (ten simulated seconds) checks besides the park's: the wrecking ball knocked a walker over, a light hit staggered
+  one, walkers pushed props aside, hands on the walls; CTest `AnimationExample.Street` (GPU XPBD when built, else Box3D). The
+  summary prints the frames' times (mean, median, 95th and 99th percentiles after the first second).
+
+**Found and fixed on the way**: the GPU backend's warm-started rigid contacts (gpu-xpbd-design.md §B "Fix after G10: tall walls")
+diverged a street of active ragdolls (ragdoll joints "stayed separated", then infinite speeds): contacts of bodies an active joint
+holds keep the compliant contacts; Box3D refuses different static and dynamic friction coefficients (the props have one); crates
+placed where a walker started launched themselves out of its ragdoll (props now placed clear of the walkers).
+
+**Measured** (Release, RTX 5060, 40 walkers, 48 props, no shots, 2 400 frames): presented at the 240 Hz display's rate, median
+4.17 ms (240 a second), 95th percentile 4.24 ms (236 a second); unpaced (`--unlocked`), median 1.51 ms (662 a second), 95th
+percentile 1.80 ms (557 a second); in ten seconds the wrecking ball knocked 3 walkers over and light hits staggered 29, no ragdoll
+reset.

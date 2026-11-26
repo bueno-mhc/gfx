@@ -239,6 +239,43 @@ TEST_P(GpuXpbdTest, SpinningBodiesTurnAboutTheirCenterOfMass)
     EXPECT_NEAR(moved_center.y, center.y, 1e-4F);
 }
 
+TEST_P(GpuXpbdTest, ThinBodiesSpinningFastKeepTheirEnergyAndMomentum)
+{
+    // A thin rod (a ragdoll's forearm: inertias 0.0011, 0.0123, 0.0123) spinning at 100 rad/s about an axis between its long
+    // and short ones, no gravity, no damping: it tumbles (the gyroscopic term turns its spin) and never gains energy or
+    // momentum. The gyroscopic term was explicit until 2026-11-25: it gained energy at every substep and the rod reached
+    // infinite speeds within a second (found by an active ragdoll hit hard). Implicit (one Newton step, as Box3D) it is stable
+    // and dissipates where a substep turns the body far (here 0.4 rad: 86 % of the energy over 4 s, as Box3D would).
+    const std::unique_ptr<PhysicsWorld> simulated = world({.gravity = {}});
+    const gfx::Vector3 diagonal{.x = 0.0011F, .y = 0.0123F, .z = 0.0123F};
+    const gfx::Vector3 spin = gfx::Vector3{.x = 80.0F, .y = 60.0F, .z = 0.0F};
+    const std::unique_ptr<RigidBody> body = simulated->create_rigid_body({.pose = {},
+                                                                          .angular_velocity = spin,
+                                                                          .angular_damping = 0,
+                                                                          .mass_properties = mass_of(1.5F, diagonal, {})});
+    const auto energy_and_momentum = [&](const RigidBodyState& state) {
+        const gfx::Vector3 local = gfx::rotate(gfx::conjugate(state.pose.orientation), state.angular_velocity);
+        const gfx::Vector3 local_momentum{.x = diagonal.x * local.x, .y = diagonal.y * local.y, .z = diagonal.z * local.z};
+        return std::pair{0.5F * gfx::dot(local, local_momentum), gfx::rotate(state.pose.orientation, local_momentum)};
+    };
+    const auto [energy, momentum] = energy_and_momentum(body->state());
+    float largest_energy = 0.0F;
+    float largest_momentum = 0.0F;
+    for (int step = 0; step < 240; ++step)
+    {
+        simulated->step(1.0F / 60.0F);
+        const RigidBodyState state = body->state();
+        ASSERT_TRUE(std::isfinite(state.angular_velocity.x) && std::isfinite(state.angular_velocity.y) && std::isfinite(state.angular_velocity.z)) << "step " << step;
+        const auto [now_energy, now_momentum] = energy_and_momentum(state);
+        largest_energy = std::max(largest_energy, now_energy);
+        largest_momentum = std::max(largest_momentum, gfx::length(now_momentum));
+    }
+    const float final_energy = energy_and_momentum(body->state()).first;
+    EXPECT_LT(largest_energy, energy * 1.02F) << "the rod never gains energy";
+    EXPECT_LT(largest_momentum, gfx::length(momentum) * 1.02F) << "nor momentum";
+    EXPECT_GT(final_energy, 0.05F * energy) << "it keeps spinning";
+}
+
 TEST_P(GpuXpbdTest, ForcesImpulsesDampingAndLocksMoveBodiesAsTheySay)
 {
     constexpr float STEP = 1.0F / 60.0F;

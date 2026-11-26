@@ -148,6 +148,26 @@ if(GFX_BUILD_TESTS)
                 gfx_use_gpu_in_tests(AnimationExample.${_gfx_backend})
             endif()
         endforeach()
+        # The street scene's script on the first platform backend and the GPU backend (Box3D without it): the wrecking ball's
+        # knocks, active staggers, props pushed, hands on the walls, besides the park's checks.
+        foreach(_gfx_backend IN ITEMS SDL3 GLFW)
+            if(GFX_PLATFORM_BACKEND_${_gfx_backend} AND NOT TEST AnimationExample.Street)
+                string(TOLOWER ${_gfx_backend} _gfx_backend_name)
+                if(GFX_PHYSICS_BACKEND_GPU_XPBD)
+                    set(_gfx_street_physics gpu_xpbd)
+                else()
+                    set(_gfx_street_physics box3d)
+                endif()
+                add_test(NAME AnimationExample.Street
+                         COMMAND gfx_animation_example --backend ${_gfx_backend_name} --scene street --physics ${_gfx_street_physics}
+                                 --script ${_gfx_sandbox_validation})
+                set_tests_properties(AnimationExample.Street PROPERTIES
+                    ENVIRONMENT "${_gfx_sandbox_environment}"
+                    LABELS example
+                    TIMEOUT 900)
+                gfx_use_gpu_in_tests(AnimationExample.Street)
+            endif()
+        endforeach()
     endif()
 
     # The comparison on a small pile (size 0.25: 500 bodies), 120 frames in lockstep on the first platform backend: Box3D

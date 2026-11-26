@@ -138,6 +138,8 @@ private:
     std::vector<std::uint8_t> m_clamp{};             ///< Parts to slow down: bit 0 turning, bit 1 moving.
     std::vector<Vector3> m_clamped_velocity{};       ///< Angular (m_clamp bit 0).
     std::vector<Vector3> m_clamped_linear{};         ///< Of the frame's origin (m_clamp bit 1).
+    std::vector<JointTransform> m_model{};           ///< Scratch: the animated pose's model transforms (one pass per compute).
+    std::vector<JointTransform> m_previous_model{};  ///< Scratch: the previous animated pose's.
     std::vector<Vector3> m_forces{};                 ///< The root assist's, on each part's center of mass.
     std::uint32_t m_separated_steps = 0;
     bool m_reset_requested = false;

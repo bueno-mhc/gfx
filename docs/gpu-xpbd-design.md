@@ -1387,6 +1387,90 @@ conformance test executables were added in G9).
 comment of `source/physics/enums.cppm` changed): Debug 1453 of 1453 (980 s, 4 skipped), Release 1453 of 1453 (968 s, 19
 skipped).
 
+### Fix after G10: tall walls (2026-11-26)
+
+**Reported by the user**: in the physics comparison's wrecking scene the GPU world's wall collapsed before the ball reached it
+(size 8: 136 × 90 staggered bricks of 0.6 × 0.3 × 0.4 m, rows 2 mm apart — a wall 27 m tall and 0.4 m thick). Reproduced in a
+test wall of 90 × 8 bricks: with the contacts' compliance from `contact_hertz` on their multipliers (G5), each contact was a spring
+of m_eff ω² per point under its load — the top row sank 1.24 m in half a second (about 1.2 cm a joint at the bottom), the base
+bulged and the wall tipped over on that soft foundation; 8 velocity iterations, 12 position iterations or 16 substeps did not
+change it, and rigid contacts held only with 16 substeps (starting each substep from 0, three iterations cannot carry 90 rows'
+weight to the floor). Box3D holds the same wall: its warm-started impulses carry the load, its push is soft, its relax rigid.
+
+**Changes** (contact_prepare, contact_solve, contact_velocity, jacobi_gather, gpu_solver):
+
+1. **Rigid contacts with Box3D's push-out**: C = the separation plus the overlap the point may keep at the substep's end,
+   Δλ = −C / w (λ ≥ 0). The overlap a point had at the substep's start (its separation now less the substep's motion of both
+   points) is kept within `LINEAR_SLOP` and pushed out beyond it at Box3D's bias rate, ω / (2ζ + hω) of it a second from
+   `contact_hertz` and `contact_damping_ratio` (used again; twice the frequency against a side that does not move, at most a
+   quarter of the substep rate, at most `maximum_push_speed`); new overlap is undone at once; points that started the step
+   farther apart than `LINEAR_SLOP` keep none (speculative, rigid: the G9 bullet).
+2. **Warm starting** (`SolverDescription::warm_starting`): the normal multipliers are not reset per substep; a node pass
+   (`jacobi_gather.comp` mode 8, one dispatch a substep) applies every contact's multipliers to its nodes before the first
+   projection (applied by each constraint at its own projection, that projection overwrites it: GS and Jacobi alike); across
+   steps `contact_prepare` carries the predecessor manifold's: each point the multiplier of the predecessor point the contact
+   cache names (else of the nearest predecessor point, by the anchors on the first body), the whole scaled to the predecessor's
+   total and to this step's substep (`warm_scale` = (h / h_previous)²); multipliers double-buffered, five vectors a slot (the
+   fifth: the allowed overlaps).
+3. **The velocity pass as Box3D's relax**: its normal impulse joins the point's multiplier (λ += h × impulse, kept ≥ 0), so
+   that what is warm-started is the relaxed load, not the projections' push-out.
+4. **Contacts with a particle or with a body an active joint holds keep G7's projection** (`CONTACT_SOFT`, set by
+   contact_prepare from a word per node the solver uploads with the joints; compliant at `contact_hertz` on the multiplier, from
+   0 each substep, the step's starting overlap pushed out at `maximum_push_speed`; no warm start): rigid contacts fighting rigid
+   joints over-determine a ragdoll — the animation example's street of active ragdolls diverged to infinite speeds on the GPU
+   backend, `ActiveRagdollTest.RandomHitsNeverBreakARagdoll` saw a struck forearm leave a step at 154 rad/s (an arm in the air:
+   its spin came through the joints from the parts on the floor) —, and on the rigid model the benchmark's cloth draped over
+   boxes (`mixed`) stretched 57 % instead of 37 %. Walls, stacks, pyramids and piles have no joints: rigid and warm-started.
+
+**Found on the way** (each measured on the test wall or stacks, then rejected): a warm start per point through the cache's
+predecessor duplicated multipliers where aligned faces' clipped points are ambiguous (a stack of four boxes with friction rocked at
+0.1 m/s); spread evenly over a manifold's points it lost how the load is shared (the wall bent within 2 s); warm-started
+projections without the relax made a 16-row column oscillate (compressed, then rising at 0.4 m/s, ten steps a period); pushing
+out every leftover overlap at once (Baumgarte's factor 1) launched the wall's top rows; also worse: compliance on λ − λ₀ (a soft
+push), compliance on λ with the warm start (springs again), Box3D's sink-to-the-slop rule, no slop, a 1 mm slop, a warm-start
+factor below 1, fresh friction anchors every step, no positional static friction; for the ragdolls, soft contacts for impacts
+(a point approaching faster than `restitution_threshold`) and for new contacts did not help (the spin came through joints), and
+softening new contacts made a stack of boxes lean 1.5 cm in Jacobi mode on the Intel GPU.
+
+**Result**: a stack of six boxes rests to 0.1 mm/s and sleeps (it never slept with rigid cold contacts); a 40-row wall holds on
+the library's defaults (test); the comparison's 90-row wall at size 8 on 8 substeps stands until the ball arrives and takes its
+hole as Box3D's does (5 s), 9.1 ms a step against Box3D's 14.1 ms. The benchmark (profile build, 4/3/8, sleep off; the last
+table's means, then now): many_boxes 11.62 → 10.41 ms, pyramid 45.56 → 40.44 ms (its top box 7.6 cm low → 2 mm), cloth 14.43 →
+14.18 ms, chain 3.49 → 2.92 ms, mixed 18.74 → 19.92 ms (stretch 36.9 → 37.0 %), stress_constraints 7.69 → 7.51 ms, two_worlds
+12.43 → 10.99 ms (earlier follow-ups count in these). Kept awake, the comparison's size-8 pyramid (16 206 boxes) now holds: its top at 17.73 m after 60 s (17.76 m at the start; it sagged to 15.7 m by 59 s before). **Not reached**: Box3D's wall stands
+indefinitely (5 cm of drift in 10 s, kept awake); the GPU backend's bends in an S whose amplitude grows about e-fold every 1.6 s
+on 8 substeps (from about 6 s without a ball) and 0.7 s on 4 (before the ball: about 3 s). Not isolated: Box3D's contacts are
+solved at velocity level (a soft push, then a rigid relax with one central friction a manifold, warm-started), the GPU backend's
+by position projections with positional friction at each point, whose unconverged residue the bending mode amplifies. Follow-up:
+a velocity-level contact pass (Box3D's soft step) or central friction. The comparison's wrecking scene therefore starts its GPU
+world on 8/3/1 (`default_gpu_solver()`; `--gpu-solver` and the panel still choose).
+
+**Tests**: `GpuXpbdRigidTest.TallBrickWallsStandOnTheirWarmStartedContacts` (× 2 GPUs × 2 modes: 40 rows of 12 bricks in the
+coloring mode, 20 in the Jacobi mode, whose averaged corrections carry less; sunk by at most the gaps and the slop, sideways
+less than 5 cm in 2 s; fails without the warm start across steps — checked); `GpuXpbdSoftBodyTest.ParticlesRestOnEveryKindOfShape`'s
+two-sided mesh case allows the slop.
+
+### Fix after G10: the gyroscopic term implicit (2026-11-25)
+
+**Found by the animation system's tests on the GPU backend** (ActiveRagdollTest.RandomHitsNeverBreakARagdoll: random 150 N·s hits
+every 20 steps on an active ragdoll): a forearm reached 38 428 rad/s within a step, then every body of the ragdoll infinite
+speeds; Box3D and the reference backend stayed bounded.
+
+**Cause.** `xpbd_integrate.comp` added the gyroscopic torque explicitly, ω += h I⁻¹(τ − ω × Iω) (Müller et al. 2020). For a thin
+body (a forearm's capsule: inertias 0.0011, 0.0123, 0.0123 kg·m²) spinning fast the explicit term gains energy every substep
+(about 400 rad/s a substep at 100 rad/s): once a hit spun a part, its spin fed itself. Masses and inertias were the same on the
+three backends (checked).
+
+**Fix.** The torque explicit, the gyroscopic term **implicit**: one Newton step in the body's frame, ω₂ = ω₁ − (I + h(skew(ω₁) I
+− skew(I ω₁)))⁻¹ h (ω₁ × I ω₁) (Catto 2015; what Box3D does), and at most **a quarter turn a substep** (Box3D's B3_MAX_ROTATION)
+so that a solve gone wrong stays bounded. `cross_matrix()` moved to step.glsl (joint_solve.comp had its own). The implicit step
+is stable and dissipative where a substep turns a body far (a rod at 100 rad/s, 0.4 rad a substep, keeps 14 % of its energy
+over 4 s; Box3D's step does the same).
+
+**Test** `GpuXpbdTest.ThinBodiesSpinningFastKeepTheirEnergyAndMomentum` (× 2 GPUs): a rod at 100 rad/s about an axis between its
+long and short ones never gains energy or momentum and keeps spinning; with the explicit term it goes non-finite by step 46–50
+(checked). The ragdoll's random hits now pass on the GPU backend with the original bound.
+
 ### Fix after G10: mass splitting weighted by the constraints' shares (2026-11-09)
 
 **Found by the physics benchmark** (docs/profiler-performance-design.md, PF3: its `mixed` scene): 16 boxes of 1 m (1 000 kg)

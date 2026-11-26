@@ -1948,9 +1948,14 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
             soft(true);
             m_soft_bodies.record_iteration(recorder, parameters_index, iteration);
             soft(false);
+            if (iteration == 0)
+            {
+                // The contacts' warm start before their first projection.
+                m_solver.record_warm_start(recorder);
+            }
             if (iteration < position_iterations)
             {
-                m_solver.record_positions(recorder, iteration == 0);
+                m_solver.record_positions(recorder, iteration == 0, substep);
             }
         }
         if (particles && has_all(m_capabilities.optimizations, GpuOptimization::KERNEL_FUSION))

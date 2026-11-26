@@ -118,6 +118,12 @@ mat3 rotation_matrix(vec4 q)
 }
 
 // The symmetric matrix of a diagonal (xx, yy, zz) and off-diagonal terms (xy, xz, yz).
+// The matrix of the cross product with v: cross_matrix(v) * u = cross(v, u) (columns).
+mat3 cross_matrix(vec3 v)
+{
+    return mat3(vec3(0.0, v.z, -v.y), vec3(-v.z, 0.0, v.x), vec3(v.y, -v.x, 0.0));
+}
+
 mat3 symmetric_matrix(vec3 diagonal, vec3 off)
 {
     return mat3(vec3(diagonal.x, off.x, off.y), vec3(off.x, diagonal.y, off.z), vec3(off.y, off.z, diagonal.z));

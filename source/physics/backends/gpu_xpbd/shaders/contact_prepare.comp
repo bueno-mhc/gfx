@@ -19,7 +19,21 @@
 // (GpuOptimization::RELATIVE_SPEED_COLORING) a contact none of whose points can meet at the relative speed of its two
 // points (and gravity's pull) within the step, nor is within LINEAR_SLOP, is flagged CONTACT_DISTANT: the coloring leaves
 // it to the overflow set (it meets only if a body is stopped by something else, which the Jacobi pass still handles).
-// Mode bit 0: no previous anchors.
+// The manifold's normal multipliers start from its predecessor manifold's (the manifold of its first point that has a
+// predecessor) at the previous step's last substep, scaled to this step's substep (warm_scale): each point takes the
+// multiplier of the predecessor point the contact cache names when it belongs to that manifold, else of the predecessor's
+// point nearest to it (their anchors on the first body, in its frame), the whole scaled so that the manifold carries the
+// predecessor's total — the warm start the substeps' first projection begins from (jacobi_gather.comp, mode 8); without a
+// predecessor, from 0. Scaled to the total: the features of aligned faces' clipped points are ambiguous (two points can
+// find one predecessor), and duplicated multipliers were load the warm start invented — a stack of four boxes with
+// friction rocked at 0.1 m/s that way. Not spread evenly: how a manifold's load is shared among its points is what holds
+// a tall, thin wall upright (its bricks' front and back points), and a spread warm start left every step to find it
+// again (the wall buckled within 2 s; matched points held it more than twice as long as the nearest ones).
+// A contact with a particle or with a body an active joint holds is flagged CONTACT_SOFT: its projection is compliant and
+// starts each substep from 0 (contact_solve.comp), and it has no warm start; contacts between bodies free of joints (walls,
+// stacks, piles) are rigid and warm-started. Rigid contacts fighting rigid joints over-determined ragdolls: a street of
+// active ragdolls diverged to infinite speeds, a struck ragdoll's forearm spun at 154 rad/s.
+// Mode bit 0: no previous anchors (nor multipliers).
 #extension GL_GOOGLE_include_directive : require
 #include "solver.glsl"
 #include "narrow_phase.glsl"
@@ -46,6 +60,12 @@ float contact_margin(uint shape, uint sub_shape)
     return record.kind == SHAPE_TRIANGLE_MESH || record.kind == SHAPE_HEIGHT_FIELD ? 0.0 : record.margin;
 }
 
+// Whether an active joint holds the node (its contacts are soft).
+bool jointed_node(uint node)
+{
+    return node < SOLVER.jointed_count && gpu_words[SOLVER.jointed].words[node] != 0U;
+}
+
 void main()
 {
     const uint slot = gl_GlobalInvocationID.x;
@@ -65,6 +85,7 @@ void main()
     if (header.z == 0U)
     {
         gpu_word_vectors[SOLVER.contacts].values[base] = uvec4(0U);
+        gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot] = vec4(0.0);
         return;
     }
 
@@ -117,10 +138,14 @@ void main()
                 gpu_vectors[SOLVER.contacts].values[base + 3U + 4U * point + 2U] = vec4(0.0, 0.0, 0.0, 1.0);
             }
             gpu_word_vectors[SOLVER.contacts].values[base] = uvec4(0U);
+            gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot] = vec4(0.0);
             return;
         }
     }
     bool touching = false;
+    uint predecessor_manifold = 0xFFFFFFFFU;
+    vec3 point_anchors[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    uint point_predecessors[4] = uint[4](0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU);
     bool near = false;
     for (uint point = 0U; point < points; ++point)
     {
@@ -148,15 +173,57 @@ void main()
                 friction_first = vec4(kept_first.xyz, 0.0);
                 friction_second = vec4(gpu_vectors[SOLVER.previous_contacts].values[previous + 3U].xyz, 0.0);
             }
+            predecessor_manifold = predecessor_manifold == 0xFFFFFFFFU ? predecessor / 4U : predecessor_manifold;
+            point_predecessors[point] = predecessor;
         }
         const uint anchors = base + 3U + 4U * point;
+        point_anchors[point] = anchor_first;
         gpu_vectors[SOLVER.contacts].values[anchors] = vec4(anchor_first, contact.w);
         gpu_vectors[SOLVER.contacts].values[anchors + 1U] = vec4(anchor_second, approach);
         gpu_vectors[SOLVER.contacts].values[anchors + 2U] = friction_first;
         gpu_vectors[SOLVER.contacts].values[anchors + 3U] = friction_second;
     }
+    vec4 warm = vec4(0.0);
+    const bool soft = particle || jointed_node(first.body) || jointed_node(second.body);
+    if (predecessor_manifold != 0xFFFFFFFFU && !soft)
+    {
+        // Each point its matched (else nearest) predecessor point's multiplier, then the whole scaled to the predecessor's
+        // total.
+        const uint previous_base = contact_base(predecessor_manifold);
+        const uint previous_points = min(gpu_word_vectors[SOLVER.previous_contacts].values[previous_base].z, 4U);
+        const vec4 previous = gpu_vectors[SOLVER.previous_multipliers].values[MULTIPLIER_VECTORS * predecessor_manifold];
+        float total = 0.0;
+        for (uint other = 0U; other < previous_points; ++other)
+        {
+            total += previous[other];
+        }
+        float carried = 0.0;
+        for (uint point = 0U; point < points; ++point)
+        {
+            float nearest = 3.4e38;
+            if (point_predecessors[point] / 4U == predecessor_manifold)
+            {
+                warm[point] = previous[point_predecessors[point] % 4U];
+                nearest = -1.0;
+            }
+            for (uint other = 0U; other < previous_points && nearest >= 0.0; ++other)
+            {
+                const vec3 offset = gpu_vectors[SOLVER.previous_contacts].values[previous_base + 3U + 4U * other].xyz - point_anchors[point];
+                const float distance_squared = dot(offset, offset);
+                if (distance_squared < nearest)
+                {
+                    nearest = distance_squared;
+                    warm[point] = previous[other];
+                }
+            }
+            carried += warm[point];
+        }
+        warm *= carried > 0.0 ? SOLVER.warm_scale * total / carried : 0.0;
+    }
+    gpu_vectors[SOLVER.multipliers].values[MULTIPLIER_VECTORS * slot] = warm;
     const uint distant = (push.mode & 4U) != 0U && !near ? CONTACT_DISTANT : 0U;
-    gpu_word_vectors[SOLVER.contacts].values[base] = uvec4(first.body, second.body, points, CONTACT_ACTIVE | (touching ? CONTACT_TOUCHING : 0U) | distant);
+    gpu_word_vectors[SOLVER.contacts].values[base] =
+        uvec4(first.body, second.body, points, CONTACT_ACTIVE | (touching ? CONTACT_TOUCHING : 0U) | distant | (soft ? CONTACT_SOFT : 0U));
     atomicAdd(gpu_words[SOLVER.counts].words[COUNT_ACTIVE_CONSTRAINTS], 1U);
     atomicAdd(gpu_words[SOLVER.counts].words[COUNT_CONTACT_POINTS], points);
 }

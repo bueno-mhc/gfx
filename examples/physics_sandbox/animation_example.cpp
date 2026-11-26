@@ -8,18 +8,43 @@
 // back (RagdollBlendController). The panel shows the frame's report and switches the ragdoll mode, the adaptive layers and the
 // level of detail.
 //
-//   gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] [--mode passive|active]
-//                         [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation]
-//                         [--capture <file.ppm>] [--capture-frame <index>]
+// --scene street: a street between two walls, a ramp, a platform and stairs across it, walkers on lanes along it pushing
+// crates and barrels aside with their (kinematic) ragdolls, a hand on the wall when they walk beside one (two-bone IK toward
+// the wall a ray finds), a wrecking ball swinging across the street knocking them over (passive ragdolls: limp, at rest,
+// standing up), light hits — a thrown ball, a crate flying — staggering them (active ragdolls: muscles and the root assist,
+// GTA style), their feet on the ramp, the platform and the stairs (the adaptive layers).
+//
+//   gfx_animation_example [--backend sdl3|glfw] [--scene park|street] [--physics box3d|reference|gpu_xpbd]
+//                         [--characters <count>] [--mode passive|active] [--step-rate <Hz>] [--device <index>] [--threads <count>]
+//                         [--frames <count>] [--script] [--validation] [--capture <file.ppm>] [--capture-frame <index>]
+//                         [--trace <file.json>] [--unlocked]
 //
 //   Right mouse   turn the camera        Space   shoot a ball where the pointer is
 //   Middle mouse  pan                    M       passive / active ragdolls
 //   Wheel         zoom                   Escape  quit
 //
+//   --physics gpu_xpbd  the GPU backend's world on the example's own device (a compute queue beside the graphics one); the
+//                ground probes then ask the physics framework's query engine on the CPU (a query answered by the GPU waits for
+//                a submission)
+//   --unlocked   presents without waiting for the display (MAILBOX, else IMMEDIATE): the frame rate the work allows
+//   --trace F    records every frame with the profiler (the libraries' scopes, the GPU backend's GPU scopes) into F as a
+//                Chrome trace (builds with the profiler: Debug, or the profile preset)
+//
+// The physics step begins at the end of a frame and runs while the frame is drawn; the next frame waits for it before its hits,
+// the animation, the probes and the ragdolls (which need the step's results and no step running).
+//
+// Each frame takes one step of the world and of the animation: 1/60 s in the park, 1/240 s on the street (--step-rate), so
+// the street runs in real time at 240 frames a second (its world steps with one substep and one velocity pass: the same
+// substeps as 60 steps of four). The street defaults to the GPU backend (when built) and active ragdolls; the park to Box3D
+// and passive ones. The summary
+// prints the frames' times (mean, median, 95th and 99th percentiles, after the first second).
+//
 //   --script     shoots at a character every 60 frames (the camera fixed) and checks at the end: characters knocked over and
-//                back on their feet, every pose finite, every ankle above the ground it stands on; exit code 1 otherwise
+//                back on their feet, every pose finite, every ankle above the ground it stands on (the street: also the
+//                wrecking ball's knocks, active staggers, props pushed, hands on the walls); exit code 1 otherwise
 #include <gfx/profiler.hpp>
 import std;
+import gfx.profiler;            // --trace
 import gfx.platform.graphics;   // gfx (graphics), gfx.platform (windows and input), WindowSwapchain
 import gfx.ui;
 import gfx.ui.platform;
@@ -30,6 +55,9 @@ import gfx.animation.physics;
 import physics_sandbox.font;
 import physics_sandbox.renderer;
 import physics_sandbox.interaction; // CameraRig
+#if GFX_SANDBOX_GPU_XPBD
+import gfx.physics.gpu_xpbd;        // the GPU backend's direct entry: its world on the example's own device
+#endif
 
 namespace
 {
@@ -65,7 +93,8 @@ constexpr auto INPUT = platform::make_input_schema(
 constexpr std::string_view TITLE = "gfx animation example";
 constexpr gfx::Extent INITIAL_SIZE{.width = 1600, .height = 900, .depth = 1};
 constexpr std::uint32_t FRAMES_IN_FLIGHT = 2;
-constexpr float STEP = 1.0F / 60.0F;
+constexpr std::uint32_t PARK_STEP_RATE = 60;    ///< The park's steps a second (one a frame: 60 frames a simulated second).
+constexpr std::uint32_t STREET_STEP_RATE = 240; ///< The street's: one step a frame in real time on a 240 Hz display.
 constexpr float TURN_RADIANS_PER_PIXEL = 0.006F;
 constexpr float SHOT_SPEED = 40.0F;
 constexpr float INTERFACE_FONT_SIZE = 15.0F;
@@ -75,6 +104,7 @@ constexpr float ACTIVE_SECONDS = 1.6F;        ///< An active ragdoll's stagger b
 constexpr float STEP_LIMIT = 0.32F;           ///< A walker turns back from ground ahead rising or dropping more than this.
 constexpr float LOOK_AHEAD = 0.6F;            ///< How far ahead it looks for that.
 constexpr float FOOT_SPACING = 0.15F;         ///< How far beside its path it looks too (its feet's side).
+constexpr std::uint64_t STEERING_INTERVAL = 8; ///< Frames between a walker's looks ahead.
 /// The ragdolls' layer, left out of the ground probes (a ray down through an ankle would hit the character's own leg).
 constexpr physics::LayerMask RAGDOLL_LAYER = physics::LayerMask::LAYER_1;
 /// The balls' layer: the feet may step on them, the walkers' bases and the script's check see the static ground only.
@@ -83,6 +113,17 @@ constexpr physics::LayerMask PROP_LAYER = physics::LayerMask::LAYER_2;
 /// an edge is measured by one ray at its ankle, so a few ankle-frames dip at step edges.
 constexpr double BELOW_GROUND_RATE = 0.001;
 constexpr float BELOW_GROUND_DEPTH = 0.15F;
+/// The street's pushable props (crates, barrels): out of every ground probe (feet do not climb a crate a walker pushes).
+constexpr physics::LayerMask PUSHABLE_LAYER = physics::LayerMask::LAYER_3;
+constexpr float STREET_HALF_LENGTH = 17.0F; ///< Walkers on the street turn back at this |x|.
+constexpr float STREET_WALL_Z = 5.6F;       ///< The street's walls' inner faces (z = ±).
+constexpr float STREET_LANES = 4.9F;        ///< Walkers' lanes within |z| ≤ this.
+constexpr float HAND_REACH = 0.75F;         ///< A wall within this of a walker's shoulder takes its hand.
+constexpr float LIGHT_HIT_SPEED = 2.5F;     ///< A prop meeting a walker this fast (approach speed) staggers it.
+constexpr float WRECKING_PIVOT_HEIGHT = 10.0F;
+constexpr float WRECKING_ROPE = 8.4F;       ///< The ball's center 1.6 m up at the bottom of its swing (a walker's chest).
+constexpr float WRECKING_RADIUS = 0.55F;
+constexpr float WRECKING_SPEED = 4.6F;      ///< The speed a crane keeps it at the bottom of its swing (released 30° out).
 
 // ------------------------------------------------------------------------------------------------- the character
 
@@ -207,6 +248,9 @@ struct Walker
     float angle = 0.0F;
     float speed = 1.3F;    ///< m/s.
     float direction = 1.0F; ///< +1: around the circle counterclockwise seen from above (angle growing), -1: back.
+    float lane = 0.0F;      ///< The street: its lane (z); it walks along x.
+    float x = 0.0F;         ///< The street: where along its lane.
+    animation::WeightSpring hand_weight{0.06F}; ///< The street: its hand on the wall (0 to 1).
     Phase phase = Phase::WALKING;
     animation::RagdollMode knocked_mode = animation::RagdollMode::PASSIVE;
     float phase_time = 0.0F;
@@ -216,12 +260,21 @@ struct Walker
 
 // ------------------------------------------------------------------------------------------------- options
 
+/// The world the walkers walk.
+enum class Layout : std::uint8_t
+{
+    PARK,   ///< Circles over a floor, stairs and a ridge; balls shot at them.
+    STREET, ///< Lanes between two walls, a ramp, a platform and stairs; props, a wrecking ball, hands on the walls.
+};
+
 struct Options
 {
     std::optional<platform::PlatformBackendKind> backend{};
-    physics::PhysicsBackendKind physics = physics::PhysicsBackendKind::BOX3D;
-    std::uint32_t characters = 48;
-    animation::RagdollMode mode = animation::RagdollMode::PASSIVE;
+    Layout layout = Layout::PARK;
+    std::optional<physics::PhysicsBackendKind> physics{}; ///< Box3D in the park, the GPU backend on the street (when built).
+    std::optional<std::uint32_t> characters{};             ///< 48 in the park, 40 on the street.
+    std::optional<animation::RagdollMode> mode{};          ///< Passive in the park, active on the street.
+    std::optional<std::uint32_t> step_rate{};              ///< Steps (and frames) a simulated second: 60 in the park, 240 on the street.
     std::optional<std::size_t> physical_device{};
     std::uint32_t threads = std::max(1U, std::thread::hardware_concurrency() / 2U);
     std::optional<std::uint64_t> frames{};
@@ -229,6 +282,39 @@ struct Options
     bool validation = false;
     std::optional<std::string> capture{};
     std::optional<std::uint64_t> capture_frame{};
+    std::optional<std::string> trace{};
+    bool unlocked = false;
+};
+
+/// --trace: a profiler frame for the scope of an example frame (whatever way the frame ends).
+class TracedFrame
+{
+public:
+    TracedFrame(gfx::profiler::Profiler* recorder,
+                gfx::profiler::SessionHandle session)
+        : m_recorder{recorder}
+        , m_session{session}
+    {
+        if (m_recorder != nullptr)
+        {
+            m_recorder->begin_frame(m_session);
+        }
+    }
+
+    TracedFrame(const TracedFrame&) = delete;
+    auto operator=(const TracedFrame&) -> TracedFrame& = delete;
+
+    ~TracedFrame()
+    {
+        if (m_recorder != nullptr)
+        {
+            (void)m_recorder->end_frame(m_session);
+        }
+    }
+
+private:
+    gfx::profiler::Profiler* m_recorder = nullptr;
+    gfx::profiler::SessionHandle m_session{};
 };
 
 auto
@@ -251,15 +337,41 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--physics" && has_value)
         {
             const std::string_view name = arguments[++index];
-            options.physics = name == "reference" ? physics::PhysicsBackendKind::REFERENCE : physics::PhysicsBackendKind::BOX3D;
+            options.physics = name == "reference"  ? physics::PhysicsBackendKind::REFERENCE
+                              : name == "gpu_xpbd" ? physics::PhysicsBackendKind::GPU_XPBD
+                                                   : physics::PhysicsBackendKind::BOX3D;
+        }
+        else if (argument == "--unlocked")
+        {
+            options.unlocked = true;
+        }
+        else if (argument == "--step-rate" && has_value)
+        {
+            std::uint32_t rate = 0;
+            if (!number(rate) || rate < 30 || rate > 1000)
+            {
+                std::println(std::cerr, "--step-rate needs 30 to 1000 steps a second");
+                return std::nullopt;
+            }
+            options.step_rate = rate;
+        }
+        else if (argument == "--scene" && has_value)
+        {
+            options.layout = std::string_view{arguments[++index]} == "street" ? Layout::STREET : Layout::PARK;
+        }
+        else if (argument == "--trace" && has_value)
+        {
+            options.trace = arguments[++index];
         }
         else if (argument == "--characters" && has_value)
         {
-            if (!number(options.characters) || options.characters == 0 || options.characters > 512)
+            std::uint32_t characters = 0;
+            if (!number(characters) || characters == 0 || characters > 512)
             {
                 std::println(std::cerr, "--characters needs 1 to 512");
                 return std::nullopt;
             }
+            options.characters = characters;
         }
         else if (argument == "--mode" && has_value)
         {
@@ -313,15 +425,24 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         }
         else
         {
-            std::println(std::cerr, "usage: gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] "
-                                    "[--mode passive|active] [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation] "
-                                    "[--capture <file.ppm>] [--capture-frame <index>]");
+            std::println(std::cerr, "usage: gfx_animation_example [--backend sdl3|glfw] [--scene park|street] [--physics box3d|reference|gpu_xpbd] "
+                                    "[--characters <count>] [--mode passive|active] [--device <index>] [--threads <count>] [--frames <count>] [--script] "
+                                    "[--validation] [--capture <file.ppm>] [--capture-frame <index>] [--trace <file.json>] [--unlocked]");
             return std::nullopt;
         }
     }
     if (options.script && !options.frames)
     {
-        options.frames = 600;
+        // Ten simulated seconds.
+        options.frames = 10 * std::uint64_t{options.step_rate.value_or(options.layout == Layout::STREET ? STREET_STEP_RATE : PARK_STEP_RATE)};
+    }
+    if (!options.physics)
+    {
+        options.physics = options.layout == Layout::STREET && GFX_SANDBOX_GPU_XPBD ? physics::PhysicsBackendKind::GPU_XPBD : physics::PhysicsBackendKind::BOX3D;
+    }
+    if (!options.mode)
+    {
+        options.mode = options.layout == Layout::STREET ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
     }
     return options;
 }
@@ -441,6 +562,9 @@ ground_height(const animation::GroundProbe& probe,
 auto
 run(const Options& options) -> int
 {
+    // The step (and the frame's simulated time): 1/60 s in the park, 1/240 s on the street (one substep each, its solver).
+    const std::uint32_t steps_per_second = options.step_rate.value_or(options.layout == Layout::STREET ? STREET_STEP_RATE : PARK_STEP_RATE);
+    const float step_seconds = 1.0F / static_cast<float>(steps_per_second);
     // The window, the GPU, the UI (as the physics sandbox).
     const std::vector<platform::PlatformBackendKind> backends = platform::available_platform_backends();
     if (backends.empty())
@@ -448,9 +572,16 @@ run(const Options& options) -> int
         std::println(std::cerr, "no platform backend is available");
         return 1;
     }
-    if (!physics::physics_backend_availability(options.physics).available)
+    const physics::PhysicsBackendKind physics_backend = *options.physics;
+    const bool gpu_physics = physics_backend == physics::PhysicsBackendKind::GPU_XPBD;
+    if (gpu_physics && !GFX_SANDBOX_GPU_XPBD)
     {
-        std::println(std::cerr, "the {} physics backend is unavailable: {}", options.physics, physics::physics_backend_availability(options.physics).reason);
+        std::println(std::cerr, "this build has no GPU physics backend (GFX_PHYSICS_BACKEND_GPU_XPBD off)");
+        return 1;
+    }
+    if (!gpu_physics && !physics::physics_backend_availability(physics_backend).available)
+    {
+        std::println(std::cerr, "the {} physics backend is unavailable: {}", physics_backend, physics::physics_backend_availability(physics_backend).reason);
         return 1;
     }
     const std::unique_ptr<platform::Platform> host = platform::create_platform(options.backend.value_or(backends.front()), {.application_name = TITLE});
@@ -471,14 +602,23 @@ run(const Options& options) -> int
                                    .debug_callback = [&validation_errors](const gfx::DebugMessage& message) { validation_errors.report(message); }});
     gfx::PhysicalDevice& physical_device =
         options.physical_device ? instance->physical_device(*options.physical_device) : instance->select_physical_device();
+    // A compute queue beside the graphics one for the GPU backend's steps (it falls back to the graphics queue without).
     static constexpr std::array QUEUES{gfx::QueueRequest{.type = gfx::QueueType::GRAPHICS, .count = 1, .priority = 1.0F}};
-    const std::unique_ptr<gfx::Device> device = physical_device.create_device({.queues = QUEUES, .debug_name = "animation example device"});
+    static constexpr std::array GPU_PHYSICS_QUEUES{gfx::QueueRequest{.type = gfx::QueueType::GRAPHICS, .count = 1, .priority = 1.0F},
+                                                   gfx::QueueRequest{.type = gfx::QueueType::COMPUTE, .count = 1, .priority = 1.0F}};
+    const std::unique_ptr<gfx::Device> device = physical_device.create_device(
+        {.queues = gpu_physics ? std::span<const gfx::QueueRequest>{GPU_PHYSICS_QUEUES} : std::span<const gfx::QueueRequest>{QUEUES},
+         .debug_name = "animation example device"});
     gfx::Queue& queue = device->queue(gfx::QueueType::GRAPHICS);
     const gfx::SurfaceSupport support = physical_device.surface_support(window->native_handle());
     const bool capturing = options.capture.has_value() && gfx::has_all(support.supported_usage, gfx::ImageUsage::TRANSFER_SOURCE);
     platform::WindowSwapchain presentation{
         *device, *window,
         {.format = choose_format(support),
+         .present_mode = !options.unlocked                                               ? gfx::PresentMode::FIFO
+                         : std::ranges::contains(support.present_modes, gfx::PresentMode::MAILBOX) ? gfx::PresentMode::MAILBOX
+                         : std::ranges::contains(support.present_modes, gfx::PresentMode::IMMEDIATE) ? gfx::PresentMode::IMMEDIATE
+                                                                                                     : gfx::PresentMode::FIFO,
          .usage = capturing ? gfx::ImageUsage::COLOR_ATTACHMENT | gfx::ImageUsage::TRANSFER_SOURCE : gfx::ImageUsage::COLOR_ATTACHMENT,
          .debug_name = "animation example swapchain"}};
     const gfx::DeviceLimits& limits = physical_device.properties().limits;
@@ -499,12 +639,37 @@ run(const Options& options) -> int
                                                      .far_plane = camera::INFINITE_FAR_PLANE},
          .clip = {.reversed_depth = true, .y_axis = camera::NormalizedDeviceYAxis::DOWN}});
     CameraRig rig{camera::OrbitControllerDescription{.distance = 22.0F, .maximum_distance = 200.0F}};
-    rig.aim({.y = 0.5F}, 22.0F, 0.6F, -0.55F);
+    const bool street = options.layout == Layout::STREET;
+    if (street)
+    {
+        rig.aim({.x = -1.5F, .y = 0.8F}, 21.0F, 0.3F, -0.6F);
+    }
+    else
+    {
+        rig.aim({.y = 0.5F}, 22.0F, 0.6F, -0.55F);
+    }
 
     // The world: a floor, stairs on one side, a slope on the other; balls shot into it.
     physics::ThreadTaskScheduler scheduler{options.threads};
-    const std::unique_ptr<physics::PhysicsWorld> world =
-        physics::create_physics_world({.task_scheduler = &scheduler, .debug_name = "animation example world"}, options.physics);
+    // Steps run on the world's own thread (begin_step() at a frame's end, wait_step() at the next frame's start).
+    physics::PhysicsWorldDescription world_description{.asynchronous_stepping = true, .task_scheduler = &scheduler, .debug_name = "animation example world"};
+    if (street)
+    {
+        // 240 steps a second of one substep each: the substeps of 60 steps of four, one velocity pass a substep (XPBD's).
+        world_description.solver.sub_steps = std::max(1U, 240U / steps_per_second);
+        world_description.solver.velocity_iterations = 1;
+    }
+    std::unique_ptr<physics::PhysicsWorld> world;
+#if GFX_SANDBOX_GPU_XPBD
+    if (gpu_physics)
+    {
+        world = physics::gpu_xpbd::create_physics_world(world_description, *device);
+    }
+#endif
+    if (world == nullptr)
+    {
+        world = physics::create_physics_world(world_description, physics_backend);
+    }
     struct Static
     {
         std::unique_ptr<physics::RigidBody> body;
@@ -522,16 +687,40 @@ run(const Options& options) -> int
         static_cast<void>(flags);
     };
     add_static({.x = 30.0F, .y = 0.5F, .z = 30.0F}, {.position = {.y = -0.5F}}, {.red = 70, .green = 74, .blue = 82});
+    const physics::DebugColor stone{.red = 150, .green = 130, .blue = 100};
+    if (street)
+    {
+        // Two walls along the street (3 m high, their inner faces at z = ±STREET_WALL_Z), its ends closed; across it a ramp
+        // rising 0.6 m over 4 m (x 3 to 7), a platform (x 7 to 11) and three steps down (x 11 to 12.5).
+        const physics::DebugColor brick{.red = 160, .green = 92, .blue = 72};
+        for (const float side : {-1.0F, 1.0F})
+        {
+            add_static({.x = 20.0F, .y = 1.5F, .z = 0.2F}, {.position = {.y = 1.5F, .z = side * (STREET_WALL_Z + 0.2F)}}, brick);
+            add_static({.x = 0.2F, .y = 1.5F, .z = STREET_WALL_Z}, {.position = {.x = side * 19.8F, .y = 1.5F}}, brick);
+        }
+        const float ramp_angle = std::atan(0.6F / 4.0F);
+        add_static({.x = 0.5F * std::hypot(4.0F, 0.6F), .y = 0.05F, .z = STREET_WALL_Z},
+                   {.position = {.x = 5.0F, .y = 0.3F - 0.05F / std::cos(ramp_angle)}, .orientation = gfx::Quaternion::from_axis_angle({.z = 1.0F}, ramp_angle)},
+                   stone);
+        add_static({.x = 2.0F, .y = 0.3F, .z = STREET_WALL_Z}, {.position = {.x = 9.0F, .y = 0.3F}}, stone);
+        for (int step = 0; step < 3; ++step)
+        {
+            const float top = 0.15F * static_cast<float>(3 - step);
+            add_static({.x = 0.25F, .y = 0.5F * top, .z = STREET_WALL_Z}, {.position = {.x = 11.25F + 0.5F * static_cast<float>(step), .y = 0.5F * top}}, stone);
+        }
+    }
     // Stairs across the walkers' circles at x = 8, where they walk along z: six steps of 15 cm and 40 cm up toward +z, a
     // landing, five steps down. Walkers meeting them from a side turn back (the steering below).
-    const physics::DebugColor stone{.red = 150, .green = 130, .blue = 100};
-    for (int step = 0; step < 6; ++step)
+    for (int step = 0; step < (street ? 0 : 6); ++step)
     {
         const float top = 0.15F * static_cast<float>(step + 1);
         add_static({.x = 1.2F, .y = top * 0.5F, .z = 0.2F}, {.position = {.x = 8.0F, .y = top * 0.5F, .z = -2.4F + 0.4F * static_cast<float>(step)}}, stone);
     }
-    add_static({.x = 1.2F, .y = 0.45F, .z = 0.4F}, {.position = {.x = 8.0F, .y = 0.45F, .z = 0.2F}}, stone);
-    for (int step = 0; step < 5; ++step)
+    if (!street)
+    {
+        add_static({.x = 1.2F, .y = 0.45F, .z = 0.4F}, {.position = {.x = 8.0F, .y = 0.45F, .z = 0.2F}}, stone);
+    }
+    for (int step = 0; step < (street ? 0 : 5); ++step)
     {
         const float top = 0.15F * static_cast<float>(5 - step);
         add_static({.x = 1.2F, .y = top * 0.5F, .z = 0.2F}, {.position = {.x = 8.0F, .y = top * 0.5F, .z = 0.8F + 0.4F * static_cast<float>(step)}}, stone);
@@ -539,11 +728,46 @@ run(const Options& options) -> int
     // A ridge across the circles at x = -8: two plates rising 0.5 m over 3 m toward z = 0, their low edges in the floor.
     const float ridge_angle = std::atan(0.5F / 3.0F);
     const physics::DebugColor grass{.red = 110, .green = 150, .blue = 110};
-    add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = -1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, -ridge_angle)}, grass);
-    add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = 1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, ridge_angle)}, grass);
-    world->step(STEP);
-    const animation::PhysicsGroundProbe ground{*world, {.layers = ~(std::to_underlying(RAGDOLL_LAYER) | std::to_underlying(PROP_LAYER))}};
-    const animation::PhysicsGroundProbe feet_ground{*world, {.layers = ~std::to_underlying(RAGDOLL_LAYER)}};
+    if (!street)
+    {
+        add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = -1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, -ridge_angle)}, grass);
+        add_static({.x = 1.3F, .y = 0.05F, .z = 1.53F}, {.position = {.x = -8.0F, .y = 0.2F, .z = 1.5F}, .orientation = gfx::Quaternion::from_axis_angle({.x = 1.0F}, ridge_angle)}, grass);
+    }
+
+    // The street's props: crates and barrels the walkers' ragdolls push aside, and a wrecking ball on a rope swinging across
+    // the street at x = -6 (a crane keeps it swinging: its speed at the bottom restored to WRECKING_SPEED).
+    struct Prop
+    {
+        std::unique_ptr<physics::RigidBody> body;
+        std::unique_ptr<physics::Collider> collider;
+        std::shared_ptr<const physics::Shape> shape;
+        gfx::Vector3 start{};
+        physics::DebugColor color{};
+    };
+    std::vector<Prop> props;
+    std::unordered_set<physics::ColliderHandle> prop_colliders;
+    std::unique_ptr<physics::RigidBody> wrecking_ball;
+    std::unique_ptr<physics::Collider> wrecking_collider;
+    std::unique_ptr<physics::Joint> wrecking_rope;
+    const std::shared_ptr<const physics::Shape> wrecking_shape = physics::make_shape(physics::SphereShape{.radius = WRECKING_RADIUS});
+    const gfx::Vector3 wrecking_pivot{.x = -6.0F, .y = WRECKING_PIVOT_HEIGHT};
+    if (street)
+    {
+        const float release = 30.0F * 3.1415927F / 180.0F;
+        wrecking_ball = world->create_rigid_body(
+            {.pose = {.position = wrecking_pivot + gfx::Vector3{.y = -WRECKING_ROPE * std::cos(release), .z = -WRECKING_ROPE * std::sin(release)}},
+             .motion_quality = physics::MotionQuality::CONTINUOUS});
+        wrecking_collider = wrecking_ball->add_collider({.shape = wrecking_shape, .density = 2500.0F, .filter = {.category = PROP_LAYER}});
+        wrecking_rope = world->create_joint(physics::distance_joint({.first = wrecking_ball->handle(), .second = {}, .anchor_first = {}, .anchor_second = wrecking_pivot,
+                                                                     .length = WRECKING_ROPE}));
+    }
+    world->step(step_seconds);
+    // With the GPU backend the probes ask the framework's query engine (its BVH on the CPU): a query the GPU answers waits for a
+    // submission (about 0.14 ms each).
+    const physics::QueryEngine probe_engine = gpu_physics ? physics::QueryEngine::ABSTRACTION : physics::QueryEngine::BACKEND;
+    const animation::PhysicsGroundProbe ground{
+        *world, {.engine = probe_engine, .layers = ~(std::to_underlying(RAGDOLL_LAYER) | std::to_underlying(PROP_LAYER) | std::to_underlying(PUSHABLE_LAYER))}};
+    const animation::PhysicsGroundProbe feet_ground{*world, {.engine = probe_engine, .layers = ~(std::to_underlying(RAGDOLL_LAYER) | std::to_underlying(PUSHABLE_LAYER))}};
 
     // The animation: a library, the system with its policy, one rig for every walker.
     animation::AnimationLibrary library;
@@ -564,12 +788,17 @@ run(const Options& options) -> int
         animation::humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
     animation::RagdollSystem ragdolls{&jobs};
     const animation::ActiveRagdollDescription active{.root_assist_force = 3000.0F, .root_assist_torque = 1200.0F};
+    // The street's hands on the walls: two-bone IK of each arm (shoulder, elbow, hand), the elbow bending back and down.
+    const std::array hand_solvers{
+        animation::TwoBoneSolver{{.root = 7, .middle = 8, .end = 9, .pole = gfx::Vector3{.x = 0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F}},
+        animation::TwoBoneSolver{{.root = 11, .middle = 12, .end = 13, .pole = gfx::Vector3{.x = -0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F}}};
+    const std::uint32_t character_count = options.characters.value_or(street ? 40U : 48U);
 
     std::deque<Walker> walkers;
     std::unordered_map<physics::ColliderHandle, std::size_t> owners; ///< A ragdoll collider → its walker.
     std::mt19937 generator{7};
     std::uniform_real_distribution<float> unit{0.0F, 1.0F};
-    for (std::uint32_t index = 0; index < options.characters; ++index)
+    for (std::uint32_t index = 0; index < character_count; ++index)
     {
         Walker& walker = walkers.emplace_back(Walker{.character = system.create_character({.graph = graph, .skeleton = skeleton_handle, .clips = clips,
                                                                                            .bounding_radius = 1.0F, .procedural = &adaptive})});
@@ -581,10 +810,22 @@ run(const Options& options) -> int
         walker.ragdoll_pose = walker.previous_pose;
         walker.shown_pose = walker.previous_pose;
         walker.direction = unit(generator) < 0.5F ? -1.0F : 1.0F;
-        const float start_x = walker.radius * std::cos(walker.angle);
-        const float start_z = walker.radius * std::sin(walker.angle);
-        walker.world = {.position = {.x = start_x, .y = ground_height(ground, start_x, start_z, 2.0F), .z = start_z},
-                        .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F))};
+        float start_x = walker.radius * std::cos(walker.angle);
+        float start_z = walker.radius * std::sin(walker.angle);
+        gfx::Quaternion facing = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F));
+        if (street)
+        {
+            // A lane along the street (some beside the walls: their hands), walking along x (the model faces +z).
+            // A third of them beside a wall (their hands on it), the others anywhere between.
+            const float lane_unit = unit(generator);
+            const float wall_side = unit(generator) < 0.5F ? -1.0F : 1.0F;
+            walker.lane = index % 3 == 0 ? wall_side * (STREET_LANES - 0.3F * lane_unit) : (2.0F * lane_unit - 1.0F) * (STREET_LANES - 0.6F);
+            walker.x = (2.0F * unit(generator) - 1.0F) * STREET_HALF_LENGTH;
+            start_x = walker.x;
+            start_z = walker.lane;
+            facing = gfx::Quaternion::from_axis_angle({.y = 1.0F}, walker.direction * 1.5707964F);
+        }
+        walker.world = {.position = {.x = start_x, .y = ground_height(ground, start_x, start_z, 2.0F), .z = start_z}, .orientation = facing};
         walker.previous_world = walker.world;
         walker.ragdoll = std::make_unique<animation::RagdollInstance>(
             animation::RagdollBuilder::build(*world, shared_skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}}, walker.previous_pose, walker.world));
@@ -592,6 +833,39 @@ run(const Options& options) -> int
         for (std::uint32_t part = 0; part < walker.ragdoll->part_count(); ++part)
         {
             owners.emplace(walker.ragdoll->collider(part).handle(), walkers.size() - 1);
+        }
+    }
+
+    if (street)
+    {
+        // Crates and barrels clear of the walkers' starts (a ragdoll part starting inside a crate would launch it).
+        const auto crate = physics::make_shape(physics::BoxShape{.half_extents = {.x = 0.25F, .y = 0.25F, .z = 0.25F}});
+        const auto barrel = physics::make_shape(physics::CylinderShape{.half_height = 0.42F, .radius = 0.28F});
+        std::mt19937 placement{11};
+        std::uniform_real_distribution<float> along{-15.5F, 15.5F};
+        std::uniform_real_distribution<float> across{-4.6F, 4.6F};
+        for (int index = 0; index < 48; ++index)
+        {
+            const bool is_barrel = index % 4 == 3;
+            gfx::Vector3 position{.x = along(placement), .z = across(placement)};
+            if (position.x > 2.5F && position.x < 13.0F)
+            {
+                position.x -= 16.0F; // off the ramp, the platform and the stairs
+            }
+            position.y = is_barrel ? 0.42F : 0.25F;
+            const bool clear = std::ranges::none_of(walkers, [&](const Walker& walker) {
+                return std::hypot(walker.world.position.x - position.x, walker.world.position.z - position.z) < 1.2F;
+            });
+            if (!clear)
+            {
+                continue;
+            }
+            Prop prop{.body = world->create_rigid_body({.pose = {.position = position}}), .collider = {}, .shape = is_barrel ? barrel : crate, .start = position,
+                      .color = is_barrel ? physics::DebugColor{.red = 70, .green = 110, .blue = 150} : physics::DebugColor{.red = 175, .green = 140, .blue = 90}};
+            prop.collider = prop.body->add_collider({.shape = prop.shape, .material = {.friction = {.static_coefficient = 0.55F, .dynamic_coefficient = 0.55F}},
+                                                     .density = is_barrel ? 160.0F : 120.0F, .filter = {.category = PUSHABLE_LAYER}});
+            prop_colliders.insert(prop.collider->handle());
+            props.push_back(std::move(prop));
         }
     }
 
@@ -626,7 +900,9 @@ run(const Options& options) -> int
     // The loop.
     platform::InputSystem input{INPUT};
     const platform::ContextActivation context = input.activate_context("example"_context);
-    animation::RagdollMode mode = options.mode;
+    animation::RagdollMode mode = *options.mode;
+    std::vector<float> frame_times; ///< Each frame's seconds after the first second (the summary's percentiles).
+    frame_times.reserve(options.frames.value_or(36000));
     bool adapt = true;
     bool level_of_detail = true;
     bool running = true;
@@ -638,14 +914,32 @@ run(const Options& options) -> int
     double average_animation = 0.0;
     double average_physics = 0.0;
     std::uint32_t non_finite = 0;
+    std::uint64_t hand_frames = 0;       ///< The street: walker-frames with a hand on a wall.
+    std::uint32_t wrecking_knocks = 0;   ///< The street: walkers the wrecking ball knocked over.
+    std::uint32_t staggers = 0;          ///< Walkers knocked in the active mode.
     std::uint32_t below_ground = 0;
     std::uint64_t ankles_checked = 0;
     float deepest = 0.0F;
     std::vector<animation::RagdollEntry> entries;
     entries.reserve(walkers.size());
+    // --trace: every frame recorded from here.
+    std::unique_ptr<gfx::profiler::Profiler> trace_recorder;
+    gfx::profiler::SessionHandle trace_session{};
+    if (options.trace)
+    {
+        if constexpr (!gfx::profiler::PROFILER_ENABLED)
+        {
+            std::println(std::cerr, "--trace needs a build with the profiler (GFX_PROFILER on)");
+        }
+        trace_recorder = gfx::profiler::create_profiler({.ring_capacity = 1U << 20U});
+        gfx::profiler::set_current_profiler(trace_recorder.get());
+        gfx::profiler::set_thread_name("animation example main");
+        trace_session = trace_recorder->create_session({.name = "animation example"});
+    }
     auto previous_time = std::chrono::steady_clock::now();
     while (running && (!options.frames || presented < *options.frames))
     {
+        const TracedFrame traced{trace_recorder.get(), trace_session};
         const platform::EventSpan events = window->is_minimized() ? host->wait_events_timeout(50ms) : host->poll_events();
         ui_input.begin_frame();
         ui_input.add_events(events);
@@ -664,6 +958,10 @@ run(const Options& options) -> int
         previous_time = now;
         ui_time += frame_seconds;
         average_frame = average_frame == 0.0 ? frame_seconds : 0.95 * average_frame + 0.05 * frame_seconds;
+        if (presented > steps_per_second && frame_times.size() < frame_times.capacity())
+        {
+            frame_times.push_back(static_cast<float>(frame_seconds));
+        }
         if (!ui_wants_keyboard && frame.was_action_just_pressed("mode"_action))
         {
             mode = mode == animation::RagdollMode::PASSIVE ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
@@ -699,30 +997,46 @@ run(const Options& options) -> int
             const physics::Ray ray = view_camera->screen_to_world_ray(commands.pointer, {.width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height)});
             shoot(ray.origin + ray.direction * 0.5F, ray.direction);
         }
-        if (options.script && presented % 60 == 30)
+        if (options.script && presented % steps_per_second == steps_per_second / 2)
         {
-            Walker& target = walkers[(presented / 60) * 7 % walkers.size()];
+            Walker& target = walkers[(presented / steps_per_second) * 7 % walkers.size()];
             const gfx::Vector3 chest = target.world.position + gfx::Vector3{.y = 1.35F};
             const gfx::Vector3 origin = chest + gfx::Vector3{.x = 3.0F, .y = 0.6F, .z = 3.0F};
             shoot(origin, gfx::normalized(chest - origin));
-            mode = (presented / 60) % 2 == 0 ? animation::RagdollMode::PASSIVE : animation::RagdollMode::ACTIVE;
+            // In the park every other shot is passive; on the street shots stagger (the wrecking ball knocks over).
+            mode = !street && (presented / steps_per_second) % 2 == 0 ? animation::RagdollMode::PASSIVE : animation::RagdollMode::ACTIVE;
         }
 
-        // The physics step, then its hits: a ball touching a walking character's ragdoll knocks it over.
-        const auto physics_started = std::chrono::steady_clock::now();
-        world->step(STEP);
-        average_physics = 0.95 * average_physics + 0.05 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - physics_started).count();
+        // The step begun at the end of the last frame (it ran while that frame was drawn) finished, then its hits: a ball
+        // touching a walking character's ragdoll knocks it over.
+        {
+            PROFILE_SCOPE("Animation example: wait for the step");
+            world->wait_step();
+        }
+        average_physics = 0.95 * average_physics + 0.05 * world->statistics().wall_seconds * 1000.0;
         for (const physics::ContactEvent& contact : world->events().contacts)
         {
-            if (contact.kind != physics::ContactEventKind::BEGIN)
+            // A ball, the wrecking ball (BEGIN) or a prop meeting a walker fast (HIT) touching a walking character's ragdoll:
+            // the wrecking ball knocks it over (passive), the others stagger it (the mode: active on the street).
+            const bool begins = contact.kind == physics::ContactEventKind::BEGIN;
+            const bool hits = contact.kind == physics::ContactEventKind::HIT && contact.approach_speed >= LIGHT_HIT_SPEED;
+            if (!begins && !hits)
             {
                 continue;
             }
             const physics::ColliderHandle first = contact.first;
             const physics::ColliderHandle second = contact.second;
-            const bool first_ball = ball_colliders.contains(first);
-            const auto owner = owners.find(first_ball ? second : first);
-            if ((!first_ball && !ball_colliders.contains(second)) || owner == owners.end())
+            const auto striker = [&](physics::ColliderHandle collider) noexcept -> int {
+                if (wrecking_collider != nullptr && collider == wrecking_collider->handle())
+                {
+                    return begins ? 2 : 0;
+                }
+                return (begins && ball_colliders.contains(collider)) || (hits && prop_colliders.contains(collider)) ? 1 : 0;
+            };
+            const int first_striker = striker(first);
+            const int second_striker = striker(second);
+            const auto owner = owners.find(first_striker > 0 ? second : first);
+            if ((first_striker == 0 && second_striker == 0) || owner == owners.end())
             {
                 continue;
             }
@@ -731,50 +1045,98 @@ run(const Options& options) -> int
             {
                 continue;
             }
+            const bool wrecked = std::max(first_striker, second_striker) == 2;
             walker.phase = Phase::KNOCKED;
             walker.phase_time = 0.0F;
-            walker.knocked_mode = mode;
+            walker.knocked_mode = wrecked ? animation::RagdollMode::PASSIVE : mode;
+            wrecking_knocks += wrecked ? 1U : 0U;
+            staggers += walker.knocked_mode == animation::RagdollMode::ACTIVE ? 1U : 0U;
             ++walker.knocked;
-            walker.ragdoll->activate(shared_skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, STEP);
+            walker.ragdoll->activate(shared_skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, step_seconds);
             walker.blend.activate();
             walker.controller->recover();
-            walker.controller->set_mode(mode);
+            walker.controller->set_mode(walker.knocked_mode);
+        }
+
+        // The crane keeps the wrecking ball swinging: crossing the street's middle slower than WRECKING_SPEED, it is pushed
+        // back up to it along its motion.
+        if (wrecking_ball != nullptr)
+        {
+            const physics::RigidBodyState state = wrecking_ball->state();
+            const float speed = gfx::length(state.linear_velocity);
+            if (std::abs(state.pose.position.z) < 0.4F && speed < WRECKING_SPEED && speed > 0.05F)
+            {
+                const float mass = 2500.0F * 4.0F / 3.0F * 3.1415927F * WRECKING_RADIUS * WRECKING_RADIUS * WRECKING_RADIUS;
+                wrecking_ball->apply_linear_impulse(state.linear_velocity * (mass * (WRECKING_SPEED - speed) / speed));
+            }
+            else if (speed <= 0.05F && std::abs(state.pose.position.z) < 0.4F)
+            {
+                wrecking_ball->apply_linear_impulse({.z = 2500.0F * 4.0F / 3.0F * 3.1415927F * WRECKING_RADIUS * WRECKING_RADIUS * WRECKING_RADIUS * WRECKING_SPEED});
+            }
         }
 
         // The walkers move along their circles (while walking), their roots on the ground below.
-        for (Walker& walker : walkers)
         {
-            walker.previous_world = walker.world;
-            walker.phase_time += STEP;
-            if (walker.phase == Phase::WALKING)
+            PROFILE_SCOPE("Animation example: walkers and their ground");
+            std::uint64_t walker_number = 0;
+            for (Walker& walker : walkers)
             {
-                // Along its circle, turning back when the ground ahead rises or drops more than a step (a wall, a ledge).
-                const auto place = [&](float angle) noexcept -> gfx::Vector3 {
-                    return {.x = walker.radius * std::cos(angle), .z = walker.radius * std::sin(angle)};
-                };
-                // Ahead under its middle and under each foot (a circle passing beside a wall puts a foot over it).
-                const float ahead_angle = walker.angle + walker.direction * LOOK_AHEAD / walker.radius;
-                bool blocked = false;
-                for (const float side : {0.0F, -FOOT_SPACING, FOOT_SPACING})
+                ++walker_number;
+                walker.previous_world = walker.world;
+                walker.phase_time += step_seconds;
+                if (walker.phase == Phase::WALKING && street)
                 {
-                    const float ahead_radius = walker.radius + side;
-                    const gfx::Vector3 ahead{.x = ahead_radius * std::cos(ahead_angle), .z = ahead_radius * std::sin(ahead_angle)};
-                    blocked = blocked || std::abs(ground_height(ground, ahead.x, ahead.z, walker.world.position.y + 1.0F) - walker.world.position.y) > STEP_LIMIT;
+                    // Along its lane, turning back at the street's ends or when the ground ahead (under its middle and each
+                    // foot) rises or drops more than a step.
+                    const bool looks = (presented + walker_number) % STEERING_INTERVAL == 0;
+                    bool blocked = std::abs(walker.x + walker.direction * LOOK_AHEAD) > STREET_HALF_LENGTH;
+                    for (const float side : {0.0F, -FOOT_SPACING, FOOT_SPACING})
+                    {
+                        const float ahead_x = walker.x + walker.direction * LOOK_AHEAD;
+                        blocked = blocked || (looks && std::abs(ground_height(ground, ahead_x, walker.lane + side, walker.world.position.y + 1.0F) - walker.world.position.y) > STEP_LIMIT);
+                    }
+                    if (blocked)
+                    {
+                        walker.direction = -walker.direction;
+                    }
+                    walker.x += walker.direction * walker.speed * step_seconds;
+                    const float height = ground_height(ground, walker.x, walker.lane, walker.world.position.y + 1.0F);
+                    walker.world = {.position = {.x = walker.x, .y = height, .z = walker.lane},
+                                    .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, walker.direction * 1.5707964F)};
+                    walker.character.set_motion({.velocity = (walker.world.position - walker.previous_world.position) * (1.0F / step_seconds)});
                 }
-                if (blocked)
+                else if (walker.phase == Phase::WALKING)
                 {
-                    walker.direction = -walker.direction;
+                    // Along its circle, turning back when the ground ahead rises or drops more than a step (a wall, a ledge).
+                    const auto place = [&](float angle) noexcept -> gfx::Vector3 {
+                        return {.x = walker.radius * std::cos(angle), .z = walker.radius * std::sin(angle)};
+                    };
+                    // Ahead under its middle and under each foot (a circle passing beside a wall puts a foot over it), every
+                    // STEERING_INTERVAL frames, the walkers in turn (0.6 m ahead, a walker moves at most 0.2 m between looks).
+                    const float ahead_angle = walker.angle + walker.direction * LOOK_AHEAD / walker.radius;
+                    bool blocked = false;
+                    const bool looks = (presented + walker_number) % STEERING_INTERVAL == 0;
+                    for (const float side : {0.0F, -FOOT_SPACING, FOOT_SPACING})
+                    {
+                        const float ahead_radius = walker.radius + side;
+                        const gfx::Vector3 ahead{.x = ahead_radius * std::cos(ahead_angle), .z = ahead_radius * std::sin(ahead_angle)};
+                        blocked = blocked || (looks && std::abs(ground_height(ground, ahead.x, ahead.z, walker.world.position.y + 1.0F) - walker.world.position.y) > STEP_LIMIT);
+                    }
+                    if (blocked)
+                    {
+                        walker.direction = -walker.direction;
+                    }
+                    walker.angle += walker.direction * walker.speed / walker.radius * step_seconds;
+                    const gfx::Vector3 next = place(walker.angle);
+                    const float height = ground_height(ground, next.x, next.z, walker.world.position.y + 1.0F);
+                    walker.world = {.position = {.x = next.x, .y = height, .z = next.z},
+                                    .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F))};
+                    const gfx::Vector3 velocity = (walker.world.position - walker.previous_world.position) * (1.0F / step_seconds);
+                    walker.character.set_motion({.velocity = velocity});
                 }
-                walker.angle += walker.direction * walker.speed / walker.radius * STEP;
-                const gfx::Vector3 next = place(walker.angle);
-                const float height = ground_height(ground, next.x, next.z, walker.world.position.y + 1.0F);
-                walker.world = {.position = {.x = next.x, .y = height, .z = next.z},
-                                .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F))};
-                const gfx::Vector3 velocity = (walker.world.position - walker.previous_world.position) * (1.0F / STEP);
-                walker.character.set_motion({.velocity = velocity});
+                walker.character.set_world_transform(walker.world);
+                walker.character.set_override(level_of_detail ? std::nullopt : std::optional{animation::ExecutionChoice{.skinning = animation::SkinningPath::NONE}});
             }
-            walker.character.set_world_transform(walker.world);
-            walker.character.set_override(level_of_detail ? std::nullopt : std::optional{animation::ExecutionChoice{.skinning = animation::SkinningPath::NONE}});
         }
 
         // The animation: probes between steps, then the update; the adaptive layers off by the panel use no probe.
@@ -782,81 +1144,137 @@ run(const Options& options) -> int
         system.run_probes(adapt ? &feet_ground : nullptr);
         const gfx::Vector3 eye = view_camera->position();
         const animation::AnimationFrameReport report =
-            system.update({.time = static_cast<double>(presented) * STEP, .delta_seconds = STEP, .frame = presented, .camera_position = eye,
+            system.update({.time = static_cast<double>(presented) * step_seconds, .delta_seconds = step_seconds, .frame = presented, .camera_position = eye,
                            .projection_scale = static_cast<float>(extent.height) / (2.0F * std::tan(0.45F))});
 
         // The ragdolls: kinematic ones follow their animation; knocked ones simulated, active ones driven by muscles.
-        entries.clear();
-        for (Walker& walker : walkers)
         {
-            const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
-            if (walker.phase == Phase::WALKING)
+            PROFILE_SCOPE("Animation example: ragdolls follow, active controllers");
+            entries.clear();
+            for (Walker& walker : walkers)
             {
-                walker.ragdoll->follow(shared_skeleton, pose, walker.world, STEP);
-            }
-            else if (walker.phase == Phase::KNOCKED && walker.knocked_mode == animation::RagdollMode::ACTIVE)
-            {
-                entries.push_back({.controller = walker.controller.get(), .previous_local = walker.previous_pose, .local = pose, .world = walker.world});
+                const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
+                if (walker.phase == Phase::WALKING)
+                {
+                    walker.ragdoll->follow(shared_skeleton, pose, walker.world, step_seconds);
+                }
+                else if (walker.phase == Phase::KNOCKED && walker.knocked_mode == animation::RagdollMode::ACTIVE)
+                {
+                    entries.push_back({.controller = walker.controller.get(), .previous_local = walker.previous_pose, .local = pose, .world = walker.world});
+                }
             }
         }
-        ragdolls.before_step(entries, STEP);
+        ragdolls.before_step(entries, step_seconds);
         average_animation = 0.95 * average_animation + 0.05 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - animation_started).count();
 
         // Knocked characters: their shown pose blended toward the bodies'; at rest (passive) or after the stagger (active),
         // they get up — where the passive ragdoll lies, turned toward its head — and blend back to the animation.
-        for (Walker& walker : walkers)
         {
-            const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
-            walker.blend.update(STEP);
-            if (walker.phase == Phase::KNOCKED)
+            PROFILE_SCOPE("Animation example: knocked characters");
+            for (Walker& walker : walkers)
             {
-                std::ranges::copy(pose, walker.ragdoll_pose.begin());
-                walker.ragdoll->read_pose(shared_skeleton, walker.ragdoll_pose, walker.world);
-                const bool passive_done = walker.knocked_mode == animation::RagdollMode::PASSIVE
-                                          && ((walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS);
-                const bool active_done = walker.knocked_mode == animation::RagdollMode::ACTIVE && walker.phase_time > ACTIVE_SECONDS;
-                if (passive_done || active_done)
+                const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
+                walker.blend.update(step_seconds);
+                if (walker.phase == Phase::KNOCKED)
                 {
-                    if (walker.knocked_mode == animation::RagdollMode::PASSIVE)
+                    std::ranges::copy(pose, walker.ragdoll_pose.begin());
+                    walker.ragdoll->read_pose(shared_skeleton, walker.ragdoll_pose, walker.world);
+                    const bool passive_done = walker.knocked_mode == animation::RagdollMode::PASSIVE
+                                              && ((walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS);
+                    const bool active_done = walker.knocked_mode == animation::RagdollMode::ACTIVE && walker.phase_time > ACTIVE_SECONDS;
+                    if (passive_done || active_done)
                     {
-                        const gfx::Transform stand = walker.ragdoll->get_up_transform(0.0F);
-                        walker.radius = std::max(2.0F, std::sqrt(stand.position.x * stand.position.x + stand.position.z * stand.position.z));
-                        walker.angle = std::atan2(stand.position.z, stand.position.x);
+                        if (walker.knocked_mode == animation::RagdollMode::PASSIVE)
+                        {
+                            const gfx::Transform stand = walker.ragdoll->get_up_transform(0.0F);
+                            walker.radius = std::max(2.0F, std::sqrt(stand.position.x * stand.position.x + stand.position.z * stand.position.z));
+                            walker.angle = std::atan2(stand.position.z, stand.position.x);
+                            walker.x = std::clamp(stand.position.x, -STREET_HALF_LENGTH, STREET_HALF_LENGTH);
+                            walker.lane = std::clamp(stand.position.z, -STREET_LANES, STREET_LANES);
+                        }
+                        walker.ragdoll->deactivate();
+                        walker.blend.deactivate();
+                        walker.phase = Phase::GETTING_UP;
+                        walker.phase_time = 0.0F;
                     }
-                    walker.ragdoll->deactivate();
-                    walker.blend.deactivate();
-                    walker.phase = Phase::GETTING_UP;
-                    walker.phase_time = 0.0F;
+                }
+                else if (walker.phase == Phase::GETTING_UP && walker.blend.state() == animation::RagdollState::ANIMATION)
+                {
+                    walker.phase = Phase::WALKING;
+                    ++walker.got_up;
+                }
+                walker.blend.blend(shared_skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
+                std::ranges::copy(pose, walker.previous_pose.begin());
+            }
+        }
+
+        // The street: a walking character beside a wall puts its wall-side hand on it — a ray from its shoulder toward the
+        // wall finds the surface, the hand's target a little ahead and below the shoulder on it, two-bone IK of that arm,
+        // the weight eased in and out (WeightSpring).
+        if (street)
+        {
+            PROFILE_SCOPE("Animation example: hands on the walls");
+            for (Walker& walker : walkers)
+            {
+                const float side = walker.lane < 0.0F ? -1.0F : 1.0F;
+                float goal = 0.0F;
+                gfx::Vector3 target{};
+                std::size_t arm = 0;
+                if (walker.phase == Phase::WALKING && STREET_WALL_Z - std::abs(walker.lane) < HAND_REACH + 0.3F)
+                {
+                    // The wall-side arm: the model's +x is its left; the wall's direction in the model's frame says which.
+                    const gfx::Vector3 toward_wall{.z = side};
+                    const gfx::Vector3 in_model = gfx::rotate(gfx::conjugate(walker.world.orientation), toward_wall);
+                    arm = in_model.x > 0.0F ? 0 : 1;
+                    const animation::JointIndex shoulder_joint = arm == 0 ? 7 : 11;
+                    const gfx::Vector3 shoulder = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, shoulder_joint).translation);
+                    const physics::QueryResult<physics::RayHit> hit = world->ray_cast(
+                        {.origin = shoulder, .direction = toward_wall}, HAND_REACH,
+                        {.filter = {.category = physics::ALL_LAYERS, .mask = ~(RAGDOLL_LAYER | PROP_LAYER | PUSHABLE_LAYER)}, .engine = probe_engine});
+                    if (hit)
+                    {
+                        goal = 1.0F;
+                        const gfx::Vector3 forward = gfx::rotate(walker.world.orientation, gfx::Vector3{.z = 1.0F});
+                        target = hit->point - toward_wall * 0.04F + forward * 0.25F + gfx::Vector3{.y = -0.15F};
+                    }
+                }
+                const float weight = walker.hand_weight.update(goal, step_seconds);
+                if (weight > 0.01F && goal > 0.0F)
+                {
+                    const std::array targets{animation::EffectorTarget{.position = gfx::transform_point(gfx::inverse(walker.world), target)}};
+                    static_cast<void>(hand_solvers[arm].solve(shared_skeleton, walker.shown_pose, targets, weight));
+                    hand_frames += weight > 0.5F ? 1U : 0U;
                 }
             }
-            else if (walker.phase == Phase::GETTING_UP && walker.blend.state() == animation::RagdollState::ANIMATION)
-            {
-                walker.phase = Phase::WALKING;
-                ++walker.got_up;
-            }
-            walker.blend.blend(shared_skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
-            std::ranges::copy(pose, walker.previous_pose.begin());
         }
 
         // The checks of every frame: finite poses, ankles not under the ground they walk on.
-        for (const Walker& walker : walkers)
         {
-            const gfx::Vector3 pelvis = animation::model_transform(shared_skeleton, walker.shown_pose, 0).translation;
-            non_finite += std::isfinite(pelvis.x) && std::isfinite(pelvis.y) ? 0U : 1U;
-            if (walker.phase == Phase::WALKING && adapt && presented > 30)
+            PROFILE_SCOPE("Animation example: checks");
+            for (const Walker& walker : walkers)
             {
-                for (const animation::JointIndex ankle : {animation::JointIndex{16}, animation::JointIndex{20}})
+                const gfx::Vector3 pelvis = animation::model_transform(shared_skeleton, walker.shown_pose, 0).translation;
+                non_finite += std::isfinite(pelvis.x) && std::isfinite(pelvis.y) ? 0U : 1U;
+                // The ankles (rays: the script's runs only).
+                if (options.script && walker.phase == Phase::WALKING && adapt && presented > steps_per_second / 2)
                 {
-                    const gfx::Vector3 position = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, ankle).translation);
-                    const float depth = ground_height(ground, position.x, position.z, position.y + 0.6F) + 0.02F - position.y;
-                    below_ground += depth > 0.0F ? 1U : 0U;
-                    deepest = std::max(deepest, depth);
-                    ++ankles_checked;
+                    for (const animation::JointIndex ankle : {animation::JointIndex{16}, animation::JointIndex{20}})
+                    {
+                        const gfx::Vector3 position = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, ankle).translation);
+                        const float depth = ground_height(ground, position.x, position.z, position.y + 0.6F) + 0.02F - position.y;
+                        below_ground += depth > 0.0F ? 1U : 0U;
+                        deepest = std::max(deepest, depth);
+                        ++ankles_checked;
+                    }
                 }
             }
         }
 
+        // The next step runs while this frame is drawn (queries and probes wait for it to finish: the next frame's start).
+        world->begin_step(step_seconds);
+
         // The image.
+        PROFILE_SCOPE("Animation example: draw");
         const std::optional<platform::SwapchainFrame> image = presentation.acquire();
         if (!image)
         {
@@ -873,6 +1291,16 @@ run(const Options& options) -> int
         for (const Ball& ball : balls)
         {
             renderer.add(ball_shape, ball.body->state().pose, {.red = 235, .green = 235, .blue = 235});
+        }
+        for (const Prop& prop : props)
+        {
+            renderer.add(prop.shape, prop.body->state().pose, prop.color);
+        }
+        if (wrecking_ball != nullptr)
+        {
+            const gfx::Transform pose = wrecking_ball->state().pose;
+            renderer.add(wrecking_shape, pose, {.red = 60, .green = 62, .blue = 70});
+            renderer.lines().add_line(wrecking_pivot, pose.position, {.red = 40, .green = 40, .blue = 40});
         }
         for (const Walker& walker : walkers)
         {
@@ -909,11 +1337,25 @@ run(const Options& options) -> int
                 knocked += walker.phase == Phase::KNOCKED ? 1U : 0U;
                 got_up += walker.got_up;
             }
-            ui_frame.text("{} characters on {}: frame {:.1f} ms ({:.0f} a second)", walkers.size(), to_string(options.physics), average_frame * 1000.0,
+            ui_frame.text("{} characters on {}: frame {:.1f} ms ({:.0f} a second)", walkers.size(), to_string(physics_backend), average_frame * 1000.0,
                                       average_frame > 0.0 ? 1.0 / average_frame : 0.0);
             ui_frame.text("animation {:.2f} ms (probes + update + ragdolls), physics {:.2f} ms", average_animation, average_physics);
             ui_frame.text("every frame {}, every 2nd/4th {}, skipped {}", report.evaluated, report.previous_pose, report.skipped);
             ui_frame.text("adapted {}, probes cast {}, knocked over now {}, got up {}", report.adapted, report.probes_cast, knocked, got_up);
+            if (street)
+            {
+                std::uint32_t moved = 0;
+                for (const Prop& prop : props)
+                {
+                    moved += gfx::length(prop.body->state().pose.position - prop.start) > 0.3F ? 1U : 0U;
+                }
+                std::uint32_t hands = 0;
+                for (const Walker& walker : walkers)
+                {
+                    hands += walker.hand_weight.value() > 0.5F ? 1U : 0U;
+                }
+                ui_frame.text("wrecking ball knocked {}, staggered {}, props pushed {}, hands on walls {}", wrecking_knocks, staggers, moved, hands);
+            }
             bool active_mode = mode == animation::RagdollMode::ACTIVE;
             if (ui_frame.checkbox("active ragdolls (M)", active_mode))
             {
@@ -987,7 +1429,15 @@ run(const Options& options) -> int
             std::println("captured frame {} into {}", presented - 1, *options.capture);
         }
     }
+    world->wait_step();
     device->wait_idle();
+    if (trace_recorder != nullptr)
+    {
+        const gfx::profiler::Trace trace = trace_recorder->finalize_session(trace_session);
+        gfx::profiler::set_current_profiler(nullptr);
+        gfx::profiler::export_trace(trace, gfx::profiler::TraceFormat::CHROME_JSON, *options.trace);
+        std::println("{} frames traced into {}", trace.frames().size(), *options.trace);
+    }
 
     // The summary and the script's checks.
     std::uint32_t knocked = 0;
@@ -998,6 +1448,19 @@ run(const Options& options) -> int
         got_up += walker.got_up;
     }
     const double below_rate = ankles_checked > 0 ? static_cast<double>(below_ground) / static_cast<double>(ankles_checked) : 0.0;
+    if (street)
+    {
+        std::println("street: wrecking ball knocked {}, staggered {}, {} walker-frames with a hand on a wall", wrecking_knocks, staggers, hand_frames);
+    }
+    if (!frame_times.empty())
+    {
+        std::vector<float> sorted = frame_times;
+        std::ranges::sort(sorted);
+        const auto at = [&](double fraction) { return 1000.0 * sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(sorted.size())))]; };
+        const double mean = 1000.0 * std::accumulate(sorted.begin(), sorted.end(), 0.0) / static_cast<double>(sorted.size());
+        std::println("frames: mean {:.2f} ms ({:.0f} a second), median {:.2f} ms, 95th percentile {:.2f} ms ({:.0f} a second), 99th {:.2f} ms",
+                     mean, 1000.0 / mean, at(0.5), at(0.95), 1000.0 / at(0.95), at(0.99));
+    }
     std::println("{} frames, {} characters: {} knocked over, {} got up again; animation {:.2f} ms a frame, physics {:.2f} ms; {} non-finite poses, "
                  "{} of {} walking ankles under the ground (the deepest {:.3f} m); {} validation errors",
                  presented, walkers.size(), knocked, got_up, average_animation, average_physics, non_finite, below_ground, ankles_checked,
@@ -1013,6 +1476,18 @@ run(const Options& options) -> int
         check(got_up >= 1, "a character got up and walked again");
         check(non_finite == 0, "every pose stayed finite");
         check(below_rate < BELOW_GROUND_RATE && deepest < BELOW_GROUND_DEPTH, "walking ankles stayed over the ground (rare dips at step edges)");
+        if (street)
+        {
+            std::uint32_t moved = 0;
+            for (const Prop& prop : props)
+            {
+                moved += gfx::length(prop.body->state().pose.position - prop.start) > 0.3F ? 1U : 0U;
+            }
+            check(wrecking_knocks >= 1, "the wrecking ball knocked a walker over");
+            check(staggers >= 1, "a light hit staggered a walker (active ragdoll)");
+            check(moved >= 3, "walkers pushed props aside");
+            check(hand_frames >= 60, "walkers put a hand on the walls");
+        }
     }
     return passed ? 0 : 1;
 }
