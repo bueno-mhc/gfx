@@ -198,6 +198,17 @@ TEST_P(EventConformanceTest, WorldsStepTogetherAndAnswerQueriesFromManyThreads)
             {
                 scene.world->wait_step();
             }
+            if (step % 10 == 9)
+            {
+                // A window between steps until a reader answers (at most 2 s): on a loaded machine the readers may otherwise
+                // never run between two steps (found in a full parallel test run: no answer at all).
+                const int before = answered.load();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (answered.load() == before && std::chrono::steady_clock::now() < deadline)
+                {
+                    std::this_thread::yield();
+                }
+            }
         }
         done.store(true);
     }
