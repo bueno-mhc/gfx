@@ -378,6 +378,7 @@ struct GpuConstraintSolver::State
     GpuArray collider_list{"GPU physics: collider lists", sizeof(std::uint32_t)};
     GpuArray instances{"GPU physics: instances", sizeof(GpuInstance)};
     std::uint32_t query_regions = 1; ///< Instances after the colliders' and triggers' for queries' regions.
+    std::uint32_t query_pairs = 0;   ///< Pairs a query batch may find (8 per request): reserved with the step's.
     GpuArray boxes{"GPU physics: boxes", 2 * sizeof(GpuVector)};
     GpuArray raw_pairs{"GPU physics: tree pairs", sizeof(GpuPair)};
     GpuArray pair_flags{"GPU physics: pair flags", sizeof(std::uint32_t)};
@@ -585,8 +586,8 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
     const auto joined_count = static_cast<std::uint32_t>(state.joined_data.size());
 
     // The components' room (before any of their commands is recorded).
-    state.primitives.reserve(std::max({candidates, 2 * constraints, node_count, instances, trigger_candidates, GPU_XPBD_QUERY_PAIRS, 64U}));
-    state.narrow_phase.reserve(std::max({state.pair_capacity, state.trigger_pair_capacity, GPU_XPBD_QUERY_PAIRS}),
+    state.primitives.reserve(std::max({candidates, 2 * constraints, node_count, instances, trigger_candidates, GPU_XPBD_QUERY_PAIRS, state.query_pairs, 64U}));
+    state.narrow_phase.reserve(std::max({state.pair_capacity, state.trigger_pair_capacity, GPU_XPBD_QUERY_PAIRS, state.query_pairs}),
                                std::max({slots, state.trigger_manifold_capacity, GPU_XPBD_QUERY_PIECES}));
     state.moving_tree.reserve(std::max(state.moving, 1U));
     state.static_tree.reserve(std::max(state.statics, 1U));
@@ -1311,9 +1312,11 @@ GpuConstraintSolver::query_layout() const -> GpuQueryLayout
 }
 
 void
-GpuConstraintSolver::reserve_query_regions(std::uint32_t regions) noexcept
+GpuConstraintSolver::reserve_query_regions(std::uint32_t regions,
+                                           std::uint32_t pairs) noexcept
 {
     m_state->query_regions = std::max(regions, 1U);
+    m_state->query_pairs = pairs;
 }
 
 auto

@@ -706,22 +706,24 @@ TEST_P(GpuXpbdEventTest, QueryBatchesAnswerAtTheEndOfEachStepAsTheBackendsQuerie
     // 256 requests — rays and sphere casts from random points toward random targets, some seeing only LAYER_3, some not
     // answered — written by the CPU before a step, answered by the GPU at its end with no CPU work: each result is the
     // backend's own query's (the same collider, distance, sub-shape, normal: the same passes); twice, the requests moved
-    // between the steps.
+    // between the steps. The batch has room for eight times as many requests (its pairs, 8 per request, past the step's and
+    // the single queries' reservations: reserved with the step's).
     QueryScene scene = query_scene(this->scene());
     PhysicsWorld& world = *scene.world.world;
     gpu::GpuWorldServices* services = gpu::gpu_world_services(world);
     ASSERT_NE(services, nullptr);
     constexpr std::uint32_t COUNT = 256;
-    std::unique_ptr<gfx::Buffer> requests = m_device->create_buffer({.size = GPU_XPBD_BATCH_HEADER_BYTES + COUNT * GPU_XPBD_BATCH_REQUEST_BYTES,
+    constexpr std::uint32_t CAPACITY = 2048;
+    std::unique_ptr<gfx::Buffer> requests = m_device->create_buffer({.size = GPU_XPBD_BATCH_HEADER_BYTES + CAPACITY * GPU_XPBD_BATCH_REQUEST_BYTES,
                                                                      .usage = gfx::BufferUsage::STORAGE,
                                                                      .location = gfx::MemoryLocation::HOST_UPLOAD,
                                                                      .sharing = gfx::SharingMode::CONCURRENT,
                                                                      .debug_name = "batch requests"});
-    std::unique_ptr<gfx::Buffer> results = m_device->create_buffer({.size = COUNT * GPU_XPBD_BATCH_RESULT_BYTES,
+    std::unique_ptr<gfx::Buffer> results = m_device->create_buffer({.size = CAPACITY * GPU_XPBD_BATCH_RESULT_BYTES,
                                                                     .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::TRANSFER_SOURCE,
                                                                     .sharing = gfx::SharingMode::CONCURRENT,
                                                                     .debug_name = "batch results"});
-    services->set_query_batch({.requests = requests.get(), .results = results.get(), .capacity = COUNT});
+    services->set_query_batch({.requests = requests.get(), .results = results.get(), .capacity = CAPACITY});
     const std::shared_ptr<const Shape> sphere = sphere_shape(0.15F);
     std::mt19937 generator{11};
     std::uniform_real_distribution<float> coordinate{-8.0F, 8.0F};

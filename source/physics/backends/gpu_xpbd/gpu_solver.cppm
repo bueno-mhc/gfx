@@ -441,7 +441,8 @@ public:
 
     /// @brief Instances queries' regions take after the colliders' and triggers' (1 for the single query, 1 + a batch's
     ///        capacity with one): reserved by the next record_uploads().
-    void reserve_query_regions(std::uint32_t regions) noexcept;
+    void reserve_query_regions(std::uint32_t regions,
+                               std::uint32_t pairs = 0) noexcept;
 
     /// What queries read (between steps).
     [[nodiscard]] auto query_layout() const -> GpuQueryLayout;

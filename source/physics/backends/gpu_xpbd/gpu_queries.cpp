@@ -339,7 +339,8 @@ GpuXpbdBackend::set_query_batch(const GpuQueryBatchDescription& batch)
         }
         m_batch_records_capacity = batch.capacity;
     }
-    m_solver.reserve_query_regions(1 + batch.capacity);
+    // A region per request and the pairs its requests may find, reserved with the step's (before its commands).
+    m_solver.reserve_query_regions(1 + batch.capacity, batch.capacity * GPU_XPBD_BATCH_PAIRS_PER_REQUEST);
     const std::uint32_t pairs = batch.capacity * GPU_XPBD_BATCH_PAIRS_PER_REQUEST;
     m_batch_pairs = m_device.create_buffer({.size = std::uint64_t{pairs} * sizeof(GpuPair), .usage = BufferUsage::STORAGE, .debug_name = "GPU physics: batch pairs"});
     m_batch_answers = m_device.create_buffer({.size = 2 * sizeof(GpuVector) + std::uint64_t{pairs} * sizeof(GpuQueryResult),
