@@ -34,6 +34,15 @@ struct SceneRendererDescription
     gfx::physics::TessellationDescription tessellation{};       ///< How finely round shapes are cut.
 };
 
+/// Instances another GPU pass wrote (nine words each, as the renderer's own: translation, orientation x y z w, packed color,
+/// flags), drawn with one mesh (SceneRenderer::add_instances()).
+struct GpuInstances
+{
+    std::uint32_t buffer = 0;     ///< Bindless index of the storage buffer holding them.
+    std::uint32_t first_word = 0; ///< Their first word.
+    std::uint32_t count = 0;      ///< Instances.
+};
+
 /// A frame's camera and light.
 struct SceneView
 {
@@ -78,6 +87,11 @@ public:
              const gfx::Transform& pose,
              gfx::physics::DebugColor color,
              std::uint32_t flags = 0);
+
+    /// @brief Draws @p shape at each of @p instances this frame (written on the GPU before the scene pass: the caller's
+    ///        barrier makes them visible to vertex shaders; one instanced draw).
+    void add_instances(const std::shared_ptr<const gfx::physics::Shape>& shape,
+                       const GpuInstances& instances);
 
     /// @brief Draws a surface whose vertices move (a soft body's) this frame, two-sided in @p color: @p positions in world
     ///        space and @p indices (three per triangle into them), the same for @p key every frame (copied the first time

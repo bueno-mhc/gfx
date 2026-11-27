@@ -8,9 +8,9 @@
 // abstraction's BVH and GJK, and through the backend's own queries), screen and world points go back and forth, the
 // view computed at compile time is the one the camera object computes at run time, and the frustums see what they should.
 //
-// Usage: gfx_physics_example [--backend box3d|reference|gpu_xpbd] [--steps <count>] [--threads <count>]
-//   --backend    the physics backend (default: Box3D when it is built, else the reference backend; gpu_xpbd: the GPU
-//                backend, on its own device on the most capable GPU)
+// Usage: gfx_physics_example [--backend gpu_xpbd|box3d|reference] [--steps <count>] [--threads <count>]
+//   --backend    the physics backend (default: the GPU backend when it is built — on its own device on the most capable
+//                GPU —, else Box3D, else the reference backend)
 //   --steps N    steps of 1/60 s (default 240: four seconds; the crate lands after about 0.9 s)
 //   --threads N  threads of the task scheduler the world splits its steps over (default: the hardware's)
 // The exit code is 0 when every check passes, 1 when one fails (each check is printed), 2 for a bad command line.
@@ -237,9 +237,10 @@ crate_surface_distance(Vector3 point) -> std::pair<float, Vector3>
 auto
 run(const Options& options) -> int
 {
-    // The backend: the one asked for, else Box3D when it is built, else the reference backend.
-    const PhysicsBackendKind backend = options.backend.value_or(physics_backend_availability(PhysicsBackendKind::BOX3D).available ? PhysicsBackendKind::BOX3D
-                                                                                                                                   : PhysicsBackendKind::REFERENCE);
+    // The backend: the one asked for, else the GPU backend when it is built, else Box3D, else the reference backend.
+    const PhysicsBackendKind backend = options.backend.value_or(physics_backend_availability(PhysicsBackendKind::GPU_XPBD).available ? PhysicsBackendKind::GPU_XPBD
+                                                                : physics_backend_availability(PhysicsBackendKind::BOX3D).available  ? PhysicsBackendKind::BOX3D
+                                                                                                                                     : PhysicsBackendKind::REFERENCE);
     const PhysicsBackendAvailability availability = physics_backend_availability(backend);
     if (!availability.available)
     {

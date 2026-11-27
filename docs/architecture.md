@@ -1,9 +1,9 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-11-24: the libraries, their modules, the
+This document describes the code as it is built, on 2026-11-27: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
 backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
-system, and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
+system (on the CPU and on the GPU), and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
 the sandbox and the profiler, with the alternatives considered, are in [platform-design.md](platform-design.md),
 [ui-design.md](ui-design.md), [physics-design.md](physics-design.md), [gpu-xpbd-design.md](gpu-xpbd-design.md),
 [physics-sandbox-design.md](physics-sandbox-design.md) and [profiler-performance-design.md](profiler-performance-design.md)
@@ -1754,6 +1754,9 @@ flowchart LR
     subgraph physics_target["gfx::animation_physics"]
         bridge_module["gfx.animation.physics<br/>PhysicsGroundProbe, ragdolls,<br/>active ragdolls"]
     end
+    subgraph gpu_physics_target["gfx::animation_gpu_physics"]
+        gpu_bridge["gfx.animation.gpu_physics<br/>GpuGroundProbes, GpuRagdollFeed,<br/>GpuActiveRagdoll"]
+    end
     runtime_target ~~~ import_target
     system_module --> graph_module --> runtime
     system_module --> procedural_module --> ik_module --> runtime
@@ -1763,6 +1766,9 @@ flowchart LR
     gpu_module --> graphics_lib["gfx (graphics)"]
     bridge_module --> procedural_module
     bridge_module --> physics_lib["gfx.physics"]
+    gpu_bridge --> gpu_module
+    gpu_bridge --> bridge_module
+    gpu_bridge --> gpu_xpbd["gfx.physics.gpu_xpbd"]
     runtime --> core_lib["gfx.core, gfx.profiler"]
 ```
 
@@ -1848,7 +1854,71 @@ flowchart TB
 | Ragdolls | on Box3D and the reference backend: built at a pose, kinematic following, falls, hits, standing, staggers, random hits |
 | Determinism | the same bits on 1 and 8 threads (system, ragdoll controllers) |
 | Allocations | zero per frame after the warm-up (system, IK, adaptive layers, GPU recording) |
-| The sample | `AnimationExample.{SDL3,GLFW}`: shots, falls, getting up, finite poses, ankles over the ground |
+| The sample | `AnimationExample.{SDL3,GLFW}`: shots, falls, getting up, finite poses, ankles over the ground; the street on both animation paths |
+| The GPU path | pose programs against the CPU's evaluation (every node kind, inertialization, IK); GPU-adapted against CPU-adapted characters; GPU-driven ragdolls against the CPU's code on one world; GPU muscles against `ActiveRagdollController` from the same states; random hits |
+
+### 11.6 The animation on the GPU
+
+The graphs' control (states, transitions, weights, events, root motion) stays on the CPU — microseconds per character, and what
+the game reads. What follows it moves to the GPU resolver's evaluation pass for `GPU_EVALUATION` characters (the policy chooses
+it when nothing reads the pose on the CPU): `AnimationGraphInstance::emit_program()` writes the graph's evaluation as a **pose
+program** of 16-byte commands over pose registers (SAMPLE, BLEND, OVERRIDE, ADDITIVE, SNAPSHOT, INERTIALIZE, HISTORY), the system
+appends the adaptive layers (ADAPT) and its IK chains (TWO_BONE, FABRIK, LOOK_AT), and the resolver adds the character's
+ragdoll block. One workgroup per character runs the program joint by joint, its first invocation the chains, the adaptive layers,
+the ragdoll's muscles and pose, then model space by depth levels and the palette — where the skinning pass and vertex shaders
+read it. The GPU physics world answers the probes (its **query batch**) and drives and reports the ragdolls' bodies (its **body
+feed**) between its steps, with no CPU work and no readback.
+
+```mermaid
+flowchart LR
+    subgraph cpu_side["CPU, per character"]
+        direction TB
+        control["graph control:<br/>update_for_program()"]
+        program["emit_program() + ADAPT<br/>+ IK chains + ragdoll block"]
+        control --> program
+    end
+    subgraph evaluation["evaluation pass"]
+        direction TB
+        commands["commands per joint:<br/>sample, blend, inertialize"]
+        first_lane["first invocation: IK, adaptive<br/>layers, muscles, ragdoll pose"]
+        model["model space by depth,<br/>palette"]
+        commands --> first_lane --> model
+    end
+    subgraph world["GPU XPBD world"]
+        direction TB
+        feed_in["body feed: targets,<br/>forces, clamps, resets"]
+        step["step: substeps"]
+        batch["query batch: probes"]
+        feed_out["body feed: states"]
+        feed_in --> step --> batch --> feed_out
+    end
+    cpu_side ~~~ evaluation
+    program --> commands
+    first_lane -->|"probe requests,<br/>feed entries"| feed_in
+    batch -->|"probe results<br/>(next frame)"| first_lane
+    feed_out -->|"bodies' states<br/>(next frame)"| first_lane
+    model --> draw["skinning pass or<br/>vertex shaders"]
+```
+
+```mermaid
+sequenceDiagram
+    participant M as main thread
+    participant S as AnimationSystem
+    participant Q as graphics queue
+    participant W as GPU XPBD world
+    M->>W: wait_step() (step N−1)
+    M->>S: update(): programs to the resolver
+    M->>Q: the animation's submission (waits for step N−1's signal)
+    M->>W: before_step(animation value), begin_step()
+    W->>W: step N on its compute queue (waits for the animation's submission)
+    M->>Q: the frame: bones or skinning, the scene (overlaps step N)
+```
+
+The step waits only for the animation's submission, so it runs while the frame is drawn; frame N reads the probe results and the
+bodies' states step N−1 wrote. Each command follows the CPU's arithmetic with `precise`; the GPU's square roots, divisions and
+transcendental functions are not correctly rounded, so results match the CPU's within measured tolerances (palettes within
+about 1e-6) rather than bit for bit. The sample's street runs both paths (`--animation gpu|cpu`): the CPU's animation work falls by
+65 to 85 % ([PERFORMANCE.md §6.5](PERFORMANCE.md)); the design and each phase are in [animation-gpu-design.md](animation-gpu-design.md).
 
 ## 12. Build and tests
 

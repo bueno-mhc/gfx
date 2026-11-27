@@ -131,6 +131,7 @@ struct SceneRenderer::State
     std::vector<StoredMesh> meshes{};
     std::vector<PendingMesh> pending{};
     std::vector<Instance> instances{};
+    std::vector<std::pair<std::uint32_t, GpuInstances>> gpu_instances{}; ///< A mesh and instances the GPU wrote.
     std::vector<std::uint32_t> order{};
     std::vector<std::uint32_t> surface_order{};
     std::unordered_map<const void*, std::uint32_t> surface_lookup{};
@@ -257,6 +258,7 @@ SceneRenderer::begin_frame(std::uint64_t frame)
     state.uploader.begin_frame(frame);
     state.frame_data.begin_frame(frame);
     state.instances.clear();
+    state.gpu_instances.clear();
     state.surfaces.clear();
     state.surface_positions.clear();
     state.surface_normals.clear();
@@ -284,6 +286,30 @@ SceneRenderer::add(const std::shared_ptr<const gfx::physics::Shape>& shape,
         state.pending.push_back(std::move(pending));
     }
     state.instances.push_back({.mesh = found->second, .pose = pose, .color = color.packed(), .flags = flags});
+}
+
+void
+SceneRenderer::add_instances(const std::shared_ptr<const gfx::physics::Shape>& shape,
+                             const GpuInstances& instances)
+{
+    // The shape's mesh as add()'s; the instances drawn as they are.
+    State& state = *m_state;
+    auto [found, inserted] = state.lookup.try_emplace(shape.get(), static_cast<std::uint32_t>(state.meshes.size()));
+    if (inserted)
+    {
+        PendingMesh pending{.mesh = found->second, .data = gfx::physics::tessellate(*shape, state.description.tessellation)};
+        state.meshes.push_back({.shape = shape,
+                                .first_vertex = 0,
+                                .first_index = 0,
+                                .index_count = static_cast<std::uint32_t>(pending.data.indices.size()),
+                                .two_sided = pending.data.two_sided,
+                                .ready = false});
+        state.pending.push_back(std::move(pending));
+    }
+    if (instances.count > 0)
+    {
+        state.gpu_instances.emplace_back(found->second, instances);
+    }
 }
 
 void
@@ -617,9 +643,31 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
             vertex_word += surface.vertex_count * VERTEX_WORDS;
             ++draws;
         }
+
+        // The instances the GPU wrote: their own buffer.
+        push.vertex_buffer = state.vertices->bindless_index().value();
+        push.vertex_word = 0;
+        for (const auto& [mesh_index, gpu] : state.gpu_instances)
+        {
+            const StoredMesh& mesh = state.meshes[mesh_index];
+            if (!mesh.ready)
+            {
+                continue;
+            }
+            use(wireframe ? *state.wireframe_pipeline : mesh.two_sided ? *state.two_sided_pipeline : *state.mesh_pipeline);
+            push.instance_buffer = gpu.buffer;
+            push.instance_word = gpu.first_word;
+            scope.push_constants(push);
+            scope.draw_indexed({.index_count = mesh.index_count,
+                                .instance_count = gpu.count,
+                                .first_index = mesh.first_index,
+                                .vertex_offset = static_cast<std::int32_t>(mesh.first_vertex),
+                                .first_instance = 0});
+            ++draws;
+        }
         return draws;
     };
-    if (!state.order.empty() || !state.surface_order.empty())
+    if (!state.order.empty() || !state.surface_order.empty() || !state.gpu_instances.empty())
     {
         scope.bind_index_buffer(state.indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_32);
         statistics.draw_calls += draw_meshes(false);
@@ -629,6 +677,10 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
             statistics.draw_calls += statistics.wireframe_draws;
         }
         statistics.instances = static_cast<std::uint32_t>(state.order.size());
+        for (const auto& [mesh_index, gpu] : state.gpu_instances)
+        {
+            statistics.instances += gpu.count;
+        }
         statistics.surfaces = static_cast<std::uint32_t>(state.surface_order.size());
     }
 

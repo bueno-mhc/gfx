@@ -14,7 +14,14 @@
 // standing up), light hits — a thrown ball, a crate flying — staggering them (active ragdolls: muscles and the root assist,
 // GTA style), their feet on the ramp, the platform and the stairs (the adaptive layers).
 //
-//   gfx_animation_example [--backend sdl3|glfw] [--scene park|street] [--physics box3d|reference|gpu_xpbd]
+// --animation gpu (the default on the GPU physics backend): the animation on the GPU — every character's graph evaluated by
+// the GPU resolver's pass (the CPU keeps the graphs' control: states, weights, events), its adaptive layers there too (its
+// probes answered by the GPU world's query batch), its hands on the walls as two-bone chains of the system, its ragdoll
+// following its pose, simulated and blended back through the world's body feed, active ragdolls' muscles in the pass; the
+// bones drawn from the palettes by a compute pass. No CPU pose exists then: the script's ankle and finite-pose checks are the
+// CPU path's (--animation cpu).
+//
+//   gfx_animation_example [--backend sdl3|glfw] [--scene park|street] [--physics gpu_xpbd|box3d|reference] [--animation gpu|cpu]
 //                         [--characters <count>] [--mode passive|active] [--step-rate <Hz>] [--device <index>] [--threads <count>]
 //                         [--frames <count>] [--script] [--validation] [--capture <file.ppm>] [--capture-frame <index>]
 //                         [--trace <file.json>] [--unlocked]
@@ -35,8 +42,8 @@
 //
 // Each frame takes one step of the world and of the animation: 1/60 s in the park, 1/240 s on the street (--step-rate), so
 // the street runs in real time at 240 frames a second (its world steps with one substep and one velocity pass: the same
-// substeps as 60 steps of four). The street defaults to the GPU backend (when built) and active ragdolls; the park to Box3D
-// and passive ones. The summary
+// substeps as 60 steps of four). Both scenes default to the GPU backend (when built: Box3D otherwise) and the animation on
+// the GPU with it; the street to active ragdolls, the park to passive ones. The summary
 // prints the frames' times (mean, median, 95th and 99th percentiles, after the first second).
 //
 //   --script     shoots at a character every 60 frames (the camera fixed) and checks at the end: characters knocked over and
@@ -57,6 +64,11 @@ import physics_sandbox.renderer;
 import physics_sandbox.interaction; // CameraRig
 #if GFX_SANDBOX_GPU_XPBD
 import gfx.physics.gpu_xpbd;        // the GPU backend's direct entry: its world on the example's own device
+#endif
+#if GFX_SANDBOX_GPU_ANIMATION
+import gfx.animation.gpu;           // --animation gpu: the GPU resolver
+import gfx.animation.gpu_physics;   // its probes and ragdolls through the GPU world
+import physics_sandbox.shaders;     // bones.comp
 #endif
 
 namespace
@@ -124,6 +136,14 @@ constexpr float WRECKING_PIVOT_HEIGHT = 10.0F;
 constexpr float WRECKING_ROPE = 8.4F;       ///< The ball's center 1.6 m up at the bottom of its swing (a walker's chest).
 constexpr float WRECKING_RADIUS = 0.55F;
 constexpr float WRECKING_SPEED = 4.6F;      ///< The speed a crane keeps it at the bottom of its swing (released 30° out).
+/// The street's hands on the walls: two-bone IK of each arm (shoulder, elbow, hand), the elbow bending back and down — the CPU
+/// path's solvers, the GPU path's chains of the system.
+constexpr std::array<animation::TwoBoneDescription, 2> HAND_DESCRIPTIONS{
+    animation::TwoBoneDescription{.root = 7, .middle = 8, .end = 9, .pole = gfx::Vector3{.x = 0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F},
+    animation::TwoBoneDescription{.root = 11, .middle = 12, .end = 13, .pole = gfx::Vector3{.x = -0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F}};
+constexpr std::array<animation::InverseKinematicsChain, 2> HAND_CHAINS{HAND_DESCRIPTIONS[0], HAND_DESCRIPTIONS[1]};
+/// The humanoid ragdolls' parts (humanoid_ragdoll_parts()): the GPU feed's entries per walker.
+constexpr std::uint32_t HUMANOID_RAGDOLL_PARTS = 12;
 
 // ------------------------------------------------------------------------------------------------- the character
 
@@ -238,6 +258,9 @@ struct Walker
     animation::Character character;
     std::unique_ptr<animation::RagdollInstance> ragdoll{};
     std::unique_ptr<animation::ActiveRagdollController> controller{};
+#if GFX_SANDBOX_GPU_ANIMATION
+    std::unique_ptr<animation::GpuActiveRagdoll> gpu_active{}; ///< --animation gpu: its muscles in the evaluation pass.
+#endif
     animation::RagdollBlendController blend{0.12F, 0.6F};
     std::vector<animation::SoaJointTransform> previous_pose{};
     std::vector<animation::SoaJointTransform> ragdoll_pose{};
@@ -271,7 +294,8 @@ struct Options
 {
     std::optional<platform::PlatformBackendKind> backend{};
     Layout layout = Layout::PARK;
-    std::optional<physics::PhysicsBackendKind> physics{}; ///< Box3D in the park, the GPU backend on the street (when built).
+    std::optional<physics::PhysicsBackendKind> physics{}; ///< The GPU backend (when built; Box3D otherwise).
+    std::optional<bool> gpu_animation{};                  ///< The animation on the GPU (by default with the GPU backend).
     std::optional<std::uint32_t> characters{};             ///< 48 in the park, 40 on the street.
     std::optional<animation::RagdollMode> mode{};          ///< Passive in the park, active on the street.
     std::optional<std::uint32_t> step_rate{};              ///< Steps (and frames) a simulated second: 60 in the park, 240 on the street.
@@ -340,6 +364,10 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
             options.physics = name == "reference"  ? physics::PhysicsBackendKind::REFERENCE
                               : name == "gpu_xpbd" ? physics::PhysicsBackendKind::GPU_XPBD
                                                    : physics::PhysicsBackendKind::BOX3D;
+        }
+        else if (argument == "--animation" && has_value)
+        {
+            options.gpu_animation = std::string_view{arguments[++index]} == "gpu";
         }
         else if (argument == "--unlocked")
         {
@@ -438,7 +466,11 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
     }
     if (!options.physics)
     {
-        options.physics = options.layout == Layout::STREET && GFX_SANDBOX_GPU_XPBD ? physics::PhysicsBackendKind::GPU_XPBD : physics::PhysicsBackendKind::BOX3D;
+        options.physics = GFX_SANDBOX_GPU_XPBD ? physics::PhysicsBackendKind::GPU_XPBD : physics::PhysicsBackendKind::BOX3D;
+    }
+    if (!options.gpu_animation)
+    {
+        options.gpu_animation = GFX_SANDBOX_GPU_ANIMATION && options.physics == physics::PhysicsBackendKind::GPU_XPBD;
     }
     if (!options.mode)
     {
@@ -505,6 +537,28 @@ write_capture(const std::string& path,
         }
         file.write(row.data(), static_cast<std::streamsize>(row.size()));
     }
+}
+
+/// --animation gpu: the mesh the GPU resolver evaluates characters for — one vertex at each joint's rest place, weighted to it
+/// alone (never skinned: GPU_VERTEX characters' palettes are read by the bones' pass).
+auto
+joint_mesh(const animation::SkeletonView& skeleton) -> animation::SkinnedMesh
+{
+    std::vector<gfx::Vector3> positions;
+    std::vector<gfx::Vector3> normals;
+    std::vector<gfx::Vector4> tangents;
+    std::vector<std::uint8_t> joints;
+    std::vector<float> weights;
+    for (std::uint32_t joint = 0; joint < skeleton.joint_count(); ++joint)
+    {
+        positions.push_back(animation::model_transform(skeleton, skeleton.rest_pose(), static_cast<animation::JointIndex>(joint)).translation);
+        normals.push_back({.y = 1.0F});
+        tangents.push_back({.x = 1.0F, .w = 1.0F});
+        joints.insert(joints.end(), {static_cast<std::uint8_t>(joint), 0, 0, 0});
+        weights.insert(weights.end(), {1.0F, 0.0F, 0.0F, 0.0F});
+    }
+    return animation::SkinnedMesh{{.name = "joints", .influences = 4, .palette_size = skeleton.joint_count(), .positions = positions, .normals = normals,
+                                   .tangents = tangents, .joints = joints, .weights = weights}};
 }
 
 /// The rotation turning +y onto the unit @p direction.
@@ -779,8 +833,52 @@ run(const Options& options) -> int
     const animation::SkeletonView shared_skeleton = library.skeleton(skeleton_handle);
     const animation::AnimationGraphHandle graph = library.add_graph(animation::AnimationGraph{LOCOMOTION});
     const std::array clips{animation::ClipSlotBinding{.slot = "idle"_clip_slot, .clip = idle}, animation::ClipSlotBinding{.slot = "walk"_clip_slot, .clip = walk}};
+    const std::uint32_t character_count = options.characters.value_or(street ? 40U : 48U);
+    // --animation gpu: the resolver (before the system: the characters it evaluates are released into it), its mesh of the
+    // joints and their skin (identity inverse binds: a palette entry is its joint's model transform), its probes and ragdolls
+    // through the GPU world.
+    const bool gpu_animation = *options.gpu_animation;
+#if GFX_SANDBOX_GPU_ANIMATION
+    std::unique_ptr<animation::GpuAnimationResolver> resolver;
+    animation::SkinnedMeshHandle joints_mesh{};
+    if (gpu_animation)
+    {
+        std::vector<animation::SkinJoint> skin_joints;
+        for (std::uint32_t joint = 0; joint < shared_skeleton.joint_count(); ++joint)
+        {
+            skin_joints.push_back({.joint = static_cast<animation::JointIndex>(joint), .inverse_bind = animation::AffineMatrix{}});
+        }
+        const animation::SkinHandle skin = library.add_skin(animation::Skin{shared_skeleton, "joints", skin_joints});
+        joints_mesh = library.add_mesh(joint_mesh(shared_skeleton), skin);
+        resolver = std::make_unique<animation::GpuAnimationResolver>(
+            *device, library,
+            animation::GpuAnimationResolverDescription{.frames_in_flight = FRAMES_IN_FLIGHT,
+                                                       .maximum_characters = character_count,
+                                                       .maximum_palette_entries = character_count * shared_skeleton.joint_count(),
+                                                       .adaptive_characters = character_count,
+                                                       .ragdoll_parts = character_count * HUMANOID_RAGDOLL_PARTS,
+                                                       .debug_name = "animation example"});
+    }
+#else
+    if (gpu_animation)
+    {
+        std::println(std::cerr, "this build has no GPU animation (gfx::animation_gpu_physics: the GPU resolver and the GPU physics backend)");
+        return 1;
+    }
+#endif
     gfx::ThreadJobScheduler jobs{options.threads};
     animation::AnimationSystem system{library, {.scheduler = &jobs}};
+#if GFX_SANDBOX_GPU_ANIMATION
+    std::unique_ptr<animation::GpuGroundProbes> gpu_probes;
+    std::unique_ptr<animation::GpuRagdollFeed> feed;
+    if (gpu_animation)
+    {
+        system.attach_gpu_resolver(resolver.get());
+        gpu_probes = std::make_unique<animation::GpuGroundProbes>(
+            *resolver, *world, animation::GpuGroundProbeDescription{.layers = ~(std::to_underlying(RAGDOLL_LAYER) | std::to_underlying(PUSHABLE_LAYER))});
+        feed = std::make_unique<animation::GpuRagdollFeed>(*resolver, *world);
+    }
+#endif
     animation::DefaultExecutionPolicy policy{{}};
     system.set_policy(&policy);
     animation::ProceduralPosePipeline adaptive{humanoid_rig()};
@@ -789,10 +887,7 @@ run(const Options& options) -> int
     animation::RagdollSystem ragdolls{&jobs};
     const animation::ActiveRagdollDescription active{.root_assist_force = 3000.0F, .root_assist_torque = 1200.0F};
     // The street's hands on the walls: two-bone IK of each arm (shoulder, elbow, hand), the elbow bending back and down.
-    const std::array hand_solvers{
-        animation::TwoBoneSolver{{.root = 7, .middle = 8, .end = 9, .pole = gfx::Vector3{.x = 0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F}},
-        animation::TwoBoneSolver{{.root = 11, .middle = 12, .end = 13, .pole = gfx::Vector3{.x = -0.5F, .y = 1.0F, .z = -0.6F}, .softness = 0.04F}}};
-    const std::uint32_t character_count = options.characters.value_or(street ? 40U : 48U);
+    const std::array hand_solvers{animation::TwoBoneSolver{HAND_DESCRIPTIONS[0]}, animation::TwoBoneSolver{HAND_DESCRIPTIONS[1]}};
 
     std::deque<Walker> walkers;
     std::unordered_map<physics::ColliderHandle, std::size_t> owners; ///< A ragdoll collider → its walker.
@@ -800,8 +895,15 @@ run(const Options& options) -> int
     std::uniform_real_distribution<float> unit{0.0F, 1.0F};
     for (std::uint32_t index = 0; index < character_count; ++index)
     {
-        Walker& walker = walkers.emplace_back(Walker{.character = system.create_character({.graph = graph, .skeleton = skeleton_handle, .clips = clips,
-                                                                                           .bounding_radius = 1.0F, .procedural = &adaptive})});
+        animation::CharacterDescription description{.graph = graph, .skeleton = skeleton_handle, .clips = clips, .bounding_radius = 1.0F, .procedural = &adaptive};
+#if GFX_SANDBOX_GPU_ANIMATION
+        if (gpu_animation)
+        {
+            description.mesh = joints_mesh;
+            description.inverse_kinematics = HAND_CHAINS;
+        }
+#endif
+        Walker& walker = walkers.emplace_back(Walker{.character = system.create_character(description)});
         walker.radius = 3.0F + 8.0F * unit(generator);
         walker.angle = 6.2831853F * unit(generator);
         walker.speed = 0.8F + 0.8F * unit(generator);
@@ -830,6 +932,18 @@ run(const Options& options) -> int
         walker.ragdoll = std::make_unique<animation::RagdollInstance>(
             animation::RagdollBuilder::build(*world, shared_skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}}, walker.previous_pose, walker.world));
         walker.controller = std::make_unique<animation::ActiveRagdollController>(*walker.ragdoll, shared_skeleton, active);
+#if GFX_SANDBOX_GPU_ANIMATION
+        if (gpu_animation)
+        {
+            walker.character.set_world_transform(walker.world);
+            if (!feed->add(walker.character.handle(), *walker.ragdoll))
+            {
+                std::println(std::cerr, "the GPU resolver has no room for walker {}'s ragdoll", index);
+                return 1;
+            }
+            walker.gpu_active = std::make_unique<animation::GpuActiveRagdoll>(*feed, walker.character.handle(), *walker.ragdoll, shared_skeleton, active);
+        }
+#endif
         for (std::uint32_t part = 0; part < walker.ragdoll->part_count(); ++part)
         {
             owners.emplace(walker.ragdoll->collider(part).handle(), walkers.size() - 1);
@@ -877,6 +991,26 @@ run(const Options& options) -> int
         bone_shapes[joint] = physics::make_shape(physics::CapsuleShape{.half_height = std::max(length * 0.5F - 0.035F, 0.005F), .radius = 0.035F});
     }
     const std::shared_ptr<const physics::Shape> ball_shape = physics::make_shape(physics::SphereShape{.radius = 0.12F});
+#if GFX_SANDBOX_GPU_ANIMATION
+    // --animation gpu: the bones' pass (bones.comp) writing the renderer's instances from the palettes, its inputs per frame.
+    std::unique_ptr<gfx::ShaderModule> bones_module;
+    std::shared_ptr<gfx::ComputePipeline> bones_pipeline;
+    std::unique_ptr<gfx::Buffer> bone_instances;
+    std::optional<gfx::TransientBufferAllocator> bone_inputs;
+    std::unique_ptr<gfx::TimelineSemaphore> animation_timeline; ///< The animation's own submissions (the step waits for them).
+    std::uint64_t animation_value = 0;
+    if (gpu_animation)
+    {
+        animation_timeline = device->create_timeline_semaphore({.debug_name = "animation example animation"});
+        bones_module = device->create_shader_module(physics_sandbox::shaders::bones_comp);
+        bones_pipeline = device->create_compute_pipeline({.shader = bones_module->handle(), .debug_name = "animation example bones"});
+        bone_instances = device->create_buffer({.size = std::uint64_t{character_count} * shared_skeleton.joint_count() * 9 * 4,
+                                                .usage = gfx::BufferUsage::STORAGE,
+                                                .debug_name = "animation example bone instances"});
+        bone_inputs.emplace(*device, (std::uint64_t{character_count} * 12 + shared_skeleton.joint_count() + 16) * 4, FRAMES_IN_FLIGHT, gfx::BufferUsage::STORAGE,
+                            gfx::MemoryLocation::HOST_UPLOAD, "animation example bone inputs");
+    }
+#endif
     struct Ball
     {
         std::unique_ptr<physics::RigidBody> body;
@@ -1052,6 +1186,17 @@ run(const Options& options) -> int
             wrecking_knocks += wrecked ? 1U : 0U;
             staggers += walker.knocked_mode == animation::RagdollMode::ACTIVE ? 1U : 0U;
             ++walker.knocked;
+#if GFX_SANDBOX_GPU_ANIMATION
+            if (gpu_animation)
+            {
+                // Dynamic where the feed moved its bodies (following the GPU's pose), its muscles in the evaluation pass.
+                feed->activate(walker.character.handle(), *walker.ragdoll);
+                walker.blend.activate();
+                walker.gpu_active->recover();
+                walker.gpu_active->set_mode(walker.knocked_mode);
+                continue;
+            }
+#endif
             walker.ragdoll->activate(shared_skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, step_seconds);
             walker.blend.activate();
             walker.controller->recover();
@@ -1135,19 +1280,43 @@ run(const Options& options) -> int
                     walker.character.set_motion({.velocity = velocity});
                 }
                 walker.character.set_world_transform(walker.world);
-                walker.character.set_override(level_of_detail ? std::nullopt : std::optional{animation::ExecutionChoice{.skinning = animation::SkinningPath::NONE}});
+                if (gpu_animation)
+                {
+                    // Every frame on the GPU (the palette drawn by the bones' pass).
+                    walker.character.set_override(
+                        animation::ExecutionChoice{.joints = animation::JointSource::GPU_EVALUATION, .skinning = animation::SkinningPath::GPU_VERTEX});
+                }
+                else
+                {
+                    walker.character.set_override(level_of_detail ? std::nullopt : std::optional{animation::ExecutionChoice{.skinning = animation::SkinningPath::NONE}});
+                }
             }
         }
 
         // The animation: probes between steps, then the update; the adaptive layers off by the panel use no probe.
         const auto animation_started = std::chrono::steady_clock::now();
+#if GFX_SANDBOX_GPU_ANIMATION
+        if (gpu_animation)
+        {
+            // The GPU path's ragdolls before the update writes their blocks: the blend weights, the active muscles' settings.
+            PROFILE_SCOPE("Animation example: GPU ragdolls' settings");
+            for (Walker& walker : walkers)
+            {
+                walker.blend.update(step_seconds);
+                feed->set_blend(walker.character.handle(), *walker.ragdoll, walker.blend);
+                walker.gpu_active->update(step_seconds);
+            }
+        }
+#endif
         system.run_probes(adapt ? &feet_ground : nullptr);
         const gfx::Vector3 eye = view_camera->position();
         const animation::AnimationFrameReport report =
             system.update({.time = static_cast<double>(presented) * step_seconds, .delta_seconds = step_seconds, .frame = presented, .camera_position = eye,
                            .projection_scale = static_cast<float>(extent.height) / (2.0F * std::tan(0.45F))});
 
-        // The ragdolls: kinematic ones follow their animation; knocked ones simulated, active ones driven by muscles.
+        // The ragdolls: kinematic ones follow their animation; knocked ones simulated, active ones driven by muscles (the GPU
+        // path: all of it in the evaluation pass and the world's body feed).
+        if (!gpu_animation)
         {
             PROFILE_SCOPE("Animation example: ragdolls follow, active controllers");
             entries.clear();
@@ -1174,11 +1343,17 @@ run(const Options& options) -> int
             for (Walker& walker : walkers)
             {
                 const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
-                walker.blend.update(step_seconds);
+                if (!gpu_animation)
+                {
+                    walker.blend.update(step_seconds);
+                }
                 if (walker.phase == Phase::KNOCKED)
                 {
-                    std::ranges::copy(pose, walker.ragdoll_pose.begin());
-                    walker.ragdoll->read_pose(shared_skeleton, walker.ragdoll_pose, walker.world);
+                    if (!gpu_animation)
+                    {
+                        std::ranges::copy(pose, walker.ragdoll_pose.begin());
+                        walker.ragdoll->read_pose(shared_skeleton, walker.ragdoll_pose, walker.world);
+                    }
                     const bool passive_done = walker.knocked_mode == animation::RagdollMode::PASSIVE
                                               && ((walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS);
                     const bool active_done = walker.knocked_mode == animation::RagdollMode::ACTIVE && walker.phase_time > ACTIVE_SECONDS;
@@ -1192,7 +1367,16 @@ run(const Options& options) -> int
                             walker.x = std::clamp(stand.position.x, -STREET_HALF_LENGTH, STREET_HALF_LENGTH);
                             walker.lane = std::clamp(stand.position.z, -STREET_LANES, STREET_LANES);
                         }
-                        walker.ragdoll->deactivate();
+#if GFX_SANDBOX_GPU_ANIMATION
+                        if (gpu_animation)
+                        {
+                            feed->deactivate(walker.character.handle(), *walker.ragdoll);
+                        }
+                        else
+#endif
+                        {
+                            walker.ragdoll->deactivate();
+                        }
                         walker.blend.deactivate();
                         walker.phase = Phase::GETTING_UP;
                         walker.phase_time = 0.0F;
@@ -1203,8 +1387,11 @@ run(const Options& options) -> int
                     walker.phase = Phase::WALKING;
                     ++walker.got_up;
                 }
-                walker.blend.blend(shared_skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
-                std::ranges::copy(pose, walker.previous_pose.begin());
+                if (!gpu_animation)
+                {
+                    walker.blend.blend(shared_skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
+                    std::ranges::copy(pose, walker.previous_pose.begin());
+                }
             }
         }
 
@@ -1227,7 +1414,9 @@ run(const Options& options) -> int
                     const gfx::Vector3 in_model = gfx::rotate(gfx::conjugate(walker.world.orientation), toward_wall);
                     arm = in_model.x > 0.0F ? 0 : 1;
                     const animation::JointIndex shoulder_joint = arm == 0 ? 7 : 11;
-                    const gfx::Vector3 shoulder = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, walker.shown_pose, shoulder_joint).translation);
+                    // The GPU path has no CPU pose: the shoulder's rest place (it moves little while walking).
+                    const std::span<const animation::SoaJointTransform> hand_pose = gpu_animation ? shared_skeleton.rest_pose() : std::span{walker.shown_pose};
+                    const gfx::Vector3 shoulder = gfx::transform_point(walker.world, animation::model_transform(shared_skeleton, hand_pose, shoulder_joint).translation);
                     const physics::QueryResult<physics::RayHit> hit = world->ray_cast(
                         {.origin = shoulder, .direction = toward_wall}, HAND_REACH,
                         {.filter = {.category = physics::ALL_LAYERS, .mask = ~(RAGDOLL_LAYER | PROP_LAYER | PUSHABLE_LAYER)}, .engine = probe_engine});
@@ -1239,7 +1428,15 @@ run(const Options& options) -> int
                     }
                 }
                 const float weight = walker.hand_weight.update(goal, step_seconds);
-                if (weight > 0.01F && goal > 0.0F)
+                if (gpu_animation)
+                {
+                    // The system's chains, solved by the evaluation pass from the next update (the other arm's let go).
+                    const animation::EffectorTarget hand{.position = gfx::transform_point(gfx::inverse(walker.world), target)};
+                    walker.character.set_ik_target(static_cast<std::uint32_t>(arm), hand, goal > 0.0F ? weight : 0.0F);
+                    walker.character.set_ik_target(static_cast<std::uint32_t>(1 - arm), hand, 0.0F);
+                    hand_frames += weight > 0.5F && goal > 0.0F ? 1U : 0U;
+                }
+                else if (weight > 0.01F && goal > 0.0F)
                 {
                     const std::array targets{animation::EffectorTarget{.position = gfx::transform_point(gfx::inverse(walker.world), target)}};
                     static_cast<void>(hand_solvers[arm].solve(shared_skeleton, walker.shown_pose, targets, weight));
@@ -1248,7 +1445,8 @@ run(const Options& options) -> int
             }
         }
 
-        // The checks of every frame: finite poses, ankles not under the ground they walk on.
+        // The checks of every frame: finite poses, ankles not under the ground they walk on (the CPU path's poses).
+        if (!gpu_animation)
         {
             PROFILE_SCOPE("Animation example: checks");
             for (const Walker& walker : walkers)
@@ -1270,18 +1468,53 @@ run(const Options& options) -> int
             }
         }
 
-        // The next step runs while this frame is drawn (queries and probes wait for it to finish: the next frame's start).
-        world->begin_step(step_seconds);
+        // The next step runs while this frame is drawn (queries and probes wait for it to finish: the next frame's start). The
+        // GPU path's step begins after the animation's submission instead (below): its GPU work waits for the evaluation pass
+        // that wrote the probes and the ragdolls' feed.
+        if (!gpu_animation)
+        {
+            world->begin_step(step_seconds);
+        }
 
         // The image.
         PROFILE_SCOPE("Animation example: draw");
         const std::optional<platform::SwapchainFrame> image = presentation.acquire();
         if (!image)
         {
+            if (gpu_animation)
+            {
+                world->begin_step(step_seconds);
+            }
             continue;
         }
         const std::uint64_t frame_number = timeline.begin_frame();
         command_pools.begin_frame(frame_number);
+#if GFX_SANDBOX_GPU_ANIMATION
+        if (gpu_animation)
+        {
+            // The animation's passes (pose evaluation with the adaptive layers, the chains, the ragdolls' feed and muscles) in a
+            // submission of their own, after the world's last step (its probes' results, its bodies' states); the next step
+            // waits for it and runs while this frame is drawn (the bones' pass reads the palettes later on the same queue).
+            PROFILE_SCOPE("Animation example: the GPU animation's submission");
+            gfx::CommandBuffer& animation_commands = command_pools.command_buffer();
+            {
+                gfx::GraphicsRecorder recorder{animation_commands};
+                resolver->prepare(recorder);
+                resolver->record(recorder);
+            }
+            const std::array animation_buffers{animation_commands.handle()};
+            const gfx::TimelineSemaphoreWait last_step = feed->results_ready();
+            const std::array animation_waits{last_step};
+            ++animation_value;
+            const std::array animation_signals{gfx::TimelineSemaphoreSignal{.semaphore = animation_timeline->handle(), .value = animation_value}};
+            const std::array animation_batches{gfx::SubmitDescription{.command_buffers = animation_buffers,
+                                                                      .timeline_waits = std::span{animation_waits}.first(last_step.value > 0 ? 1U : 0U),
+                                                                      .timeline_signals = animation_signals}};
+            queue.submit(animation_batches);
+            feed->before_step(animation_timeline->handle(), animation_value);
+            world->begin_step(step_seconds);
+        }
+#endif
         ui_renderer.begin_frame(frame_number);
         renderer.begin_frame(frame_number);
         for (const Static& piece : statics)
@@ -1302,8 +1535,55 @@ run(const Options& options) -> int
             renderer.add(wrecking_shape, pose, {.red = 60, .green = 62, .blue = 70});
             renderer.lines().add_line(wrecking_pivot, pose.position, {.red = 40, .green = 40, .blue = 40});
         }
+#if GFX_SANDBOX_GPU_ANIMATION
+        gfx::TransientAllocation bone_input{};
+        if (gpu_animation)
+        {
+            // The bones from the palettes (the pass recorded below): per character its palette, color and place, then the
+            // skeleton's parents; each bone's instances one instanced draw.
+            bone_inputs->begin_frame(frame_number);
+            bone_input = bone_inputs->allocate((std::uint64_t{character_count} * 12 + shared_skeleton.joint_count()) * 4, 16);
+            std::uint32_t character_index = 0;
+            for (const Walker& walker : walkers)
+            {
+                const animation::PaletteLocation palette = resolver->palette_of(walker.character.handle());
+                const std::array<std::uint32_t, 12> words{palette.joint_count > 0 ? palette.buffer_index.value() : 0xFFFFFFFFU,
+                                                          palette.first_float,
+                                                          path_color(walker.character.last_choice(), walker.phase).packed(),
+                                                          0U,
+                                                          std::bit_cast<std::uint32_t>(walker.world.position.x),
+                                                          std::bit_cast<std::uint32_t>(walker.world.position.y),
+                                                          std::bit_cast<std::uint32_t>(walker.world.position.z),
+                                                          0U,
+                                                          std::bit_cast<std::uint32_t>(walker.world.orientation.x),
+                                                          std::bit_cast<std::uint32_t>(walker.world.orientation.y),
+                                                          std::bit_cast<std::uint32_t>(walker.world.orientation.z),
+                                                          std::bit_cast<std::uint32_t>(walker.world.orientation.w)};
+                std::memcpy(bone_input.memory.data() + std::size_t{character_index} * sizeof(words), words.data(), sizeof(words));
+                ++character_index;
+            }
+            for (std::uint32_t joint = 0; joint < shared_skeleton.joint_count(); ++joint)
+            {
+                const std::uint32_t parent = shared_skeleton.parents()[joint] == animation::NO_PARENT_JOINT ? 0xFFFFFFFFU : shared_skeleton.parents()[joint];
+                std::memcpy(bone_input.memory.data() + (std::size_t{character_count} * 12 + joint) * 4, &parent, 4);
+            }
+            for (std::uint32_t joint = 1; joint < shared_skeleton.joint_count(); ++joint)
+            {
+                if (joint != 6 && joint != 10)
+                {
+                    renderer.add_instances(bone_shapes[joint], {.buffer = bone_instances->bindless_index().value(),
+                                                                .first_word = joint * character_count * 9,
+                                                                .count = static_cast<std::uint32_t>(walkers.size())});
+                }
+            }
+        }
+#endif
         for (const Walker& walker : walkers)
         {
+            if (gpu_animation)
+            {
+                break;
+            }
             // Each bone a capsule from its parent joint to it, colored by the character's update path.
             const physics::DebugColor color = path_color(walker.character.last_choice(), walker.phase);
             std::array<gfx::Vector3, animation::MAXIMUM_JOINTS> positions{};
@@ -1339,8 +1619,10 @@ run(const Options& options) -> int
             }
             ui_frame.text("{} characters on {}: frame {:.1f} ms ({:.0f} a second)", walkers.size(), to_string(physics_backend), average_frame * 1000.0,
                                       average_frame > 0.0 ? 1.0 / average_frame : 0.0);
-            ui_frame.text("animation {:.2f} ms (probes + update + ragdolls), physics {:.2f} ms", average_animation, average_physics);
-            ui_frame.text("every frame {}, every 2nd/4th {}, skipped {}", report.evaluated, report.previous_pose, report.skipped);
+            ui_frame.text("animation {:.2f} ms on the CPU (probes + update + ragdolls), physics {:.2f} ms; the animation on the {}", average_animation,
+                          average_physics, gpu_animation ? "GPU" : "CPU");
+            ui_frame.text("every frame {} (on the GPU {}), every 2nd/4th {}, skipped {}", report.evaluated + report.gpu_evaluated, report.gpu_evaluated,
+                          report.previous_pose, report.skipped);
             ui_frame.text("adapted {}, probes cast {}, knocked over now {}, got up {}", report.adapted, report.probes_cast, knocked, got_up);
             if (street)
             {
@@ -1378,6 +1660,40 @@ run(const Options& options) -> int
             gfx::GraphicsRecorder recorder{commands_buffer};
             const std::array to_attachment{gfx::image_barrier(image->image.image, gfx::ResourceState::UNDEFINED, gfx::ResourceState::COLOR_ATTACHMENT_WRITE)};
             recorder.barrier({.image_barriers = to_attachment});
+#if GFX_SANDBOX_GPU_ANIMATION
+            if (gpu_animation)
+            {
+                // The bones from the palettes the animation's submission wrote, visible to the scene's vertex shaders.
+                PROFILE_SCOPE("Animation example: record the bones");
+                struct BonesPush
+                {
+                    std::uint32_t input_buffer = 0;
+                    std::uint32_t input_first = 0;
+                    std::uint32_t character_count = 0;
+                    std::uint32_t joint_count = 0;
+                    std::uint32_t instance_buffer = 0;
+                    std::uint32_t instance_first = 0;
+                };
+                static constexpr gfx::GlobalMemoryBarrier DRAWN_TO_BONES{.source_stages = gfx::PipelineStage::VERTEX_SHADER,
+                                                                         .source_access = gfx::MemoryAccess::NONE,
+                                                                         .destination_stages = gfx::PipelineStage::COMPUTE_SHADER,
+                                                                         .destination_access = gfx::MemoryAccess::SHADER_STORAGE_WRITE};
+                static constexpr gfx::GlobalMemoryBarrier BONES_TO_DRAWN{.source_stages = gfx::PipelineStage::COMPUTE_SHADER,
+                                                                         .source_access = gfx::MemoryAccess::SHADER_STORAGE_WRITE,
+                                                                         .destination_stages = gfx::PipelineStage::VERTEX_SHADER,
+                                                                         .destination_access = gfx::MemoryAccess::SHADER_STORAGE_READ};
+                recorder.barrier({.memory_barriers = std::span{&DRAWN_TO_BONES, 1}});
+                recorder.bind_pipeline(bones_pipeline->handle());
+                recorder.push_constants(BonesPush{.input_buffer = bone_input.buffer_index.value(),
+                                                  .input_first = static_cast<std::uint32_t>(bone_input.offset / 4),
+                                                  .character_count = character_count,
+                                                  .joint_count = shared_skeleton.joint_count(),
+                                                  .instance_buffer = bone_instances->bindless_index().value(),
+                                                  .instance_first = 0});
+                recorder.dispatch((character_count * shared_skeleton.joint_count() + 63U) / 64U);
+                recorder.barrier({.memory_barriers = std::span{&BONES_TO_DRAWN, 1}});
+            }
+#endif
             renderer.prepare(recorder);
             ui_renderer.prepare(recorder, ui_data);
             renderer.render(recorder, image->image.view, extent, {.view_projection = view_camera->view_projection()});
@@ -1461,6 +1777,7 @@ run(const Options& options) -> int
         std::println("frames: mean {:.2f} ms ({:.0f} a second), median {:.2f} ms, 95th percentile {:.2f} ms ({:.0f} a second), 99th {:.2f} ms",
                      mean, 1000.0 / mean, at(0.5), at(0.95), 1000.0 / at(0.95), at(0.99));
     }
+    std::println("the animation on the {}", gpu_animation ? "GPU (the script's ankle and pose checks are the CPU path's)" : "CPU");
     std::println("{} frames, {} characters: {} knocked over, {} got up again; animation {:.2f} ms a frame, physics {:.2f} ms; {} non-finite poses, "
                  "{} of {} walking ankles under the ground (the deepest {:.3f} m); {} validation errors",
                  presented, walkers.size(), knocked, got_up, average_animation, average_physics, non_finite, below_ground, ankles_checked,

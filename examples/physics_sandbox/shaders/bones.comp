@@ -1,0 +1,104 @@
+#version 460
+// gfx_animation_example's GPU path: each character's bones as the scene renderer's capsule instances (nine words: translation,
+// orientation x y z w, packed color, flags), from the palette the GPU resolver wrote this frame (the example's skin has identity
+// inverse binds: a palette entry is its joint's model transform), placed by the character's world transform — the bones drawn
+// with no CPU pose. Invocation = character × joint; instances joint-major (joint j's instances are one instanced draw).
+//
+// Characters (12 words each): palette buffer, palette first float, packed color, 0, world position x y z, 0, world orientation
+// x y z w. Parents: one word per joint (0xFFFFFFFF for the root), after the characters.
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 3, std430) buffer StorageWords
+{
+    uint words[];
+} gfx_storage_buffers[];
+
+layout(push_constant) uniform Push
+{
+    uint input_buffer;     // the characters, then the parents (this frame's transient buffer)
+    uint input_first;      // first word
+    uint character_count;  // characters
+    uint joint_count;      // joints of the shared skeleton
+    uint instance_buffer;  // the instances' buffer
+    uint instance_first;   // first word
+} push;
+
+const uint CHARACTER_WORDS = 12U;
+const uint INSTANCE_WORDS = 9U;
+const uint NO_PARENT = 0xFFFFFFFFU;
+
+uint input_word(uint at)
+{
+    return gfx_storage_buffers[push.input_buffer].words[push.input_first + at];
+}
+
+float input_float(uint at)
+{
+    return uintBitsToFloat(input_word(at));
+}
+
+// A joint's model translation: the palette entry's last column.
+vec3 joint_position(uint palette_buffer, uint palette_first, uint joint)
+{
+    uint at = palette_first + joint * 12U;
+    return vec3(uintBitsToFloat(gfx_storage_buffers[palette_buffer].words[at + 3U]), uintBitsToFloat(gfx_storage_buffers[palette_buffer].words[at + 7U]),
+                uintBitsToFloat(gfx_storage_buffers[palette_buffer].words[at + 11U]));
+}
+
+vec3 rotate_vector(vec4 q, vec3 v)
+{
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+// The example's from_up(): the rotation turning +y onto the unit direction.
+vec4 from_up(vec3 direction)
+{
+    float cosine = direction.y;
+    if (cosine > 0.99999)
+    {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    if (cosine < -0.99999)
+    {
+        return vec4(1.0, 0.0, 0.0, 0.0);
+    }
+    vec3 axis = normalize(cross(vec3(0.0, 1.0, 0.0), direction));
+    float angle = acos(clamp(cosine, -1.0, 1.0));
+    return vec4(axis * sin(angle * 0.5), cos(angle * 0.5));
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= push.character_count * push.joint_count)
+    {
+        return;
+    }
+    uint joint = index / push.character_count;
+    uint character = index % push.character_count;
+    uint at = character * CHARACTER_WORDS;
+    uint parent = input_word(push.character_count * CHARACTER_WORDS + joint);
+    uint palette_buffer = input_word(at);
+    uint palette_first = input_word(at + 1U);
+    vec3 world_position = vec3(input_float(at + 4U), input_float(at + 5U), input_float(at + 6U));
+    vec4 world_orientation = vec4(input_float(at + 8U), input_float(at + 9U), input_float(at + 10U), input_float(at + 11U));
+    vec3 to = world_position + rotate_vector(world_orientation, joint_position(palette_buffer, palette_first, joint));
+    vec3 from = parent == NO_PARENT ? to : world_position + rotate_vector(world_orientation, joint_position(palette_buffer, palette_first, parent));
+    vec3 bone = to - from;
+    float size = length(bone);
+    vec4 orientation = size < 1.0e-4 ? vec4(0.0, 0.0, 0.0, 1.0) : from_up(bone / size);
+    vec3 middle = (from + to) * 0.5;
+    uint instance = push.instance_first + index * INSTANCE_WORDS;
+    gfx_storage_buffers[push.instance_buffer].words[instance] = floatBitsToUint(middle.x);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 1U] = floatBitsToUint(middle.y);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 2U] = floatBitsToUint(middle.z);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 3U] = floatBitsToUint(orientation.x);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 4U] = floatBitsToUint(orientation.y);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 5U] = floatBitsToUint(orientation.z);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 6U] = floatBitsToUint(orientation.w);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 7U] = input_word(at + 2U);
+    gfx_storage_buffers[push.instance_buffer].words[instance + 8U] = 0U;
+}

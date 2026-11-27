@@ -14,11 +14,12 @@
 // phase and integrator) and turn on debug views (wireframe, bounding boxes, contacts, the broad phase's structure,
 // joints, bodies colored by sleep or island).
 //
-// Usage: gfx_physics_sandbox [--backend sdl3|glfw] [--physics box3d|reference|gpu_xpbd] [--preset <name>] [--views <list>]
+// Usage: gfx_physics_sandbox [--backend sdl3|glfw] [--physics gpu_xpbd|box3d|reference] [--preset <name>] [--views <list>]
 //                            [--device <index>] [--threads <count>] [--frames <count>] [--real-time] [--script | --tour] [--validation]
 //                            [--capture <file.ppm>] [--capture-frame <index>] [--trace <file.json>]
 //                            [--gpu-optimizations "INCREMENTAL_LAYOUTS | ..." | NONE]
-//   --physics B    simulates with backend B (gpu_xpbd: the GPU backend, on the sandbox's own device)
+//   --physics B    simulates with backend B (gpu_xpbd: the GPU backend, on the sandbox's own device: the default when it
+//                  is built; else Box3D, else the reference backend)
 //   --preset P     starts with scene P (showcase, stacks, dominoes, chains, cloth, soft_volumes, friction, bouncing,
 //                  triggers)
 //   --views L      starts with the debug views of the comma-separated list L on (wireframe, boxes, contacts, broad_phase,
@@ -259,7 +260,11 @@ auto
 parse_options(std::span<char* const> arguments) -> std::optional<Options>
 {
     Options options;
-    if (!physics::physics_backend_availability(physics::PhysicsBackendKind::BOX3D).available)
+    if (GFX_SANDBOX_GPU_XPBD)
+    {
+        options.physics = physics::PhysicsBackendKind::GPU_XPBD;
+    }
+    else if (!physics::physics_backend_availability(physics::PhysicsBackendKind::BOX3D).available)
     {
         options.physics = physics::PhysicsBackendKind::REFERENCE;
     }

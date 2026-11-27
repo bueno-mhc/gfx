@@ -337,6 +337,40 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   poses every frame: within 7.8e-4 (Intel) and 9.3e-4 (RTX 5060) relative to the larger of the torque and
   1 N·m over 139 frames; the root assist keeps it standing —, `RandomHitsNeverBreakAGpuActiveRagdoll` (19 hits of 40 to 160 N·s in 4 s: finite, above the floor, no reset, at most 89 rad/s between hits, still standing; dropping the carried weight on the GPU fails the first test at its second frame — checked).
 
+### AG7 as built (2026-11-27)
+
+- **GPU XPBD the default**: the physics example (`--backend`: the GPU backend when built, else Box3D, else the reference
+  backend), the sandbox (`--physics`), both scenes of the animation example (`--physics`; before: Box3D in the park), the
+  launch configurations' physics inputs (gpu_xpbd first and default). The comparison keeps Box3D against the GPU backend;
+  CTest runs keep naming their backends.
+- **The animation example's GPU path** (`--animation gpu|cpu`, gpu by default with the GPU backend; CMake defines
+  `GFX_SANDBOX_GPU_ANIMATION` when `gfx::animation_gpu_physics` is built): a GPU resolver (characters, palette entries,
+  adaptive characters, 12 ragdoll parts per walker), a mesh of the joints (one vertex per joint) with a skin of identity
+  inverse binds (a palette entry is its joint's model transform); every walker GPU_EVALUATION + GPU_VERTEX, its adaptive
+  layers' probes through `GpuGroundProbes`, its hands as the system's two-bone chains (`set_ik_target()` toward the wall a ray
+  finds from the shoulder's rest place), its ragdoll added to a `GpuRagdollFeed` (knocks: `activate()` in place,
+  `set_blend()` each frame, `deactivate()` on getting up) with a `GpuActiveRagdoll` (muscles in the evaluation pass). The
+  bones: `bones.comp` writes the scene renderer's capsule instances from the palettes (joint-major: one instanced draw per
+  bone, `SceneRenderer::add_instances()` — new: instances another GPU pass wrote), no CPU pose anywhere.
+- **Frame structure**: the world's step N−1 waited for (CPU), the update, then the animation's passes in a submission of their
+  own (waiting for step N−1's signal, signaling an animation timeline), then `before_step()` and `begin_step()`: step N runs
+  while the frame's bones and scene are drawn. A first version began the step after the whole frame's submission: the step
+  no longer overlapped the drawing and frames were slower than the CPU path's (200 walkers: 3.40 against 3.19 ms median).
+- **Found by the street on the GPU path** (fixed in the GPU backend): a query batch reserved its regions but not its pairs
+  (8 per request) — 200 walkers' 1 600 probes asked the narrow phase for 12 800 pairs with 7 209 reserved and the step
+  failed; `GpuConstraintSolver::reserve_query_regions(regions, pairs)` reserves them with the step's (before its commands);
+  `QueryBatchesAnswerAtTheEndOfEachStepAsTheBackendsQueries` now gives its batch room for 2 048 requests (fails without the
+  fix — checked).
+- **Measured** (Release, RTX 5060, the street unpaced, 1 500 frames, two rounds; docs/PERFORMANCE.md §6.5): the CPU's
+  animation time 0.32–0.34 → 0.05–0.07 ms with 40 walkers, 0.63–0.69 → 0.24–0.41 ms with 200; frames: 40 walkers even
+  (median 1.42–1.50 ms both paths), 200 walkers median 3.15–3.32 → 2.76–2.96 ms, 95th percentile 4.24–4.91 → 3.22–4.06 ms.
+- **Tests**: CTest `AnimationExample.StreetOnTheGpu` (the street's script with `--animation gpu`: knocks, staggers, get-ups,
+  props, hands; the ankle and finite-pose checks are the CPU path's: no CPU pose), `AnimationExample.Street` now
+  `--animation cpu`. Debug with validation: 2 400 frames, 0 validation errors, every check passed (93 s).
+- **Overview**: architecture.md §11.1 gains the bridge target, new §11.6 "The animation on the GPU" (the pose program, the
+  evaluation pass and the GPU world's batch and feed; the frame's order) — 47 diagrams render in Mermaid 10.9.1 and 11.4.1.
+
+
 
 
 

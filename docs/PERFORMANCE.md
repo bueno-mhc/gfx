@@ -470,6 +470,28 @@ Each walker's ragdoll is 12 kinematic bodies moved every frame (`move_kinematic`
 the framework copies when the step is published (0.25 ms on the main thread) and whose boxes keep the query tree for the probes
 changing (0.15 ms). The GPU step itself costs about 0.6 ms of GPU time.
 
+### 6.5 The animation on the GPU (2026-11-27)
+
+The street again, with the animation on the GPU (`--animation gpu`, docs/animation-gpu-design.md AG0–AG7): the graphs'
+control stays on the CPU, the pose evaluation, the adaptive layers (their probes answered by the GPU world's query batch),
+the hands' two-bone chains, the ragdolls (followed, simulated, blended back through the world's body feed) and the active
+ragdolls' muscles run in the GPU resolver's evaluation pass; the bones are drawn from the palettes by a compute pass. Release,
+RTX 5060, GPU XPBD, unpaced (`--unlocked`), 1 500 frames, two rounds alternated (frames after the first second):
+
+| Walkers | Path | Frame median | 95th percentile | CPU animation (probes, update, ragdolls) | Physics step (wall) |
+|---:|---|---|---|---|---|
+| 40 | CPU | 1.42–1.50 ms | 1.67–1.90 ms | 0.32–0.34 ms | 1.13–1.14 ms |
+| 40 | GPU | 1.47–1.50 ms | 1.66–1.89 ms | 0.05–0.07 ms | 1.27–1.29 ms |
+| 200 | CPU | 3.15–3.32 ms | 4.24–4.91 ms | 0.63–0.69 ms | 1.67–1.93 ms |
+| 200 | GPU | 2.76–2.96 ms | 3.22–4.06 ms | 0.24–0.41 ms | 1.98–2.18 ms |
+
+The CPU's animation work falls by 65 to 85 %; the frames follow where the CPU was the limit (200 walkers: 12 % faster median,
+a quarter off the 95th percentile) and stay even where it was not (40). The step's wall time grows by the frame's
+evaluation pass it waits for and the batch and feed passes it runs. What the CPU still does per walker: the graph's control
+(`update_for_program`, `emit_program`), the blend weight and the muscles' settings, the hands' ray toward the wall, its root
+placed on the ground (a ray). Ordering mattered: the step must wait only for the animation's submission, not the frame's
+(design doc, AG7).
+
 ## 7. Follow-ups
 
 1. **Small and mid-size worlds on the GPU**: fewer passes per step. The velocity iterations' count is the first lever (§5;

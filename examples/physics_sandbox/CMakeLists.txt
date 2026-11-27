@@ -5,7 +5,7 @@
 #   gfx_physics_comparison [--backend sdl3|glfw] [--scene pyramid|pile|wrecking|chains|cloth] [--size <factor>]
 #                          [--left <physics backend>] [--right <physics backend>] [--real-time] [--device <index>]
 #                          [--threads <count>] [--frames <count>] [--validation]
-#   gfx_animation_example [--backend sdl3|glfw] [--physics box3d|reference] [--characters <count>] [--mode passive|active]
+#   gfx_animation_example [--backend sdl3|glfw] [--physics gpu_xpbd|box3d|reference] [--animation gpu|cpu] [--characters <count>] [--mode passive|active]
 #                         [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation]
 #                         [--capture <file.ppm>] [--capture-frame <index>]
 #     (the animation system's sample, on the sandbox's renderer and camera rig: built with the animation's physics bridge)
@@ -23,6 +23,7 @@ set(_gfx_sources_gfx_physics_comparison physics_comparison.cpp large_scenes.cpp)
 set(_gfx_modules_gfx_physics_comparison large_scenes.cppm)
 set(_gfx_sources_gfx_animation_example animation_example.cpp)
 set(_gfx_modules_gfx_animation_example "")
+set(_gfx_shaders_gfx_animation_example shaders/bones.comp)
 set(_gfx_sandbox_programs gfx_physics_sandbox gfx_physics_comparison)
 if(TARGET gfx_animation_physics)
     list(APPEND _gfx_sandbox_programs gfx_animation_example)
@@ -47,6 +48,13 @@ foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
         gfx::platform_graphics gfx::ui gfx::ui_platform gfx::physics gfx::camera gfx::project_options)
     if(_gfx_program STREQUAL "gfx_animation_example")
         target_link_libraries(${_gfx_program} PRIVATE gfx::animation_physics)
+        # --animation gpu: the GPU resolver, its probes and ragdolls through the GPU world.
+        if(TARGET gfx_animation_gpu_physics)
+            target_link_libraries(${_gfx_program} PRIVATE gfx::animation_gpu_physics)
+            target_compile_definitions(${_gfx_program} PRIVATE GFX_SANDBOX_GPU_ANIMATION=1)
+        else()
+            target_compile_definitions(${_gfx_program} PRIVATE GFX_SANDBOX_GPU_ANIMATION=0)
+        endif()
     endif()
 
     # The GPU backend's worlds on the program's own device (its direct entry, module gfx.physics.gpu_xpbd).
@@ -61,7 +69,7 @@ foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
     gfx_add_shaders(${_gfx_program}
         MODULE physics_sandbox.shaders
         NAMESPACE physics_sandbox::shaders
-        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag)
+        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag ${_gfx_shaders_${_gfx_program}})
 
     # The UI's font: an atlas built here from a fetched OFL font (Noto Sans), embedded into the module physics_sandbox.font.
     gfx_add_ui_atlas(${_gfx_program}
@@ -148,8 +156,9 @@ if(GFX_BUILD_TESTS)
                 gfx_use_gpu_in_tests(AnimationExample.${_gfx_backend})
             endif()
         endforeach()
-        # The street scene's script on the first platform backend and the GPU backend (Box3D without it): the wrecking ball's
-        # knocks, active staggers, props pushed, hands on the walls, besides the park's checks.
+        # The street scene's script on the first platform backend and the GPU backend (Box3D without it), the animation on the
+        # CPU then on the GPU: the wrecking ball's knocks, active staggers, props pushed, hands on the walls, besides the park's
+        # checks.
         foreach(_gfx_backend IN ITEMS SDL3 GLFW)
             if(GFX_PLATFORM_BACKEND_${_gfx_backend} AND NOT TEST AnimationExample.Street)
                 string(TOLOWER ${_gfx_backend} _gfx_backend_name)
@@ -160,12 +169,24 @@ if(GFX_BUILD_TESTS)
                 endif()
                 add_test(NAME AnimationExample.Street
                          COMMAND gfx_animation_example --backend ${_gfx_backend_name} --scene street --physics ${_gfx_street_physics}
-                                 --script ${_gfx_sandbox_validation})
+                                 --animation cpu --script ${_gfx_sandbox_validation})
                 set_tests_properties(AnimationExample.Street PROPERTIES
                     ENVIRONMENT "${_gfx_sandbox_environment}"
                     LABELS example
                     TIMEOUT 900)
                 gfx_use_gpu_in_tests(AnimationExample.Street)
+                # The same street with the animation on the GPU (graphs, feet, hands, ragdolls and muscles in the GPU resolver's
+                # pass and the GPU world; the bones drawn from the palettes).
+                if(TARGET gfx_animation_gpu_physics)
+                    add_test(NAME AnimationExample.StreetOnTheGpu
+                             COMMAND gfx_animation_example --backend ${_gfx_backend_name} --scene street --physics gpu_xpbd
+                                     --animation gpu --script ${_gfx_sandbox_validation})
+                    set_tests_properties(AnimationExample.StreetOnTheGpu PROPERTIES
+                        ENVIRONMENT "${_gfx_sandbox_environment}"
+                        LABELS example
+                        TIMEOUT 900)
+                    gfx_use_gpu_in_tests(AnimationExample.StreetOnTheGpu)
+                endif()
             endif()
         endforeach()
     endif()

@@ -1825,12 +1825,13 @@ object's matrices are the ones computed at compile time, and the frustums see wh
 build/debug/examples/physics/gfx_physics_example.exe --backend reference
 ```
 
-`--backend box3d|reference|gpu_xpbd` picks the physics backend (`gpu_xpbd`: through the factory, on a device of
-its own), `--steps <count>` the steps of 1/60 s (240 by default), `--threads <count>` the task scheduler's threads;
+`--backend gpu_xpbd|box3d|reference` picks the physics backend (by default the GPU backend when it is built — through the
+factory, on a device of its own —, else Box3D, else the reference backend), `--steps <count>` the steps of 1/60 s (240 by
+default), `--threads <count>` the task scheduler's threads;
 the exit code is 1 when a check fails. CTest runs it on every backend built with `--steps 240 --threads 4`.
 
 `examples/physics_sandbox` puts every library in one window ([design](docs/physics-sandbox-design.md)): a
-physics world (Box3D, the reference backend or the GPU backend) stepped at 60 Hz on its own thread while the main thread reads the
+physics world (the GPU backend by default, Box3D or the reference backend) stepped at 60 Hz on its own thread while the main thread reads the
 window's events, moves an orbit camera, builds the UI and draws the bodies as lit, instanced meshes with Vulkan
 (4x multisampling, reversed depth), interpolated between the last two steps. Every shape is tessellated once by
 `gfx.physics.debug_draw`; soft bodies are drawn as surfaces whose vertices move (cloth, jelly cubes) or as their
@@ -1853,7 +1854,7 @@ build/debug/examples/physics_sandbox/gfx_physics_sandbox.exe --backend sdl3 --ph
 ```
 
 `--backend`, `--device`, `--frames` (one physics step per frame) and `--validation` work as for the windowed
-example; `--physics box3d|reference|gpu_xpbd` picks the physics backend (the GPU backend runs on the sandbox's own
+example; `--physics gpu_xpbd|box3d|reference` picks the physics backend (the GPU backend by default: it runs on the sandbox's own
 device, its steps on a compute queue beside the frames' graphics queue), `--preset <name>` the first scene, `--views <list>`
 the views on at the start (`wireframe,boxes,contacts,broad_phase,joints` and `sleep` or `islands`), `--threads` the
 physics task scheduler's threads, `--capture <file.ppm>` writes the last frame (or the one `--capture-frame <index>`
@@ -1919,7 +1920,7 @@ floor, stairs along their path and a ridge, each character a graph (idle and wal
 its feet placed by the adaptive layers on the physics world's ground, the level of detail colored (every frame blue, every
 2nd green, every 4th yellow, skipped grey); each carries a ragdoll following its pose, so balls shot with Space knock walkers
 over — passive (limp, at rest, standing up where they lie) or, with M, active (muscles and a stagger) — and the pose blends
-back to the animation. `--characters`, `--physics box3d|reference|gpu_xpbd` (the GPU backend on the example's own device, its
+back to the animation. `--characters`, `--physics gpu_xpbd|box3d|reference` (the GPU backend by default, on the example's own device, its
 steps on the world's thread while frames are drawn), `--script` (shots, then checks: knocked over, back on their feet, finite
 poses, ankles over the ground), `--trace <file.json>` (a profiler trace), `--unlocked` (presentation without waiting for the
 display), launch configurations "gfx: Animation example" (Debug, validation layers) and "gfx: Animation example (Release, no
@@ -1930,7 +1931,14 @@ debugger)". On the GPU backend (profile build, RTX 5060), 48 characters run at 6
 aside, put a hand on the wall beside them (two-bone IK toward the wall a ray finds), get knocked over by a swinging wrecking ball
 (passive ragdolls) or staggered by light hits — a thrown ball, a flying crate — (active ragdolls), each frame one step of 1/240 s
 on GPU XPBD by default: real time at 240 frames a second (Release: 236 at the 95th percentile on a 240 Hz display, 557 unpaced);
-launch configuration "gfx: Animation street at 240 fps (Release, GPU XPBD)".
+launch configuration "gfx: Animation street at 240 fps (Release, GPU XPBD)" (it asks where the animation runs).
+
+`--animation gpu` (the default with the GPU backend; `cpu` for the animation system's threads) moves the animation to the GPU:
+the graphs' control stays on the CPU, but the poses are evaluated, the feet adapted (probes answered by the GPU world's query
+batch), the hands' two-bone chains solved, the ragdolls followed, simulated and blended back (through the world's body feed)
+and the active ragdolls' muscles run in the GPU resolver's evaluation pass, and the bones are drawn from the palettes by a
+compute pass — no CPU pose exists. The CPU's animation work falls by 65 to 85 %; with 200 walkers frames are 12 % faster
+([docs/PERFORMANCE.md §6.5](docs/PERFORMANCE.md)). CTest runs the street's script on both paths.
 
 ```bash
 build/release/examples/physics_sandbox/gfx_animation_example.exe --characters 200

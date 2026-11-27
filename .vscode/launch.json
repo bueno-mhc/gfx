@@ -292,7 +292,7 @@
             "type": "node-terminal",
             "request": "launch",
             "cwd": "${workspaceFolder}/build/release",
-            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_animation_example.exe' --scene street --physics gpu_xpbd --backend ${input:platformBackend}",
+            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_animation_example.exe' --scene street --physics gpu_xpbd --animation ${input:animationPath} --backend ${input:platformBackend}",
             "preLaunchTask": "gfx: Build Release (animation example)"
         },
         {
@@ -332,16 +332,23 @@
         {
             "id": "animationPhysicsBackend",
             "type": "pickString",
-            "description": "Physics backend of the animation example",
-            "options": ["box3d", "reference"],
-            "default": "box3d"
+            "description": "Physics backend of the animation example (the GPU backend by default: the animation then runs on the GPU too)",
+            "options": ["gpu_xpbd", "box3d", "reference"],
+            "default": "gpu_xpbd"
+        },
+        {
+            "id": "animationPath",
+            "type": "pickString",
+            "description": "Where the street's animation runs: gpu (graphs evaluated, feet adapted, hands, ragdolls and muscles in the GPU resolver's pass and the GPU world) or cpu (the animation system's threads)",
+            "options": ["gpu", "cpu"],
+            "default": "gpu"
         },
         {
             "id": "physicsBackend",
             "type": "pickString",
-            "description": "Physics backend of the example",
-            "options": ["box3d", "reference", "gpu_xpbd"],
-            "default": "box3d"
+            "description": "Physics backend of the example (the GPU backend by default)",
+            "options": ["gpu_xpbd", "box3d", "reference"],
+            "default": "gpu_xpbd"
         },
         {
             "id": "comparisonScene",
