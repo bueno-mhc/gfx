@@ -524,6 +524,18 @@ ActiveRagdollController::hit(std::uint32_t part,
 }
 
 auto
+ActiveRagdollController::torque(std::uint32_t part) const noexcept -> Vector3
+{
+    return part < m_torques.size() ? m_torques[part] : Vector3{};
+}
+
+auto
+ActiveRagdollController::force(std::uint32_t part) const noexcept -> Vector3
+{
+    return part < m_forces.size() ? m_forces[part] : Vector3{};
+}
+
+auto
 ActiveRagdollController::strength(std::uint32_t part) const noexcept -> float
 {
     return part < m_strength.size() ? m_strength[part] : 0.0F;

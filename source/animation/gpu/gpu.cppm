@@ -118,6 +118,48 @@ struct GpuFeedBuffers
     std::uint32_t capacity = 0;      ///< Entries (one per part).
 };
 
+/// @brief A part of an active GPU ragdoll (set_ragdoll_muscles()): its body's mass properties and its muscle.
+struct GpuMusclePart
+{
+    float mass = 0.0F;                      ///< Kilograms.
+    Vector3 center_of_mass{};               ///< In its body's frame.
+    Matrix3 inertia{};                      ///< About its center of mass, in its body's frame.
+    std::uint32_t parent = NO_RAGDOLL_PART; ///< The part its muscle pulls against (its joint's nearest ancestor carried by a part).
+    float frequency = 6.0F;                 ///< Hertz (at most the frame's muscle_frequency_limit of the step rate).
+    float damping_ratio = 1.0F;             ///< 1: critical.
+    float strength = 400.0F;                ///< The largest torque (N·m) now: a hit's weakening included.
+};
+
+/// @brief An active GPU ragdoll's settings this frame (ActiveRagdollDescription's, as the evaluation pass uses them).
+struct GpuMuscleFrame
+{
+    bool muscles = true;                     ///< ACTIVE (false: limp, PASSIVE: clamps and guards only).
+    bool recover = false;                    ///< Forget a fall (ActiveRagdollController::recover()).
+    float seconds = 1.0F / 60.0F;            ///< The next step's.
+    float root_assist_force = 0.0F;          ///< Newtons (0: none).
+    float root_assist_torque = 0.0F;         ///< N·m (0: none).
+    float root_position_frequency = 2.0F;    ///< Hertz.
+    float root_orientation_frequency = 4.0F; ///< Hertz.
+    Vector3 gravity{.y = -9.80665F};         ///< The world's.
+    float muscle_frequency_limit = 0.05F;    ///< Of the step rate.
+    float maximum_angular_speed = 40.0F;     ///< rad/s.
+    float separation_limit = 0.1F;           ///< Meters.
+    std::uint32_t separation_steps = 10;     ///< Steps separated in a row before a reset.
+    float fall_tilt = 1.0F;                  ///< Radians.
+    float fall_height = 0.5F;                ///< Of the standing height.
+    std::span<const GpuMusclePart> parts{};  ///< One per ragdoll part (empty: not an active ragdoll).
+};
+
+/// @brief What an active GPU ragdoll's last read-back frame did (frames_in_flight frames late).
+struct GpuRagdollReport
+{
+    bool valid = false;          ///< A frame of its muscles was read back.
+    bool fallen = false;         ///< The fall was detected (limp until recovered).
+    bool reset = false;          ///< Its bodies were reset to the evaluated pose that frame.
+    std::uint32_t clamped = 0;   ///< Parts whose speeds were clamped.
+    std::uint32_t saturated = 0; ///< Muscles at their largest torque.
+};
+
 /// @brief What the resolver did in its last frame.
 struct GpuAnimationStatistics
 {
@@ -132,6 +174,7 @@ struct GpuAnimationStatistics
     std::uint32_t characters_evaluated = 0; ///< Pose programs the evaluation pass ran (GPU_EVALUATION characters).
     std::uint32_t characters_adapted = 0; ///< Of them, adapted to the ground on the GPU (ADAPT commands).
     std::uint32_t ragdolls_driven = 0;    ///< Of them, driving a GPU ragdoll (register_ragdoll()).
+    std::uint32_t ragdolls_active = 0;    ///< Of them, active ragdolls (set_ragdoll_muscles()).
     std::uint32_t blobs_uploaded = 0;     ///< Skeletons, skins and clips uploaded by the last prepare() (GPU_EVALUATION).
     std::uint32_t playback_writes = 0;    ///< Playback instances rewritten (clip, rate or phase changed).
 };
@@ -199,6 +242,16 @@ public:
     void set_ragdoll_blend(CharacterHandle character,
                            float weight,
                            std::span<const float> part_weights = {}) noexcept;
+
+    /// @brief @p character's ragdoll is active from its next frame on: while simulated the evaluation pass drives its bodies
+    ///        toward the evaluated pose by muscles (ActiveRagdollController on the GPU: guards, fall, stable PD muscles, root
+    ///        assist; their forces, torques, clamps and resets as the parts' feed entries). Parts past @p frame's are kept;
+    ///        no part: passive again.
+    void set_ragdoll_muscles(CharacterHandle character,
+                             const GpuMuscleFrame& frame) noexcept;
+
+    /// @brief What @p character's active ragdoll did, as last read back.
+    [[nodiscard]] auto ragdoll_report(CharacterHandle character) const noexcept -> GpuRagdollReport;
 
     /// @brief Records the uploads of the meshes registered and the clips baked since the last call (before record()).
     void prepare(ComputeRecorder& recorder);

@@ -7,7 +7,10 @@
 ///        GpuRagdollFeed connects the resolver's ragdoll feed to the world's body feed (AG5): the evaluation pass writes each
 ///        ragdoll's kinematic targets from its character's evaluated pose, the world drives the bodies at the start of its next
 ///        step and exports their states at its end, the next pass blends them into the shown pose — no CPU ragdoll work per
-///        frame; activating a ragdoll makes its bodies dynamic where they are.
+///        frame; activating a ragdoll makes its bodies dynamic where they are. GpuActiveRagdoll makes one active (AG6): the
+///        evaluation pass runs ActiveRagdollController's muscles, root assist, guards and fall from the bodies' states and writes
+///        their forces, torques, clamps and resets into the feed — the hits' weakening and recovery stay here (a few floats a
+///        frame).
 /// @code
 /// gfx::animation::GpuAnimationResolver gpu{device, library, {.adaptive_characters = 64}};
 /// system.attach_gpu_resolver(&gpu);
@@ -121,9 +124,72 @@ public:
     /// @brief What a frame reading the bodies' states waits for (the world's last step): add it to its submission's waits.
     [[nodiscard]] auto results_ready() const noexcept -> TimelineSemaphoreWait;
 
+    /// @brief The resolver it feeds.
+    [[nodiscard]] auto resolver() const noexcept -> GpuAnimationResolver&
+    {
+        return *m_resolver;
+    }
+
 private:
     GpuAnimationResolver* m_resolver = nullptr;
     physics::gpu_xpbd::GpuWorldServices* m_services = nullptr;
+};
+
+/// @brief An active ragdoll on the GPU (ActiveRagdollController's counterpart): its muscles, root assist, guards and fall run
+///        by the evaluation pass while its bodies are simulated; the hits' weakening and recovery and the game's mode here.
+class GpuActiveRagdoll
+{
+public:
+    /// @brief @p character's @p ragdoll (added to @p feed) with the muscles of @p description, for @p skeleton (all must outlive
+    ///        it).
+    GpuActiveRagdoll(GpuRagdollFeed& feed,
+                     CharacterHandle character,
+                     RagdollInstance& ragdoll,
+                     const SkeletonView& skeleton,
+                     const ActiveRagdollDescription& description = {});
+
+    /// @brief Passive again (its muscles no longer sent).
+    ~GpuActiveRagdoll();
+
+    GpuActiveRagdoll(const GpuActiveRagdoll&) = delete;
+    auto operator=(const GpuActiveRagdoll&) -> GpuActiveRagdoll& = delete;
+
+    /// @brief Before the system's update of a frame whose step lasts @p seconds: the strengths recover (while simulated) and the
+    ///        muscles' settings go to the resolver.
+    void update(float seconds);
+
+    /// @brief A hit: the impulse on @p part at @p point, the part and its neighbours weakened (recovering over the recovery
+    ///        time), as ActiveRagdollController::hit().
+    auto hit(std::uint32_t part,
+             Vector3 point,
+             Vector3 impulse) -> RagdollHit;
+
+    /// @brief The strength multiplier of @p part now (1: full).
+    [[nodiscard]] auto strength(std::uint32_t part) const noexcept -> float;
+
+    /// @brief Muscles on (ACTIVE) or limp (PASSIVE).
+    void set_mode(RagdollMode mode) noexcept;
+
+    /// @brief PASSIVE once set so or once the GPU reported a fall.
+    [[nodiscard]] auto mode() const noexcept -> RagdollMode;
+
+    /// @brief Gets up from a fall: ACTIVE, full strength, the fall forgotten on the GPU.
+    void recover() noexcept;
+
+    /// @brief What the GPU's last read-back frame of its muscles did.
+    [[nodiscard]] auto report() const noexcept -> GpuRagdollReport;
+
+private:
+    GpuRagdollFeed* m_feed = nullptr;
+    CharacterHandle m_character{};
+    RagdollInstance* m_ragdoll = nullptr;
+    ActiveRagdollDescription m_description{};
+    std::vector<GpuMusclePart> m_parts{};    ///< Mass properties, parents, muscles (strengths at full).
+    std::vector<GpuMusclePart> m_sent{};     ///< The parts as sent (strengths weakened).
+    std::vector<std::uint32_t> m_parents{};
+    std::vector<float> m_strength{};
+    RagdollMode m_mode = RagdollMode::ACTIVE;
+    bool m_recover = false;
 };
 
 } // namespace gfx::animation

@@ -114,6 +114,12 @@ public:
     /// @brief Gets up from a fall: back to ACTIVE, full strength, the fall forgotten.
     void recover() noexcept;
 
+    /// @brief The torque compute() decided on @p part for the next step (the root assist's included; 0 past the parts).
+    [[nodiscard]] auto torque(std::uint32_t part) const noexcept -> Vector3;
+
+    /// @brief The force compute() decided on @p part's center of mass for the next step (the root assist's).
+    [[nodiscard]] auto force(std::uint32_t part) const noexcept -> Vector3;
+
     /// @brief What the last compute()/apply() did.
     [[nodiscard]] auto report() const noexcept -> const ActiveRagdollReport&
     {

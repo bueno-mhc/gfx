@@ -44,6 +44,7 @@ layout(push_constant) uniform Push
     uint probe_results;      // and its results
     uint feed_entries;       // the GPU ragdolls' body feed entries (a GPU physics world's body feed, AG5)
     uint feed_states;        // and the bodies' states it exports
+    uint ragdoll_state;      // the active ragdolls' state kept from frame to frame (AG6)
 } push;
 
 // The bindless storage buffers as vectors (the probes' requests and results).
@@ -1629,13 +1630,13 @@ void gather_adapt_probes(uint skeleton, uint first)
 
 // ===================================================================================================== ragdolls (AG5)
 
-// A ragdoll's block (job word 14): part count, first feed entry, flags, blend weight, the world's position and orientation;
-// per part its joint, body slot, center of mass in the body's frame (0 while kinematic: the GPU world's kinematic bodies
-// have their centers at their origins) and weight.
+// A ragdoll's block (job word 14): part count, first feed entry, flags, blend weight, the world's position and orientation,
+// an active ragdoll's settings (16 words, AG6); per part its joint, body slot, center of mass in the body's frame (0 while
+// kinematic: the GPU world's kinematic bodies have their centers at their origins), weight, and an active ragdoll's 15 words.
 const uint RAGDOLL_FOLLOW = 1U;
 const uint RAGDOLL_READ = 2U;
-const uint RAGDOLL_HEADER_WORDS = 11U;
-const uint RAGDOLL_PART_WORDS = 6U;
+const uint RAGDOLL_HEADER_WORDS = 27U;
+const uint RAGDOLL_PART_WORDS = 21U;
 const uint FEED_ENTRY_VECTORS = 8U;
 const uint FEED_STATE_VECTORS = 4U;
 const uint FEED_TARGET = 1U;
@@ -1725,6 +1726,500 @@ void read_ragdoll_pose(uint skeleton, uint ragdoll)
         precise vec3 scale = from.scale + (to.scale - from.scale) * amount;
         set_shared_local(joint, JointValue(translation, quaternion_interpolate(from.rotation, to.rotation, amount), scale));
     }
+}
+
+// ===================================================================================================== active ragdolls (AG6)
+
+// An active ragdoll's words (ragdoll block words 11–26): the step's seconds, the root assist's force, torque and frequencies,
+// gravity, the muscles' frequency limit (of the step rate), the largest angular speed, the separation limit and steps, the
+// fall's tilt and height; per part (words 6–20): its mass, center of mass in its body's frame, inertia about it (xx, yy, zz,
+// xy, xz, yz), parent part, the muscles meeting at it, its muscle's frequency, damping ratio and strength (N·m, the hit's
+// weakening included). The resolver's ragdoll state (per feed entry 8 floats, kept from frame to frame): the part joint's
+// animated model rotation last frame, whether set; on the ragdoll's first entry also the steps separated in a row, whether it
+// fell, its standing height.
+const uint RAGDOLL_ACTIVE = 4U;
+const uint RAGDOLL_RECOVER = 8U;
+const uint RAGDOLL_MUSCLES = 16U;
+const uint FEED_FORCES = 2U;
+const uint FEED_ANGULAR = 4U;
+const uint FEED_LINEAR = 8U;
+const uint FEED_POSE = 16U;
+const uint MUSCLE_STATE_FLOATS = 8U;
+const float TWO_PI = 6.2831853;
+
+// The muscles' scratch in model_rows (the first invocation, before the model pass writes them): field × 32 + part.
+const uint MUSCLE_POSITION = 0U;          // the body's frame's position; w its mass
+const uint MUSCLE_ORIENTATION = 1U;
+const uint MUSCLE_LINEAR = 2U;            // of the frame's origin
+const uint MUSCLE_ANGULAR = 3U;
+const uint MUSCLE_CENTER = 4U;            // the center of mass in the world
+const uint MUSCLE_MODEL_ROTATION = 5U;    // the part joint's animated model rotation now
+const uint MUSCLE_MODEL_TRANSLATION = 6U; // and translation
+const uint MUSCLE_PREVIOUS_ROTATION = 7U; // the animated model rotation last frame
+const uint MUSCLE_TORQUE = 8U;            // xyz the torque for the next step; w the clamps (1 turning, 2 moving)
+const uint MUSCLE_FORCE = 9U;
+const uint MUSCLE_CLAMPED_ANGULAR = 10U;
+const uint MUSCLE_CLAMPED_LINEAR = 11U;   // of the frame's origin
+const uint MUSCLE_SUBTREE = 12U;          // xyz the parts' moment (mass × center) below and at the part's joint; w their mass
+
+vec4 muscle_row(uint field, uint part)
+{
+    return model_rows[field * 32U + part];
+}
+
+void set_muscle_row(uint field, uint part, vec4 value)
+{
+    model_rows[field * 32U + part] = value;
+}
+
+float part_float(uint ragdoll, uint part, uint word)
+{
+    return frame_float(ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS + word);
+}
+
+uint part_parent(uint ragdoll, uint part)
+{
+    return frame_word(ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS + 16U);
+}
+
+float muscle_state(uint at)
+{
+    return uintBitsToFloat(gfx_animation_words[push.ragdoll_state].words[at]);
+}
+
+void set_muscle_state(uint at, float value)
+{
+    gfx_animation_words[push.ragdoll_state].words[at] = floatBitsToUint(value);
+}
+
+// rotation_vector_of(): the rotation vector, the shorter way.
+vec3 shorter_rotation_vector(vec4 rotation)
+{
+    if (rotation.w < 0.0)
+    {
+        rotation = -rotation;
+    }
+    float sine_half = vector_length(rotation.xyz);
+    if (sine_half < 1.0e-7)
+    {
+        return rotation.xyz * 2.0;
+    }
+    return rotation.xyz * (2.0 * atan(sine_half, rotation.w) / sine_half);
+}
+
+// Matrix3::from_rotation().
+mat3 rotation_matrix(vec4 q)
+{
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+    return mat3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 2.0 * (xz + wy),
+                2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
+}
+
+// point_inertia(): m (|r|² E − r rᵀ).
+mat3 point_inertia(float mass, vec3 offset)
+{
+    return (mat3(dot(offset, offset)) - outerProduct(offset, offset)) * mass;
+}
+
+// A part's inertia about its center of mass in its body's frame.
+mat3 part_inertia(uint ragdoll, uint part)
+{
+    float xx = part_float(ragdoll, part, 10U);
+    float yy = part_float(ragdoll, part, 11U);
+    float zz = part_float(ragdoll, part, 12U);
+    float xy = part_float(ragdoll, part, 13U);
+    float xz = part_float(ragdoll, part, 14U);
+    float yz = part_float(ragdoll, part, 15U);
+    return mat3(xx, xy, xz, xy, yy, yz, xz, yz, zz);
+}
+
+// The part's own inertia turned into the world.
+mat3 world_inertia(uint ragdoll, uint part)
+{
+    mat3 rotation = rotation_matrix(muscle_row(MUSCLE_ORIENTATION, part));
+    return rotation * part_inertia(ragdoll, part) * transpose(rotation);
+}
+
+vec3 subtree_center(uint part)
+{
+    vec4 subtree = muscle_row(MUSCLE_SUBTREE, part);
+    return subtree.w > 0.0 ? subtree.xyz * (1.0 / subtree.w) : muscle_row(MUSCLE_POSITION, part).xyz;
+}
+
+// The part's inertia tensor about its joint, divided among the muscles meeting at it: its own, and the parts below it as
+// reduced masses riding at its children's joints (ActiveRagdollController's joint_inertia_share()).
+mat3 joint_inertia_share(uint ragdoll, uint part_count, uint part)
+{
+    vec4 position = muscle_row(MUSCLE_POSITION, part);
+    mat3 inertia = world_inertia(ragdoll, part) + point_inertia(position.w, muscle_row(MUSCLE_CENTER, part).xyz - position.xyz) + mat3(1.0e-6);
+    for (uint child = 0U; child < part_count; ++child)
+    {
+        if (part_parent(ragdoll, child) == part)
+        {
+            float below = muscle_row(MUSCLE_SUBTREE, child).w;
+            float reduced = below * position.w / max(below + position.w, 1.0e-6);
+            inertia = inertia + point_inertia(reduced, muscle_row(MUSCLE_POSITION, child).xyz - position.xyz);
+        }
+    }
+    return inertia * (1.0 / float(max(frame_word(ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS + 17U), 1U)));
+}
+
+bool finite_vector(vec3 value)
+{
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
+// ActiveRagdollController::compute() then apply() for one ragdoll, by the first invocation after the feed entries are
+// written: from its bodies' states after the last step and the evaluated pose (now, and last frame's model rotations), the
+// guards (non-finite states and joints separated too long reset the bodies to the evaluated pose at rest; angular speeds and
+// speeds relative to the body clamped), the fall (the root tilted or sunk: limp from then on, until recovered), the muscles'
+// stable PD torques on the pair's reduced inertia shares with the weight below each joint carried (|τ| ≤ strength, the
+// opposite on the parent), the root assist (the body's weight at the root, a uniform field toward the root's animated place
+// and orientation); written as the parts' feed entries' forces, torques, velocities or poses. Its report into
+// @p output_word (bit 0 fallen, bit 1 reset, bits 2–7 parts clamped, bits 8–13 muscles saturated, bit 31 written).
+void drive_muscles(uint skeleton, uint ragdoll, uint output_word)
+{
+    uint part_count = frame_word(ragdoll);
+    uint first = frame_word(ragdoll + 1U);
+    uint flags = frame_word(ragdoll + 2U);
+    vec3 world_position = ragdoll_world_position(ragdoll);
+    vec4 world_orientation = ragdoll_world_orientation(ragdoll);
+    float seconds = frame_float(ragdoll + 11U);
+    float assist_force = frame_float(ragdoll + 12U);
+    float assist_torque = frame_float(ragdoll + 13U);
+    float position_frequency = frame_float(ragdoll + 14U);
+    float orientation_frequency = frame_float(ragdoll + 15U);
+    vec3 gravity = vec3(frame_float(ragdoll + 16U), frame_float(ragdoll + 17U), frame_float(ragdoll + 18U));
+    float frequency_limit = frame_float(ragdoll + 19U);
+    float maximum_angular_speed = frame_float(ragdoll + 20U);
+    float separation_limit = frame_float(ragdoll + 21U);
+    float separation_steps = frame_float(ragdoll + 22U);
+    float fall_tilt = frame_float(ragdoll + 23U);
+    float fall_height = frame_float(ragdoll + 24U);
+    uint head = first * MUSCLE_STATE_FLOATS;
+    float separated = muscle_state(head + 5U);
+    float fallen = (flags & RAGDOLL_RECOVER) != 0U ? 0.0 : muscle_state(head + 6U);
+    float standing = muscle_state(head + 7U);
+
+    // The evaluated pose's model rotations and translations of the parts' joints; last frame's kept for the next.
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        JointValue model = model_value(skeleton, frame_word(ragdoll + RAGDOLL_HEADER_WORDS + part * RAGDOLL_PART_WORDS));
+        uint at = (first + part) * MUSCLE_STATE_FLOATS;
+        vec4 previous = muscle_state(at + 4U) > 0.5 ? vec4(muscle_state(at), muscle_state(at + 1U), muscle_state(at + 2U), muscle_state(at + 3U)) : model.rotation;
+        set_muscle_row(MUSCLE_MODEL_ROTATION, part, model.rotation);
+        set_muscle_row(MUSCLE_MODEL_TRANSLATION, part, vec4(model.translation, 0.0));
+        set_muscle_row(MUSCLE_PREVIOUS_ROTATION, part, previous);
+        set_muscle_state(at, model.rotation.x);
+        set_muscle_state(at + 1U, model.rotation.y);
+        set_muscle_state(at + 2U, model.rotation.z);
+        set_muscle_state(at + 3U, model.rotation.w);
+        set_muscle_state(at + 4U, 1.0);
+    }
+    if ((frame_word(ragdoll + 2U) & RAGDOLL_FOLLOW) != 0U || seconds <= 0.0)
+    {
+        // Kinematic: the muscles rest (the model rotations are kept for when it is activated).
+        set_muscle_state(head + 6U, fallen);
+        gfx_animation_words[push.frame_buffer].words[output_word] = 0x80000000U | (fallen > 0.5 ? 1U : 0U);
+        return;
+    }
+
+    // One state per body; the guards: non-finite states, angular speeds, speeds relative to the body, separated joints.
+    bool broken = false;
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        uint state = (first + part) * FEED_STATE_VECTORS;
+        vec3 position = gfx_animation_vectors[push.feed_states].values[state].xyz;
+        vec4 orientation = gfx_animation_vectors[push.feed_states].values[state + 1U];
+        vec3 linear = gfx_animation_vectors[push.feed_states].values[state + 2U].xyz;
+        vec3 angular = gfx_animation_vectors[push.feed_states].values[state + 3U].xyz;
+        broken = broken || !finite_vector(position) || !finite_vector(linear) || !finite_vector(angular);
+        vec3 local_center = vec3(part_float(ragdoll, part, 7U), part_float(ragdoll, part, 8U), part_float(ragdoll, part, 9U));
+        set_muscle_row(MUSCLE_POSITION, part, vec4(position, part_float(ragdoll, part, 6U)));
+        set_muscle_row(MUSCLE_ORIENTATION, part, orientation);
+        set_muscle_row(MUSCLE_LINEAR, part, vec4(linear, 0.0));
+        set_muscle_row(MUSCLE_ANGULAR, part, vec4(angular, 0.0));
+        set_muscle_row(MUSCLE_CENTER, part, vec4(position + rotate_vector(orientation, local_center), 0.0));
+        float speed = vector_length(angular);
+        float clamps = 0.0;
+        vec3 clamped = angular;
+        if (speed > maximum_angular_speed)
+        {
+            clamps = 1.0;
+            clamped = angular * (maximum_angular_speed / speed);
+        }
+        set_muscle_row(MUSCLE_TORQUE, part, vec4(0.0, 0.0, 0.0, clamps));
+        set_muscle_row(MUSCLE_FORCE, part, vec4(0.0));
+        set_muscle_row(MUSCLE_CLAMPED_ANGULAR, part, vec4(clamped, 0.0));
+        set_muscle_row(MUSCLE_CLAMPED_LINEAR, part, vec4(0.0));
+    }
+    if (!broken)
+    {
+        // Each part's center moves at most as fast relative to the body's center of mass as the body spinning at the largest
+        // angular speed would move it there.
+        float total_mass = 0.0;
+        vec3 mass_moment = vec3(0.0);
+        vec3 momentum = vec3(0.0);
+        for (uint part = 0U; part < part_count; ++part)
+        {
+            vec4 position = muscle_row(MUSCLE_POSITION, part);
+            vec3 center = muscle_row(MUSCLE_CENTER, part).xyz;
+            vec3 velocity = muscle_row(MUSCLE_LINEAR, part).xyz + cross_product(muscle_row(MUSCLE_ANGULAR, part).xyz, center - position.xyz);
+            total_mass += position.w;
+            mass_moment += center * position.w;
+            momentum += velocity * position.w;
+        }
+        if (total_mass > 0.0)
+        {
+            vec3 body_center = mass_moment * (1.0 / total_mass);
+            vec3 body_velocity = momentum * (1.0 / total_mass);
+            for (uint part = 0U; part < part_count; ++part)
+            {
+                vec4 position = muscle_row(MUSCLE_POSITION, part);
+                vec3 center = muscle_row(MUSCLE_CENTER, part).xyz;
+                vec3 velocity = muscle_row(MUSCLE_LINEAR, part).xyz + cross_product(muscle_row(MUSCLE_ANGULAR, part).xyz, center - position.xyz);
+                vec3 relative = velocity - body_velocity;
+                float limit = maximum_angular_speed * vector_length(center - body_center);
+                float size = vector_length(relative);
+                if (size > limit)
+                {
+                    vec3 center_velocity = body_velocity + relative * (limit / size);
+                    vec4 torque = muscle_row(MUSCLE_TORQUE, part);
+                    set_muscle_row(MUSCLE_TORQUE, part, vec4(torque.xyz, torque.w + 2.0));
+                    set_muscle_row(MUSCLE_CLAMPED_LINEAR, part,
+                                   vec4(center_velocity - cross_product(muscle_row(MUSCLE_CLAMPED_ANGULAR, part).xyz, center - position.xyz), 0.0));
+                }
+            }
+        }
+    }
+    uint clamped_parts = 0U;
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        clamped_parts += muscle_row(MUSCLE_TORQUE, part).w > 0.0 ? 1U : 0U;
+    }
+    bool separated_now = false;
+    for (uint part = 0U; part < part_count && !broken; ++part)
+    {
+        uint parent = part_parent(ragdoll, part);
+        if (parent == NONE)
+        {
+            continue;
+        }
+        // The child's joint where the parent body says it should be (its animated offset in the parent's frame).
+        vec4 parent_animated = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_MODEL_ROTATION, parent)));
+        vec3 parent_place = world_position + rotate_vector(world_orientation, muscle_row(MUSCLE_MODEL_TRANSLATION, parent).xyz);
+        vec3 child_place = world_position + rotate_vector(world_orientation, muscle_row(MUSCLE_MODEL_TRANSLATION, part).xyz);
+        vec3 offset = rotate_vector(conjugated(parent_animated), child_place - parent_place);
+        vec3 expected = muscle_row(MUSCLE_POSITION, parent).xyz + rotate_vector(muscle_row(MUSCLE_ORIENTATION, parent), offset);
+        separated_now = separated_now || vector_length(muscle_row(MUSCLE_POSITION, part).xyz - expected) > separation_limit;
+    }
+    separated = separated_now ? separated + 1.0 : 0.0;
+    bool reset = broken || separated >= separation_steps;
+    uint saturated = 0U;
+    if (!reset)
+    {
+        // The fall: the root part tilted past the limit, or sunk below a fraction of its animated height.
+        vec4 root_animated = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_MODEL_ROTATION, 0U)));
+        vec3 root_place = world_position + rotate_vector(world_orientation, muscle_row(MUSCLE_MODEL_TRANSLATION, 0U).xyz);
+        if (standing <= 0.0)
+        {
+            standing = max(root_place.y - world_position.y, 1.0e-3);
+        }
+        vec3 root_up = rotate_vector(muscle_row(MUSCLE_ORIENTATION, 0U), vec3(0.0, 1.0, 0.0));
+        vec3 animated_up = rotate_vector(root_animated, vec3(0.0, 1.0, 0.0));
+        float tilt = acos(clamp(dot(root_up, animated_up), -1.0, 1.0));
+        if (fallen < 0.5 && (tilt > fall_tilt || muscle_row(MUSCLE_POSITION, 0U).y - world_position.y < fall_height * standing))
+        {
+            fallen = 1.0;
+        }
+        if ((flags & RAGDOLL_MUSCLES) != 0U && fallen < 0.5)
+        {
+            // Each subtree's mass and moment (the parts a joint carries).
+            for (uint part = 0U; part < part_count; ++part)
+            {
+                set_muscle_row(MUSCLE_SUBTREE, part, vec4(0.0));
+            }
+            for (uint part = 0U; part < part_count; ++part)
+            {
+                vec4 position = muscle_row(MUSCLE_POSITION, part);
+                vec3 moment = muscle_row(MUSCLE_CENTER, part).xyz * position.w;
+                for (uint ancestor = part; ancestor != NONE; ancestor = part_parent(ragdoll, ancestor))
+                {
+                    set_muscle_row(MUSCLE_SUBTREE, ancestor, muscle_row(MUSCLE_SUBTREE, ancestor) + vec4(moment, position.w));
+                }
+            }
+
+            // Stable PD per part relative to its parent: I = (I_child⁻¹ + I_parent⁻¹)⁻¹, τ = I (ω² (e − Δt ω_rel) − 2 ζ ω (ω_rel −
+            // ω*)) / (1 + 2 ζ ω Δt) plus the weight below the joint carried; |τ| ≤ strength; on the child, the opposite on the parent.
+            for (uint part = 0U; part < part_count; ++part)
+            {
+                uint parent = part_parent(ragdoll, part);
+                if (parent == NONE)
+                {
+                    continue;
+                }
+                vec4 child_now = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_MODEL_ROTATION, part)));
+                vec4 parent_now = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_MODEL_ROTATION, parent)));
+                vec4 child_before = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_PREVIOUS_ROTATION, part)));
+                vec4 parent_before = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_PREVIOUS_ROTATION, parent)));
+                vec4 relative_target = quaternion_normalized(quaternion_product(conjugated(parent_now), child_now));
+                vec4 relative_before = quaternion_normalized(quaternion_product(conjugated(parent_before), child_before));
+                vec4 parent_orientation = muscle_row(MUSCLE_ORIENTATION, parent);
+                vec4 wanted = quaternion_normalized(quaternion_product(parent_orientation, relative_target));
+                vec3 error = shorter_rotation_vector(quaternion_normalized(quaternion_product(wanted, conjugated(muscle_row(MUSCLE_ORIENTATION, part)))));
+                vec3 target_velocity = rotate_vector(parent_orientation,
+                                                     shorter_rotation_vector(quaternion_normalized(quaternion_product(relative_target, conjugated(relative_before))))
+                                                         * (1.0 / seconds));
+                vec3 relative_velocity = muscle_row(MUSCLE_ANGULAR, part).xyz - muscle_row(MUSCLE_ANGULAR, parent).xyz;
+                mat3 inertia = inverse(inverse(joint_inertia_share(ragdoll, part_count, part)) + inverse(joint_inertia_share(ragdoll, part_count, parent)));
+                float omega = TWO_PI * min(part_float(ragdoll, part, 18U), frequency_limit / seconds);
+                float damping_rate = 2.0 * part_float(ragdoll, part, 19U) * omega;
+                vec4 subtree = muscle_row(MUSCLE_SUBTREE, part);
+                vec3 carried = cross_product(subtree_center(part) - muscle_row(MUSCLE_POSITION, part).xyz, gravity * -subtree.w);
+                vec3 torque = inertia * ((error - relative_velocity * seconds) * (omega * omega) - (relative_velocity - target_velocity) * damping_rate)
+                                  * (1.0 / (1.0 + seconds * damping_rate))
+                              + carried;
+                float limit = part_float(ragdoll, part, 20U);
+                float magnitude = vector_length(torque);
+                if (magnitude > limit)
+                {
+                    torque = torque * (limit / magnitude);
+                    ++saturated;
+                }
+                vec4 own = muscle_row(MUSCLE_TORQUE, part);
+                vec4 parents = muscle_row(MUSCLE_TORQUE, parent);
+                set_muscle_row(MUSCLE_TORQUE, part, vec4(own.xyz + torque, own.w));
+                set_muscle_row(MUSCLE_TORQUE, parent, vec4(parents.xyz - torque, parents.w));
+            }
+
+            // The root assist: the body's weight carried at the root, a uniform field toward the root's animated place and
+            // orientation (one linear and one angular acceleration, each part its mass's and inertia's share).
+            float body_mass = muscle_row(MUSCLE_SUBTREE, 0U).w;
+            bool pushes = assist_force > 0.0;
+            bool turns = assist_torque > 0.0;
+            if ((pushes || turns) && body_mass > 0.0)
+            {
+                vec3 body_center = subtree_center(0U);
+                mat3 body_inertia = mat3(1.0e-6);
+                vec3 momentum = vec3(0.0);
+                vec3 angular_momentum = vec3(0.0);
+                for (uint part = 0U; part < part_count; ++part)
+                {
+                    vec4 position = muscle_row(MUSCLE_POSITION, part);
+                    vec3 center = muscle_row(MUSCLE_CENTER, part).xyz;
+                    vec3 angular = muscle_row(MUSCLE_ANGULAR, part).xyz;
+                    mat3 own = world_inertia(ragdoll, part);
+                    vec3 offset = center - body_center;
+                    vec3 velocity = muscle_row(MUSCLE_LINEAR, part).xyz + cross_product(angular, center - position.xyz);
+                    body_inertia = body_inertia + own + point_inertia(position.w, offset);
+                    momentum += velocity * position.w;
+                    angular_momentum += own * angular + cross_product(offset, velocity * position.w);
+                }
+                vec3 body_velocity = momentum * (1.0 / body_mass);
+                vec3 body_spin = inverse(body_inertia) * angular_momentum;
+                vec3 linear = vec3(0.0);
+                vec3 angular = vec3(0.0);
+                if (pushes)
+                {
+                    vec3 weight = gravity * -body_mass;
+                    if (vector_length(weight) > assist_force)
+                    {
+                        weight = vector_normalized(weight) * assist_force;
+                    }
+                    set_muscle_row(MUSCLE_FORCE, 0U, vec4(weight, 0.0));
+                    float omega = TWO_PI * position_frequency;
+                    vec3 gap = root_place - muscle_row(MUSCLE_POSITION, 0U).xyz;
+                    linear = ((gap - body_velocity * seconds) * (omega * omega) - body_velocity * (2.0 * omega)) * (1.0 / (1.0 + seconds * 2.0 * omega));
+                    float available = max(assist_force - vector_length(weight), 0.0);
+                    if (vector_length(linear) * body_mass > available)
+                    {
+                        linear = linear * (available / (vector_length(linear) * body_mass));
+                    }
+                }
+                if (turns)
+                {
+                    float omega = TWO_PI * orientation_frequency;
+                    vec3 error = shorter_rotation_vector(quaternion_normalized(quaternion_product(root_animated, conjugated(muscle_row(MUSCLE_ORIENTATION, 0U)))));
+                    angular = ((error - body_spin * seconds) * (omega * omega) - body_spin * (2.0 * omega)) * (1.0 / (1.0 + seconds * 2.0 * omega));
+                    float size = vector_length(body_inertia * angular);
+                    if (size > assist_torque)
+                    {
+                        angular = angular * (assist_torque / size);
+                    }
+                    if (pushes)
+                    {
+                        vec3 carried = cross_product(body_center - muscle_row(MUSCLE_CENTER, 0U).xyz, gravity * -body_mass);
+                        if (vector_length(carried) > assist_torque)
+                        {
+                            carried = vector_normalized(carried) * assist_torque;
+                        }
+                        vec4 root = muscle_row(MUSCLE_TORQUE, 0U);
+                        set_muscle_row(MUSCLE_TORQUE, 0U, vec4(root.xyz + carried, root.w));
+                    }
+                }
+                for (uint part = 0U; part < part_count; ++part)
+                {
+                    vec4 position = muscle_row(MUSCLE_POSITION, part);
+                    vec3 center = muscle_row(MUSCLE_CENTER, part).xyz;
+                    vec4 force = muscle_row(MUSCLE_FORCE, part);
+                    vec4 torque = muscle_row(MUSCLE_TORQUE, part);
+                    set_muscle_row(MUSCLE_FORCE, part, vec4(force.xyz + (linear + cross_product(angular, center - body_center)) * position.w, 0.0));
+                    set_muscle_row(MUSCLE_TORQUE, part, vec4(torque.xyz + world_inertia(ragdoll, part) * angular, torque.w));
+                }
+            }
+        }
+    }
+
+    // apply(): a reset puts the bodies at the evaluated pose at rest; otherwise the clamps, torques and forces.
+    for (uint part = 0U; part < part_count; ++part)
+    {
+        uint entry = 1U + (first + part) * FEED_ENTRY_VECTORS;
+        uint entry_flags = 0U;
+        if (reset)
+        {
+            vec4 orientation = quaternion_normalized(quaternion_product(world_orientation, muscle_row(MUSCLE_MODEL_ROTATION, part)));
+            vec3 place = world_position + rotate_vector(world_orientation, muscle_row(MUSCLE_MODEL_TRANSLATION, part).xyz);
+            gfx_animation_vectors[push.feed_entries].values[entry + 2U] = vec4(place, 0.0);
+            gfx_animation_vectors[push.feed_entries].values[entry + 3U] = orientation;
+            entry_flags = FEED_POSE;
+        }
+        else
+        {
+            vec4 torque = muscle_row(MUSCLE_TORQUE, part);
+            vec3 force = muscle_row(MUSCLE_FORCE, part).xyz;
+            uint clamps = uint(torque.w);
+            if ((clamps & 1U) != 0U)
+            {
+                gfx_animation_vectors[push.feed_entries].values[entry + 7U] = muscle_row(MUSCLE_CLAMPED_ANGULAR, part);
+                entry_flags |= FEED_ANGULAR;
+            }
+            if ((clamps & 2U) != 0U)
+            {
+                gfx_animation_vectors[push.feed_entries].values[entry + 6U] = muscle_row(MUSCLE_CLAMPED_LINEAR, part);
+                entry_flags |= FEED_LINEAR;
+            }
+            if (vector_length(torque.xyz) > 0.0 || vector_length(force) > 0.0)
+            {
+                gfx_animation_vectors[push.feed_entries].values[entry + 4U] = vec4(force, 0.0);
+                gfx_animation_vectors[push.feed_entries].values[entry + 5U] = vec4(torque.xyz, 0.0);
+                entry_flags |= FEED_FORCES;
+            }
+        }
+        gfx_animation_word_vectors[push.feed_entries].values[entry].y = entry_flags;
+    }
+    set_muscle_state(head + 5U, reset ? 0.0 : separated);
+    set_muscle_state(head + 6U, fallen);
+    set_muscle_state(head + 7U, standing);
+    gfx_animation_words[push.frame_buffer].words[output_word] =
+        0x80000000U | (fallen > 0.5 ? 1U : 0U) | (reset ? 2U : 0U) | (min(clamped_parts, 63U) << 2U) | (min(saturated, 63U) << 8U);
 }
 
 // ===================================================================================================== model space
@@ -1972,12 +2467,23 @@ void main()
         {
             write_ragdoll_entry(skeleton, ragdoll, part);
         }
-        if ((frame_word(ragdoll + 2U) & RAGDOLL_READ) != 0U && frame_float(ragdoll + 3U) > 0.0)
+        uint ragdoll_flags = frame_word(ragdoll + 2U);
+        bool reads = (ragdoll_flags & RAGDOLL_READ) != 0U && frame_float(ragdoll + 3U) > 0.0;
+        if ((ragdoll_flags & RAGDOLL_ACTIVE) != 0U || reads)
         {
+            // The muscles from the evaluated pose (AG6), then the pose read back (both by the first invocation: the entries
+            // the others wrote are finished).
             barrier();
             if (gl_LocalInvocationID.x == 0U)
             {
-                read_ragdoll_pose(skeleton, ragdoll);
+                if ((ragdoll_flags & RAGDOLL_ACTIVE) != 0U)
+                {
+                    drive_muscles(skeleton, ragdoll, job + 15U);
+                }
+                if (reads)
+                {
+                    read_ragdoll_pose(skeleton, ragdoll);
+                }
             }
         }
         barrier();

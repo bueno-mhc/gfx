@@ -4,7 +4,9 @@
 // over the same world (its probes cast by the world's own queries between steps): the same palettes within rounding while
 // they walk over a step, a ramp and the floor, the same outputs read back frames later; refusals without a GPU world. A
 // ragdoll driven through the world's body feed — kinematic bodies following the GPU-evaluated pose, then dynamic where they
-// are, their states blended into the shown pose — against a ragdoll driven by the CPU's code over the same world.
+// are, their states blended into the shown pose — against a ragdoll driven by the CPU's code over the same world. An active
+// ragdoll's muscles run by the evaluation pass (AG6) against ActiveRagdollController computing from the same bodies' states;
+// random hits never break a GPU active ragdoll.
 #include "gpu_test_support.hpp"
 
 import gfx.animation.physics;
@@ -40,6 +42,13 @@ constexpr float ADAPT_TOLERANCE = 1.0e-3F;
 /// states (exported on the GPU, read back on the CPU: origins from centers on either side).
 constexpr float FOLLOW_TOLERANCE = 1.0e-4F;
 constexpr float RAGDOLL_TOLERANCE = 1.0e-4F;
+
+/// Muscle torques and forces of the GPU's active ragdolls against ActiveRagdollController's from the same states: GPU inverses,
+/// arc tangents and square roots in the gains and errors, relative to the larger of the torque and 1 N·m.
+constexpr float MUSCLE_TOLERANCE = 2.0e-3F;
+
+/// The active ragdolls' settings of the tests: muscles at 3 Hz, the root assist carrying and turning the body.
+constexpr ActiveRagdollDescription ACTIVE_DESCRIPTION{.root_assist_force = 1500.0F, .root_assist_torque = 400.0F};
 
 /// The test humanoid's twelve ragdoll parts.
 auto
@@ -82,6 +91,28 @@ protected:
         add({.position = {.y = 0.075F - 0.5F, .z = 2.5F}}, {.x = 2.0F, .y = 0.5F, .z = 0.7F});
         add({.position = {.y = -0.2F, .z = 5.5F}, .orientation = Quaternion::from_axis_angle({.x = 1.0F}, -0.12F)}, {.x = 2.0F, .y = 0.3F, .z = 1.5F});
         m_world->step(STEP); // the shape table and the trees exist before the first batch
+    }
+
+    /// Words [@p first, @p first + @p count) of bindless storage buffer @p buffer.
+    auto read_words(std::uint32_t buffer,
+                    std::uint32_t first,
+                    std::uint32_t count) -> std::vector<std::uint32_t>
+    {
+        std::unique_ptr<Buffer> copy = m_device->create_buffer(
+            {.size = std::uint64_t{count} * 4, .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE, .debug_name = "words copy"});
+        struct CopyPush
+        {
+            std::uint32_t source = 0;
+            std::uint32_t source_first = 0;
+            std::uint32_t destination = 0;
+            std::uint32_t count = 0;
+        };
+        run<QueueType::COMPUTE>([&](ComputeRecorder& recorder) {
+            recorder.bind_pipeline(m_copy_pipeline->handle());
+            recorder.push_constants(CopyPush{.source = buffer, .source_first = first, .destination = copy->bindless_index().value(), .count = count});
+            recorder.dispatch((count + 63U) / 64U);
+        });
+        return read_buffer<std::uint32_t>(*copy, count, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
     }
 
     /// The palette the GPU wrote where @p location says.
@@ -433,6 +464,164 @@ TEST_P(GpuAdaptiveTest, GpuRagdollsNeedAGpuWorldAndRoomInTheFeed)
     EXPECT_THROW(static_cast<void>(m_resolver->register_ragdoll(m_characters[0].handle(), too_far)), AnimationError);
     const std::array fits{GpuRagdollPart{.joint = 0}, GpuRagdollPart{.joint = 1}};
     EXPECT_TRUE(m_resolver->register_ragdoll(m_characters[0].handle(), fits));
+}
+
+TEST_P(GpuAdaptiveTest, ActiveRagdollMusclesAreTheControllersFromTheSameStates)
+{
+    // One GPU-evaluated character's ragdoll made active on the GPU at ACTIVATION, its torques and forces (the feed's entries)
+    // compared every frame with an ActiveRagdollController computing on the CPU from the same bodies' states after the last
+    // step and the same animated poses (a CPU-evaluated character playing the same graph); it stays up (the root assist).
+    constexpr std::uint64_t ACTIVATION = 10;
+    constexpr std::uint64_t FRAMES = 150;
+    make_library(64);
+    make_world();
+    make_frames();
+    m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 8, .ragdoll_parts = 32});
+    m_system = std::make_unique<AnimationSystem>(m_library);
+    m_system->attach_gpu_resolver(m_resolver.get());
+    m_feed = std::make_unique<GpuRagdollFeed>(*m_resolver, *m_world);
+    const Transform world{.position = {.x = 6.0F}};
+    for (int index = 0; index < 2; ++index)
+    {
+        m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four, .world = world}));
+        m_characters.back().set_parameter("speed"_parameter, 0.5F);
+    }
+    Character& reference = m_characters[0];
+    Character& driven = m_characters[1];
+    reference.set_override(ExecutionChoice{.joints = JointSource::CPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    driven.set_override(ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    const SkeletonView skeleton = m_library.skeleton(m_skeleton);
+    const std::vector<RagdollPartDescription> parts = humanoid_parts();
+    m_driven_ragdoll.emplace(RagdollBuilder::build(*m_world, skeleton, {.parts = parts}, skeleton.rest_pose(), world));
+    ASSERT_TRUE(m_feed->add(driven.handle(), *m_driven_ragdoll));
+    GpuActiveRagdoll active{*m_feed, driven.handle(), *m_driven_ragdoll, skeleton, ACTIVE_DESCRIPTION};
+    ActiveRagdollController controller{*m_driven_ragdoll, skeleton, ACTIVE_DESCRIPTION};
+    std::vector<SoaJointTransform> previous(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    const std::uint32_t entries = m_resolver->feed_buffers().entries->bindless_index().value();
+    const std::uint32_t part_count = m_driven_ragdoll->part_count();
+    float worst = 0.0F;
+    float largest_torque = 0.0F;
+    std::uint32_t compared = 0;
+    for (std::uint64_t number = 0; number < FRAMES; ++number)
+    {
+        if (number == ACTIVATION)
+        {
+            m_feed->activate(driven.handle(), *m_driven_ragdoll);
+        }
+        active.update(STEP);
+        if (number > 0)
+        {
+            previous.assign(reference.local_pose().begin(), reference.local_pose().end());
+        }
+        const AnimationFrameReport report = update(number);
+        ASSERT_EQ(report.gpu_evaluated, 1U) << "frame " << number;
+        // The controller from the states the GPU reads this frame (after the last step), not applied.
+        const bool simulated_before = m_driven_ragdoll->simulated() && number > ACTIVATION;
+        if (simulated_before)
+        {
+            controller.compute(previous, reference.local_pose(), world, STEP);
+        }
+        submit_frame();
+        if (!simulated_before)
+        {
+            continue;
+        }
+        EXPECT_EQ(m_resolver->statistics().ragdolls_active, 1U);
+        const std::vector<std::uint32_t> words = read_words(entries, 4, part_count * 32U);
+        for (std::uint32_t part = 0; part < part_count; ++part)
+        {
+            const std::uint32_t* entry = words.data() + std::size_t{part} * 32U;
+            const bool forces = (entry[1] & 2U) != 0;
+            const Vector3 gpu_force = forces ? Vector3{std::bit_cast<float>(entry[16]), std::bit_cast<float>(entry[17]), std::bit_cast<float>(entry[18])} : Vector3{};
+            const Vector3 gpu_torque = forces ? Vector3{std::bit_cast<float>(entry[20]), std::bit_cast<float>(entry[21]), std::bit_cast<float>(entry[22])} : Vector3{};
+            const Vector3 cpu_torque = controller.torque(part);
+            const Vector3 cpu_force = controller.force(part);
+            const float torque_error = length(gpu_torque - cpu_torque) / std::max(length(cpu_torque), 1.0F);
+            const float force_error = length(gpu_force - cpu_force) / std::max(length(cpu_force), 1.0F);
+            worst = std::max({worst, torque_error, force_error});
+            largest_torque = std::max(largest_torque, length(cpu_torque));
+            ASSERT_LE(torque_error, MUSCLE_TOLERANCE) << "frame " << number << ", part " << part << ": GPU " << gpu_torque.x << ' ' << gpu_torque.y << ' '
+                                                      << gpu_torque.z << ", CPU " << cpu_torque.x << ' ' << cpu_torque.y << ' ' << cpu_torque.z;
+            ASSERT_LE(force_error, MUSCLE_TOLERANCE) << "frame " << number << ", part " << part;
+        }
+        ++compared;
+    }
+    const float pelvis = m_driven_ragdoll->body(0).state().pose.position.y;
+    EXPECT_GT(compared, 100U);
+    EXPECT_GT(largest_torque, 1.0F) << "the muscles worked";
+    EXPECT_GT(pelvis, 0.6F) << "the root assist kept it up";
+    EXPECT_TRUE(active.report().valid);
+    EXPECT_FALSE(active.report().fallen);
+    std::println("{}: GPU muscles within {:.3g} (relative) of the controller's over {} frames (torques up to {:.1f} N·m); pelvis at {:.2f} m",
+                 physical_device().properties().name, worst, compared, largest_torque, pelvis);
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(GpuAdaptiveTest, RandomHitsNeverBreakAGpuActiveRagdoll)
+{
+    // An active ragdoll on the GPU hit every 12 frames by 40 to 160 N·s on random parts for 4 s (as the CPU's test): its bodies
+    // stay finite, above the floor, never reset, and between hits spin no faster than three times the clamp (the step a hit lands
+    // in moves as the impulse makes it; the guard slows parts from the next).
+    constexpr std::uint64_t FRAMES = 240;
+    make_library(64);
+    make_world();
+    make_frames();
+    m_resolver = std::make_unique<GpuAnimationResolver>(*m_device, m_library, GpuAnimationResolverDescription{.maximum_characters = 8, .ragdoll_parts = 32});
+    m_system = std::make_unique<AnimationSystem>(m_library);
+    m_system->attach_gpu_resolver(m_resolver.get());
+    m_feed = std::make_unique<GpuRagdollFeed>(*m_resolver, *m_world);
+    const Transform world{.position = {.x = 6.0F}};
+    m_characters.push_back(m_system->create_character({.graph = m_graph, .skeleton = m_skeleton, .clips = m_clips, .mesh = m_four, .world = world}));
+    Character& driven = m_characters[0];
+    driven.set_override(ExecutionChoice{.joints = JointSource::GPU_EVALUATION, .skinning = SkinningPath::GPU_VERTEX});
+    const SkeletonView skeleton = m_library.skeleton(m_skeleton);
+    const std::vector<RagdollPartDescription> parts = humanoid_parts();
+    m_driven_ragdoll.emplace(RagdollBuilder::build(*m_world, skeleton, {.parts = parts}, skeleton.rest_pose(), world));
+    ASSERT_TRUE(m_feed->add(driven.handle(), *m_driven_ragdoll));
+    GpuActiveRagdoll active{*m_feed, driven.handle(), *m_driven_ragdoll, skeleton, ACTIVE_DESCRIPTION};
+    std::mt19937 generator{17};
+    std::uniform_int_distribution<std::uint32_t> part_of{0, m_driven_ragdoll->part_count() - 1};
+    std::uniform_real_distribution<float> unit{-1.0F, 1.0F};
+    std::uniform_real_distribution<float> strength{40.0F, 160.0F};
+    float fastest = 0.0F;
+    std::uint32_t hits = 0;
+    bool reset = false;
+    for (std::uint64_t number = 0; number < FRAMES; ++number)
+    {
+        if (number == 5)
+        {
+            m_feed->activate(driven.handle(), *m_driven_ragdoll);
+        }
+        if (number > 10 && number % 12 == 0)
+        {
+            const std::uint32_t part = part_of(generator);
+            const Vector3 direction = normalized(Vector3{unit(generator), unit(generator) * 0.3F, unit(generator)});
+            const Vector3 point = m_driven_ragdoll->body(part).state().pose.position;
+            static_cast<void>(active.hit(part, point, direction * strength(generator)));
+            ++hits;
+        }
+        active.update(STEP);
+        static_cast<void>(update(number));
+        submit_frame();
+        reset = reset || active.report().reset;
+        for (std::uint32_t part = 0; part < m_driven_ragdoll->part_count(); ++part)
+        {
+            const physics::RigidBodyState state = m_driven_ragdoll->body(part).state();
+            ASSERT_TRUE(std::isfinite(state.pose.position.x) && std::isfinite(state.pose.position.y) && std::isfinite(state.pose.position.z))
+                << "frame " << number << ", part " << part;
+            if (number % 12 != 0)
+            {
+                fastest = std::max(fastest, length(state.angular_velocity));
+            }
+            ASSERT_GT(state.pose.position.y, -0.5F) << "frame " << number << ", part " << part << " fell through the floor";
+        }
+    }
+    EXPECT_GT(hits, 15U);
+    EXPECT_FALSE(reset) << "a guard reset the ragdoll";
+    EXPECT_LT(fastest, (ACTIVE_DESCRIPTION.maximum_angular_speed + 1.0F) * 3.0F);
+    std::println("{}: {} hits, fastest part {:.1f} rad/s, {}", physical_device().properties().name, hits, fastest,
+                 active.mode() == RagdollMode::PASSIVE ? "fell (limp)" : "standing");
+    EXPECT_TRUE(take_validation_messages().empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, GpuAdaptiveTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

@@ -310,6 +310,34 @@ the same submission; the ragdoll bridge (D8/D9) records its passes into the GPU 
   (RTX 5060) over 199 frames (with the read-back disabled it fails at the activation — checked); both ragdolls fall.
   `GpuRagdollsNeedAGpuWorldAndRoomInTheFeed` (refusals, room, checks).
 
+### AG6 as built (2026-11-26)
+
+- **The muscles in the evaluation pass**: `drive_muscles()` — `ActiveRagdollController::compute()` then `apply()` ported — by
+  the first invocation after the feed entries are written, before the pose read back: the bodies' states exported by the
+  last step and the evaluated pose (its part joints' model rotations now and last frame, kept per feed entry in the
+  resolver's ragdoll state buffer, 8 floats: the rotation, whether set; on the first entry the steps separated, the fall,
+  the standing height); the guards (non-finite states or joints separated `separation_steps` in a row → the bodies reset to
+  the evaluated pose at rest: the feed's POSE flag; angular speeds and speeds relative to the body clamped: its ANGULAR and
+  LINEAR flags), the fall (tilt or height: limp until `recover`), the stable PD muscles on the pair's reduced inertia shares
+  with the weight below each joint carried, the root assist's uniform field; forces and torques into the entries (FORCES).
+  Scratch in `model_rows` (13 vectors per part); the report into job word 15 (fallen, reset, clamped, saturated), read back
+  with the ADAPT outputs.
+- **The resolver**: `set_ragdoll_muscles(character, GpuMuscleFrame)` (the ActiveRagdollDescription's settings, the step's
+  seconds, ACTIVE or limp, recover, per part `GpuMusclePart`: mass, center of mass, inertia, parent part, frequency, damping
+  ratio, strength with the hit's weakening), `ragdoll_report()`; the ragdoll block grew to 27 header words and 21 per part.
+  `ActiveRagdollController::torque()` / `force()` (what compute() decided: the test's reference).
+- **Bridge** `GpuActiveRagdoll(feed, character, ragdoll, skeleton, description)`: the parents and mass properties once, then
+  per frame `update(seconds)` (the strengths' recovery from hits, as the controller's, and the settings sent); `hit()`
+  (the impulse and the weakening of the part and its neighbours), `strength()`, `set_mode()`, `mode()` (PASSIVE once the GPU
+  reported a fall), `recover()`, `report()`. `GpuRagdollFeed::resolver()`.
+- **Deviations**: the hits' weakening and recovery stay on the CPU (a few floats a frame); no level of detail (every frame);
+  the report has no largest error; a fall is known on the CPU frames_in_flight frames late.
+- **Tests** (× 2 GPUs): `ActiveRagdollMusclesAreTheControllersFromTheSameStates` — the GPU's forces and torques (the feed's
+  entries read back) against an `ActiveRagdollController` computing on the CPU from the same bodies' states and animated
+  poses every frame: within 7.8e-4 (Intel) and 9.3e-4 (RTX 5060) relative to the larger of the torque and
+  1 N·m over 139 frames; the root assist keeps it standing —, `RandomHitsNeverBreakAGpuActiveRagdoll` (19 hits of 40 to 160 N·s in 4 s: finite, above the floor, no reset, at most 89 rad/s between hits, still standing; dropping the carried weight on the GPU fails the first test at its second frame — checked).
+
+
 
 
 
