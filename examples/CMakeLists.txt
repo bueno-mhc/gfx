@@ -4,6 +4,12 @@
 # ==============================================================================
 include(GfxRuntimeDeployment)
 
+# A headless graphics program: the Game of Life on a compute queue, its generations copied out by a transfer queue and
+# drawn offscreen by the graphics queue, all read back and checked against the CPU (graphics only: no window).
+if(GFX_BACKEND_VULKAN)
+    add_subdirectory(headless)
+endif()
+
 # A window presenting Vulkan frames driven by a compile-time input schema (platform + graphics).
 if(GFX_BUILD_PLATFORM AND GFX_BACKEND_VULKAN AND (GFX_PLATFORM_BACKEND_SDL3 OR GFX_PLATFORM_BACKEND_GLFW))
     add_subdirectory(windowed)

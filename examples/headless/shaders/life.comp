@@ -1,0 +1,53 @@
+#version 460
+// One generation of Conway's Game of Life on a torus: each invocation counts the eight neighbors of its cell in the
+// source buffer and writes the cell's next state into the destination buffer (a word per cell, row by row: 1 alive,
+// 0 dead). A live cell with two or three live neighbors lives on, a dead cell with exactly three comes alive, every
+// other cell is dead next; rows and columns wrap around. Both buffers are named by their bindless indices: the shader
+// has no descriptor set of its own.
+#extension GL_EXT_nonuniform_qualifier : require
+
+// The bindless storage buffers as gfx declares them: set 0 (gfx::BINDLESS_SET), binding 3
+// (gfx::BindlessResourceKind::STORAGE_BUFFER), indexed by gfx::Buffer::bindless_index().
+layout(set = 0, binding = 3) buffer GfxStorageBuffer
+{
+    uint words[];
+} gfx_storage_buffers[];
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push
+{
+    uint source;      // bindless index of the buffer holding this generation
+    uint destination; // bindless index of the buffer receiving the next one
+    uint width;       // cells per row
+    uint height;      // rows
+} push;
+
+void main()
+{
+    const uvec2 cell = gl_GlobalInvocationID.xy;
+    if (cell.x >= push.width || cell.y >= push.height)
+    {
+        return;
+    }
+
+    // The eight neighbors, across the edges of the grid where needed.
+    uint neighbors = 0u;
+    for (uint row = push.height - 1; row <= push.height + 1; ++row)
+    {
+        for (uint column = push.width - 1; column <= push.width + 1; ++column)
+        {
+            if (row != push.height || column != push.width)
+            {
+                const uint x = (cell.x + column) % push.width;
+                const uint y = (cell.y + row) % push.height;
+                neighbors += gfx_storage_buffers[push.source].words[y * push.width + x];
+            }
+        }
+    }
+
+    // B3/S23.
+    const uint index = cell.y * push.width + cell.x;
+    const bool alive = gfx_storage_buffers[push.source].words[index] != 0u;
+    gfx_storage_buffers[push.destination].words[index] = (neighbors == 3u || (alive && neighbors == 2u)) ? 1u : 0u;
+}

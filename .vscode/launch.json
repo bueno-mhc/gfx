@@ -62,6 +62,34 @@
             "preLaunchTask": "gfx: Build Debug"
         },
         {
+            // The headless example (examples/headless): the Game of Life on the compute queue, read back through the
+            // transfer queue and drawn offscreen by the graphics queue, every generation and pixel checked against the
+            // CPU, with the Vulkan validation layers (the exit code is 1 on a difference or a validation error). Asks for
+            // the GPU; the picture is written to build/debug/headless_example.ppm.
+            "name": "gfx: Headless example",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/debug/examples/headless/gfx_headless_example.exe",
+            "args": ["--device", "${input:physicalDevice}", "--validation", "--image", "headless_example.ppm"],
+            "cwd": "${workspaceFolder}/build/debug",
+            "environment": [
+                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "_NO_DEBUG_HEAP", "value": "1" }
+            ],
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ],
+            "preLaunchTask": "gfx: Build Debug"
+        },
+        {
             // The windowed example (examples/windowed), with the Vulkan validation layers. Asks for the
             // platform backend; close the window (or press Escape, then Return) to end it.
             "name": "gfx: Windowed example",
@@ -322,6 +350,13 @@
         }
     ],
     "inputs": [
+        {
+            "id": "physicalDevice",
+            "type": "pickString",
+            "description": "Physical device of the headless example (its index in the Vulkan instance; on this laptop 0 is the Intel GPU, 1 the RTX 5060)",
+            "options": ["0", "1"],
+            "default": "1"
+        },
         {
             "id": "platformBackend",
             "type": "pickString",

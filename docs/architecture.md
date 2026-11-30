@@ -1,6 +1,6 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-11-27: the libraries, their modules, the
+This document describes the code as it is built, on 2026-11-30: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
 backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
 system (on the CPU and on the GPU), and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
@@ -22,6 +22,7 @@ consumer can name a backend type or include a native header through gfx.
 ```mermaid
 flowchart TB
     subgraph app["applications"]
+        headless["gfx_headless_example<br/>examples/headless (§3.5)"]
         example["gfx_windowed_example<br/>examples/windowed"]
         editor["gfx_ui_editor_example<br/>examples/ui_editor"]
         physics_example["gfx_physics_example<br/>examples/physics"]
@@ -70,6 +71,7 @@ flowchart TB
         core["gfx.core<br/>enums machinery, errors, handles,<br/>identifiers, types, native_window"]
         tables["gfx.core.slot_table, gfx.core.handle_table<br/>(backend utilities), gfx.core.shared_mutex"]
     end
+    headless --> gfx_module
     example --> bridge
     example --> ui_platform
     editor --> bridge
@@ -397,6 +399,38 @@ flowchart LR
     layout -- "validate_*_pipeline()" --> pipeline["pipeline creation<br/>(ShaderLayoutMismatchError)"]
     watch["Device::poll_shader_changes()<br/>(Debug)"] -- "changed file" --> module
 ```
+
+### 3.5 Without a window: the headless example
+
+`examples/headless` (`gfx_headless_example`) uses the graphics library alone: Conway's Game of Life on a 256 x 160 torus,
+advanced on the GPU and checked on the CPU. Its three shaders are built by `gfx_add_shaders()` into the module
+`headless.shaders`; its pipelines use the bindless pipeline layout (buffers named by bindless index in push constants).
+Each queue type has its own `FrameCommandPools`, and two timeline semaphores order the queues: the `FrameTimeline`'s
+(frame N done) and a compute timeline (frame N's generations done). One frame, and the picture after the last one:
+
+```mermaid
+sequenceDiagram
+    participant cpu as CPU
+    participant compute as compute queue
+    participant transfer as transfer queue
+    participant graphics as graphics queue
+    Note over cpu: frame N: FrameTimeline::begin_frame() waits for frame N - 2,<br/>whose cells the CPU then compares with its simulation
+    cpu->>compute: five dispatches of life.comp with barriers between them,<br/>the last generation copied into snapshot N mod 2,<br/>released to the transfer queue, compute timeline = N
+    cpu->>transfer: wait for compute timeline N, acquire the snapshot,<br/>copy it into readback N mod 2 (HOST_READ), frame timeline = N
+    compute-->>transfer: compute timeline N
+    Note over compute,transfer: frame N + 1's dispatches run while the transfer queue copies frame N
+    Note over cpu: after the last frame F, frame F + 1
+    cpu->>graphics: wait for compute timeline F, acquire the cells,<br/>draw them offscreen (dynamic rendering, bindless reads),<br/>copy the image into a readback buffer, frame timeline = F + 1
+    graphics-->>cpu: frame timeline F + 1: the CPU checks every pixel
+```
+
+Buffers move between queues by **ownership transfers** (a release barrier on one queue, the matching acquire on the other
+after a semaphore wait): `BufferBarrier::source_queue` and `destination_queue` name queue types, and the Vulkan backend
+turns them into queue family indices, or ignores them when both types run on one family. The same code therefore runs on
+the RTX 5060 laptop GPU (graphics, compute and transfer families 0, 2 and 1: real transfers, which the validation layers
+check) and on the Intel GPU (one family with one queue: plain barriers, the semaphores alone ordering the work, every
+signal submitted before the wait for it). Within the compute queue, each buffer remembers the `ResourceState` its last
+use left it in, and the next use derives its barrier from the pair, as a render graph would.
 
 ## 4. Platform library
 
@@ -1942,6 +1976,7 @@ flowchart TB
 | `tests/ui` | the atlas tools (every font format, decoder, generator and packer; reproducible bytes; the command-line tool), embedded atlases, text layout (bidi, fallbacks, shaping, breaking, the cache), the text editor, draw lists, the renderer on every GPU (shapes and text read back, text compared with the field evaluated on the CPU), the context under synthetic input (windows, widgets, tables, docking and layouts, navigation, shortcuts, the accessibility tree; drawn on every GPU), allocation counts (`operator new` replaced: none after the first frames), the platform adapter, a UI in visible windows, a UI Automation client reading the tree through AccessKit |
 | `tests/physics` | the primitives at compile time and against references, SIMD batches against the scalar code, shapes and shape queries against exact answers, GJK/EPA under random sweeps, spatial structures and broad phases against brute force, the cameras, debug drawing (meshes closed and on the surface, volumes converging), the structures' nodes covering their proxies, the world framework on a recording backend (edits in order, snapshots, the reader handshake, the error contract of every interface), integrators against analytic orbits, soft bodies with known outcomes, Box3D, the reference backend (its components replaced, its exact fall, user constraints), the GPU backend on every GPU (§8.6), the conformance suite (27 scenarios — stacks, pendulum periods, joints, friction, restitution, continuous bodies, events, triggers, queries, soft bodies, the same bits on one and four threads — on every simulating backend); the decoupling checks (link closures and imports) |
 | `tests/compilation` | code that must not compile (handle kinds that do not mix, draws on compute recorders, invalid input schemas, UI misuse such as sliders over booleans, ...) and a check that no enumerator collides with a platform macro |
+| `HeadlessExample.*` | the headless example on physical devices 0 and 1 with the validation layers: 16 frames of generations and the picture, every cell and pixel as the CPU computes them (§3.5; a missing device is skipped, label `example`) |
 | `WindowedExample.*` | the windowed example, 120 frames on each platform backend with the validation layers (label `example`) |
 | `PhysicsExample.*` | the physics example on Box3D, on the reference backend and on the GPU backend: four seconds of the scene on four threads, every check passing (label `example`) |
 | `PhysicsSandbox.*` | the physics sandbox's scripted runs, one with each physics backend, and its tour of every preset on every physics backend, with the validation layers (§9.4, label `example`) |

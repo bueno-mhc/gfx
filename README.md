@@ -25,7 +25,8 @@ to present frames.
 > parallel rendering passes, ray tracing, mesh shading, GPU-driven drawing, pipeline caches, frame
 > resources, profiling and crash diagnostics. The **Vulkan backend** implements all of it, presentation
 > to windows included. The SPIR-V toolchain (build-time compilation, reflection, Debug-only run-time
-> compilation and hot reload) is in place. The Direct3D 12 and Metal backends are stubs that throw
+> compilation and hot reload) is in place; the [headless example](#examples) exercises it without a window.
+> The Direct3D 12 and Metal backends are stubs that throw
 > "not implemented yet". The **platform library** is complete on its **SDL3 and GLFW** backends
 > (Win32, XCB, Cocoa and Web are reported as not built), and the [windowed example](#examples) runs on
 > both. The design and the decisions behind the platform library are in
@@ -1762,6 +1763,36 @@ The [physics comparison](#examples) shows two backends stepping one large scene 
 
 ## Examples
 
+`examples/headless` uses the graphics library on its own: no window, no platform library, no swapchain. Conway's Game
+of Life runs on a 256 x 160 torus on the GPU, and the CPU checks every generation it reads back:
+
+- each frame, the **compute queue** advances the cells five generations with `life.comp`, compiled at build time by
+  `gfx_add_shaders()`: it reads one storage buffer and writes the other, both named by their bindless indices in push
+  constants (no descriptor set of the example's own), with barriers between the dispatches; it copies the frame's last
+  generation into the frame's snapshot buffer, **releases** the snapshot to the transfer queue and signals a **timeline
+  semaphore** with the frame's number;
+- the **transfer queue** waits for that value, **acquires** the snapshot and copies it into the frame's `HOST_READBACK`
+  buffer, signaling the frame on the `FrameTimeline`; `FrameCommandPools` give each queue a command pool per frame in
+  flight, and an `Uploader` stages the first generation. When a frame's buffers come round again, the CPU compares its
+  cells with its own simulation (whose rule and wrapping are checked at compile time with a glider);
+- one more frame on the **graphics queue** acquires the last generation and draws it into an offscreen image with
+  **dynamic rendering** (a full-screen triangle whose fragment shader reads the cells from the bindless table), then
+  copies the image into a readback buffer: the CPU checks every pixel.
+
+The same code runs whatever queue families the GPU has: on the RTX 5060 laptop GPU the three queues are on three families
+and the ownership transfers are real; on the Intel GPU, whose one queue runs every queue type, the backend records them as
+plain barriers and the timeline semaphores alone order the queues.
+
+```bash
+build/debug/examples/headless/gfx_headless_example.exe --device 0 --validation --image life.ppm
+```
+
+`--device <index>` picks the GPU (the most capable one by default), `--frames <count>` the frames (16 by default),
+`--validation` enables the Vulkan validation layers (the exit code is then 1 if they report an error), and
+`--image <file.ppm>` writes the picture. The exit code is 1 when a generation or a pixel differs from the CPU's, and
+77 when the GPU asked for does not exist. CTest runs it on physical devices 0 and 1 with `--validation`
+(`HeadlessExample.Device0`, `.Device1`; a missing device is reported as skipped).
+
 `examples/windowed` is a complete program: a window (title, icon, size limits, resize handling), an
 input schema with three contexts declared at compile time, and Vulkan frames presented through
 `WindowSwapchain`. A square moves with W A S D, the arrow keys or a gamepad's left stick; Space or
@@ -2033,6 +2064,7 @@ gfx/
 ├── tools/                tetrahedralize.py: any surface mesh to a tetrahedral mesh for XPBD soft bodies;
 │                         coverage_summary.py: line coverage per source file from the coverage preset's build
 ├── benchmarks/animation/ gfx_animation_benchmark: raw sampling, the system, the adaptive layers; budgets, baseline, gate
+├── examples/headless/    the graphics library without a window: compute, transfer and graphics queues, checked readbacks
 ├── examples/windowed/    a window, compile-time input contexts and Vulkan presentation
 ├── examples/ui_editor/   an editor-like UI (docking, menus, a table, a text panel) drawn by a render thread
 ├── examples/physics/     a headless physics scene on Box3D, the reference backend or the GPU backend, with two cameras, checked
