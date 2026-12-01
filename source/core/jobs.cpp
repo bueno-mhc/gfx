@@ -38,6 +38,11 @@ JobScheduler::finish(JobTicket /*ticket*/)
 }
 
 void
+JobScheduler::reserve(std::uint32_t /*started*/)
+{
+}
+
+void
 InlineJobScheduler::parallel_for(std::uint32_t count,
                                  std::uint32_t minimum_range,
                                  const JobFunction& job)
@@ -80,10 +85,68 @@ struct ThreadJobScheduler::State
     std::atomic<std::uint32_t> done{0};
     std::exception_ptr failure{};
 
+    /// Slots waiting for a thread, oldest first: a ring that grows (doubling) only when full, so a steady flow of started
+    /// work allocates nothing (a std::deque allocated a block every 128 jobs and freed one every 128).
+    struct SlotQueue
+    {
+        std::vector<std::uint32_t> items{};
+        std::size_t head = 0;
+        std::size_t count = 0;
+
+        [[nodiscard]] auto empty() const noexcept -> bool
+        {
+            return count == 0;
+        }
+
+        void push_back(std::uint32_t slot)
+        {
+            // Full: a larger ring, oldest first from index 0.
+            if (count == items.size())
+            {
+                std::vector<std::uint32_t> grown(std::max<std::size_t>(16, items.size() * 2));
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    grown[index] = items[(head + index) % items.size()];
+                }
+                items = std::move(grown);
+                head = 0;
+            }
+            items[(head + count) % items.size()] = slot;
+            ++count;
+        }
+
+        [[nodiscard]] auto front() const noexcept -> std::uint32_t
+        {
+            return items[head];
+        }
+
+        /// Room for @p capacity slots (oldest first from index 0 when it grows).
+        void reserve(std::size_t capacity)
+        {
+            if (capacity <= items.size())
+            {
+                return;
+            }
+            std::vector<std::uint32_t> grown(capacity);
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                grown[index] = items[(head + index) % items.size()];
+            }
+            items = std::move(grown);
+            head = 0;
+        }
+
+        void pop_front() noexcept
+        {
+            head = (head + 1) % items.size();
+            --count;
+        }
+    };
+
     // Started work: slots (reused), the queue of slots waiting for a thread (under mutex).
     std::vector<Started> started{};
     std::vector<std::uint32_t> free_slots{};
-    std::deque<std::uint32_t> queue{};
+    SlotQueue queue{};
     std::uint32_t next_generation = 1;
 
     std::vector<std::jthread> workers{};
@@ -311,6 +374,21 @@ ThreadJobScheduler::finish(JobTicket ticket)
     {
         std::rethrow_exception(failure);
     }
+}
+
+void
+ThreadJobScheduler::reserve(std::uint32_t started)
+{
+    // New slots join the free list; the free list and the queue get room for every slot.
+    State& state = *m_state;
+    const std::scoped_lock lock{state.mutex};
+    state.free_slots.reserve(std::max<std::size_t>(started, state.started.size()));
+    while (state.started.size() < started)
+    {
+        state.free_slots.push_back(static_cast<std::uint32_t>(state.started.size()));
+        state.started.emplace_back();
+    }
+    state.queue.reserve(state.started.size());
 }
 
 } // namespace gfx

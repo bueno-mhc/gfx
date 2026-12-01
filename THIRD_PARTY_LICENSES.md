@@ -127,6 +127,7 @@ formats below into `.gfxanim` files at build time. Programs contain the assets i
 | Component | Version | License | Copyright |
 |---|---|---|---|
 | [GoogleTest](https://github.com/google/googletest) | 1.17.0 (or the system's) | BSD-3-Clause | 2008 Google Inc. |
+| [Google Benchmark](https://github.com/google/benchmark) | 1.9.5 | Apache-2.0 | 2015 Google Inc. |
 
 ## Fonts
 

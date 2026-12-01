@@ -604,6 +604,31 @@ function(gfx_require_zstd)
     message(STATUS "gfx: zstd 1.5.7 fetched and built as a static library")
 endfunction()
 
+# gfx_require_google_benchmark()
+#   Provides gfx::google_benchmark: Google Benchmark 1.9.5 (Apache-2.0), the micro benchmarks' harness (asset manager,
+#   docs/asset-manager-design.md §12). Fetched and pinned, built static without its own tests, installation or -Werror.
+function(gfx_require_google_benchmark)
+    if(TARGET gfx::google_benchmark)
+        return()
+    endif()
+    foreach(_gfx_option IN ITEMS BENCHMARK_ENABLE_TESTING BENCHMARK_ENABLE_INSTALL BENCHMARK_ENABLE_WERROR BENCHMARK_ENABLE_GTEST_TESTS
+                                 BENCHMARK_INSTALL_DOCS BENCHMARK_INSTALL_TOOLS BENCHMARK_ENABLE_DOXYGEN)
+        set(${_gfx_option} OFF CACHE BOOL "Set by gfx_require_google_benchmark()" FORCE)
+    endforeach()
+    set(BUILD_SHARED_LIBS OFF)
+    FetchContent_Declare(gfx_google_benchmark
+        URL https://github.com/google/benchmark/archive/refs/tags/v1.9.5.tar.gz
+        URL_HASH SHA256=9631341c82bac4a288bef951f8b26b41f69021794184ece969f8473977eaa340
+        SYSTEM)
+    FetchContent_MakeAvailable(gfx_google_benchmark)
+    _gfx_require_targets("Google Benchmark" benchmark::benchmark)
+    _gfx_exclude_from_modules(benchmark benchmark_main)
+    add_library(gfx_google_benchmark INTERFACE)
+    add_library(gfx::google_benchmark ALIAS gfx_google_benchmark)
+    target_link_libraries(gfx_google_benchmark INTERFACE benchmark::benchmark)
+    message(STATUS "gfx: Google Benchmark 1.9.5 fetched and built as a static library")
+endfunction()
+
 # gfx_require_sheenbidi()
 #   Provides gfx::sheenbidi: SheenBidi (Apache-2.0), the Unicode bidirectional algorithm (UAX #9) and
 #   script runs (UAX #24). An installed SheenBidi is used when present; otherwise release 3.0.0 is

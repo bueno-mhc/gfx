@@ -1,0 +1,789 @@
+# gfx assets: asset manager, cooker, virtual textures, virtualized geometry and world streaming — architecture, decisions and plan
+
+Status: **answers given 2026-11-30: every question of §14 as recommended** ("Answer them as recommended. Consider
+everything referencing the gfx engine": every reference of the prompt to the engine — `ren`, its renderer, its modules — is
+read as gfx). Phases are validated one by one (Q1). **AM0 accepted with its 6 deviations (2026-11-30).** The user then asked
+(2026-11-30) to assume everything as recommended, commit and push after each phase and go on without waiting for feedback.
+
+The request (prompt file "Asset Manager: Production Implementation Prompt", 2026-11-28, sixteen sections): a production asset
+management system that is the single path by which every module loads, caches, streams and releases data, with three pillars
+in priority order — (1) virtual textures (sparse, tile-streamed, up to 256k × 256k texels, driven by GPU feedback), (2)
+virtualized geometry (meshlet clusters in a LOD DAG streamed in pages, no seams, holes or popping, the previous LOD kept on
+failure), (3) world streaming (cells, predictive prefetch, bounded per-frame cost, large-world coordinates) — and every other
+asset type (textures, meshes, audio, materials, shaders, physics data, blobs) on the same core; an offline cooker whose
+importers are glue over permissively licensed libraries; residency under hard budgets; measured performance (micro benchmarks,
+a `worldsim` harness, `PERFORMANCE.md`); robustness under concurrency and hostile input.
+
+The prompt was written for another code base: an OpenGL 4.5 renderer called `ren`, plain C++20 without exceptions, headers
+under `include/am/`, Linux first. This document maps it onto gfx as it is (§1.2), proposes the libraries, formats and phases,
+and lists the decisions that are the user's (§14). It follows the prompt's own rules where they do not contradict the
+project's: standards first, one loading path, never stall the caller, generation-checked handles, measured claims.
+
+| Prompt section | Where it lands |
+|---|---|
+| 1–2 Objective, baseline | §1 (overview, where the prompt meets the project, scope) |
+| 3 Architecture and layout | §2 (targets, layout, names) |
+| 4 Core system | §3 |
+| 5 Import, cooking, storage | §4 (storage), §5 (import and cooking) |
+| 6 Residency | §6 |
+| 7 Virtual textures | §7 |
+| 8 Virtualized geometry | §8 |
+| 9 World streaming | §9 |
+| 10 Other asset types; 14 migration | §10 |
+| 11 Robustness; 15 testing | §11 |
+| 12–13 Performance, profiling | §12 |
+| 16 Phases and output rules | §15 (phases AM0–AM10) |
+
+---
+
+## 1. Overview
+
+### 1.1 What is proposed
+
+Libraries in their own CMake targets, so that what does not need the GPU, physics or the importers does not link them:
+
+- **`gfx::assets`** — the runtime, on core and the profiler only (zstd, LZ4 and xxHash private): foundation (lock-free MPMC
+  queue, SPSC rings, epoch reclamation, `Task<T>` coroutines, arenas and size-class pools), storage (virtual filesystem with
+  mounts and overlays, the pack format, IO backends, chunked compression, checksums), core (registry, asset table, state
+  machine, request scheduler, dependency graph, residency manager and governor), pipeline (IO → decompress → decode →
+  upload → publish, with budgets, priorities, cancellation and deduplication) and the CPU side of the pillars (page tables,
+  tile and page residency, request scoring, cell streaming). GPU work goes through the narrow **`GpuSink`** interface; the
+  library includes no graphics header. `NullGpuSink` and a latency-injecting `SimulatedGpuSink` serve tests and benchmarks.
+- **`gfx::assets_graphics`** — the bridge to the graphics library: `GraphicsGpuSink` over `gfx.interface` (staging ring,
+  copies, timeline fences, sparse commit through `Queue::bind_sparse`, timestamps through `GpuTimer`), the GPU objects of
+  textures, meshes and shaders, feedback readback for virtual textures and geometry, and GLSL include files
+  (`gfx/assets/virtual_texture.glsl`, `gfx/assets/cluster_hierarchy.glsl`) for the application's shaders.
+- **`gfx::assets_physics`** — physics data asset types (hulls, triangle meshes, height fields, compounds, soft-body
+  descriptions, tetrahedral meshes) and cell activation into a `gfx::physics::PhysicsWorld`.
+- **`gfx::asset_import`** — build-time only (never linked into applications except Debug hot reload): importer interfaces and
+  intermediate representations per kind, importer adapters over the libraries of §5, encoders, the cooked-format writers, the
+  derived-data cache; tools `gfx_asset_cooker` and `gfx_asset_inspector`; CMake function `gfx_add_assets()`.
+- Small bridges for the existing formats (§10): animation (`.gfxanim`) and UI font atlases (`.uiatlas`) as asset types.
+
+The runtime reads only cooked, versioned data, in place where the format allows (views, no parse step), and the per-frame
+paths (request, resolve, pump, residency, page-table updates, cell activation slices) allocate nothing after warm-up,
+checked by allocation tests as the UI, Vulkan, GPU physics and animation paths are.
+
+### 1.2 Where the prompt meets the existing project
+
+| # | Prompt | Situation in the code | Recommendation |
+|---|---|---|---|
+| 1 | C++20 (§2) | C++23 everywhere: modules, `import std`, concepts, consteval, `std::expected`, `std::mdspan` | C++23 modules, as every library (Q2). |
+| 2 | No exceptions, no RTTI, an own `Result<T, E>` (§2, §11) | User decision (step 2c): **keep exceptions**; `std::expected` for normal outcomes (swapchain acquire, queries, atlas parsing); errors are `gfx::Error` subclasses with descriptive messages; one `dynamic_cast` (`gpu_world_services()`) | Request, resolve, state and pump paths `noexcept`; a load failure is the `FAILED` state + the placeholder; readers, loaders and importers return `std::expected`; exceptions only for misuse at setup (registration, configuration, missing GPU features), as in every gfx library; asset type ids are consteval hashes, no RTTI in the library (Q3). |
+| 3 | GCC 12+, Clang 15+, MSVC 19.35+; presets ASan+UBSan, TSan, RelWithDebInfo (§2) | GCC 16 (MSYS2 UCRT64) only; presets debug, release, profile, coverage; **MinGW GCC ships no sanitizer runtime** (no libasan/libubsan/libtsan in ucrt64, checked); Clang 22 is packaged, not installed; MSVC, Clang and Linux are the project's step 6 (CI) | GCC 16 now; sanitizers, Clang, MSVC and Linux with step 6; substitutes meanwhile (§11, Q4). |
+| 4 | Linux and Windows first; io_uring, overlapped IO, `pread` pool (§2, §5) | Windows 11 only, no Linux machine | Overlapped unbuffered IO on an IO completion port, a thread-pool backend, memory-mapped packs; io_uring behind the same interface when a Linux machine or CI exists — not written blind (Q5). |
+| 5 | `IGpuSink` over `ren` (OpenGL 4.5 AZDO, ARB_sparse_texture, ARB_bindless_texture); headless GL integration tests (§2, §15) | **No OpenGL anywhere.** The graphics library is the abstraction (Vulkan backend): bindless by default, timeline semaphores, `TransientBufferAllocator`, `Uploader`, `FrameTimeline`, `Deleter`, sparse images bound tile by tile (`ImageCreationOption::SPARSE_RESIDENCY`, `Queue::bind_sparse`, `sparse_image_requirements()` — `VulkanSparseTest` passes on **both** GPUs), `GpuTimer` | `GpuSink` implemented over gfx in `gfx::assets_graphics`; "with and without sparse/bindless" becomes Vulkan tests on both GPUs with validation, plus the device features turned off (Q6). |
+| 6 | 64-bit handles, top 8 bits generation, the `ren` convention (§2, §4) | Core `gfx::Handle<Tag>`: **32 bits = 24-bit slot + 8-bit generation**, `HandleIssuer`, `std::hash`, formatter; `SlotTable` (lock-free lookups, chunks of 4096, FIFO reuse past a threshold) used by every library | Core `Handle<Tag>` (same generation width, 16.7 M live assets) (Q7). |
+| 7 | `include/am/…` headers, `src/`, `tools/`, `bench/` (§3) | `source/<library>/` with `.cppm` modules; `.hpp` only for macros or std-free bridges to C headers; `benchmarks/`, `tools/`, `tests/<library>/` | `source/assets/…` (§2.2). |
+| 8 | Names `am`, `vt`, `geo`, `Ir`, `IGpuSink`, `Priority::High`, `Unloaded`, `Result`, `am-inspect`, `worldsim` | Conventions (CLAUDE.md §3): full words, no `I` prefix, snake_case functions, enumerators SCREAMING_SNAKE_CASE in one `enums.cppm` per library | The names of §2.3. |
+| 9 | Tracy behind a switch; a ring-buffer tracer exporting Chrome JSON (§2, §13) | `gfx::profiler`: scopes, counters, Chrome JSON and binary traces, percentiles, calibrated GPU timestamps (`gfx::profiler_graphics`), compiled out with `GFX_PROFILER=OFF` | `gfx::profiler`; Tracy not added. |
+| 10 | `IJobSystem`, work-stealing pool | `gfx.core.jobs`: `JobScheduler` (`parallel_for`, `start`/`finish`), `InlineJobScheduler`, `ThreadJobScheduler` | Decode jobs on the application's `JobScheduler`; IO and the owning thread are separate. |
+| 11 | Structured leveled logging, a ring of recent failures (§11, §14) | `gfx.core.log` (severity, sinks, bounded ring, no allocation) | Used; the failure ring is an asset-manager structure on top. |
+| 12 | XXH3 hashing | Core `xxhash64` (constexpr, used by the atlas and animation formats); MSYS2's xxHash 0.8.3 is installed but not used | xxHash 0.8.3 fetched (BSD-2-Clause) for XXH3 at run time; `xxhash64` stays for compile-time checks of embedded data. |
+| 13 | zstd, LZ4 | zstd 1.5.7 fetched (UI atlases) | zstd reused; LZ4 1.10 fetched (BSD-2-Clause). |
+| 14 | Google Benchmark, libFuzzer (§2, §13, §15) | Own benchmark harnesses with per-machine baselines and a 5 % gate (physics, animation); an own deterministic mutation fuzzer (`gfx_animation_fuzz_tests`); libFuzzer needs Clang | Google Benchmark fetched for the micro benchmarks (Apache-2.0), gates in the project's harness style; the own fuzzer with checked-in corpora (Q4). |
+| 15 | CI: regression gates, lint, SPDX SBOM, nightly fuzzing (§13, §14) | No CI yet (step 6) | Each one a CTest test now (lint, license audit, SBOM generation, determinism, gates opt-in), CI wiring later (Q15). |
+| 16 | "The existing offline virtual-geometry DAG builder" (§2, §8) | **None in the project** (no meshlet, cluster or LOD code) | meshoptimizer's `clusterlod.h` behind `ClusterLevelOfDetailBuilder`; other builders later on request (Q11). |
+| 17 | "The existing GPU feedback pass" for virtual textures (§2, §7) | **None**; there is no renderer in gfx | GLSL includes (sampling with fallback + feedback append) and feedback readback in the bridge; the example's renderer uses them (Q11). |
+| 18 | "The XPBD physics module (its collision and constraint data become asset types)" (§2) | `gfx::physics`: hulls (compile-time or `HullShape::from_points`), triangle meshes with `StaticBvh`, height fields over `std::mdspan`, compounds, soft-body descriptions and presets, tetrahedral meshes (`tools/tetrahedralize.py`, `read_tetgen_mesh()`); GPU XPBD backend | Physics data asset types in `gfx::assets_physics`; colliders made at cell activation. |
+| 19 | Migrate "renderer textures and meshes, deferred engine GBuffer resources, physics, audio"; lint on `fopen`, `ifstream`, `stbi_load` (§14) | No renderer, no deferred engine, no audio. File reads today: `AnimationLibrary::add_asset_file` (+ polling hot reload), `FontAtlas::load_file`, the font source reader of the atlas tools, Debug GLSL sources (shader compiler, shader hot reload), pipeline-cache files (GPU XPBD), profiler traces, device-fault reports, the tools; `decode_image()` (stb_image on bytes the application gives, for icons and cursors) | Q9. |
+| 20 | Scene importers: fastgltf or cgltf, Assimp, ufbx (§5) | `gfx::animation_import`: `ImporterRegistry`, `ImporterPlugin`, `ImportedScene`, adapters over **cgltf, ufbx and assimp 6.0.6** (fetched, pinned; guards for assimp's crashes found by the fuzzer) | Generalize them into the cooker's scene kind; the animation compiler consumes the scene IR (Q10). |
+| 21 | Texture, image, audio, geometry libraries (§5) | MSYS2 offers meshoptimizer 1.1, KTX-Software 4.4.0, OpenImageIO 3.1, OpenEXR 3.4, libtiff 4.7.1, LZ4 1.10, Draco 1.5.7, DirectXTex 2.0.9, opus 1.6.1, opusfile 0.12, fastgltf 0.9, Google Benchmark 1.9.5. **MSYS2's OpenImageIO depends on ffmpeg, libraw and libheif (LGPL/GPL); its libtiff on jbigkit (GPL-2.0)** — the allow-list forbids them, transitively | Every library fetched, pinned (tag + SHA-256) and built with controlled options, as the project does; OpenImageIO not adopted (§5.3, Q8). |
+| 22 | Shaders: glslang or shaderc, SPIRV-Cross, an optional GL program-binary cache (§5, §10) | `gfx_add_shaders()` (glslang at build time, reflection by SPIRV-Cross), Debug run-time compilation and hot reload, Vulkan `PipelineCache` | The shader asset type = SPIR-V + reflection from those tools; the program-binary cache is the pipeline cache. |
+| 23 | Materials (§10) | No material system | A minimal material blob (glTF PBR parameters + references); the example consumes it. |
+| 24 | Large-world coordinates, origin rebasing hooks (§9) | Core math, physics and camera are `float` | `WorldPosition` (64-bit cell indices + float offset) in `gfx::assets`; camera-relative transforms handed to graphics and physics; rebasing is the application's (hook) (Q13). |
+| 25 | `Task<AssetRef<Mesh>>` coroutines (§4) | No coroutine in the project | A minimal `Task<T>` in `gfx::assets` (risk §13). |
+| 26 | Lock-free MPMC queue, SPSC rings, epoch reclamation (§3, §11) | SPSC: platform `EventChannel`, profiler `RecordRing`; no MPMC; no epochs | New in the foundation (bounded MPMC after Vyukov; epochs tied to the frame index). |
+| 27 | JSON configuration (§14) | nlohmann 3.12 through plain-TU SAX readers (input bindings, docking layouts, animation settings) | Same pattern for `AssetManagerConfiguration` and `.meta` sidecars. |
+| 28 | File watcher (inotify, ReadDirectoryChangesW) (§14) | Shader and animation hot reload poll `last_write_time` | `ReadDirectoryChangesW` in a plain TU (Windows), polling elsewhere. |
+| 29 | Reference machine: 8 cores, NVMe, discrete GPU (§12) | i9-14900HX (24 cores, 32 threads), 15.6 GB RAM, one NVMe SSD (Micron, 477 GB, 193 GB free), RTX 5060 Laptop (mesh shaders, sparse), Intel UHD (sparse, **no mesh shaders** — the mesh tests skip there) | This laptop, recorded in each report (Q16). |
+| 30 | "Deliver complete files per phase" | Project rule: step by step; each step compiled, tested in Debug and Release on both GPUs, reported, validated; the user commits | Phases AM0–AM10 (§15). |
+
+### 1.3 Scope
+
+**In**: everything §1.1 lists, the eleven phases of §15, the example application, the documents.
+**Out** unless asked later (Q20): a renderer library (the example has its own drawing code, as the physics sandbox does),
+audio mixing and output devices, scripting, networking, OpenUSD and 3D Tiles importers, DirectStorage, an io_uring backend
+written without a Linux machine, mobile targets (ASTC is cooked and tested on the Intel GPU, which samples it).
+
+---
+
+## 2. Modules
+
+### 2.1 Targets and dependencies
+
+| Target | Depends on | Content |
+|---|---|---|
+| `gfx::assets` | `gfx::core`, `gfx::profiler`; private zstd, LZ4, xxHash, nlohmann (plain TU) | foundation, storage, core, pipeline, residency, CPU side of the pillars, `GpuSink` + `NullGpuSink` + `SimulatedGpuSink`; **decoupled** from graphics, platform, UI, physics, animation (`gfx_require_decoupled`, import scan CTest) |
+| `gfx::assets_graphics` | `gfx::assets`, `gfx` (graphics), `gfx::profiler_graphics`; private libktx (KTX2 reading) | `GraphicsGpuSink`, texture/mesh/shader GPU objects, feedback readback, GLSL includes |
+| `gfx::assets_physics` | `gfx::assets`, `gfx::physics_components` | physics data asset types, cell activation into a world |
+| `gfx::assets_animation`, `gfx::assets_ui` | `gfx::assets` + the library | `.gfxanim` and `.uiatlas` asset types (small) |
+| `gfx::asset_import` (tools only) | `gfx::assets`; private: cgltf, ufbx, assimp, Draco, meshoptimizer, stb_image, OpenEXR, libtiff, DirectXTex, KTX-Software (basisu, astcenc), dr_libs, stb_vorbis, opus/opusfile/libogg, glslang, SPIRV-Cross | importer interfaces, IRs, adapters, encoders, writers, derived-data cache |
+| executables | | `gfx_asset_cooker`, `gfx_asset_inspector`, `gfx_world_simulation`, `gfx_asset_benchmark` (micro), `examples/assets` |
+
+Options: `GFX_BUILD_ASSETS` (ON), `GFX_BUILD_ASSET_IMPORT` (ON), `GFX_BUILD_ASSET_TOOLS` (ON); the profiler's
+`GFX_PROFILER` switches the instrumentation.
+
+### 2.2 Layout
+
+```text
+source/assets/
+  CMakeLists.txt  enums.cppm handles.cppm errors.cppm assets.cppm (umbrella gfx.assets)
+  foundation/     queues (MPMC, SPSC), epochs, task (coroutines), arenas, size-class pools, histograms
+  storage/        virtual_filesystem, pack (format, reader, writer), compression, io (backend interface, completion-port
+                  backend + overlapped_io.hpp/.cpp plain TU, thread-pool backend, memory-mapped packs), checksums
+  core/           guid, asset table (structure of arrays), registry, state machine, requests, bundles, dependency graph
+  pipeline/       stages, scheduler, budgets, upload queue, publication
+  residency/      budgets, clock lists, providers, governor, accounting
+  virtual_texture/ page table, tile cache, feedback, scoring, VT pack reader
+  geometry/       geometry pack reader, cluster hierarchy, page pool, residency bitset, requests, failure states
+  world/          WorldPosition, cells, manifests, sources, streamer, activation slices
+  types/          texture, mesh, audio, material, shader, blob (CPU sides)
+  gpu/            gpu_sink.cppm, null and simulated sinks
+  graphics/       gfx::assets_graphics (+ shaders/include/gfx/assets/*.glsl)
+  physics/        gfx::assets_physics
+  import/         gfx::asset_import: interfaces, IRs, registry, conformance harness, importers/<kind>/<library>/, encoders/,
+                  writers/, derived_data_cache/, tools/{cooker, inspector}
+tests/assets/     unit/ concurrency/ storage/ pipeline/ importers/ (conformance) golden/ chaos/ fuzz/ (corpora) gpu/
+benchmarks/assets/ micro (Google Benchmark) and world_simulation/
+examples/assets/  the example application
+docs/             asset-manager-design.md (this), asset-formats.md, asset-migration.md; architecture.md and PERFORMANCE.md
+                  gain sections; THIRD_PARTY_LICENSES.md gains every new library
+```
+
+The prompt's `ARCHITECTURE.md`, `FORMATS.md`, `PERFORMANCE.md`, `MIGRATION.md` map onto `docs/architecture.md` (a new
+section), `docs/asset-formats.md`, `docs/PERFORMANCE.md` (a new section) and `docs/asset-migration.md`.
+
+### 2.3 Names (prompt → proposed)
+
+| Prompt | Proposed |
+|---|---|
+| namespace `am` | `gfx::assets` |
+| `AssetId` (128-bit GUID) | `AssetGuid` (GUID is an allowed acronym; core's `Identifier<Tag>` is a 32-bit name hash, another thing) |
+| `Handle<T>`, `AssetRef<T>` | `AssetHandle<T>` (= `gfx::Handle<AssetTag<T>>`), `AssetReference<T>` |
+| `AssetState::Unloaded … Evicting` | `AssetState::UNLOADED, QUEUED, READING, DECODING, UPLOADING, READY, FAILED, EVICTING` |
+| `Priority::Critical … Prefetch` | `RequestPriority::CRITICAL, HIGH, NORMAL, LOW, PREFETCH` |
+| `Result<T, E>`, `Error` | `std::expected<T, AssetError>`; `AssetError {AssetErrorCode, static message, AssetGuid}` |
+| `IGpuSink`, `NullGpuSink`, latency fake | `GpuSink`, `NullGpuSink`, `SimulatedGpuSink` |
+| `IResidencyProvider`, governor | `ResidencyProvider`, `ResidencyGovernor` |
+| `IJobSystem` | core `JobScheduler` |
+| `AssetTypeDescriptor` | `AssetTypeDescription` |
+| `VirtualTextureProvider`, `GeometryPageProvider`, `WorldStreamer`, `StreamingSource`, `IWorldStateProvider` | same, `WorldStateProvider` |
+| `WorldPos` | `WorldPosition` |
+| `IClusterLodBuilder`, `IClusterCodec` | `ClusterLevelOfDetailBuilder`, `ClusterCodec` |
+| `IImporter<Ir>`, `SceneIr`, `TextureIr` … | `Importer<Imported>`, `ImportedScene` (the animation importer's name), `ImportedTexture`, `ImportedAudio`, `ImportedShader`, `ImportedMaterial`, `ImportedPhysics`, `ImportedWorld`, `ImportedBlob` |
+| `Kind`, `ImportError` codes | `ImportKind::SCENE …`; `ImportErrorCode::UNSUPPORTED, NOT_THIS_FORMAT, CORRUPT, TRUNCATED, LIMIT_EXCEEDED, INPUT_OUTPUT, CANCELLED, INTERNAL` |
+| `ITiledImageSource` | `TiledImageSource` |
+| GeoPack, VT tile pack, world manifest, pack | `GeometryPack` (`.gfxgeometry`), `VirtualTexturePack` (`.gfxvt`), `WorldManifest` (`.gfxworld`), `AssetPack` (`.gfxpack`) |
+| `am-inspect`, `worldsim`, cooker, `vt_validate`, `geo_validate` | `gfx_asset_inspector` (with `validate-virtual-texture` and `validate-geometry` commands), `gfx_world_simulation`, `gfx_asset_cooker` |
+| trace zones `am.io.read`, `am.decode.zstd`, `am.vt.feedback`, `am.geo.page_upload`, `am.world.activate` | the project's style: "Assets: read", "Assets: zstd decompression", "Assets: virtual texture feedback", "Assets: geometry page upload", "Assets: world activation" |
+
+---
+
+## 3. Core
+
+### 3.1 Identity and handles
+
+- **`AssetGuid`**: 128 bits, stored in cooked metadata and `.meta` sidecars, never a path; a redirect table (old GUID or path
+  hash → GUID) survives renames and deletions.
+- **Asset table**: one slot per asset, structure of arrays. The **hot word** of a slot is 8 bytes — generation (8 bits), state
+  (8 bits), flags (16 bits), payload index (32 bits) — so a 64-byte line holds eight slots, as the prompt asks. Resolution =
+  one 8-byte acquire load + one generation compare + the payload address (type's payload base + index × stride): wait-free.
+  Reference counts, versions and timestamps are separate aligned arrays; path, error and statistics are cold arrays.
+- **`AssetHandle<T>`** (weak, 32-bit core handle) and **`AssetReference<T>`** (strong: intrusive atomic count in the slot's
+  count array, released by its destructor). A stale handle resolves to the placeholder, counts a stale hit, never undefined
+  behavior. Freed slots return through the core table's FIFO reuse with a generation bump (FIFO past a threshold delays the
+  8-bit generation's wrap). Zero-count assets stay cached until budget pressure (soft eviction).
+- **Epochs**: payload memory and slot reuse are reclaimed only when every reader thread has passed the frame in which the slot
+  was retired (epoch per frame index); a pointer resolved within a frame stays valid for that frame.
+
+### 3.2 State machine and placeholders
+
+`UNLOADED → QUEUED → READING → DECODING → UPLOADING → READY`, `FAILED` from any loading state (code, message, path on the
+slot), `READY → EVICTING → UNLOADED`. Transitions are checked in Debug (an illegal transition is a library defect: a test
+fails). Every type registers a placeholder (checker texture, unit cube, silence, default material, error shader, empty
+blob); `get()` never returns null for a valid handle. Progressive types (virtual textures, geometry) expose their coarse
+representation instead.
+
+### 3.3 Request API (the prompt's shape in the project's names)
+
+```cpp
+import gfx.assets;
+using namespace gfx::assets;
+
+AssetManager manager{AssetManagerDescription{.configuration = configuration, .jobs = &scheduler, .gpu = &sink}};
+
+AssetReference<Texture> texture = manager.request<Texture>(guid, {.priority = RequestPriority::HIGH, .deadline_frames = 3});
+const Texture& view = manager.get(texture);      // never null: the placeholder until READY
+AssetState state = manager.state(texture);        // QUEUED … READY / FAILED
+
+Bundle bundle = manager.request_bundle(guids, RequestPriority::CRITICAL);   // load, observe, pin as a unit
+BundleProgress progress = manager.progress(bundle);                          // {ready, total, bytes_ready, bytes_total}
+
+Task<AssetReference<Mesh>> loading = manager.load_async<Mesh>(guid);        // tools and loading screens
+manager.pump(frame_index);                                                   // owning thread, once per frame
+```
+
+Requests are deduplicated by (GUID, variant) in a lock-free open-addressing map; a duplicate with a higher priority raises
+the queued one; a request dropped before its IO starts costs nothing; `request_batch(span)` enters N requests with one
+atomic enqueue.
+
+### 3.4 Pipeline and threads
+
+```mermaid
+flowchart LR
+    caller["any thread: request / get / release"] --> requests["MPMC request queue"]
+    requests --> owner["owning thread: pump()"]
+    owner --> io["IO thread: sorted, coalesced, overlapped reads"]
+    io --> workers["job scheduler: decompress, decode, transform"]
+    workers --> completions["SPSC completion rings"]
+    completions --> owner
+    owner --> gpu["GpuSink: staging, copies, fences"]
+    gpu --> owner
+```
+
+`pump(frame)` admits new requests (dependencies resolved, IO batched by pack offset), takes completions, records uploads
+under the per-frame byte and time budget, checks fences, publishes (release store of the state), notifies dependents,
+processes evictions and advances the epoch. Workers write only their request's scratch and single-writer completion slots;
+no callback runs on a worker. No stage blocks on another stage's queue.
+
+### 3.5 Dependencies and registries
+
+- Cooked metadata declares dependencies (material → textures and shader, mesh → material, cell → bundles) as static CSR
+  adjacency in the pack; loads in topological order; cycles are cook errors and guarded at run time; READY when the hard
+  dependencies are READY; soft dependencies (finer mips, finer LODs) never block; releasing a root releases its subtree.
+- `AssetTypeDescription` (type id = consteval hash of the type name, loader function table of plain function pointers,
+  placeholder factory, residency provider, accepted format versions) registered at start-up: a new type is one call, no core
+  change. Loaders are pure functions from bytes to decoded data, runnable on any worker.
+
+---
+
+## 4. Storage
+
+- **Virtual filesystem**: mounts in explicit overlay order (base, DLC, patch, mod, loose development files); normalized UTF-8
+  paths, lookup by 64-bit path hash then verification, case-insensitive everywhere, path traversal rejected (`..`, absolute
+  paths, drive letters), Windows long paths; lock-free reads after mounting.
+- **`AssetPack` (`.gfxpack`)**: 64-byte header (magic, version, endianness tag, section table), sorted TOC (path hash and GUID
+  indexes, binary search), chunk table, 64-bit offsets, 64-byte chunk headers and 4 KiB-aligned data so packs can be mapped
+  and read unbuffered. Files in streaming order: each world cell's unique assets contiguous along a Hilbert curve, shared assets
+  in common packs, optional duplication of hot shared data into region packs. An optional prefetch-length hint per entry
+  (the geometry pack's first read, §8).
+- **Compression**: zstd (level per type, trained dictionaries for small chunks) for cold data, LZ4 for latency-critical
+  chunks; chunks of 64–256 KiB so reads are partial and decompression parallel; decompression straight into the destination
+  (staging) memory; an expansion-ratio limit.
+- **IO backends** (`IoBackend`): **completion-port backend** (overlapped `ReadFile` with `FILE_FLAG_NO_BUFFERING` when aligned,
+  queue depth ≥ 8, batched submission), **thread-pool backend** (portable), **memory-mapped packs** for small read-mostly
+  data, and a **fault-injecting backend** wrapping any of them for chaos tests (errors, corrupt bytes, latency). Requests sorted
+  by offset, adjacent ranges coalesced under a gap threshold, 4 KiB-aligned. `<windows.h>` lives in a plain TU behind a
+  std-free header (toolchain defect 2).
+- **Integrity**: per-chunk XXH3; optional pack signature (an Ed25519 signature needs a library: deferred, §14 Q20); a corrupt
+  chunk marks the asset `FAILED`, serves the placeholder, logs once, optionally retries; never a crash.
+
+---
+
+## 5. Import and cooking
+
+### 5.1 Importer interface (one per kind)
+
+The prompt's interface in the project's form; no third-party header in the interface or IR modules:
+
+```cpp
+export namespace gfx::assets::import
+{
+struct ImporterInformation
+{
+    std::string_view identifier;                    // "texture.stb_image"
+    ImportKind kind = ImportKind::TEXTURE;
+    Version importer_version{};                     // part of the derived-data cache key
+    std::string_view library;
+    std::string_view library_version;
+    std::string_view license;                       // SPDX identifier, checked against the allow-list
+    std::span<const std::string_view> extensions;
+    std::span<const MagicBytes> magics;
+    ImporterCapability capabilities = ImporterCapability::NONE;
+};
+
+struct ImportContext
+{
+    FileSource& files;                              // external references only through this
+    Diagnostics& diagnostics;                       // one warning per dropped feature
+    std::stop_token cancel;
+    std::pmr::memory_resource& memory;              // bounded by the cooker's budget
+    const ImportLimits& limits;                     // sizes, expansion ratio, nesting depth
+};
+
+template<class Imported>
+class Importer
+{
+public:
+    virtual ~Importer() = default;
+    [[nodiscard]] virtual auto information() const noexcept -> const ImporterInformation& = 0;
+    [[nodiscard]] virtual auto probe(std::span<const std::byte> head, std::string_view path) const noexcept -> ProbeResult = 0;
+    [[nodiscard]] virtual auto import(ByteSource& source, const ImportSettings<Imported>& settings, ImportContext& context)
+        -> std::expected<Imported, ImportError> = 0;   // never throws across the interface
+};
+
+class TiledImageSource                              // sources too large to load whole (virtual textures)
+{
+public:
+    virtual ~TiledImageSource() = default;
+    [[nodiscard]] virtual auto information() const noexcept -> ImageInformation = 0;
+    [[nodiscard]] virtual auto read_tile(TileCoordinate tile, std::span<std::byte> out) -> std::expected<void, ImportError> = 0;
+};
+}
+```
+
+IRs are plain structs of arrays (serializable, relocatable, no pointers into library memory), normalized at the boundary:
+right-handed, Y-up, meters, counter-clockwise front faces, top-left image origin, explicit color space, unit normals. Selection
+by kind, extension and `probe()` in a configurable order, pinnable per project or `.meta`; `NOT_THIS_FORMAT`/`UNSUPPORTED`
+try the next candidate; every choice logged. A shared **conformance suite per kind** (golden-IR corpus, truncated and corrupted
+inputs, limits, cancellation, determinism, concurrency, fuzzing) accepts an adapter; **swap tests** cook one corpus through
+overlapping adapters and diff (images: stb_image ↔ DirectXTex; glTF: cgltf ↔ assimp), differences documented. An
+**out-of-process proxy** (the IR is serializable) runs any adapter in a job object with memory and time limits, for untrusted
+content.
+
+### 5.2 Kinds and first adapters
+
+| Kind | IR | First adapters |
+|---|---|---|
+| Scene | `ImportedScene` (nodes, meshes, materials, skeletons, animations, instances, lights, cameras) | `scene.cgltf` (+ Draco for KHR_draco_mesh_compression, meshoptimizer for EXT/KHR_meshopt_compression), `scene.assimp` (long tail), `scene.ufbx` (FBX, OBJ) |
+| Texture | `ImportedTexture` (size, mips, layers/faces/depth, `Format` values = Vulkan formats, color space, pixels or blocks) | `texture.stb_image` (PNG, JPEG, TGA, BMP, HDR), `texture.openexr`, `texture.directxtex` (DDS BC1–BC7, and TGA/HDR/WIC formats for the swap test), `texture.ktx` (KTX2, Basis) |
+| Tiled image | `TiledImageSource` | `tiled.openexr` (tiled and scanline EXR), `tiled.libtiff` (tiled TIFF), `tiled.stb_image` (PNG/JPEG up to a size limit), UDIM sets of any of them |
+| Audio | `ImportedAudio` (format, channels, rate, frames, loop points, tags, PCM or packets) | `audio.dr_libs` (WAV, FLAC, MP3), `audio.stb_vorbis`, `audio.opus` (opusfile) |
+| Shader | `ImportedShader` (stage, SPIR-V, entry points, specialization constants, reflection) | `shader.glslang` (the project's glslang + SPIRV-Cross) |
+| Material | `ImportedMaterial` (PBR parameters, KHR_materials_*, references) | from `ImportedScene` |
+| Physics | `ImportedPhysics` (shapes, soft-body constraint graphs) | from `ImportedScene`, TetGen files (the existing reader), the engine's own descriptions |
+| World | `ImportedWorld` (cells, instances, layers) | `scene.cgltf` (nodes, EXT_mesh_gpu_instancing) |
+| Blob | `ImportedBlob` (bytes + schema id) | `blob.json` (nlohmann), binary tables |
+
+### 5.3 Libraries (all fetched, pinned by tag/commit + SHA-256, built static with controlled options)
+
+| Library | License (to verify at integration) | Use | Note |
+|---|---|---|---|
+| zstd 1.5.7 | BSD-3-Clause | runtime + cooker | already fetched |
+| LZ4 1.10.0 | BSD-2-Clause | runtime + cooker | new |
+| xxHash 0.8.3 | BSD-2-Clause | runtime (XXH3) | new |
+| meshoptimizer 1.1 (+ `demo/clusterlod.h`) | MIT | cooker (optimization, encoding, cluster LOD); runtime (vertex/index decoders) | new |
+| KTX-Software 4.4 (libktx, with its bundled Basis Universal and astcenc) | Apache-2.0 | cooker (KTX2 writing, UASTC/Basis, ASTC, zstd supercompression); runtime (KTX2 reading, Basis transcoding) | new; OpenCL off |
+| DirectXTex 2.0.9 | MIT | cooker (DDS input, BC1–BC7 and BC6H encoders) | new; builds with MinGW GCC (MSYS2 packages it); its OpenEXR option off |
+| OpenEXR 3.4 + Imath 3.2 (+ libdeflate) | BSD-3-Clause, MIT | cooker (EXR, tiled access) | new |
+| libtiff 4.7 (+ zlib, libjpeg-turbo, libdeflate; **no jbig, no webp, no lerc**) | libtiff (MIT-like), zlib, BSD/IJG | cooker (tiled TIFF) | new; codecs restricted for the allow-list |
+| Draco 1.5.7 (decoder) | Apache-2.0 | cooker (KHR_draco_mesh_compression) | new |
+| dr_libs (dr_wav, dr_flac, dr_mp3) | MIT-0 / public domain | cooker | new |
+| stb_vorbis | MIT / public domain | cooker; runtime Vorbis streaming | new |
+| opus 1.6, opusfile 0.12, libogg 1.3 | BSD-3-Clause | cooker; runtime Opus streaming | new; opusfile's HTTP (OpenSSL) off |
+| cgltf, ufbx, assimp 6.0.6, stb_image, glslang, SPIRV-Cross, nlohmann | MIT, MIT, BSD-3-Clause, MIT/PD, BSD-3/Apache-2.0, Apache-2.0, MIT | as today | already fetched |
+| Google Benchmark 1.9.5 | Apache-2.0 | micro benchmarks | new |
+| AMD DGF SDK | to verify | cooker + runtime codec (b) if it builds | AM7 evaluation (Q18) |
+| **OpenImageIO** | Apache-2.0, but heavy, and MSYS2's build pulls LGPL/GPL plugins | — | **not adopted**: OpenEXR + libtiff directly, as the prompt allows (Q8) |
+| fastgltf | MIT | — | not adopted: cgltf is already in use and fastgltf needs simdjson (decided in A2) |
+
+`THIRD_PARTY_LICENSES.md` gains each; a CTest **license audit** checks every fetched dependency (and the IRs' `license`
+fields) against the allow-list, and a build step writes an **SPDX SBOM** from the same list.
+
+### 5.4 Cooker
+
+- **Inputs** exactly the formats above; **outputs** standard formats where they exist (KTX2, SPIR-V, Ogg Opus/Vorbis, meshopt
+  streams) and the own containers (pack, VT pack, geometry pack, world manifest, small blobs) with magic, version, endianness
+  tag, per-chunk XXH3, 64-byte headers and 4 KiB-aligned data.
+- **Textures**: sRGB/linear, full mip chains, BC7 (color), BC5 (normals), BC4 (one channel), BC6H (HDR), ASTC variant; textures
+  above a size become virtual textures.
+- **Meshes**: meshoptimizer vertex cache, overdraw and fetch optimization; quantized attributes; plain index buffers for small
+  props; clusters and the LOD DAG for virtualized meshes (§8).
+- **Derived-data cache**: key = XXH3-128(source bytes, importer id + version + library version, settings, target variant);
+  content-addressed directory (local or network path); unchanged inputs never recooked; a parallel job graph on the
+  `JobScheduler`.
+- **Determinism**: byte-identical output for identical inputs and settings (encoders run with fixed partitions and seeds;
+  checked by a CTest cooking twice with different thread counts).
+- **`.meta` sidecars** (JSON): GUID, importer pin, settings, dependencies; moves keep the GUID; deletions leave redirects.
+- **Variants**: platform (BC, ASTC), quality tier (mip bias, LOD bias, audio rate), language — part of the request key.
+- **`gfx_add_assets()`** (CMake, as `gfx_add_ui_atlas()` and `gfx_add_animation_assets()`): cooks at build time with depfiles,
+  optionally embeds small packs.
+
+---
+
+## 6. Residency, memory and budgets
+
+- **Tiers** per type (disk, CPU, GPU); **budgets** per type and pool (CPU bytes, GPU bytes, staging bytes per frame, IO bytes
+  per frame, uploads per frame, decode jobs in flight), **enforced**: eviction first, then deferral; the render thread never
+  sees an allocation failure.
+- **Eviction**: per-pool clock lists (O(1) touch: one relaxed store of the frame), priority classes (pinned never; PREFETCH
+  before NORMAL), cost-aware score (reload cost ÷ bytes freed); GPU memory reused only after the fences of the frames in
+  flight (`GpuSink` fence values).
+- **Pinning**: permanent (geometry root pages, virtual-texture tail mips, placeholders), scoped (bundles), implicit (strong
+  references).
+- **`ResidencyProvider`** {`budget()`, `used()`, `evict(bytes)`, `touch()`, `statistics()`} implemented by the pillars;
+  **`ResidencyGovernor`** with pressure levels NORMAL, HIGH, CRITICAL: shrinks the virtual-texture cache and raises the mip
+  bias, then the geometry page pool, then world radii; configurable order.
+- **Accounting**: every allocation tagged (type, subsystem); per-pool usage and high-water marks as profiler counters; a leak
+  report at shutdown (live handles by type, origin, count).
+- **Allocators**: per-request arenas for decode scratch, size-class pools for slots and requests, an aligned large-block
+  allocator (large pages optional) for decoded data; no heap allocation on the steady-state frame path, checked by a global
+  allocation hook test.
+
+---
+
+## 7. Pillar 1: virtual textures
+
+**Cooked format (`.gfxvt`)**: tiles of 128 × 128 texels plus a 4-texel border (136 × 136 stored; 256 as a build option),
+per mip in Hilbert order, raw GPU blocks (BC7/BC5/BC4/BC6H/ASTC, identified by Vulkan format values as KTX2 does), zstd or LZ4
+per chunk; a packed mip tail in one always-resident page; a directory (texture, mip, x, y, layer → offset, compressed size,
+checksum) that is mapped and always resident; layered textures (albedo, normal, ORM) share one page-table entry and one
+request fetches all layers; UDIM/atlas virtual textures; runtime virtual textures as an optional provider mode (later, Q20). A
+tool exports any virtual texture to KTX2 mip levels. Sources are cooked tile by tile through `TiledImageSource`, so a 256k ×
+256k source never has to fit in memory.
+
+**Runtime (`VirtualTextureProvider`)**: page table (one texel per virtual page per mip), physical tile pool (an atlas array by
+default; with sparse residency, pool memory committed in sparse blocks — 64 KiB, 256 × 256 BC texels — as the cache grows and
+shrinks: measured in AM6), LRU tile cache, request queue. Feedback: the application's shaders append (texture, mip, x, y) with
+atomics into a feedback buffer (`gfx/assets/virtual_texture.glsl`), read back through persistently mapped memory at least one
+frame late, deduplicated on the CPU, demand accumulated with temporal decay; requests scored by required mip, coverage,
+distance and age, capped per frame, entering the pipeline as `HIGH`; neighbors and the next mip prefetched when idle.
+**Never block**: the page table always holds a valid entry down to the resident tail; a missing tile maps to the finest
+resident ancestor (the CPU writes the fallback chain into the batched page-table updates — one buffer-to-image copy per frame
+within a byte budget, double-buffered). Governor pressure raises the mip bias. Optional blend between mip levels.
+Decode: IO → zstd into a staging slot → copy; block-compressed tiles need no transcode; optional UASTC transcode off the
+render thread.
+
+**Metrics**: feedback readback latency; tiles requested, loaded, evicted per frame; hit rate; frames to resolve; fallback-mip
+histogram; GPU bytes resident.
+
+---
+
+## 8. Pillar 2: virtualized geometry
+
+**Format decision as the prompt makes it**: input glTF triangle meshes (reindexed) → `ClusterLevelOfDetailBuilder` (default
+meshoptimizer `clusterlod.h`; its error values are not monotonic along the DAG, so the writer enforces monotonic error and
+bounds, and the validator checks it after quantization) → `ClusterCodec` (a: meshopt vertex/index codecs, default; b: AMD DGF,
+Q18) → the **`GeometryPack`** container, graph first:
+
+1. Header (one IO block: magic, version, endianness, codec, cluster limits, section table with required/optional flags, footer
+   location, checksum).
+2. Top-level graph: mesh table, chunk table, a BVH over chunks, the first chunk (coarsest levels, root page directory).
+3. Root pages (coarsest cut of every mesh): one sequential read gives the graph and a renderable coarse mesh.
+4. Graph chunks and page payloads in page order (coarse → fine by DAG depth, Hilbert within a depth; each chunk before its
+   first page; zstd per page).
+5. Footer: a copy of the header and the top-level graph.
+
+Records: one layout on disk, CPU and GPU (fixed-size POD, little-endian, 32-bit indices, `static_assert` on sizes and
+offsets); **the C++ module is the schema**: a build-time tool emits the GLSL std430 declarations from the same constexpr record
+descriptions, so they cannot drift; hot and cold arrays apart, each on a 256-byte boundary; a 4-wide level-order BVH (8-wide
+as a build option, chosen by benchmark) with 16-byte nodes read as `uvec4`; child bounds quantized relative to the parent
+(16 bits per axis, rounded outward) and errors on a 16-bit logarithmic scale (rounded upward), monotone; topological page
+numbers and a residency bitset (a traversal test is one bit); plan-ahead tables per mesh (error threshold → cumulative bytes)
+and per page (size, depth); no compression of hot graph arrays.
+
+Fast load path: the prefetch length in the pack TOC entry → one exact aligned read; XXH3 verification and one linear
+bounds-check pass (validate once, then trust; the footer copy on failure); each graph array copied straight from staging to its
+GPU buffer; the coarse mesh published once root pages are uploaded; CPU lookup tables built lazily on a worker.
+
+**Runtime (`GeometryPageProvider`)**: GPU page pool (one buffer of fixed slots with a free list), residency table, request
+queue; the application's traversal pass (`gfx/assets/cluster_hierarchy.glsl`: cut selection from the residency bitset,
+request append) asks for missing children; requests read back with fence delay, deduplicated, scored by projected error and
+distance; traversal stops at the finest resident ancestor (no pop, no hole), with a cross-fade hook; root pages permanent,
+optional top-N levels pinned, velocity-based prefetch; page-aligned coalesced reads; meshopt decode on workers straight into
+staging; eviction leaves first by last-referenced frame, slots reused after fences; instancing shares pages; small props,
+skinned meshes and physics proxies stay plain meshes (a cooked flag decides).
+
+**Failure behavior**: atomic publication (read, checksum, decode, upload, fence all succeed); `FAILED` = not resident; pages
+and chunks below a failed one `BLOCKED`; retries with exponential backoff and jitter, then quarantine until reload or reset,
+logged once; graph failures fall back to the footer copy, then the placeholder mesh; a failed reload keeps the old pack serving.
+
+**Validator** (`gfx_asset_inspector validate-geometry`): monotonic error and bounds after quantization, boundary locks, closed
+page and chunk dependencies, checksums, topological numbering, every index and offset in range, footer = front copy. Exporter:
+any LOD level to glTF.
+
+**Measured in AM7** (recorded in `PERFORMANCE.md`): graph bytes per cluster and share of the file, request → first coarse mesh,
+graph read/verify/upload throughput, traversal per million clusters 4-wide vs 8-wide, chunked vs single graph, graph-first vs
+interleaved layout, meshopt vs DGF decode.
+
+---
+
+## 9. Pillar 3: world streaming
+
+- **World model**: a regular grid of cells (default 128 m) with an optional quadtree of HLOD cells; per cell a cooked manifest
+  (AABB, bundle list, instance blob, shared-bundle dependencies); shared bundles counted across cells; data layers and
+  sub-worlds switched at run time and streamed independently.
+- **`WorldPosition`**: 64-bit cell indices + a float offset inside the cell, exact arithmetic, camera-relative conversion to the
+  core `Vector3` that graphics and physics use; origin rebasing is an application hook (physics worlds have no origin shift).
+- **`StreamingSource`** (position, velocity, view direction, radius multipliers), several at once (cameras, fast-travel target,
+  split screen, AI or physics focus); priority from distance, view cone, velocity-projected arrival, importance, layer; load and
+  unload radii with hysteresis; predictive radius grows with speed.
+- **Cell state machine**: `UNLOADED → REQUESTED → LOADING → LOADED → ACTIVE → DEACTIVATING → UNLOADED`.
+- **Activation separate from loading**: `CellActivator` interfaces called in time slices on the main thread under a per-frame
+  budget (default ≤ 1.0 ms), never a whole cell in one frame; `gfx::assets_physics` provides the physics activator (colliders
+  from the cell's physics data, camera-relative); the example provides the drawing activator.
+- **Distance LOD**: near cells full detail (the pillars stream the rest), far cells HLOD or impostors (assets), farthest terrain
+  and sky; the streamer sets bundle-level residency (root pages, VT directories and tails) so a cell is renderable coarsely at
+  once.
+- **Fast travel** (blocking mode with progress, minimal set first, the old position's work cancelled), **cancel and reverse**
+  (requests that left the policy cancelled before IO; unused loaded cells to an evictable LRU), **persistence hook**
+  (`WorldStateProvider`, off the critical path), **memory guard** (asks the governor; shrinks radii far-first under pressure).
+- **Disk layout**: cells in Hilbert order, unique assets contiguous, shared assets in common packs; the inspector reports seeks
+  per cell. **Format**: `.gfxworld` manifests (own, minimal); input glTF scenes.
+
+**Metrics**: request → LOADED → ACTIVE latency, cells per second, activation ms per frame, prefetch hit rate, IO MB/s, frames
+in which a source entered a cell not yet ACTIVE (target 0).
+
+---
+
+## 10. Other asset types and the existing loaders
+
+**Types**: textures (KTX2 through libktx; cubemaps, arrays, 3D; bindless index through the sink), meshes (optimized layouts,
+skinned, morph targets; bounds in the header), audio (short effects as PCM; music and ambience streamed from chunked Ogg Opus
+or Vorbis by a decode thread into a ring of ≥ 250 ms with an underrun counter, delivered to an `AudioStreamConsumer` interface —
+no output device; positional zones in cell data), materials (parameter blocks + references; GPU table updated in batches by the
+example), shaders (SPIR-V + reflection; hot reload in Debug keeps the last good version), physics data (immutable, shareable,
+CPU only), blobs (versioned binary or cooked JSON).
+
+**Existing file reads and what happens to them** (Q9):
+
+| Today | Proposed |
+|---|---|
+| `AnimationLibrary::add_asset_file()` + its polling hot reload | moves to the `.gfxanim` asset type (`gfx::assets_animation`); `AnimationLibrary::add_asset(span)` stays |
+| `FontAtlas::load_file()` | moves to the `.uiatlas` asset type (`gfx::assets_ui`); `FontAtlas::load(span)` stays |
+| `decode_image()` in the platform (stb_image on bytes, icons and cursors) | kept for applications without the asset manager; the example passes cooked RGBA8 (`ImageData` already accepts it) |
+| Debug GLSL sources (shader compiler, shader hot reload) | kept: development path of the graphics library, Debug only |
+| pipeline-cache files, profiler traces, device-fault reports | kept: outputs and caches, not assets (lint allow-list) |
+| tools (atlas builder, animation importer, tetrahedralizer, benchmarks), tests | kept (lint scope: `source/` outside `assets/storage`) |
+
+The lint is a CTest scan (as `GfxCheckModuleImports`) failing on `std::ifstream`, `std::ofstream`, `fopen`, `stbi_load`,
+`CreateFile`, `ReadFile` in `source/` outside the storage layer and an explicit allow-list. `docs/asset-migration.md` gives a
+before-and-after per migrated library.
+
+---
+
+## 11. Robustness, threading, security and testing
+
+- **Error model** (Q3): §1.2 row 2; structured log entries (asset, path, stage, code) through `gfx.core.log`; a ring of the last
+  N failures for the debug UI.
+- **Threading contract** (written in `docs/architecture.md`): single-writer slots, wait-free resolution, epochs, frame-delayed
+  GPU destruction, orderly shutdown (in-flight IO cancelled, no detached thread) tested with 10 000 requests in flight.
+- **Untrusted input**: every cooked reader bounds-checks against the file length and caps allocations per type; third-party
+  parsers only in the cooker (out of process for untrusted content); expansion-ratio limit; VFS path rules; data never executed.
+- **Substitutes while sanitizers are unavailable** (Q4): the own deterministic mutation fuzzer on every cooked-format reader
+  (pack, VT pack, geometry pack header/graph/chunks/footer, world manifest, blobs) and importer wrapper, corpora checked in
+  (label `fuzz`, short runs in the suite, long runs opt-in); libstdc++ assertions; 16-thread stress tests of request, get and
+  release; a **deterministic simulation mode** (seeded scheduling of IO and job completions) that replays interleavings;
+  allocation hooks; a poisoning debug allocator for retired payloads (use after retirement reads a pattern a test detects).
+- **Tests**: unit (handles: wrap, stale detection, concurrent create/destroy; transitions; dedup; cancellation; dependency order
+  and cycles; VFS overlays; packs; compression round trips; eviction order; budgets; placeholders), concurrency, fuzz, golden
+  (cooker byte-identical across runs and thread counts; conformance per importer kind; swap tests; validators on generated
+  content), GPU integration on both GPUs with validation (sink, sparse on/off, bindless), chaos (IO errors, corruption,
+  latency, upload stalls, exhausted budgets: placeholders and fallbacks, never a crash or deadlock; a failed geometry page keeps
+  the previous LOD and recovers after a retry; a corrupted top-level graph recovers from the footer), soak (one simulated hour
+  over the synthetic world, simulated clock: no memory growth, no hitch, stable latencies).
+
+---
+
+## 12. Performance
+
+The prompt's targets, each measured (`PERFORMANCE.md` gets the measured number, the method and one command):
+
+| Metric | Target | How measured here |
+|---|---|---|
+| resolve, uncontended / 16 threads p99 | ≤ 5 ns / ≤ 15 ns | Google Benchmark |
+| submit cached or deduplicated / new batched amortized | ≤ 200 ns / ≤ 1 µs | Google Benchmark |
+| heap allocations per steady-state frame | 0 | allocation hook in the world simulation |
+| `pump()` at 100k live assets, 1k completions/s | ≤ 0.2 ms | world simulation, profiler scopes |
+| IO throughput (128 KiB reads, QD ≥ 8) | ≥ 90 % of the device's sequential read | own unbuffered sequential-read measurement of the same file (no fio here), file cache bypassed |
+| zstd decompression scaling to 6 workers | ≥ 80 % efficiency | Google Benchmark |
+| VT tile / geometry page latency at 60 Hz | p50 ≤ 3, p99 ≤ 8 frames | world simulation + GPU runs on both GPUs |
+| cell request → LOADED (128 m, NVMe) | p99 ≤ 250 ms | world simulation, real IO |
+| activation main-thread cost | ≤ 1.0 ms per frame | world simulation |
+| frames stalled > 1 ms by the manager | 0 | stall detector (calls above 100 µs logged) |
+| metadata per asset | ≤ 128 bytes | static accounting + test |
+
+Instrumentation: profiler scopes on every stage, counters (queue depths, bytes in flight, pool usage vs budget, residency,
+cell states, hit rates, evictions, stale hits, placeholders served), a request-lifecycle ring (submit, IO start/done, decode,
+upload queued, fence, ready) feeding HDR-style histograms per type and priority (p50/p90/p99/p99.9), GPU timestamps around
+upload batches and feedback passes through `GpuTimer`, debug-UI data hooks (asset lists, dependency tree, residency maps, cell
+grid, budget bars). Micro benchmarks (`gfx_asset_benchmark`) and macro runs (`gfx_world_simulation`) keep per-machine baselines
+with the project's 5 % median gate and confirmations; `perf`/`VTune` are not available here — profiles are the profiler's
+traces (and gdb sampling where needed).
+
+---
+
+## 13. Risks
+
+1. **Scope.** The largest request so far: eleven phases, ~15 new dependencies, three new file formats, GPU code and an example
+   renderer. Each phase stands alone (tests, measurements) so the plan can stop or reorder anywhere.
+2. **Building the libraries with MinGW GCC 16.** MSYS2's packages prove most build with GCC, but with their patches;
+   KTX-Software (bundled basisu, astcenc), DirectXTex, OpenEXR and libtiff with restricted codecs may need options or patch
+   files (kept separate, as the prompt asks). Any that cannot be built is reported, and its format not supported.
+3. **AMD DGF SDK** targets Windows with DirectX 12/Vulkan and is likely MSVC-oriented; if it does not build or its license is
+   not on the allow-list, codec (b) stops at the interface with the reason recorded (the prompt's own rule).
+4. **GCC module defects** (CLAUDE.md §6): many new modules and partitions, handles instantiated across modules (defect 13:
+   explicit instantiation in `handles.cppm`), lookups in interfaces (defect 10), coroutines in modules not yet used here.
+5. **No sanitizers, no Linux, no Clang/MSVC here**: concurrency defects are harder to prove absent; the substitutes of §11
+   reduce, not remove, the risk until step 6.
+6. **GPU consumers are renderer code** the project does not have: the VT sampling/feedback include, the cluster traversal include
+   and the example's drawing (compute culling + vertex pulling, so the Intel GPU without mesh shaders runs it) are new and
+   substantial.
+7. **Measurement noise**: laptop power modes, thermal throttling, the Windows file cache (16 GB RAM vs a 50 GB world), a single
+   NVMe; IO numbers need unbuffered reads and repeated runs (the project's ≥ 3 rounds, alternated).
+8. **Determinism of third-party encoders** (multithreaded BC/ASTC/Basis RDO): fixed partitions, seeds, or one thread per asset.
+9. **Generalizing the animation importer** could change `.gfxanim` output: its tests and fuzzer guard it; outputs compared
+   byte for byte before and after.
+10. **Disk**: a 50 GB synthetic world on the 193 GB free; CTest runs use a small world, the 50 GB run is opt-in.
+
+---
+
+## 14. Open questions
+
+Each has a recommendation; "as recommended" answers them all.
+
+**Answers (2026-11-30)**: "as recommended" — every question below as recommended.
+
+1. **Plan and process**: phases AM0–AM10 (§15) in order, each built, tested in Debug and Release on both GPUs where it touches
+   the GPU, measured, reported and validated before the next (or, as for the animation work, each committed and the next
+   started without waiting)? *Recommended: validated phase by phase.*
+2. **Form and names**: C++23 modules, the project's conventions, the names of §2.3 and the targets of §2.1 instead of C++20,
+   `include/am/` headers, `I` prefixes and abbreviations? *Recommended: yes.*
+3. **Error model**: the project's (exceptions only for misuse at setup, `std::expected` for outcomes, `noexcept` hot paths,
+   failures as `FAILED` + placeholder) instead of "no exceptions anywhere, an own `Result`"; no RTTI inside the asset libraries
+   (own type ids) without banning it elsewhere? *Recommended: yes.*
+4. **Toolchain**: GCC 16 only for now (no sanitizer runtimes exist for MinGW GCC); ASan/UBSan/TSan, Clang, MSVC and Linux with
+   the project's step 6; the substitutes of §11 meanwhile; the own fuzzer instead of libFuzzer? Alternative: install MSYS2's
+   Clang 22 now for a sanitizer build of the asset libraries alone (risky with `import std` and libstdc++). *Recommended: the
+   substitutes now, sanitizers with step 6.*
+5. **IO backends**: completion-port overlapped unbuffered IO, a thread-pool backend, mapped packs, a fault-injecting wrapper;
+   io_uring and DirectStorage behind the same interface later (no Linux machine to test io_uring)? *Recommended: yes.*
+6. **GPU sink**: no OpenGL; `GpuSink` implemented over gfx (Vulkan) in `gfx::assets_graphics`; the prompt's GL feature
+   combinations become Vulkan device-feature combinations on both GPUs? *Recommended: yes.*
+7. **Handles**: core `gfx::Handle<Tag>` (32-bit: 24-bit slot, 8-bit generation, as every gfx library) instead of 64-bit
+   handles; `AssetGuid` 128-bit; `AssetReference` with an intrusive count? *Recommended: yes.*
+8. **Libraries**: the list of §5.3 fetched, pinned and built from source with controlled options (not MSYS2 packages, whose
+   OpenImageIO and libtiff pull GPL/LGPL dependencies); OpenImageIO not adopted (OpenEXR and libtiff directly); DirectXTex for
+   DDS and BC encoding; libktx for KTX2, Basis and ASTC; Google Benchmark for micro benchmarks? This approves about fifteen
+   downloads. *Recommended: yes.*
+9. **"Replace every loader"**: the libraries keep their byte-span entry points (graphics, UI, animation, platform do not depend
+   on the asset manager); their file-reading conveniences (`AnimationLibrary::add_asset_file`, `FontAtlas::load_file`) move to
+   asset types in small bridges and are removed after migration; caches, traces, reports, Debug shader sources and tools stay
+   outside the rule (lint allow-list); `decode_image()` stays for applications without the manager? *Recommended: yes.*
+10. **Scene import**: generalize the animation importer (registry, cgltf/ufbx/assimp adapters, `ImportedScene`) into the
+    cooker's scene kind, the animation compiler consuming it, `.gfxanim` output byte-identical before and after?
+    *Recommended: yes.*
+11. **What the prompt calls existing but the project lacks**: no DAG builder (meshoptimizer `clusterlod.h` only; NVIDIA's
+    builder later on request), no VT feedback pass and no renderer (the bridge ships GLSL includes for VT sampling + feedback
+    and for cluster traversal + requests; the example draws)? *Recommended: yes.*
+12. **Geometry drawing in the example**: compute traversal and culling + indirect draws with vertex pulling (runs on the Intel
+    GPU, which has no mesh shaders); a mesh-shader path later on request? *Recommended: yes.*
+13. **World integration**: `CellActivator` interfaces in time slices; the physics activator in `gfx::assets_physics`;
+    `WorldPosition` in the asset library, camera-relative floats to graphics and physics, rebasing left to the application?
+    *Recommended: yes.*
+14. **Audio**: decoding and streaming to an `AudioStreamConsumer` interface tested with a fake consumer; no mixer or output
+    device (out of scope, as for the UI work)? *Recommended: yes.*
+15. **CI items**: the lint, license audit, SBOM, determinism check and benchmark gates as CTest tests (gates opt-in like
+    `PhysicsBenchmark.Suite`), wired into CI with step 6? *Recommended: yes.*
+16. **Reference machine and world size**: this laptop recorded as the reference; the CTest world simulation on a small world
+    (a few GB at most); the prompt's 64 × 64 cells / ≥ 50 GB run opt-in (`GFX_RUN_BENCHMARKS=1`); IO measured against an own
+    unbuffered sequential read of the same files? *Recommended: yes.*
+17. **Virtual-texture tiles**: 128 + 2 × 4 border (136 stored) in an atlas pool by default; sparse commitment of the pool
+    measured in AM6 (sparse blocks of 256 × 256 BC texels do not align with 136-texel tiles; a 120 + 8 layout would) and kept if
+    it wins? *Recommended: yes.*
+18. **Cluster codec**: meshopt default; DGF implemented and benchmarked only if its SDK builds with MinGW GCC and its license is
+    on the allow-list, else stopped at the interface with the reason? *Recommended: yes.*
+19. **Format schema**: C++ modules as the source of truth for every GPU-visible record, a build-time tool generating the GLSL
+    declarations (no separate schema language, no Python at build time)? *Recommended: yes.*
+20. **Out of scope for now**: a renderer library, audio output, runtime virtual textures (terrain blending), OpenUSD/3D Tiles,
+    DirectStorage, pack signatures (needs a signature library), mobile targets? *Recommended: yes; each later on request.*
+
+---
+
+## 15. Plan
+
+Each phase compiles, passes its tests in Debug and Release (on both GPUs where it touches the GPU), has its benchmark results,
+is reported and validated before the next. The user commits.
+
+| Phase | Content | Checked by |
+|---|---|---|
+| **AM0 Foundations and core** (prompt phase 1) | targets, options, decoupling; enums, handles, errors; `AssetGuid` + redirects; asset table (SoA, hot word); `AssetHandle`/`AssetReference`; epochs; MPMC queue, SPSC rings; `Task<T>`; registry and type descriptions; state machine; placeholders; requests (dedup map, priorities, deadlines, cancellation, batches), bundles, `pump()` with an in-memory test loader; Google Benchmark fetched | unit + 16-thread concurrency tests, allocation test, resolve/submit micro benchmarks |
+| **AM1 Storage** (phase 2) | VFS (mounts, overlays, normalization, traversal rejection), `.gfxpack` reader/writer, zstd/LZ4 chunks, XXH3, IO backends (completion port, thread pool, mapped, fault-injecting), coalescing; docs/asset-formats.md (pack) | pack round trips, fuzzed readers, IO throughput vs own sequential read |
+| **AM2 Pipeline and residency** (phase 3) | stages, scheduler, budgets, dependency graph (CSR, order, cycles), residency manager (tiers, clock lists, cost, pins), governor, `GpuSink` + `NullGpuSink` + `SimulatedGpuSink`, stall detector, lifecycle histograms | chaos tests, allocation test, shutdown with 10 000 in flight, `pump()` cost at 100k assets |
+| **AM3 Graphics bridge** | `GraphicsGpuSink` (staging ring, copies on the application's recorder or a transfer queue, timeline fences, sparse commit, timestamps), frame-delayed destruction, texture/buffer GPU objects | both GPUs with validation, sparse on/off, end-to-end load of a test type to the GPU |
+| **AM4 Cooker core, textures, shaders, blobs** (phase 4, first half) | importer interfaces, registry, conformance harness, texture adapters (stb_image, OpenEXR, DirectXTex, libktx), encoders (BC1–BC7/BC6H, ASTC, UASTC + zstd), shader and blob adapters, derived-data cache, `.meta`, variants, `gfx_asset_cooker`, `gfx_add_assets()`, runtime texture/shader/blob types; license audit + SBOM | deterministic cook (two thread counts), conformance + swap tests, license audit, end-to-end through both sinks |
+| **AM5 Scenes, meshes, materials, audio, physics data, hot reload** (phase 4, second half) | scene adapters (animation importer generalized; Draco; meshopt decode), mesh optimization and encoding, mesh/material types, audio adapters + streaming, physics data types (`gfx::assets_physics`), `.gfxanim` and `.uiatlas` types, file watcher + recook + atomic swap | conformance, swap tests (cgltf ↔ assimp), `.gfxanim` byte-identical, hot-reload tests, audio underrun counter on a fake consumer |
+| **AM6 Virtual textures** (phase 5) | tiled sources, streamed tile cooking, `.gfxvt` + KTX2 exporter, provider (page table, pool, cache, feedback, scoring, bias, fallback chain), GLSL include + readback, validator, metrics | validator, "no missing tile" checked on the CPU every frame and by GPU sampling on both GPUs, frames-to-resolve |
+| **AM7 Virtualized geometry** (phase 6) | cluster LOD builder, monotonic enforcement, `GeometryPack` writer/reader (graph first, chunks, footer), quantization, codecs (meshopt, DGF if possible), provider (pool, bitset, requests, failure states, retries, quarantine), traversal include, validator, glTF exporter | validator, no holes/cracks (cut validity on CPU and GPU), chaos (failed pages keep the previous LOD), page latency, graph-format and codec benchmarks recorded |
+| **AM8 World streaming and the simulation** (phase 7) | cells, manifests, `WorldPosition`, sources, policy, cell states, time-sliced activation, fast travel, cancel/reverse, persistence hook, memory guard, Hilbert layout + seeks report; `gfx_world_simulation` (seeded world, scripted paths, report) | zero cell-not-ready-on-entry at every speed, hitch report, latencies |
+| **AM9 Example and migration** | `examples/assets`: typed load, bundle with progress, a virtual-texture terrain, geometry streaming of a large mesh, world streaming with a metrics HUD (gfx::ui), launch.json entries, scripted CTest run; migration of §10's loaders; the lint; docs/asset-migration.md | scripted run with validation on both GPUs, lint green |
+| **AM10 Profiling, optimization, gates, documentation** (phase 8) | baseline, traces, top bottlenecks fixed with before/after, gates, allocation test on the macro run, simulated soak, `PERFORMANCE.md` section, README section, architecture.md section with diagrams, formats complete, the acceptance list checked item by item | every §12 target met or explained with profile evidence |
+
+### AM0 as built (2026-11-30)
+
+**Built.** Target `gfx::assets` (`source/assets/`, option `GFX_BUILD_ASSETS`, ON by default since AM0 was accepted; OFF
+while it was built: two other sessions built and tested in this checkout meanwhile), on `gfx::core` and the profiler only (checked by
+`gfx_require_decoupled` and the import scan `AssetsDecoupling.RuntimeImportsOnlyCoreAndAssets`):
+
+- `gfx.assets.enums` (AssetSubsystem "gfx::assets", AssetState, RequestPriority, AssetErrorCode; constants),
+  `gfx.assets.handles` (AssetGuid: constexpr parse, `_guid` literal checked at compile time, hash, 8-4-4-4-12 formatter;
+  `AssetHandle<Type>` = core `Handle<AssetTag<Type>>`, UntypedAssetHandle), `gfx.assets.errors` (AssetError value with a
+  static message; AssetManagerError exception listing every problem; throw_unsupported).
+- `gfx.assets.foundation`: BoundedQueue (Vyukov MPMC), SpscRing, IndexStack (intrusive MPSC stack: push of one index or a
+  pre-linked chain with one compare-and-swap, take-all with one exchange), ShardedCounter (32 cache-line shards, thread
+  shard chosen once in a .cpp), Task<Value> (eager coroutine, symmetric transfer to its awaiter, exceptions to result()).
+- `gfx.assets.core`: `:types` (AssetTypeId = FNV-1a 64 of the name, AssetType concept, DecodeInput, AssetTypeOptions,
+  type-erased AssetTypeOperations: decode in place catching std::bad_alloc → OUT_OF_MEMORY and anything else →
+  DECODE_FAILED), `:source` (AssetKey, SourceLocation, AssetSource, MemoryAssetSource with injected read failures and
+  latency, AssetRedirects with chains followed at construction and cycles/duplicates/nil GUIDs refused together),
+  `:manager` (RequestOptions, configuration, statistics, BundleProgress, AssetInformation, UntypedAssetReference,
+  AssetReference<Type>, Bundle, AssetCompletion awaitable, AssetManager with request/request_batch/request_bundle,
+  progress, get, state, error, load_async, completion, pump, evict_unreferenced, set_redirects, statistics, information).
+- `manager.cpp`: slot chunks of 4 096 (structure of arrays: 64-bit hot word = generation 8 | state 8 | type 8 | payload 32;
+  reference counts with a dead bit; pending and completion links; priority and deadline as atomic minimums; cold key,
+  location, error; owning-thread links and frames), per-type payload chunks of 256 that never move, the pump (reclaim →
+  completions → pending (reversed to request order; cancellation of unreferenced QUEUED slots) → dispatch by priority,
+  then deadline, then request order, within `jobs_in_flight` and `dispatches_per_frame` → completions → coroutines).
+- Tests: `gfx_assets_tests` (33: 11 foundation, 19 manager, 3 concurrency), `gfx_assets_allocation_tests` (1),
+  AssetsDecoupling (1), `AssetBenchmark.Smoke` (1, label example); core `JobSchedulerTest.ReservedStartedWorkRunsAndFinishesInAnyOrder`.
+  Micro benchmarks `gfx_asset_benchmark` (Google Benchmark 1.9.5, fetched and pinned: `gfx_require_google_benchmark()`).
+
+**Deviations, for validation.**
+
+1. **Deduplication by source entry, not a lock-free hash map.** The first version kept a lock-free open-addressing map of
+   (GUID, variant, type) whose keys were never removed (a key's slot word was replaced on eviction). The batched-request
+   benchmark found the flaw: every distinct GUID ever requested stays in the map, which fills and then refuses requests
+   (16.8 µs a request in Debug after eight batches of new GUIDs). A lock-free open-addressing map that also deletes keys
+   cannot keep two concurrent first requests of one key from claiming two buckets (both load it) without a lock or
+   forwarding slots. So the source numbers its assets (`SourceLocation::entry`: dense, stable, one per GUID and variant —
+   what a pack's table of contents does anyway), the request locates the asset (a table-of-contents lookup, lock-free for
+   packs) and takes the slot in that entry's word, or puts a new one there with one compare-and-swap; eviction clears the
+   word. Exact deduplication, nothing grows with the GUIDs ever requested
+   (`FarMoreAssetsThanSlotsLoadInTurnWithoutRefusals`: 10 000 assets through 64 slots, none refused). A GUID the source
+   does not know, or of another type than requested, gets a slot of its own that fails at the next pump (not deduplicated:
+   nothing to load). The request path therefore includes the source's lookup (MemoryAssetSource: a shared SRW lock and a
+   `std::map`, a test source).
+2. **Completions through an intrusive MPSC stack, not per-worker SPSC rings**: the workers belong to the application's
+   JobScheduler and have no stable index; one compare-and-swap per completion, one exchange per pump. SpscRing is built and
+   tested for the IO thread (AM1).
+3. **Reclamation by frames**: an evicted asset's payload and slot are reused `reclamation_frames` pumps later (default 2,
+   at least 1); a pointer from get() is valid until the end of the frame it was taken in, and a thread that needs it longer
+   holds a reference. No per-thread epochs.
+4. **`AssetState::FAILED` is `LOAD_FAILED`**: `FAILED` is a Windows header macro (CompilationCheck.NamesDoNotCollideWithPlatformMacros
+   caught it).
+5. **Changes outside the library**: `gfx.core.jobs` — `JobScheduler::reserve(started)` (virtual, no-op by default;
+   ThreadJobScheduler grows its slots, free list and queue) and ThreadJobScheduler's queue of started work as a ring (its
+   `std::deque` allocated a block every 128 started jobs); both found by the allocation test, which failed once under a
+   parallel CTest run when more jobs were outstanding than during its warm-up (the manager now reserves its jobs in flight,
+   and each type's free-payload list grows with its payload chunks). The profiler gained `ProfilerCategory::ASSETS` (nine
+   categories).
+6. **Metadata per asset: 191.5 bytes** at 65 536 assets (`AssetManagerStatistics::metadata_bytes`; slot chunks, entry
+   words, chunk pointer arrays, free list), above the prompt's 128: to be narrowed in AM10 (frames and deadlines in 32
+   bits, the location's size duplicated in `bytes`, error messages as indices, owning-thread fields packed).
+
+**Measured** (Release, i9-14900HX, Windows 11, GCC 16.1; `gfx_asset_benchmark --benchmark_repetitions=5`, medians):
+
+| Metric (§12) | Target | Measured |
+|---|---|---|
+| resolve, one handle / 100 000 handles in random order | ≤ 5 ns | 1.68 ns / 2.80 ns |
+| resolve, 16 threads (mean; per batch of 256: p50, p99, p99.9) | ≤ 15 ns p99 | 4.03 ns; 3.1, 5.9, 12.5 ns |
+| request, deduplicated (request + release) | ≤ 200 ns | 59 ns |
+| request, new, batched (1 024 per batch, amortized) | ≤ 1 µs | 66.8 ns |
+| pump(), 100 000 live, 17 published a frame (their reads and decodes inline) | ≤ 0.2 ms | 2.0 µs |
+| heap allocations per steady-state frame (jobs inline and on 4 threads) | 0 | 0 |
+| metadata per asset | ≤ 128 B | 191.5 B (AM10) |
+
+Debug and Release: every asset test passes (41 with the core scheduler tests and the naming check, in build/assets-debug and
+build/assets-release), the stress tests ran repeatedly at `-j 16`; the whole project's suites (assets off) pass with the
+core and profiler changes: Debug 1819/1819 (821 s), Release 1819/1819 (777 s).

@@ -17,4 +17,7 @@ endif()
 if(GFX_BUILD_ANIMATION)
     add_subdirectory(animation) # the animation libraries (the runtime decoupled from graphics and physics)
 endif()
+if(GFX_BUILD_ASSETS)
+    add_subdirectory(assets)    # the asset manager (the runtime decoupled from graphics, physics and animation)
+endif()
 add_subdirectory(compilation)  # code that must not compile, and naming checks

@@ -15,3 +15,7 @@ endif()
 if(TARGET gfx_animation)
     add_subdirectory(animation)
 endif()
+# The asset manager's micro benchmarks (Google Benchmark): resolution, requests, the pump.
+if(TARGET gfx_assets)
+    add_subdirectory(assets)
+endif()

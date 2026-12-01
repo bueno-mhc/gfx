@@ -63,4 +63,31 @@ TEST(JobSchedulerTest, ForEachRangeRunsOnTheCallerWhenThereIsNothingToSplit)
     EXPECT_EQ(ranges, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, 7}}));
 }
 
+TEST(JobSchedulerTest, ReservedStartedWorkRunsAndFinishesInAnyOrder)
+{
+    // Room for 64 at once, then 64 started together and finished last to first, three times (slots reused), and more than
+    // reserved (the scheduler grows as before).
+    for (const std::uint32_t threads : {1U, 4U})
+    {
+        ThreadJobScheduler scheduler{threads};
+        InlineJobScheduler inline_scheduler;
+        inline_scheduler.reserve(64);
+        scheduler.reserve(64);
+        std::atomic<std::uint32_t> done{0};
+        for (std::uint32_t round = 0; round < 3; ++round)
+        {
+            std::vector<JobTicket> tickets;
+            for (std::uint32_t index = 0; index < 64 + round * 40; ++index)
+            {
+                tickets.push_back(scheduler.start([&done] { done.fetch_add(1); }));
+            }
+            for (auto ticket = tickets.rbegin(); ticket != tickets.rend(); ++ticket)
+            {
+                scheduler.finish(*ticket);
+            }
+        }
+        EXPECT_EQ(done.load(), 3U * 64U + 40U + 80U) << threads << " threads";
+    }
+}
+
 } // namespace

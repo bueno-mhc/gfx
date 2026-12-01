@@ -1,0 +1,132 @@
+/// @file assets_test_support.cppm
+/// @brief Test asset types and helpers of the asset manager's tests.
+///
+/// - TestNumber: cooked as 8 little-endian bytes; refuses other sizes (CORRUPT); placeholder 0xDEAD. Allocates nothing.
+/// - TestBlob: up to 64 bytes kept inline; a first byte 0xFF is refused (DECODE_FAILED), 0xFE makes the decoder throw.
+///   Allocates nothing.
+/// - Guids: GUIDs made from small numbers (number(7) → 00000000-0000-0007-...).
+export module gfx.tests.assets_support;
+
+import std;
+import gfx.assets;
+
+export namespace gfx::tests
+{
+
+/// @brief A number asset.
+struct TestNumber
+{
+    static constexpr std::string_view ASSET_TYPE_NAME = "TestNumber";
+
+    std::uint64_t value = 0;
+
+    static auto decode(const gfx::assets::DecodeInput& input) -> std::expected<TestNumber, gfx::assets::AssetError>
+    {
+        if (input.bytes.size() != sizeof(std::uint64_t))
+        {
+            return std::unexpected(gfx::assets::AssetError{.code = gfx::assets::AssetErrorCode::CORRUPT, .message = "a number is 8 bytes"});
+        }
+        std::uint64_t value = 0;
+        for (std::size_t index = 0; index < sizeof(std::uint64_t); ++index)
+        {
+            value |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(input.bytes[index])) << (8U * index);
+        }
+        return TestNumber{.value = value};
+    }
+
+    static auto placeholder() -> TestNumber
+    {
+        return TestNumber{.value = 0xDEAD};
+    }
+};
+
+/// @brief A small blob asset.
+struct TestBlob
+{
+    static constexpr std::string_view ASSET_TYPE_NAME = "TestBlob";
+
+    std::array<std::byte, 64> bytes{};
+    std::uint32_t size = 0;
+
+    static auto decode(const gfx::assets::DecodeInput& input) -> std::expected<TestBlob, gfx::assets::AssetError>
+    {
+        if (!input.bytes.empty() && input.bytes.front() == std::byte{0xFE})
+        {
+            throw std::runtime_error{"a decoder that throws"};
+        }
+        if (input.bytes.empty() || input.bytes.front() == std::byte{0xFF} || input.bytes.size() > 64)
+        {
+            return std::unexpected(gfx::assets::AssetError{.code = gfx::assets::AssetErrorCode::DECODE_FAILED, .message = "refused"});
+        }
+        TestBlob blob{};
+        std::ranges::copy(input.bytes, blob.bytes.begin());
+        blob.size = static_cast<std::uint32_t>(input.bytes.size());
+        return blob;
+    }
+
+    static auto placeholder() -> TestBlob
+    {
+        return TestBlob{};
+    }
+};
+
+/// @brief The GUID numbered @p number (and @p series, to keep sets apart).
+[[nodiscard]] constexpr auto
+guid(std::uint64_t number,
+     std::uint64_t series = 0) noexcept -> gfx::assets::AssetGuid
+{
+    return gfx::assets::AssetGuid{series, number + 1};
+}
+
+/// @brief The 8 little-endian bytes of @p value.
+[[nodiscard]] constexpr auto
+number_bytes(std::uint64_t value) noexcept -> std::array<std::byte, 8>
+{
+    std::array<std::byte, 8> bytes{};
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+    {
+        bytes[index] = static_cast<std::byte>((value >> (8U * index)) & 0xFFU);
+    }
+    return bytes;
+}
+
+/// @brief Adds numbers 0 .. @p count − 1 (series @p series) to @p source, each holding @p base + its number.
+void
+add_numbers(gfx::assets::MemoryAssetSource& source,
+            std::uint64_t count,
+            std::uint64_t base = 1000,
+            std::uint64_t series = 0)
+{
+    for (std::uint64_t number = 0; number < count; ++number)
+    {
+        const std::array<std::byte, 8> bytes = number_bytes(base + number);
+        source.add<TestNumber>({.guid = guid(number, series)}, bytes);
+    }
+}
+
+/// @brief Pumps @p manager until @p done() or @p frames frames; returns the frames pumped.
+template<class Done>
+auto
+pump_until(gfx::assets::AssetManager& manager,
+           std::uint64_t& frame,
+           Done&& done,
+           std::uint32_t frames = 1000) -> std::uint32_t
+{
+    std::uint32_t pumped = 0;
+    while (!done() && pumped < frames)
+    {
+        manager.pump(++frame);
+        ++pumped;
+        if (!done())
+        {
+            std::this_thread::yield();
+        }
+    }
+    return pumped;
+}
+
+} // namespace gfx::tests
+
+// The test types' handles instantiated once (CLAUDE.md §6, defect 13).
+template class gfx::Handle<gfx::assets::AssetTag<gfx::tests::TestNumber>>;
+template class gfx::Handle<gfx::assets::AssetTag<gfx::tests::TestBlob>>;

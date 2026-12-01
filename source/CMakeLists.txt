@@ -21,3 +21,6 @@ endif()
 if(GFX_BUILD_ANIMATION)
     add_subdirectory(animation)
 endif()
+if(GFX_BUILD_ASSETS)
+    add_subdirectory(assets)  # the asset manager (`import gfx.assets;`), on core and the profiler only
+endif()

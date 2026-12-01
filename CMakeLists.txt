@@ -62,6 +62,9 @@ cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
                        "Build the animation importers and asset compiler (cgltf, ufbx and assimp; gfx_animation_importer)" ON
                        "GFX_BUILD_ANIMATION" OFF)
 
+# The asset libraries (docs/asset-manager-design.md): the runtime depends on gfx::core and the profiler only.
+option(GFX_BUILD_ASSETS "Build the asset libraries (asset manager: typed requests, residency, streaming)" ON)
+
 # The profiler (docs/profiler-performance-design.md): its PROFILE_* macros and recording functions record only with
 # GFX_PROFILER on (GFX_PROFILER_ENABLED 1); off, they produce no code. On by default in Debug builds; the `profile`
 # preset (python build.py --profile) turns it on in an optimized build, for measurements.
