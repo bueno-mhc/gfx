@@ -66,6 +66,19 @@ constexpr std::size_t CHUNK_COMPRESSION = 24;
 constexpr std::size_t PATH_HASH = 0;
 constexpr std::size_t PATH_ENTRY = 8;
 
+// Dependency record (PACK_DEPENDENCY_RECORD_BYTES): GUID high u64 (0), low u64 (8), variant u32 (16), flags u32 (20),
+// reserved u64 (24). Dependency-range record (PACK_DEPENDENCY_RANGE_RECORD_BYTES), one per entry in the entries' order:
+// first dependency u32 (0), count u32 (4) — compressed sparse rows: each range starts where the previous one ends.
+constexpr std::size_t DEPENDENCY_GUID_HIGH = 0;
+constexpr std::size_t DEPENDENCY_GUID_LOW = 8;
+constexpr std::size_t DEPENDENCY_VARIANT = 16;
+constexpr std::size_t DEPENDENCY_FLAGS = 20;
+constexpr std::size_t RANGE_FIRST = 0;
+constexpr std::size_t RANGE_COUNT = 4;
+
+/// Sections this reader knows (PackSection's values).
+constexpr std::size_t KNOWN_SECTIONS = 6;
+
 template<class Value>
 [[nodiscard]] auto
 load(std::span<const std::byte> bytes,
@@ -187,8 +200,10 @@ PackView::parse(std::span<const std::byte> header_bytes,
     }
     PackView view;
     view.m_header = *header;
-    std::array<bool, 4> seen{};
+    std::array<bool, KNOWN_SECTIONS> seen{};
     std::uint64_t path_index_count = 0;
+    std::uint64_t dependency_count = 0;
+    std::uint64_t range_count = 0;
     std::uint64_t entry_count = 0;
     std::uint64_t chunk_count = 0;
     for (std::uint32_t section = 0; section < header->section_count; ++section)
@@ -245,6 +260,22 @@ PackView::parse(std::span<const std::byte> header_bytes,
                 }
                 view.m_path_index = bytes;
                 path_index_count = count;
+                break;
+            case PackSection::DEPENDENCIES:
+                if (size != count * PACK_DEPENDENCY_RECORD_BYTES)
+                {
+                    return refuse(PackProblem::MALFORMED_SECTION, "the dependencies' size does not match their count");
+                }
+                view.m_dependencies = bytes;
+                dependency_count = count;
+                break;
+            case PackSection::DEPENDENCY_RANGES:
+                if (size != count * PACK_DEPENDENCY_RANGE_RECORD_BYTES)
+                {
+                    return refuse(PackProblem::MALFORMED_SECTION, "the dependency ranges' size does not match their count");
+                }
+                view.m_dependency_ranges = bytes;
+                range_count = count;
                 break;
         }
     }
@@ -324,6 +355,54 @@ PackView::parse(std::span<const std::byte> header_bytes,
             {
                 return refuse(PackProblem::MALFORMED_SECTION, "an entry's path is empty, too long or outside the paths");
             }
+        }
+    }
+
+    // Dependencies: both sections or neither; one range per entry, each starting where the previous ended, within
+    // MAXIMUM_ASSET_DEPENDENCIES, together covering every record; records with a GUID, known flags, never the entry itself.
+    if (seen[std::to_underlying(PackSection::DEPENDENCIES)] != seen[std::to_underlying(PackSection::DEPENDENCY_RANGES)])
+    {
+        return refuse(PackProblem::MISSING_SECTION, "dependencies need both their records and their ranges");
+    }
+    if (seen[std::to_underlying(PackSection::DEPENDENCY_RANGES)])
+    {
+        if (range_count != entry_count)
+        {
+            return refuse(PackProblem::MALFORMED_SECTION, "the dependency ranges are not one per entry");
+        }
+        std::uint64_t next = 0;
+        for (std::uint32_t index = 0; index < view.m_entry_count; ++index)
+        {
+            const std::span<const std::byte> range = view.m_dependency_ranges.subspan(std::size_t{index} * PACK_DEPENDENCY_RANGE_RECORD_BYTES,
+                                                                                      PACK_DEPENDENCY_RANGE_RECORD_BYTES);
+            const std::uint32_t first = load<std::uint32_t>(range, RANGE_FIRST);
+            const std::uint32_t count = load<std::uint32_t>(range, RANGE_COUNT);
+            if (first != next || count > MAXIMUM_ASSET_DEPENDENCIES || std::uint64_t{first} + count > dependency_count)
+            {
+                return refuse(PackProblem::MALFORMED_SECTION, "the dependency ranges are not consecutive, too long or outside the records");
+            }
+            const std::span<const std::byte> owner = view.m_entries.subspan(std::size_t{index} * PACK_ENTRY_RECORD_BYTES, PACK_ENTRY_RECORD_BYTES);
+            for (std::uint32_t dependency = first; dependency < first + count; ++dependency)
+            {
+                const std::span<const std::byte> record = view.m_dependencies.subspan(std::size_t{dependency} * PACK_DEPENDENCY_RECORD_BYTES,
+                                                                                      PACK_DEPENDENCY_RECORD_BYTES);
+                const std::uint64_t high = load<std::uint64_t>(record, DEPENDENCY_GUID_HIGH);
+                const std::uint64_t low = load<std::uint64_t>(record, DEPENDENCY_GUID_LOW);
+                const std::uint32_t flags = load<std::uint32_t>(record, DEPENDENCY_FLAGS);
+                if ((high | low) == 0 || (flags & ~std::to_underlying(AssetDependencyFlag::HARD)) != 0)
+                {
+                    return refuse(PackProblem::MALFORMED_SECTION, "a dependency has a nil GUID or unknown flags");
+                }
+                if (std::tuple{high, low, load<std::uint32_t>(record, DEPENDENCY_VARIANT)} == entry_key(owner))
+                {
+                    return refuse(PackProblem::MALFORMED_SECTION, "an entry depends on itself");
+                }
+            }
+            next = std::uint64_t{first} + count;
+        }
+        if (next != dependency_count)
+        {
+            return refuse(PackProblem::MALFORMED_SECTION, "dependency records no entry names");
         }
     }
 
@@ -455,6 +534,39 @@ PackView::data_range(std::uint32_t index) const noexcept -> std::pair<std::uint6
 }
 
 auto
+PackView::dependency_count(std::uint32_t index) const noexcept -> std::uint32_t
+{
+    if (m_dependency_ranges.empty())
+    {
+        return 0;
+    }
+    return load<std::uint32_t>(m_dependency_ranges, std::size_t{index} * PACK_DEPENDENCY_RANGE_RECORD_BYTES + RANGE_COUNT);
+}
+
+auto
+PackView::dependencies(std::uint32_t index,
+                       std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t
+{
+    if (m_dependency_ranges.empty())
+    {
+        return 0;
+    }
+    const std::size_t at = std::size_t{index} * PACK_DEPENDENCY_RANGE_RECORD_BYTES;
+    const std::uint32_t first = load<std::uint32_t>(m_dependency_ranges, at + RANGE_FIRST);
+    const std::uint32_t count = load<std::uint32_t>(m_dependency_ranges, at + RANGE_COUNT);
+    for (std::uint32_t dependency = 0; dependency < std::min<std::size_t>(count, dependencies.size()); ++dependency)
+    {
+        const std::span<const std::byte> record = m_dependencies.subspan(std::size_t{first + dependency} * PACK_DEPENDENCY_RECORD_BYTES, PACK_DEPENDENCY_RECORD_BYTES);
+        dependencies[dependency] = AssetDependency{
+            .guid = AssetGuid{load<std::uint64_t>(record, DEPENDENCY_GUID_HIGH), load<std::uint64_t>(record, DEPENDENCY_GUID_LOW)},
+            .variant = load<std::uint32_t>(record, DEPENDENCY_VARIANT),
+            .flags = static_cast<AssetDependencyFlag>(load<std::uint32_t>(record, DEPENDENCY_FLAGS)),
+        };
+    }
+    return count;
+}
+
+auto
 decode_chunk(const PackChunk& chunk,
              std::span<const std::byte> stored,
              std::span<std::byte> destination) noexcept -> AssetErrorCode
@@ -488,6 +600,7 @@ struct PackWriter::State
         std::uint64_t path_hash = 0;
         std::uint64_t size = 0;
         std::uint64_t prefetch_bytes = 0;
+        std::vector<AssetDependency> dependencies{};
     };
     std::vector<Entry> entries{};
     std::vector<PackChunk> chunks{};
@@ -588,8 +701,20 @@ PackWriter::add(const PackEntryDescription& entry)
     {
         State::fail(std::format("entry {} has a nil GUID, no type or an unknown compression", entry.guid));
     }
+    if (entry.dependencies.size() > MAXIMUM_ASSET_DEPENDENCIES)
+    {
+        State::fail(std::format("entry {} declares {} dependencies (at most {})", entry.guid, entry.dependencies.size(), MAXIMUM_ASSET_DEPENDENCIES));
+    }
+    for (const AssetDependency& dependency : entry.dependencies)
+    {
+        if (!dependency.guid || (std::to_underlying(dependency.flags) & ~std::to_underlying(AssetDependencyFlag::HARD)) != 0
+            || (dependency.guid == entry.guid && dependency.variant == entry.variant))
+        {
+            State::fail(std::format("entry {} has a dependency with a nil GUID, unknown flags, or on itself", entry.guid));
+        }
+    }
     State::Entry record{.guid = entry.guid, .variant = entry.variant, .type = entry.type, .version = entry.version, .size = entry.bytes.size(),
-                        .prefetch_bytes = entry.prefetch_bytes};
+                        .prefetch_bytes = entry.prefetch_bytes, .dependencies = {entry.dependencies.begin(), entry.dependencies.end()}};
     if (!entry.path.empty())
     {
         const std::expected<std::string, PathProblem> normalized = normalize_path(entry.path);
@@ -671,7 +796,8 @@ PackWriter::finish() -> PackWriteSummary
                                  .suggestion = "add each GUID and variant once"});
     }
 
-    // The sections, each 64-aligned after the section table: entries, chunks, paths, path index.
+    // The sections, each 64-aligned after the section table: entries, chunks, paths, path index, then — when an entry
+    // declares any — dependencies and their ranges (a pack without them keeps its four sections).
     std::vector<std::pair<std::uint64_t, std::uint32_t>> index;
     for (std::uint32_t entry = 0; entry < entries.size(); ++entry)
     {
@@ -681,7 +807,12 @@ PackWriter::finish() -> PackWriteSummary
         }
     }
     std::ranges::sort(index);
-    constexpr std::uint32_t SECTIONS = 4;
+    std::uint64_t dependency_total = 0;
+    for (const State::Entry& entry : entries)
+    {
+        dependency_total += entry.dependencies.size();
+    }
+    const std::uint32_t SECTIONS = dependency_total > 0 ? 6 : 4;
     const auto align = [](std::uint64_t value) { return (value + PACK_METADATA_ALIGNMENT - 1) / PACK_METADATA_ALIGNMENT * PACK_METADATA_ALIGNMENT; };
     const std::uint64_t entries_offset = align(std::uint64_t{SECTIONS} * PACK_SECTION_RECORD_BYTES);
     const std::uint64_t entries_size = entries.size() * std::uint64_t{PACK_ENTRY_RECORD_BYTES};
@@ -691,20 +822,27 @@ PackWriter::finish() -> PackWriteSummary
     const std::uint64_t paths_size = state.paths.size();
     const std::uint64_t index_offset = align(paths_offset + paths_size);
     const std::uint64_t index_size = index.size() * std::uint64_t{PACK_PATH_INDEX_RECORD_BYTES};
-    std::vector<std::byte> metadata(static_cast<std::size_t>(index_offset + index_size));
-    const std::array<std::tuple<PackSection, std::uint64_t, std::uint64_t, std::uint64_t>, SECTIONS> sections{
+    const std::uint64_t dependencies_offset = align(index_offset + index_size);
+    const std::uint64_t dependencies_size = dependency_total * PACK_DEPENDENCY_RECORD_BYTES;
+    const std::uint64_t ranges_offset = align(dependencies_offset + dependencies_size);
+    const std::uint64_t ranges_size = dependency_total > 0 ? entries.size() * std::uint64_t{PACK_DEPENDENCY_RANGE_RECORD_BYTES} : 0;
+    std::vector<std::byte> metadata(static_cast<std::size_t>(dependency_total > 0 ? ranges_offset + ranges_size : index_offset + index_size));
+    const std::array<std::tuple<PackSection, std::uint64_t, std::uint64_t, std::uint64_t>, 6> sections{
         std::tuple{PackSection::ENTRIES, entries_offset, entries_size, std::uint64_t{entries.size()}},
         std::tuple{PackSection::CHUNKS, chunks_offset, chunks_size, std::uint64_t{state.chunks.size()}},
         std::tuple{PackSection::PATHS, paths_offset, paths_size, std::uint64_t{0}},
         std::tuple{PackSection::PATH_INDEX, index_offset, index_size, std::uint64_t{index.size()}},
+        std::tuple{PackSection::DEPENDENCIES, dependencies_offset, dependencies_size, dependency_total},
+        std::tuple{PackSection::DEPENDENCY_RANGES, ranges_offset, ranges_size, std::uint64_t{dependency_total > 0 ? entries.size() : 0}},
     };
-    for (std::size_t section = 0; section < sections.size(); ++section)
+    for (std::size_t section = 0; section < SECTIONS; ++section)
     {
         const auto [kind, offset, size, count] = sections[section];
         const std::span<std::byte> record = std::span{metadata}.subspan(section * PACK_SECTION_RECORD_BYTES, PACK_SECTION_RECORD_BYTES);
         store<std::uint32_t>(record, SECTION_KIND, std::to_underlying(kind));
-        store<std::uint32_t>(record, SECTION_FLAGS, std::to_underlying(kind == PackSection::PATHS || kind == PackSection::PATH_INDEX ? PackSectionFlag::NONE
-                                                                                                                                     : PackSectionFlag::REQUIRED));
+        // Paths, the path index and dependencies are optional for readers (older readers load the pack without them).
+        store<std::uint32_t>(record, SECTION_FLAGS,
+                             std::to_underlying(kind == PackSection::ENTRIES || kind == PackSection::CHUNKS ? PackSectionFlag::REQUIRED : PackSectionFlag::NONE));
         store<std::uint64_t>(record, SECTION_OFFSET, offset);
         store<std::uint64_t>(record, SECTION_SIZE, size);
         store<std::uint64_t>(record, SECTION_COUNT, count);
@@ -741,6 +879,24 @@ PackWriter::finish() -> PackWriteSummary
         const std::span<std::byte> bytes = std::span{metadata}.subspan(static_cast<std::size_t>(index_offset) + record * PACK_PATH_INDEX_RECORD_BYTES, PACK_PATH_INDEX_RECORD_BYTES);
         store<std::uint64_t>(bytes, PATH_HASH, index[record].first);
         store<std::uint32_t>(bytes, PATH_ENTRY, index[record].second);
+    }
+    std::uint32_t next_dependency = 0;
+    for (std::size_t entry = 0; entry < entries.size() && dependency_total > 0; ++entry)
+    {
+        const std::span<std::byte> range = std::span{metadata}.subspan(static_cast<std::size_t>(ranges_offset) + entry * PACK_DEPENDENCY_RANGE_RECORD_BYTES,
+                                                                       PACK_DEPENDENCY_RANGE_RECORD_BYTES);
+        store<std::uint32_t>(range, RANGE_FIRST, next_dependency);
+        store<std::uint32_t>(range, RANGE_COUNT, static_cast<std::uint32_t>(entries[entry].dependencies.size()));
+        for (const AssetDependency& dependency : entries[entry].dependencies)
+        {
+            const std::span<std::byte> record = std::span{metadata}.subspan(static_cast<std::size_t>(dependencies_offset) + std::size_t{next_dependency} * PACK_DEPENDENCY_RECORD_BYTES,
+                                                                            PACK_DEPENDENCY_RECORD_BYTES);
+            store<std::uint64_t>(record, DEPENDENCY_GUID_HIGH, dependency.guid.high());
+            store<std::uint64_t>(record, DEPENDENCY_GUID_LOW, dependency.guid.low());
+            store<std::uint32_t>(record, DEPENDENCY_VARIANT, dependency.variant);
+            store<std::uint32_t>(record, DEPENDENCY_FLAGS, std::to_underlying(dependency.flags));
+            ++next_dependency;
+        }
     }
 
     // Metadata after the data, 64-aligned; then the header, whose checksum covers it.

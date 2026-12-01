@@ -36,9 +36,12 @@ target_sources(gfx_assets
             foundation/queues.cppm
             foundation/counters.cppm
             foundation/task.cppm
+            foundation/histogram.cppm
             core/core.cppm
+            core/gpu.cppm
             core/types.cppm
             core/source.cppm
+            core/residency.cppm
             core/manager.cppm
             storage/storage.cppm
             storage/codecs.cppm
@@ -50,7 +53,9 @@ target_sources(gfx_assets
     PRIVATE
         errors.cpp
         foundation/counters.cpp
+        core/gpu.cpp
         core/source.cpp
+        core/residency.cpp
         core/manager.cpp
         storage/codecs_module.cpp
         storage/paths.cpp

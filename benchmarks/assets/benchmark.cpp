@@ -1,6 +1,8 @@
 // Micro benchmarks of the asset manager (Google Benchmark; docs/asset-manager-design.md §12): handle resolution (one
 // handle, many handles, sixteen threads, and per-batch percentiles at sixteen threads), requests (deduplicated, new in
-// batches), and pump() with 100 000 live assets. Run the optimized build for numbers:
+// batches), pump() with 100 000 live assets (jobs inline; and the whole pipeline: asynchronous fetches on the IO thread,
+// decodes on workers, dependencies, uploads), latency histograms, and the storage layer. Run the optimized build for
+// numbers:
 //   build/release/benchmarks/assets/gfx_asset_benchmark [--benchmark_repetitions=10] [--benchmark_filter=Resolve]
 #include <benchmark/benchmark.h>
 
@@ -38,6 +40,46 @@ guid(std::uint64_t number) -> AssetGuid
 {
     return AssetGuid{0x5EED, number + 1};
 }
+
+/// The pipeline benchmark's asset: a number with a GPU buffer of 64 bytes uploaded through staging.
+struct Mesh
+{
+    static constexpr std::string_view ASSET_TYPE_NAME = "BenchmarkMesh";
+
+    std::uint64_t value = 0;
+    GpuBufferHandle buffer{};
+
+    static auto decode(const DecodeInput& input) -> std::expected<Mesh, AssetError>
+    {
+        std::uint64_t value = 0;
+        std::memcpy(&value, input.bytes.data(), std::min(input.bytes.size(), sizeof(value)));
+        return Mesh{.value = value};
+    }
+
+    static auto placeholder() -> Mesh
+    {
+        return Mesh{};
+    }
+
+    auto upload(GpuUploadContext& context) noexcept -> UploadResult
+    {
+        const auto created = context.create_buffer({.size = 64});
+        const std::optional<StagingAllocation> staging = created ? context.allocate_staging(64) : std::nullopt;
+        if (!staging)
+        {
+            return UploadResult{.status = UploadStatus::FAILURE};
+        }
+        buffer = *created;
+        std::memcpy(staging->bytes.data(), &value, sizeof(value));
+        context.copy_to_buffer(*staging, buffer);
+        return UploadResult{.status = UploadStatus::DONE, .gpu_bytes = 64};
+    }
+
+    void release_gpu(GpuSink& sink) noexcept
+    {
+        sink.destroy(buffer);
+    }
+};
 
 /// A manager of @p assets numbers, all requested and READY (references kept), jobs on the owning thread.
 struct LoadedManager
@@ -289,6 +331,101 @@ pump_with_100000_live_assets(benchmark::State& state)
     state.counters["ready_per_frame"] = static_cast<double>(statistics.ready - 100000) / static_cast<double>(state.iterations());
 }
 BENCHMARK(pump_with_100000_live_assets)->UseManualTime()->Unit(benchmark::kMicrosecond);
+
+void
+pump_pipeline_with_100000_live_assets(benchmark::State& state)
+{
+    // The whole pipeline: 100 000 READY numbers referenced; each frame 17 meshes not loaded are requested, each needing one
+    // of the numbers (hard), fetched asynchronously on the IO thread (no latency), decoded on four workers, uploaded through
+    // a null sink; the 17 requested four frames before are released and evicted. The pump's own time (manual timing);
+    // frames are a millisecond apart (the workers and the IO thread finish meanwhile), 2 000 of them per repetition.
+    MemoryAssetSource source;
+    for (std::uint64_t number = 0; number < 100000; ++number)
+    {
+        const std::uint64_t value = number * 3;
+        source.add<Number>({.guid = guid(number)}, std::as_bytes(std::span{&value, 1}));
+    }
+    for (std::uint64_t number = 100000; number < 200000; ++number)
+    {
+        const std::array dependencies{AssetDependency{.guid = guid(number % 100000)}};
+        source.add<Mesh>({.guid = guid(number)}, std::as_bytes(std::span{&number, 1}), 0, dependencies);
+    }
+    source.set_asynchronous(true, std::chrono::microseconds{0}, 256);
+    ThreadJobScheduler scheduler{4};
+    NullGpuSink sink;
+    AssetManager manager{AssetManagerDescription{.configuration = {.maximum_assets = 131072, .fetches_in_flight = 64}, .source = &source, .jobs = &scheduler, .gpu = &sink}};
+    manager.register_type<Number>();
+    manager.register_type<Mesh>();
+    std::vector<AssetReference<Number>> references;
+    references.reserve(100000);
+    for (std::uint64_t number = 0; number < 100000; ++number)
+    {
+        references.push_back(manager.request<Number>(guid(number)));
+    }
+    std::uint64_t frame = 0;
+    while (manager.statistics().ready < 100000)
+    {
+        manager.pump(++frame);
+    }
+    std::array<AssetReference<Mesh>, 17 * 4> churn{};
+    std::size_t oldest = 0;
+    std::uint64_t next = 100000;
+    const std::uint64_t ready_before = manager.statistics().ready;
+    for (auto _ : state)
+    {
+        for (std::uint32_t index = 0; index < 17; ++index)
+        {
+            churn[oldest] = manager.request<Mesh>(guid(next));
+            oldest = (oldest + 1) % churn.size();
+            next = next + 1 == 200000 ? 100000 : next + 1;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        manager.pump(++frame);
+        static_cast<void>(manager.evict_unreferenced(64));
+        const auto end = std::chrono::steady_clock::now();
+        state.SetIterationTime(std::chrono::duration<double>(end - start).count());
+        const auto next_frame = end + std::chrono::milliseconds{1};
+        while (std::chrono::steady_clock::now() < next_frame)
+        {
+            std::this_thread::yield();
+        }
+    }
+    const AssetManagerStatistics statistics = manager.statistics();
+    state.counters["live"] = statistics.live_assets;
+    state.counters["ready_per_frame"] = static_cast<double>(statistics.ready - ready_before) / static_cast<double>(state.iterations());
+    state.counters["uploads"] = static_cast<double>(statistics.uploads);
+}
+BENCHMARK(pump_pipeline_with_100000_live_assets)->UseManualTime()->Iterations(2000)->Unit(benchmark::kMicrosecond);
+
+void
+latency_histogram_record(benchmark::State& state)
+{
+    // One value recorded (what the pipeline does per stage per asset).
+    LatencyHistogram histogram;
+    std::uint64_t value = 1000;
+    for (auto _ : state)
+    {
+        histogram.record(std::chrono::nanoseconds{static_cast<std::int64_t>(value)});
+        value = value * 6364136223846793005ULL + 1442695040888963407ULL;
+        value = (value >> 40U) + 1;
+    }
+    std::uint64_t count = histogram.count();
+    benchmark::DoNotOptimize(count);
+}
+BENCHMARK(latency_histogram_record);
+
+void
+metadata_per_asset(benchmark::State& state)
+{
+    // The table's own memory per asset (§12: at most 128 bytes) with 65 536 assets loaded: slot chunks, entry words, chunk
+    // pointer arrays, free list (payloads excluded).
+    for (auto _ : state)
+    {
+        LoadedManager loaded{65536, 65536};
+        state.counters["bytes_per_asset"] = static_cast<double>(loaded.manager.statistics().metadata_bytes) / 65536.0;
+    }
+}
+BENCHMARK(metadata_per_asset)->Iterations(1)->Unit(benchmark::kMillisecond);
 
 // ================================================================================================= Storage
 

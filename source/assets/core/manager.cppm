@@ -1,9 +1,10 @@
 /// @file manager.cppm
 /// @brief The asset manager: typed, non-blocking requests deduplicated by (GUID, variant, type); strong references and
-///        weak handles; bundles; coroutine loads; one pump per frame on the owning thread.
+///        weak handles; bundles; coroutine loads; the pipeline (fetch, decode, dependencies, GPU upload) under budgets;
+///        one pump per frame on the owning thread.
 ///
 /// @code
-/// AssetManager manager{AssetManagerDescription{.source = &source, .jobs = &scheduler}};
+/// AssetManager manager{AssetManagerDescription{.source = &source, .jobs = &scheduler, .gpu = &sink}};
 /// manager.register_type<Texture>();
 ///
 /// AssetReference<Texture> texture = manager.request<Texture>(guid, {.priority = RequestPriority::HIGH, .deadline_frames = 3});
@@ -29,9 +30,24 @@
 /// taken in (an evicted asset's memory is reused AssetManagerConfiguration::reclamation_frames frames later); hold an
 /// AssetReference to keep an asset longer.
 ///
-/// **Lifetime.** Zero-reference assets stay cached (READY or LOAD_FAILED) until evicted (evict_unreferenced(), and the
-/// residency budgets of the pipeline phase). A request dropped before its job started costs nothing (it is cancelled).
-/// References and handles must not outlive their manager.
+/// **Pipeline.** QUEUED → READING (the fetch: an asynchronous source's IO stage — the manager's IO thread, or pump() when
+/// it has none — sorts, merges and submits reads; a synchronous source is read by the decoding job) → DECODING (a job on
+/// the scheduler: decompression and decode) → UPLOADING (decoded: waiting for its hard dependencies, then its GPU upload
+/// within the frame's upload budget, then the GPU fence of its copies) → READY. Dependencies the source declares are
+/// requested when an asset starts loading, at its priority (soft ones at LOW at most), held while it lives and released
+/// with it; a hard dependency that fails fails the asset (DEPENDENCY_FAILED), a chain deeper than MAXIMUM_DEPENDENCY_DEPTH
+/// too (DEPENDENCY_DEPTH: a cycle). Every stage's latency is recorded (latency()).
+///
+/// **Budgets and residency.** CPU memory (each asset's memory_bytes(), else its cooked size; the cooked size reserved while
+/// it loads) and GPU memory (what upload() reports) are counted per type and in total; an admission or upload over a budget
+/// first evicts cached unreferenced assets (those only ever requested at PREFETCH first, then least recently released),
+/// then waits (CRITICAL requests go over: counted as overcommits). IO bytes and uploads per frame are budgets of their
+/// own. The manager is a ResidencyProvider (its cached assets) for a ResidencyGovernor. pump() calls taking longer than
+/// the stall threshold are counted and logged (INFORMATION).
+///
+/// **Lifetime.** Zero-reference assets stay cached (READY or LOAD_FAILED) until evicted (evict_unreferenced(), budgets, a
+/// governor), unless pinned. A request dropped before its job started costs nothing (it is cancelled). References and
+/// handles must not outlive their manager; neither may its source, scheduler or GPU sink.
 export module gfx.assets.core:manager;
 
 import std;
@@ -41,8 +57,10 @@ import gfx.assets.enums;
 import gfx.assets.handles;
 import gfx.assets.errors;
 import gfx.assets.foundation;
+import :gpu;
 import :types;
 import :source;
+import :residency;
 
 export namespace gfx::assets
 {
@@ -55,13 +73,29 @@ struct RequestOptions
     std::uint32_t variant = 0;                          ///< The variant (platform, quality tier, language).
 };
 
+/// @brief Memory and work a manager may use (0: no limit).
+struct AssetBudgets
+{
+    std::uint64_t cpu_bytes = 0;              ///< CPU memory of its assets (see the file's description).
+    std::uint64_t gpu_bytes = 0;              ///< GPU memory of its assets.
+    std::uint64_t io_bytes_per_frame = 0;     ///< Cooked bytes whose loads start per pump (at least one load a pump).
+    std::uint64_t upload_bytes_per_frame = 0; ///< Staging bytes uploads may use per pump (at least one allocation a pump).
+    std::uint32_t uploads_per_frame = 0;      ///< upload() calls per pump.
+};
+
 /// @brief Limits of a manager.
 struct AssetManagerConfiguration
 {
     std::uint32_t maximum_assets = DEFAULT_MAXIMUM_ASSETS;         ///< Live and cached assets at once (slots).
-    std::uint32_t jobs_in_flight = 0;                              ///< Jobs running at once (0: twice the scheduler's concurrency).
-    std::uint32_t dispatches_per_frame = 0;                        ///< Jobs started per pump (0: as many as jobs_in_flight allows).
+    std::uint32_t jobs_in_flight = 0;                              ///< Decode jobs at once (0: twice the scheduler's concurrency).
+    std::uint32_t fetches_in_flight = DEFAULT_IO_QUEUE_DEPTH;      ///< Asynchronous sources: fetches at once (besides the jobs).
+    std::uint32_t dispatches_per_frame = 0;                        ///< Loads started per pump (0: as many as the limits allow).
     std::uint32_t reclamation_frames = DEFAULT_RECLAMATION_FRAMES; ///< Frames between eviction and reuse of memory.
+    AssetBudgets budgets{};                                        ///< Memory and work per frame.
+    bool io_thread = true;                                         ///< Asynchronous sources: an IO thread drives the fetches
+                                                                   ///< (false: pump() does, between frames).
+    std::chrono::microseconds stall_threshold = DEFAULT_STALL_THRESHOLD; ///< pump() calls longer than it count as stalls.
+    bool measure_requests = false;                                 ///< Also time every request (stalls above the threshold).
 };
 
 /// @brief What a manager is made of.
@@ -69,7 +103,9 @@ struct AssetManagerDescription
 {
     AssetManagerConfiguration configuration{}; ///< Limits.
     AssetSource* source = nullptr;             ///< Where cooked bytes come from (required; outlives the manager).
-    JobScheduler* jobs = nullptr;              ///< Where decode jobs run (nullptr: on the owning thread in pump()).
+    JobScheduler* jobs = nullptr;              ///< Where decode jobs run (nullptr: where the bytes arrive — the IO thread, or the
+                                               ///< owning thread in pump()).
+    GpuSink* gpu = nullptr;                    ///< Where GPU parts go (nullptr: types with a GPU part are READY without one).
 };
 
 /// @brief Counts since the manager was made, and what is in it now.
@@ -94,6 +130,23 @@ struct AssetManagerStatistics
     std::uint32_t waiting_coroutines = 0;  ///< Coroutines suspended on an asset.
     std::uint32_t slots_allocated = 0;     ///< Slots whose memory is allocated (chunks of ASSET_TABLE_CHUNK_SLOTS).
     std::uint64_t metadata_bytes = 0;      ///< Memory of the table, entry words and free list (payloads excluded).
+    std::uint64_t bytes_dispatched = 0;    ///< Cooked bytes of the loads started.
+    std::uint64_t dependency_requests = 0; ///< Dependencies requested by loading assets (also counted in requests).
+    std::uint64_t dependency_failures = 0; ///< Assets failed because of a dependency (DEPENDENCY_FAILED, DEPENDENCY_DEPTH).
+    std::uint64_t uploads = 0;             ///< upload() calls.
+    std::uint64_t upload_deferrals = 0;    ///< upload() calls that returned DEFERRED, and uploads put off by the GPU budget.
+    std::uint64_t budget_deferrals = 0;    ///< Loads put off by a budget (CPU memory, IO bytes per frame).
+    std::uint64_t overcommits = 0;         ///< CRITICAL loads and uploads admitted over a budget.
+    std::uint64_t budget_evictions = 0;    ///< Assets evicted to make room (budgets, shrink()).
+    std::uint64_t stalls = 0;              ///< pump() calls (and timed requests) above the stall threshold.
+    std::chrono::nanoseconds longest_pump{}; ///< The longest pump() call.
+    std::uint64_t cpu_bytes = 0;           ///< CPU memory counted now (estimates of loads in flight included).
+    std::uint64_t gpu_bytes = 0;           ///< GPU memory counted now.
+    std::uint32_t fetching = 0;            ///< Loads in their fetch (asynchronous sources).
+    std::uint32_t waiting_dependencies = 0; ///< Decoded assets waiting for hard dependencies.
+    std::uint32_t uploading = 0;           ///< Decoded assets waiting for their upload.
+    std::uint32_t fenced = 0;              ///< Uploaded assets waiting for the GPU.
+    std::uint32_t pinned = 0;              ///< Assets pinned.
 };
 
 /// @brief How far a bundle is.
@@ -125,6 +178,11 @@ struct AssetInformation
     AssetError error{};                                 ///< Why it failed (LOAD_FAILED only).
     std::uint64_t requested_frame = 0;                  ///< The frame its first request was filed in.
     std::uint64_t ready_frame = 0;                      ///< The frame it was published in (READY or LOAD_FAILED).
+    std::uint64_t cpu_bytes = 0;                        ///< CPU memory counted for it.
+    std::uint64_t gpu_bytes = 0;                        ///< GPU memory counted for it.
+    std::uint32_t dependencies = 0;                     ///< Dependencies it holds.
+    std::uint32_t depth = 0;                            ///< Its depth in the dependency graph (0: requested directly).
+    bool pinned = false;                                ///< Whether it is pinned.
 };
 
 class AssetManager;
@@ -312,15 +370,16 @@ private:
 };
 
 /// @brief The asset manager (see the file's description).
-class AssetManager final : private HandleIssuer
+class AssetManager final : public ResidencyProvider, private HandleIssuer
 {
 public:
     /// @throws AssetManagerError when the description cannot work (no source, limits out of range).
     explicit AssetManager(AssetManagerDescription description);
 
-    /// @brief Waits for the jobs in flight, destroys every asset and placeholder, and logs (gfx.core.log, WARNING) the
-    ///        assets still referenced: references must not outlive the manager.
-    ~AssetManager();
+    /// @brief Stops the IO stage (fetches in flight completed and dropped), waits for the jobs in flight, releases the GPU
+    ///        parts (through the sink, which outlives the manager), destroys every asset and placeholder, and logs
+    ///        (gfx.core.log, WARNING) the assets still referenced: references must not outlive the manager.
+    ~AssetManager() override;
 
     AssetManager(const AssetManager&) = delete;
     auto operator=(const AssetManager&) -> AssetManager& = delete;
@@ -452,6 +511,69 @@ public:
     /// @brief Replaces the GUID redirects every later request follows. Owning thread.
     void set_redirects(AssetRedirects redirects);
 
+    /// @brief Keeps @p handle's asset loaded while pinned (never evicted, whoever references it): false when the handle is
+    ///        stale. Owning thread. Pins count: unpin() as often.
+    auto pin(UntypedAssetHandle handle) -> bool;
+
+    /// @brief Undoes one pin() of @p handle's asset: false when it was not pinned. Owning thread.
+    auto unpin(UntypedAssetHandle handle) -> bool;
+
+    /// @brief Same as pin(reference's handle).
+    template<class Type>
+    auto pin(const AssetReference<Type>& reference) -> bool
+    {
+        return pin(reference.untyped().handle());
+    }
+
+    /// @brief Same as unpin(reference's handle).
+    template<class Type>
+    auto unpin(const AssetReference<Type>& reference) -> bool
+    {
+        return unpin(reference.untyped().handle());
+    }
+
+    /// @brief Same as pin(untyped handle).
+    template<class Type>
+    auto pin(AssetHandle<Type> handle) -> bool
+    {
+        return pin(untyped(handle));
+    }
+
+    /// @brief Same as unpin(untyped handle).
+    template<class Type>
+    auto unpin(AssetHandle<Type> handle) -> bool
+    {
+        return unpin(untyped(handle));
+    }
+
+    /// @brief Latencies of stage @p stage over every asset READY so far. Any thread.
+    [[nodiscard]] auto latency(LatencyStage stage) const noexcept -> LatencySummary;
+
+    /// @brief Total latencies (request to READY) of the assets requested at @p priority (their most urgent). Any thread.
+    [[nodiscard]] auto latency(RequestPriority priority) const noexcept -> LatencySummary;
+
+    /// @brief Total latencies of the assets of type @p Type. Any thread.
+    template<AssetType Type>
+    [[nodiscard]] auto latency() const noexcept -> LatencySummary
+    {
+        return type_latency(asset_type_id<Type>());
+    }
+
+    /// @brief Forgets every latency recorded (a benchmark's warm-up). Owning thread.
+    void clear_latencies() noexcept;
+
+    /// @brief "assets".
+    [[nodiscard]] auto residency_name() const noexcept -> std::string_view override;
+
+    /// @brief CPU or GPU memory counted for its assets.
+    [[nodiscard]] auto usage(MemoryTier tier) const noexcept -> std::uint64_t override;
+
+    /// @brief Evicts cached unreferenced assets holding @p tier memory (PREFETCH-only ones first, then least recently
+    ///        released) until about @p bytes are given back (owning thread; 0 elsewhere).
+    auto shrink(MemoryTier tier,
+                std::uint64_t bytes,
+                ResidencyPressure pressure) noexcept -> std::uint64_t override;
+
     /// @brief Counts and current contents. Any thread (consistent once the owning thread is between pumps).
     [[nodiscard]] auto statistics() const noexcept -> AssetManagerStatistics;
 
@@ -488,6 +610,7 @@ private:
                                  std::size_t references);
     [[nodiscard]] auto resolve(UntypedAssetHandle handle) const noexcept -> const void*;
     [[nodiscard]] auto placeholder_of(AssetTypeId type) const noexcept -> const void*;
+    [[nodiscard]] auto type_latency(AssetTypeId type) const noexcept -> LatencySummary;
     void add_reference(UntypedAssetHandle handle) noexcept;
     void release_reference(UntypedAssetHandle handle) noexcept;
     void wait(AssetCompletion& completion);

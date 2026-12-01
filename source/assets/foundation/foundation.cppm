@@ -7,3 +7,4 @@ export module gfx.assets.foundation;
 export import :queues;
 export import :counters;
 export import :task;
+export import :histogram;

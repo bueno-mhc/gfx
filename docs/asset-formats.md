@@ -27,7 +27,7 @@ file_size           end
 |---|---|---|
 | 0 | char[8] | magic `GFXPACK\0` |
 | 8 | u16 | major version (1): a reader refuses other majors |
-| 10 | u16 | minor version (0): compatible additions |
+| 10 | u16 | minor version (1): compatible additions |
 | 12 | u32 | endianness tag `0x01020304` |
 | 16 | u64 | file size |
 | 24 | u64 | metadata offset |
@@ -56,6 +56,8 @@ added in a minor version without breaking older readers. Each kind appears at mo
 | 1 | `CHUNKS` | yes | chunk records, each entry's chunks consecutive |
 | 2 | `PATHS` | no | source paths: at an entry's path offset, a u16 length then that many UTF-8 bytes (normalized) |
 | 3 | `PATH_INDEX` | no | path-index records sorted by hash |
+| 4 | `DEPENDENCIES` | no | dependency records, entry after entry (minor version 1) |
+| 5 | `DEPENDENCY_RANGES` | no | one dependency range per entry, in the entries' order (minor version 1) |
 
 ### Entry (64 bytes)
 
@@ -100,6 +102,33 @@ decompression parallel).
 
 Each record's hash must be its entry's path's hash. Paths are normalized: UTF-8, `/` separators, no empty, `.` or `..`
 segment, ASCII letters in lower case, at most 1 024 bytes; lookups normalize the query first.
+
+### Dependencies (minor version 1)
+
+What an entry needs, as compressed sparse rows: `DEPENDENCY_RANGES` holds one range per entry (in the entries' order), each
+starting where the previous one ends; `DEPENDENCIES` holds the records. Both sections or neither; a writer adds them only when
+an entry declares a dependency.
+
+Dependency record (32 bytes):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u64 | GUID, high 64 bits (with the low bits: not nil) |
+| 8 | u64 | GUID, low 64 bits |
+| 16 | u32 | variant |
+| 20 | u32 | flags (`AssetDependencyFlag`: `HARD` = 1 — the entry is usable only once it is; 0 — soft: requested, not awaited) |
+| 24 | u64 | reserved (0) |
+
+Dependency range (8 bytes):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | first dependency record |
+| 4 | u32 | count (≤ 64, `MAXIMUM_ASSET_DEPENDENCIES`) |
+
+A reader refuses ranges that are not consecutive, exceed the records or the limit, records with a nil GUID or unknown flags,
+and an entry depending on itself. Cycles over several entries are the cooker's to refuse; the asset manager also fails them at
+run time (`DEPENDENCY_DEPTH`).
 
 ### Versioning
 

@@ -5,8 +5,17 @@
 /// source's table of contents, without locks for packs) and to *read* it (on a worker: the bytes, valid until release()).
 /// A source numbers its assets (SourceLocation::entry: dense, stable while the manager lives, one per GUID and variant):
 /// the manager deduplicates requests by entry, keeping one slot word per entry.
-/// AM0 provides MemoryAssetSource (assets held in memory, with injectable failures and latency for tests); AM1's storage
-/// (virtual filesystem, packs, IO backends) implements the same interface.
+///
+/// **Asynchronous fetching** (optional: fetches_asynchronously()): the manager's IO stage — one thread — submits fetches
+/// in batches (submit_fetches(): the source sorts and merges them into reads) and collects their completions
+/// (wait_fetches()); a decoding worker then gets the bytes (expand(): checked, decompressed) and gives them back
+/// (release_fetch()). Sources without it are read by the decoding workers themselves (read()).
+///
+/// **Dependencies**: what an asset needs (dependencies(): a material's textures and shader, hard; finer levels of
+/// detail, soft), declared by the cooked data; the manager requests them when it starts loading the asset.
+///
+/// MemoryAssetSource holds assets in memory (injectable failures and latency, synchronous or asynchronous; tests and
+/// tools); the storage layer's PackAssetSource reads packs through a virtual filesystem.
 export module gfx.assets.core:source;
 
 import std;
@@ -39,7 +48,35 @@ struct SourceLocation
                                           ///< requests of it are then not deduplicated).
 };
 
-/// @brief Gives the manager cooked bytes. locate() and read() may be called from several threads at once.
+/// @brief Something an asset needs: another asset, awaited (HARD) or not.
+struct AssetDependency
+{
+    AssetGuid guid{};                                      ///< The asset needed.
+    std::uint32_t variant = 0;                             ///< Its variant.
+    AssetDependencyFlag flags = AssetDependencyFlag::HARD; ///< HARD: the asset is READY only once this one is.
+
+    [[nodiscard]] constexpr auto operator==(const AssetDependency&) const noexcept -> bool = default;
+};
+
+/// @brief A fetch the manager asks of an asynchronous source.
+struct FetchRequest
+{
+    AssetKey key{};            ///< The asset.
+    SourceLocation location{}; ///< Where locate() found it.
+    std::uint64_t tag = 0;     ///< The manager's, given back with the completion.
+    std::uint64_t token = 0;   ///< The source's (written by submit_fetches() for accepted fetches; expand() and
+                               ///< release_fetch() receive the request back with it).
+};
+
+/// @brief A finished fetch.
+struct FetchCompletion
+{
+    std::uint64_t tag = 0; ///< The request's tag.
+    AssetError error{};    ///< NONE, or why it failed (no expand() then, no release_fetch()).
+};
+
+/// @brief Gives the manager cooked bytes (see the file's description). locate(), read() and dependencies() may be called
+///        from several threads at once.
 class AssetSource
 {
 public:
@@ -55,6 +92,36 @@ public:
     /// @brief The manager is done with the bytes read() gave for @p key (called once per successful read).
     virtual void release(const AssetKey& key,
                          const SourceLocation& location) noexcept;
+
+    /// @brief Writes what @p key needs into @p dependencies (as many as fit; MAXIMUM_ASSET_DEPENDENCIES always do): how many
+    ///        it declares. By default none.
+    virtual auto dependencies(const AssetKey& key,
+                              const SourceLocation& location,
+                              std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t;
+
+    /// @brief Whether the manager fetches through submit_fetches() and wait_fetches() (one thread drives them) rather than
+    ///        read() on decoding workers. By default false.
+    [[nodiscard]] virtual auto fetches_asynchronously() const noexcept -> bool;
+
+    /// @brief Starts fetches, sorted and merged as the source sees fit, writing each accepted request's token: how many of
+    ///        @p requests were accepted (a prefix; the rest are submitted again later). The driving thread.
+    [[nodiscard]] virtual auto submit_fetches(std::span<FetchRequest> requests) noexcept -> std::size_t;
+
+    /// @brief Waits up to @p timeout (0: does not wait) for fetches to complete and takes at most completions.size(): how
+    ///        many were written. The driving thread.
+    [[nodiscard]] virtual auto wait_fetches(std::span<FetchCompletion> completions,
+                                            std::chrono::microseconds timeout) noexcept -> std::size_t;
+
+    /// @brief The bytes of a fetch that completed without error (checked, decompressed), valid until release_fetch(). Any
+    ///        thread (a decoding worker), once per fetch.
+    [[nodiscard]] virtual auto expand(const FetchRequest& request) noexcept -> std::expected<std::span<const std::byte>, AssetError>;
+
+    /// @brief The manager is done with a fetch that completed without error (after expand(), whatever it returned). Any
+    ///        thread.
+    virtual void release_fetch(const FetchRequest& request) noexcept;
+
+    /// @brief Fetches submitted whose completion was not taken yet.
+    [[nodiscard]] virtual auto fetches_in_flight() const noexcept -> std::uint32_t;
 
 protected:
     AssetSource() = default;
@@ -75,21 +142,29 @@ public:
     MemoryAssetSource(const MemoryAssetSource&) = delete;
     auto operator=(const MemoryAssetSource&) -> MemoryAssetSource& = delete;
 
-    /// @brief Adds (or replaces) @p key: @p bytes copied, cooked type @p type, format @p version. A key keeps its entry
-    ///        number when replaced or removed and added again.
+    /// @brief Adds (or replaces) @p key: @p bytes copied, cooked type @p type, format @p version, what it needs. A key keeps
+    ///        its entry number when replaced or removed and added again.
     void add(const AssetKey& key,
              AssetTypeId type,
              std::span<const std::byte> bytes,
-             std::uint16_t version = 0);
+             std::uint16_t version = 0,
+             std::span<const AssetDependency> dependencies = {});
 
     /// @brief Adds (or replaces) @p key as an asset of type @p Type.
     template<AssetType Type>
     void add(const AssetKey& key,
              std::span<const std::byte> bytes,
-             std::uint16_t version = 0)
+             std::uint16_t version = 0,
+             std::span<const AssetDependency> dependencies = {})
     {
-        add(key, asset_type_id<Type>(), bytes, version);
+        add(key, asset_type_id<Type>(), bytes, version, dependencies);
     }
+
+    /// @brief Serves fetches asynchronously (@p asynchronous true), each completing @p latency after its submission, at
+    ///        most @p capacity in flight; or through read() (false, the default). Before the manager is made.
+    void set_asynchronous(bool asynchronous,
+                          std::chrono::microseconds latency = std::chrono::microseconds{0},
+                          std::uint32_t capacity = 256);
 
     /// @brief Removes @p key; false when it was absent.
     auto remove(const AssetKey& key) -> bool;
@@ -113,14 +188,40 @@ public:
     [[nodiscard]] auto read(const AssetKey& key,
                             const SourceLocation& location) noexcept -> std::expected<std::span<const std::byte>, AssetError> override;
 
+    auto dependencies(const AssetKey& key,
+                      const SourceLocation& location,
+                      std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t override;
+
+    [[nodiscard]] auto fetches_asynchronously() const noexcept -> bool override;
+
+    [[nodiscard]] auto submit_fetches(std::span<FetchRequest> requests) noexcept -> std::size_t override;
+
+    [[nodiscard]] auto wait_fetches(std::span<FetchCompletion> completions,
+                                    std::chrono::microseconds timeout) noexcept -> std::size_t override;
+
+    [[nodiscard]] auto expand(const FetchRequest& request) noexcept -> std::expected<std::span<const std::byte>, AssetError> override;
+
+    [[nodiscard]] auto fetches_in_flight() const noexcept -> std::uint32_t override;
+
 private:
     struct Entry
     {
         SourceLocation location{};
         std::vector<std::byte> bytes{};
+        std::vector<AssetDependency> dependencies{};
         std::atomic<std::uint32_t> failures{0};
         AssetErrorCode failure_code = AssetErrorCode::READ_FAILED;
     };
+
+    /// A fetch in flight (asynchronous mode).
+    struct Fetch
+    {
+        std::uint64_t tag = 0;
+        std::chrono::steady_clock::time_point due{};
+    };
+
+    /// The bytes of @p key, or the injected failure it consumes.
+    [[nodiscard]] auto take(const AssetKey& key) noexcept -> std::expected<std::span<const std::byte>, AssetError>;
 
 private:
     mutable SharedMutex m_mutex{};
@@ -128,6 +229,10 @@ private:
     std::map<AssetKey, std::uint32_t> m_numbers{};
     std::atomic<std::int64_t> m_delay_microseconds{0};
     mutable std::atomic<std::uint64_t> m_reads{0};
+    bool m_asynchronous = false;
+    std::chrono::microseconds m_latency{0};
+    std::uint32_t m_capacity = 0;
+    std::vector<Fetch> m_fetches{};
 };
 
 /// @brief One GUID redirected to another (an asset renamed into another, or deleted and replaced).

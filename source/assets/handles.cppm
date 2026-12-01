@@ -59,6 +59,24 @@ struct MountTag
 /// @brief Names a mount of a virtual filesystem.
 using MountHandle = Handle<MountTag>;
 
+/// @brief Tag of GpuBufferHandle.
+struct GpuBufferTag
+{
+    static constexpr std::string_view NAME = "GpuBuffer";
+};
+
+/// @brief Names a GPU buffer a GpuSink made for an asset.
+using GpuBufferHandle = Handle<GpuBufferTag>;
+
+/// @brief Tag of GpuTextureHandle.
+struct GpuTextureTag
+{
+    static constexpr std::string_view NAME = "GpuTexture";
+};
+
+/// @brief Names a GPU texture a GpuSink made for an asset.
+using GpuTextureHandle = Handle<GpuTextureTag>;
+
 // ================================================================================================= GUIDs
 
 /// @brief The stable identity of an asset: 128 bits, the nil GUID (all zero) naming nothing.
@@ -212,3 +230,5 @@ struct std::formatter<gfx::assets::AssetGuid, char> : std::formatter<std::string
 template class gfx::Handle<gfx::assets::UntypedAssetTag>;
 template class gfx::Handle<gfx::assets::IoFileTag>;
 template class gfx::Handle<gfx::assets::MountTag>;
+template class gfx::Handle<gfx::assets::GpuBufferTag>;
+template class gfx::Handle<gfx::assets::GpuTextureTag>;

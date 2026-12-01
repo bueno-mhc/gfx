@@ -5,6 +5,8 @@ gfx_add_test(gfx_assets_tests
         manager_test.cpp
         concurrency_test.cpp
         storage_test.cpp
+        pipeline_test.cpp
+        residency_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
 

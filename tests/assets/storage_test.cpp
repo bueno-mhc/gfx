@@ -800,7 +800,8 @@ TEST(AssetPackSourceTest, InjectedFaultsFailTheirAssetsAndSpareTheOthers)
         static_cast<void>(filesystem.mount({.path = directory.file("numbers.gfxpack"), .unbuffered = false}));
     }
     ASSERT_TRUE(filesystem.find({.guid = guid(0)}));
-    PackAssetSource source{filesystem};
+    // Entries read one by one (no merging): each injected fault touches one asset.
+    PackAssetSource source{filesystem, {.merge_gap = 0}};
     ThreadJobScheduler scheduler{4};
     AssetManager manager{AssetManagerDescription{.source = &source, .jobs = &scheduler}};
     manager.register_type<TestNumber>();

@@ -18,6 +18,7 @@ using gfx::tests::TestNumber;
 TEST(AssetConcurrencyTest, ManyThreadsRequestResolveAndReleaseWhileThePumpEvicts)
 {
     // 2 000 assets for 1 024 slots: requests, references kept a while, resolutions; the pump evicts when the table fills.
+    // The requesting threads wait for a new frame every 32 requests.
     // Most requests are replaced before their job starts (cancelled), so cancellation, publication, eviction and slot
     // reuse all run at once on many threads.
     constexpr std::uint64_t ASSETS = 2000;
@@ -68,6 +69,17 @@ TEST(AssetConcurrencyTest, ManyThreadsRequestResolveAndReleaseWhileThePumpEvicts
                                          }
                                      }
                                      std::this_thread::yield();
+
+                                     // Paced with the pump (a frame at least every 32 requests), so loads, evictions and
+                                     // reuse happen whatever the machine's load.
+                                     if (iteration % 32 == 31)
+                                     {
+                                         const std::uint64_t seen = manager.frame();
+                                         while (manager.frame() == seen)
+                                         {
+                                             std::this_thread::yield();
+                                         }
+                                     }
                                  }
                                  finished.fetch_add(1);
                              });
@@ -151,7 +163,7 @@ TEST(AssetConcurrencyTest, ShutdownWithTenThousandRequestsInFlight)
     ThreadJobScheduler scheduler{4};
     MemoryAssetSource source;
     gfx::tests::add_numbers(source, 10000);
-    source.set_read_delay(std::chrono::microseconds{50});
+    source.set_read_delay(std::chrono::milliseconds{2});
     const auto start = std::chrono::steady_clock::now();
     {
         AssetManager manager{AssetManagerDescription{.configuration = {.maximum_assets = 16384, .jobs_in_flight = 64}, .source = &source, .jobs = &scheduler}};
@@ -174,8 +186,12 @@ TEST(AssetConcurrencyTest, ShutdownWithTenThousandRequestsInFlight)
         {
             manager.pump(frame);
         }
-        EXPECT_GT(manager.statistics().queued, 9000U);
-        EXPECT_GT(manager.statistics().in_flight, 0U);
+        const AssetManagerStatistics statistics = manager.statistics();
+        const std::string summary = std::format("queued {} in flight {} started {} ready {} failed {} cancelled {} requests {} live {}", statistics.queued,
+                                                statistics.in_flight, statistics.started, statistics.ready, statistics.failed, statistics.cancelled,
+                                                statistics.requests, statistics.live_assets);
+        EXPECT_GT(statistics.queued, 9000U) << summary;
+        EXPECT_GT(statistics.in_flight, 0U) << summary;
         for (auto& list : references)
         {
             list.clear();

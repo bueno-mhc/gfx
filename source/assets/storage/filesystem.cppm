@@ -75,6 +75,16 @@ struct MountInformation
     bool mounted = true;           ///< False once unmounted.
 };
 
+/// @brief Where a pack entry's stored chunks are (to read them yourself: the asynchronous fetches of PackAssetSource).
+struct StoredRange
+{
+    IoFile file{};                       ///< The pack, opened by the filesystem's IO backend (null for a mapped pack).
+    std::uint64_t first = 0;             ///< First stored byte of the entry.
+    std::uint64_t end = 0;               ///< One past its last stored byte.
+    std::uint32_t alignment = 1;         ///< Reads of the pack start and end at multiples of it (unbuffered packs).
+    std::span<const std::byte> mapped{}; ///< The whole pack when it is mapped (then nothing to read), else empty.
+};
+
 /// @brief Memory a pack read stages its stored bytes in (aligned; grows to the largest read, then allocates nothing).
 class ReadScratch
 {
@@ -120,6 +130,32 @@ public:
     [[nodiscard]] auto read(const VirtualEntry& entry,
                             ReadScratch& scratch,
                             std::span<std::byte> destination) const noexcept -> AssetErrorCode;
+
+    /// @brief Where @p entry's stored chunks are (std::nullopt when its mount is gone or not a pack). Any thread.
+    [[nodiscard]] auto stored_range(const VirtualEntry& entry) const noexcept -> std::optional<StoredRange>;
+
+    /// @brief Whether every chunk of @p entry is stored uncompressed (its stored bytes are its bytes: no copy needed).
+    [[nodiscard]] auto stored_uncompressed(const VirtualEntry& entry) const noexcept -> bool;
+
+    /// @brief Checks every chunk of @p entry in @p stored (bytes of the pack from offset @p base on, covering its stored
+    ///        range) against its checksum: NONE or CORRUPT. Any thread.
+    [[nodiscard]] auto verify(const VirtualEntry& entry,
+                              std::span<const std::byte> stored,
+                              std::uint64_t base) const noexcept -> AssetErrorCode;
+
+    /// @brief Checks and decompresses @p entry's chunks from @p stored (bytes of the pack from offset @p base on) into
+    ///        @p destination (exactly entry.size bytes): NONE, CORRUPT or READ_FAILED. Any thread.
+    [[nodiscard]] auto expand(const VirtualEntry& entry,
+                              std::span<const std::byte> stored,
+                              std::uint64_t base,
+                              std::span<std::byte> destination) const noexcept -> AssetErrorCode;
+
+    /// @brief Writes @p entry's dependencies into @p dependencies (as many as fit): how many its pack declares. Any thread.
+    auto dependencies(const VirtualEntry& entry,
+                      std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t;
+
+    /// @brief The IO backend packs are read with.
+    [[nodiscard]] auto io() const noexcept -> IoBackend&;
 
     /// @brief Reads @p file whole into @p destination (exactly file.size bytes): NONE or READ_FAILED. Any thread.
     [[nodiscard]] auto read_file(const VirtualFile& file,

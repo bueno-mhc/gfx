@@ -1,6 +1,7 @@
 // The asset manager's steady-state frames allocate nothing: this executable counts every operator new (on every thread:
-// the job scheduler's workers too) while frames request new and cached assets, resolve, release, pump, evict and reclaim
-// — once the warm-up has grown every pool to its working size.
+// the job scheduler's workers and the IO thread too) while frames request new and cached assets, resolve, release, pump,
+// evict and reclaim — once the warm-up has grown every pool to its working size. A second test runs the whole pipeline:
+// asynchronous fetches through the IO thread, dependencies, GPU uploads through a simulated sink with fence latency.
 #include <gtest/gtest.h>
 
 import std;
@@ -69,6 +70,7 @@ namespace
 using namespace gfx;
 using namespace gfx::assets;
 using gfx::tests::guid;
+using gfx::tests::TestMesh;
 using gfx::tests::TestNumber;
 
 /// One frame of an application: 48 of 512 assets requested (some new, some cached), resolved, a batch of 16 more, every
@@ -145,6 +147,79 @@ TEST(AssetAllocationTest, SteadyStateFramesAllocateNothing)
         EXPECT_EQ(statistics.failed, 0U);
         gfx::tests::pump_until(manager, frame, [&] { return manager.statistics().in_flight == 0; }, 100000);
     }
+}
+
+/// One frame of the pipeline: 24 of 256 meshes requested (each needing two of 64 numbers), resolved, released, pumped,
+/// 32 unreferenced assets evicted.
+void
+pipeline_frame(AssetManager& manager,
+               std::uint64_t frame,
+               std::mt19937& random,
+               std::array<AssetReference<TestMesh>, 24>& references)
+{
+    for (AssetReference<TestMesh>& reference : references)
+    {
+        reference = manager.request<TestMesh>(guid(100 + random() % 256), {.priority = static_cast<RequestPriority>(random() % 5)});
+    }
+    std::uint64_t sum = 0;
+    for (const AssetReference<TestMesh>& reference : references)
+    {
+        sum += manager.get(reference).size + static_cast<std::uint64_t>(manager.state(reference));
+    }
+    static_cast<void>(sum);
+    manager.pump(frame);
+    for (AssetReference<TestMesh>& reference : references)
+    {
+        reference.reset();
+    }
+    manager.pump(frame);
+    static_cast<void>(manager.evict_unreferenced(32));
+}
+
+TEST(AssetAllocationTest, TheWholePipelineAllocatesNothingOnceWarm)
+{
+    // Warm-up: the pools, the IO stage's lists, the sink's tables, the dependency blocks at their working size.
+    MemoryAssetSource source;
+    gfx::tests::add_numbers(source, 64);
+    for (std::uint64_t number = 0; number < 256; ++number)
+    {
+        const std::array dependencies{AssetDependency{.guid = guid(number % 64)}, AssetDependency{.guid = guid((number * 5) % 64), .flags = AssetDependencyFlag::NONE}};
+        gfx::tests::add_mesh(source, 100 + number, static_cast<std::uint32_t>(64 + number * 13 % 2000), dependencies);
+    }
+    source.set_asynchronous(true, std::chrono::microseconds{50}, 64);
+    ThreadJobScheduler scheduler{4};
+    SimulatedGpuSink sink{{.staging_bytes_per_frame = 1024 * 1024, .fence_latency_frames = 2, .maximum_objects = 4096}};
+    AssetManager manager{AssetManagerDescription{
+        .configuration = {.maximum_assets = 1024, .fetches_in_flight = 64, .budgets = {.upload_bytes_per_frame = 64 * 1024}},
+        .source = &source,
+        .jobs = &scheduler,
+        .gpu = &sink}};
+    manager.register_type<TestNumber>();
+    manager.register_type<TestMesh>();
+    std::mt19937 random{11};
+    std::array<AssetReference<TestMesh>, 24> references{};
+    std::uint64_t frame = 0;
+    for (std::uint32_t warm_up = 0; warm_up < 400; ++warm_up)
+    {
+        pipeline_frame(manager, ++frame, random, references);
+    }
+
+    // Counted frames.
+    g_allocations = 0;
+    g_counting = true;
+    for (std::uint32_t counted = 0; counted < 300; ++counted)
+    {
+        pipeline_frame(manager, ++frame, random, references);
+    }
+    g_counting = false;
+    EXPECT_EQ(g_allocations.load(), 0U);
+    const AssetManagerStatistics statistics = manager.statistics();
+    EXPECT_GT(statistics.ready, 500U);
+    EXPECT_GT(statistics.uploads, 200U);
+    EXPECT_GT(statistics.dependency_requests, 500U);
+    EXPECT_EQ(statistics.failed, 0U);
+    EXPECT_EQ(sink.statistics().misuses, 0U);
+    gfx::tests::pump_until(manager, frame, [&] { return manager.statistics().in_flight == 0; }, 100000);
 }
 
 } // namespace

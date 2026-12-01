@@ -16,12 +16,18 @@
 /// @endcode
 /// Decoders are pure functions of their input (any worker thread may run them, several at once); they report bad input as
 /// an AssetError and may throw (std::bad_alloc becomes OUT_OF_MEMORY, anything else DECODE_FAILED).
+///
+/// Optional members a type may have (detected): `upload(GpuUploadContext&) noexcept -> UploadResult` and
+/// `release_gpu(GpuSink&) noexcept` (its GPU part, made on the owning thread until upload() returns DONE: the asset is READY
+/// once those copies are done on the GPU), `memory_bytes() const noexcept` (the CPU memory it holds, counted against the CPU
+/// budgets; the cooked size otherwise).
 export module gfx.assets.core:types;
 
 import std;
 import gfx.assets.enums;
 import gfx.assets.handles;
 import gfx.assets.errors;
+import :gpu;
 
 export namespace gfx::assets
 {
@@ -76,6 +82,8 @@ struct DecodeInput
     AssetGuid guid{};                   ///< The asset.
     std::uint32_t variant = 0;          ///< The variant requested.
     std::uint16_t version = 0;          ///< The cooked format's version (within the type's accepted range).
+    std::span<const UntypedAssetHandle> dependencies{}; ///< The handles of what it depends on, in the order the source lists
+                                                        ///< them (keep them, do not resolve them here: they may not be READY).
 };
 
 /// @brief A type the asset manager can load: a name, a decoder from cooked bytes, a placeholder; nothrow move and
@@ -86,6 +94,19 @@ concept AssetType = requires(const DecodeInput& input) {
     { Type::decode(input) } -> std::same_as<std::expected<Type, AssetError>>;
     { Type::placeholder() } -> std::same_as<Type>;
 } && std::is_nothrow_move_constructible_v<Type> && std::is_nothrow_destructible_v<Type> && (sizeof(Type) <= MAXIMUM_ASSET_PAYLOAD_BYTES);
+
+/// @brief An asset type with a GPU part (see the file's description).
+template<class Type>
+concept GpuAssetType = AssetType<Type> && requires(Type& asset, GpuUploadContext& context, GpuSink& sink) {
+    { asset.upload(context) } noexcept -> std::same_as<UploadResult>;
+    { asset.release_gpu(sink) } noexcept;
+};
+
+/// @brief An asset type telling how much CPU memory a value holds.
+template<class Type>
+concept MeasuredAssetType = AssetType<Type> && requires(const Type& asset) {
+    { asset.memory_bytes() } noexcept -> std::convertible_to<std::uint64_t>;
+};
 
 /// @brief The id of asset type @p Type.
 template<AssetType Type>
@@ -101,7 +122,18 @@ struct AssetTypeOptions
     std::uint16_t minimum_version = 0;      ///< Oldest cooked format version accepted.
     std::uint16_t maximum_version = 0xFFFF; ///< Newest cooked format version accepted.
     std::uint32_t initial_capacity = 0;     ///< Payloads allocated at registration (more are added by chunks as needed).
+    std::uint64_t cpu_budget = 0;           ///< CPU memory its assets may hold (0: only the manager's budget applies).
+    std::uint64_t gpu_budget = 0;           ///< GPU memory its assets may hold (0: only the manager's budget applies).
 };
+
+/// @brief Uploads a payload's GPU part (AssetTypeOperations::upload).
+using UploadFunction = auto (*)(void* payload, GpuUploadContext& context) noexcept -> UploadResult;
+
+/// @brief Releases a payload's GPU part (AssetTypeOperations::release_gpu).
+using ReleaseGpuFunction = void (*)(void* payload, GpuSink& sink) noexcept;
+
+/// @brief The CPU memory a payload holds (AssetTypeOperations::memory_bytes).
+using MemoryBytesFunction = auto (*)(const void* payload) noexcept -> std::uint64_t;
 
 /// @brief A type's operations, type-erased (asset_type_operations<Type>() makes them).
 struct AssetTypeOperations
@@ -119,6 +151,15 @@ struct AssetTypeOperations
 
     /// Constructs the placeholder at @p destination (at registration; may throw).
     void (*make_placeholder)(void* destination) = nullptr;
+
+    /// Uploads the Type at @p payload (owning thread); nullptr for types without a GPU part.
+    UploadFunction upload = nullptr;
+
+    /// Releases the GPU part of the Type at @p payload (owning thread); nullptr for types without a GPU part.
+    ReleaseGpuFunction release_gpu = nullptr;
+
+    /// The CPU memory the Type at @p payload holds; nullptr: count its cooked size.
+    MemoryBytesFunction memory_bytes = nullptr;
 };
 
 /// @brief The operations of asset type @p Type.
@@ -161,6 +202,39 @@ asset_type_operations() noexcept -> AssetTypeOperations
         },
         .destroy = [](void* payload) noexcept { static_cast<Type*>(payload)->~Type(); },
         .make_placeholder = [](void* destination) { ::new (destination) Type(Type::placeholder()); },
+        .upload = [] -> UploadFunction
+        {
+            if constexpr (GpuAssetType<Type>)
+            {
+                return [](void* payload, GpuUploadContext& context) noexcept -> UploadResult { return static_cast<Type*>(payload)->upload(context); };
+            }
+            else
+            {
+                return nullptr;
+            }
+        }(),
+        .release_gpu = [] -> ReleaseGpuFunction
+        {
+            if constexpr (GpuAssetType<Type>)
+            {
+                return [](void* payload, GpuSink& sink) noexcept { static_cast<Type*>(payload)->release_gpu(sink); };
+            }
+            else
+            {
+                return nullptr;
+            }
+        }(),
+        .memory_bytes = [] -> MemoryBytesFunction
+        {
+            if constexpr (MeasuredAssetType<Type>)
+            {
+                return [](const void* payload) noexcept -> std::uint64_t { return static_cast<const Type*>(payload)->memory_bytes(); };
+            }
+            else
+            {
+                return nullptr;
+            }
+        }(),
     };
 }
 

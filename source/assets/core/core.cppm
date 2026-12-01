@@ -4,6 +4,8 @@
 ///        bundles, coroutine loads, the pump).
 export module gfx.assets.core;
 
+export import :gpu;
 export import :types;
 export import :source;
+export import :residency;
 export import :manager;

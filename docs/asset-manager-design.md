@@ -3,7 +3,9 @@
 Status: **answers given 2026-11-30: every question of §14 as recommended** ("Answer them as recommended. Consider
 everything referencing the gfx engine": every reference of the prompt to the engine — `ren`, its renderer, its modules — is
 read as gfx). Phases are validated one by one (Q1). **AM0 accepted with its 6 deviations (2026-11-30).** The user then asked
-(2026-11-30) to assume everything as recommended, commit and push after each phase and go on without waiting for feedback.
+(2026-11-30) to assume everything as recommended, commit and push after each phase and go on without waiting for feedback:
+AM1 (storage) and AM2 (pipeline and residency) are built and committed that way, their deviations listed in their "as built"
+sections.
 
 The request (prompt file "Asset Manager: Production Implementation Prompt", 2026-11-28, sixteen sections): a production asset
 management system that is the single path by which every module loads, caches, streams and releases data, with three pillars
@@ -840,3 +842,107 @@ drive is not saturated. Micro (Release, medians): XXH3 34 GiB/s; one chunk decom
 64/128/256 KiB (ratio 6.5 on text-like data), LZ4 2.72/3.46/3.18 GiB/s (ratio 2.5); a GUID among 100 000 pack entries
 94 ns; a path normalized 71 ns; 1 000 ranges planned 24.5 µs. Fuzzing: 160 000 mutated packs (`GFX_FUZZ_ITERATIONS=10000`)
 refused or read safely, every refusal kind reached.
+
+### AM2 as built (2026-12-01)
+
+**Built.** In `gfx::assets` (no new dependency):
+
+- `gfx.assets.foundation:histogram` — `LatencyHistogram` (log-linear buckets: exact below 16 ns, then 16 per power of two up
+  to 2^43 ns; a relaxed atomic add per value, any thread; percentiles within 1/32) and `LatencySummary` (count, mean, p50,
+  p90, p99, p99.9, maximum).
+- `gfx.assets.core:gpu` — the `GpuSink` interface (buffers and textures as typed handles `GpuBufferHandle`/`GpuTextureHandle`,
+  staging allocations valid until `submit()`, copies, `submit()` → `GpuFence` (the previous fence plus one when copies were
+  recorded), `completed()`, `destroy()` deferred until every submission made before it completed, `begin_frame()`,
+  capabilities and statistics), `GpuUploadContext` (the frame's staging budget applied; the first allocation of a frame is
+  never refused by it), `UploadResult`, `NullGpuSink` (no GPU: numbers, counts, every submission complete at once) and
+  `SimulatedGpuSink` (objects in a table with generations, staging regions per frame in flight reused only once their copies
+  completed, fence latency in frames, a memory limit, injected creation failures, misuse counted instead of failing, buffer
+  contents kept on request).
+- `:types` — optional members detected by concepts: `upload(GpuUploadContext&) noexcept -> UploadResult` and
+  `release_gpu(GpuSink&) noexcept` (`GpuAssetType`), `memory_bytes() const noexcept` (`MeasuredAssetType`); `DecodeInput`
+  carries the asset's dependency handles; `AssetTypeOptions` gains `cpu_budget` and `gpu_budget`.
+- `:source` — `AssetDependency` {GUID, variant, `AssetDependencyFlag::HARD`}, `dependencies()`; the asynchronous fetch
+  interface (`fetches_asynchronously()`, `submit_fetches()` writing each accepted request's token, `wait_fetches()`, `expand()` on
+  a worker, `release_fetch()`, `fetches_in_flight()`); `MemoryAssetSource` declares dependencies and fetches asynchronously on
+  request (latency, capacity).
+- `:residency` — `ResidencyProvider` {`residency_name()`, `usage(tier)`, `shrink(tier, bytes, pressure)`} and
+  `ResidencyGovernor` (usage summed per tier, pressure NORMAL / HIGH above the high-water share / CRITICAL at the budget,
+  providers asked in the order added for the excess above the high-water mark); the `AssetManager` is a provider of its cached
+  assets.
+- The manager's pipeline (`manager.cpp`): QUEUED → READING (an asynchronous source's fetch on the **IO thread** — or in
+  `pump()` with `io_thread = false` —, batches of 64, waiting slots kept in dispatch order; a synchronous source is read by
+  the job) → DECODING (a job; `expand()` or `read()`, then the decoder) → UPLOADING (decoded: its hard dependencies, then
+  `upload()` within `upload_bytes_per_frame` and `uploads_per_frame`, then the fence of its copies) → READY. Dependencies are
+  requested when an asset starts loading (hard ones at its priority and deadline, soft ones at LOW at most), held in blocks of
+  4, 16 or 64 handles that never move, released with the asset (or at once when it fails); a dependency's depth is propagated
+  and a chain deeper than `MAXIMUM_DEPENDENCY_DEPTH` fails (`DEPENDENCY_DEPTH`), so do the assets waiting on it
+  (`DEPENDENCY_FAILED`). Budgets (`AssetBudgets`): CPU and GPU bytes in total and per type (cached unreferenced assets evicted
+  first — those only ever requested at PREFETCH before the others —, else the load waits, CRITICAL goes over and counts as an
+  overcommit), IO bytes per frame. Pins (`pin()`/`unpin()`). Latencies of every stage, per priority and per type. Stall
+  detection (pumps above `stall_threshold`, 100 µs by default, counted and logged at INFORMATION; requests too with
+  `measure_requests`). The destructor stops the IO stage (unfetched loads and fetches in flight end CANCELLED, not logged),
+  finishes the jobs, releases GPU parts through the sink, reports leaks without counting the manager's own references
+  (dependencies, pins).
+- Storage: `.gfxpack` minor version 1 — optional sections `DEPENDENCIES` (32-byte records) and `DEPENDENCY_RANGES` (one
+  8-byte range per entry, compressed sparse rows), validated (both or neither, consecutive ranges, at most
+  `MAXIMUM_ASSET_DEPENDENCIES`, GUIDs set, known flags, no entry depending on itself) and written only when an entry declares
+  any (packs without dependencies keep their four sections); `PackView::dependencies()`. `VirtualFilesystem` gains
+  `stored_range()`, `stored_uncompressed()`, `verify()`, `expand()`, `dependencies()`, `io()`. `PackAssetSource` fetches
+  asynchronously by default (`PackAssetSourceDescription`): each batch's entries located, sorted and merged into reads
+  (`plan_reads()`: gap 64 KiB, reads up to 2 MiB), staged in pooled aligned buffers (powers of two from 64 KiB), submitted to the
+  filesystem's backend; a read's completion completes every fetch it covers; entries stored uncompressed are checked and handed
+  over in their staging buffer (no copy), the others decompressed by the worker; mapped packs complete at once.
+- Tests: `pipeline_test.cpp` (19: histograms; fetches through the IO thread and through the pump; injected fetch failures and
+  the retry; hard and soft dependencies, failures, unknown ones, a cycle, shared dependencies loaded once, pack dependencies
+  round trip and loaded, damaged dependency sections; uploads with fence latency, staging budgets over frames, failed uploads and
+  creations with everything released at shutdown, types with a GPU part without a sink, the null sink; stalls; merged pack reads
+  handed over in place, read and mapped; compressed entries expanded by workers; chaos — a pack under 5 % failures, 5 % damage
+  and 300 µs latency, meshes with dependencies, a sink failing every seventh creation with little staging, tight budgets, 400
+  frames of random requests and releases —; shutdown with 10 000 loads through the IO thread), `residency_test.cpp` (8: CPU
+  budgets evicting before admitting, loads waiting over budget unless CRITICAL, type budgets, IO bytes per frame, PREFETCH-only
+  first, pins, the governor's pressure and order, the manager as a provider), allocation test of the whole pipeline (0
+  allocations in 300 frames after 400: IO thread, four workers, dependencies, uploads with fence latency). Each passed three
+  times in a row at `-j 16` in Debug and Release (95 tests of the asset trees).
+
+**Deviations, for validation.**
+
+1. **Eviction order without clock lists or a cost score**: cached assets are evicted least recently released first, those
+   only ever requested at PREFETCH before the others (two intrusive lists); an eviction inspects at most 1 024 of them and a
+   pump skips at most 64 loads over a type's budget, so neither grows with the cache. A cost-aware score (reload cost ÷ bytes)
+   waits for AM10's measurements.
+2. **Dependencies requested at load start, not loaded in topological order**: an asset's own fetch and decode run while its
+   dependencies load; it is READY (and uploaded) only once its hard ones are. Levels are filed and dispatched in the same pump.
+   Cycles are caught at run time by depth (the cooker will refuse them in AM4).
+3. **The fence contract**: the manager gives the copies recorded in a pump the fence `previous + 1` before calling
+   `submit()`, so a sink must number its submissions that way (both sinks do; a sink that does not is logged once, CRITICAL).
+   Sparse page commits are not in `GpuSink` yet (AM6, with virtual textures).
+4. **The IO thread waits 250 µs at most for completions while fetches are in flight**: a request dispatched meanwhile waits
+   that long to be submitted (an idle IO thread sleeps on an atomic and wakes at once). Decode jobs are started by the IO
+   thread; a two-arrival byte per slot orders the ticket's store before the completion the owning thread reads.
+5. **`UploadStatus` {DONE, DEFERRED, FAILURE}**: `FAILED` is a `<windows.h>` macro (the platform-macro check caught it); a
+   "recorded" status is not needed (the context knows whether copies were recorded). Without a sink, types with a GPU part are
+   READY without one (tools, servers).
+6. **Costs that grew** (Release medians): a new batched request 66.8 → 100 ns (its request time is read), `pump()` with
+   100 000 live assets and jobs inline 2.0 → 5.9 µs, metadata per asset 191.5 → **253.5 bytes** (dependency block, fetch token,
+   job ticket, four 32-bit timestamps, CPU/GPU bytes, pins, upload fence) — all within their targets but the metadata, which
+   AM10 narrows (timestamps and frames in 32 bits, cold fields moved out of the slot chunk).
+7. **Three earlier tests adjusted**: AM0's shutdown test reads with 2 ms of delay instead of 50 µs (in Debug a pump now takes
+   long enough for 64 reads of 50 µs to finish inside it: 7 runs in 200 found no load in flight); AM0's 16-thread stress test
+   paces its requesting threads with the pump (a new frame every 32 requests: under the full suite's load in Release they
+   finished before enough loads ran — 486 READY for a floor of 1 000; paced, 60 runs in 12 parallel processes pass); AM1's
+   fault-injection test reads entries unmerged (a merged read's fault fails every entry it covers).
+
+Whole project with the assets on: Debug 1 904/1 904 (726 s); Release 1 903/1 904, the stress test above, which passes since
+its pacing (both trees' asset tests rerun: 91/91 each).
+
+**Measured** (Release, i9-14900HX; `gfx_asset_benchmark`, medians of 3–5):
+
+| Metric | Target | Measured |
+|---|---|---|
+| `pump()`, 100 000 live, 17 loads a frame through the whole pipeline (IO thread, 4 workers, a hard dependency each, uploads to the null sink), frames 1 ms apart | ≤ 0.2 ms | 15.2 µs |
+| `pump()`, 100 000 live, 17 loads a frame, jobs inline | ≤ 0.2 ms | 5.9 µs |
+| resolve, one handle / 100 000 handles / 16 threads | ≤ 5 / — / ≤ 15 ns | 1.65 / 2.67 / 4.06 ns |
+| request, deduplicated / new batched | ≤ 200 ns / ≤ 1 µs | 60.7 / 100 ns |
+| a latency recorded | — | 7.1 ns |
+| heap allocations per steady-state frame, whole pipeline | 0 | 0 |
+| metadata per asset | ≤ 128 B | 253.5 B (AM10) |

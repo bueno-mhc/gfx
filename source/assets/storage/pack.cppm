@@ -118,12 +118,21 @@ public:
     /// @brief [first byte, end) of entry @p index's stored chunks in the pack (its chunks are contiguous).
     [[nodiscard]] auto data_range(std::uint32_t index) const noexcept -> std::pair<std::uint64_t, std::uint64_t>;
 
+    /// @brief How many dependencies entry @p index declares (0 in a pack without dependency sections).
+    [[nodiscard]] auto dependency_count(std::uint32_t index) const noexcept -> std::uint32_t;
+
+    /// @brief Writes entry @p index's dependencies into @p dependencies (as many as fit): how many it declares.
+    auto dependencies(std::uint32_t index,
+                      std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t;
+
 private:
     PackHeader m_header{};
     std::span<const std::byte> m_entries{};
     std::span<const std::byte> m_chunks{};
     std::span<const std::byte> m_paths{};
     std::span<const std::byte> m_path_index{};
+    std::span<const std::byte> m_dependencies{};
+    std::span<const std::byte> m_dependency_ranges{};
     std::uint32_t m_entry_count = 0;
     std::uint32_t m_chunk_count = 0;
     std::uint32_t m_path_index_count = 0;
@@ -147,6 +156,7 @@ struct PackEntryDescription
     int level = 3;                                       ///< zstd 1–22; LZ4 0 fast or 1–12 high compression.
     std::span<const std::byte> bytes{};                  ///< Its cooked bytes.
     std::uint64_t prefetch_bytes = 0;                    ///< See PackEntry::prefetch_bytes.
+    std::span<const AssetDependency> dependencies{};     ///< What it needs (at most MAXIMUM_ASSET_DEPENDENCIES; not itself).
 };
 
 /// @brief How a pack is written.

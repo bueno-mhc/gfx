@@ -86,6 +86,9 @@ enum class AssetErrorCode : std::uint8_t
     LIMIT_EXCEEDED,      ///< A size or count is above a configured limit.
     CANCELLED,           ///< The request was dropped before it was served.
     CAPACITY_EXCEEDED,   ///< The asset table is full (AssetManagerConfiguration::maximum_assets).
+    DEPENDENCY_FAILED,   ///< A hard dependency failed (or could not be requested): the asset cannot be used.
+    DEPENDENCY_DEPTH,    ///< Its chain of hard dependencies is deeper than MAXIMUM_DEPENDENCY_DEPTH (a cycle, most likely).
+    UPLOAD_FAILED,       ///< Its GPU part could not be made or uploaded.
 };
 
 /// @brief How the bytes of a pack chunk are stored. The values are stored in packs (docs/asset-formats.md): never renumbered.
@@ -103,7 +106,9 @@ enum class PackSection : std::uint32_t
     ENTRIES = 0,    ///< The entries (assets), sorted by GUID then variant.
     CHUNKS = 1,     ///< The chunks of every entry, entry after entry.
     PATHS = 2,      ///< Source paths of the entries (each a 16-bit length then its UTF-8 bytes).
-    PATH_INDEX = 3, ///< Hashes of the normalized paths, sorted, with their entries.
+    PATH_INDEX = 3,         ///< Hashes of the normalized paths, sorted, with their entries.
+    DEPENDENCIES = 4,       ///< Dependency records (GUID, variant, flags), entry after entry.
+    DEPENDENCY_RANGES = 5,  ///< Per entry (in the entries' order): its first dependency record and their count (CSR).
 };
 
 /// @brief Properties of a pack section. Bitmask; stored in packs.
@@ -170,6 +175,66 @@ enum class MountAccess : std::uint8_t
     MAPPED, ///< Mapped into memory (small, read-mostly packs).
 };
 
+/// @brief Properties of an asset's dependency. Bitmask; stored in packs.
+enum class AssetDependencyFlag : std::uint32_t
+{
+    NONE = 0,       ///< A soft dependency: requested with the asset, never awaited (finer mips, finer levels of detail).
+    HARD = 1U << 0, ///< The asset is READY only once this dependency is (a material's textures and shader).
+};
+
+/// @brief What an asset type's upload() did this frame.
+enum class UploadStatus : std::uint8_t
+{
+    DONE,     ///< Finished: usable once the copies it recorded (this frame or earlier ones) are done on the GPU.
+    DEFERRED, ///< Not finished (out of this frame's staging or upload budget, or uploaded in parts): called again next frame.
+    FAILURE,  ///< Its GPU part cannot be made: the asset fails (UPLOAD_FAILED).
+};
+
+/// @brief How a GPU buffer the sink makes is used. Bitmask.
+enum class GpuBufferUsage : std::uint32_t
+{
+    NONE = 0,               ///< Nothing named.
+    VERTICES = 1U << 0,     ///< Vertex data.
+    INDICES = 1U << 1,      ///< Index data.
+    STORAGE = 1U << 2,      ///< Read (and written) by shaders.
+    UNIFORM = 1U << 3,      ///< Constants read by shaders.
+    INDIRECT = 1U << 4,     ///< Indirect draw or dispatch arguments.
+};
+
+/// @brief Properties of a GPU texture the sink makes. Bitmask.
+enum class GpuTextureFlag : std::uint32_t
+{
+    NONE = 0,         ///< A plain 2D (or array) texture.
+    CUBE = 1U << 0,   ///< Six faces per layer.
+    VOLUME = 1U << 1, ///< A 3D texture.
+    SPARSE = 1U << 2, ///< Its pages are committed and decommitted one by one (virtual-texture pools).
+};
+
+/// @brief How short a memory pool is: the residency governor's view.
+enum class ResidencyPressure : std::uint8_t
+{
+    NORMAL,   ///< Within budget.
+    HIGH,     ///< Above the high-water share of the budget: providers shrink, in order.
+    CRITICAL, ///< At or above the budget: providers shrink hard, new admissions are deferred.
+};
+
+/// @brief A memory tier an asset occupies.
+enum class MemoryTier : std::uint8_t
+{
+    CPU, ///< Main memory (decoded payloads, caches).
+    GPU, ///< Device memory (textures, buffers, pools).
+};
+
+/// @brief A stage of an asset's way from request to READY, for latency histograms.
+enum class LatencyStage : std::uint8_t
+{
+    QUEUE,  ///< From its request to the dispatch of its read (waiting for budget, priority, dependencies).
+    IO,     ///< Its read: from dispatch to bytes fetched.
+    DECODE, ///< Decompression and decoding on a worker.
+    UPLOAD, ///< From decoded to READY (the GPU upload and its fence).
+    TOTAL,  ///< From its request to READY.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -219,7 +284,7 @@ inline constexpr std::array<char, 8> PACK_MAGIC{'G', 'F', 'X', 'P', 'A', 'C', 'K
 inline constexpr std::uint16_t PACK_VERSION_MAJOR = 1;
 
 /// @brief The pack format's minor version: compatible additions (optional sections).
-inline constexpr std::uint16_t PACK_VERSION_MINOR = 0;
+inline constexpr std::uint16_t PACK_VERSION_MINOR = 1;
 
 /// @brief Written as a 32-bit little-endian number: a big-endian writer is detected.
 inline constexpr std::uint32_t PACK_ENDIANNESS_TAG = 0x01020304U;
@@ -272,6 +337,30 @@ inline constexpr std::uint32_t DEFAULT_READ_COALESCING_GAP = 64U * 1024U;
 
 /// @brief Default largest read the read planner makes by merging.
 inline constexpr std::uint32_t DEFAULT_MAXIMUM_MERGED_READ = 2U * 1024U * 1024U;
+
+/// @brief Dependencies one asset may declare.
+inline constexpr std::uint32_t MAXIMUM_ASSET_DEPENDENCIES = 64;
+
+/// @brief Longest chain of hard dependencies followed (deeper: DEPENDENCY_DEPTH, a cycle cooking let through).
+inline constexpr std::uint32_t MAXIMUM_DEPENDENCY_DEPTH = 32;
+
+/// @brief Bytes of a pack dependency record.
+inline constexpr std::uint32_t PACK_DEPENDENCY_RECORD_BYTES = 32;
+
+/// @brief Bytes of a pack dependency-range record.
+inline constexpr std::uint32_t PACK_DEPENDENCY_RANGE_RECORD_BYTES = 8;
+
+/// @brief Default threshold above which a pump() (or, when enabled, a request) is reported as a stall.
+inline constexpr std::chrono::microseconds DEFAULT_STALL_THRESHOLD{100};
+
+/// @brief Sub-buckets per power of two of a latency histogram (log-linear: relative error under 1/16).
+inline constexpr std::uint32_t LATENCY_HISTOGRAM_SUB_BUCKETS = 16;
+
+/// @brief Powers of two a latency histogram spans (from 1 ns: up to about 1 100 s).
+inline constexpr std::uint32_t LATENCY_HISTOGRAM_OCTAVES = 40;
+
+/// @brief Share of a pool's budget above which its pressure is HIGH.
+inline constexpr double RESIDENCY_HIGH_WATER = 0.9;
 
 /// @brief Payload-size limit of an asset type (larger types keep their data behind a pointer or a span).
 inline constexpr std::uint32_t MAXIMUM_ASSET_PAYLOAD_BYTES = 1U << 16U;
@@ -348,6 +437,9 @@ struct EnumerationTraits<assets::AssetErrorCode>
         EnumeratorName{assets::AssetErrorCode::LIMIT_EXCEEDED, "LIMIT_EXCEEDED"},
         EnumeratorName{assets::AssetErrorCode::CANCELLED, "CANCELLED"},
         EnumeratorName{assets::AssetErrorCode::CAPACITY_EXCEEDED, "CAPACITY_EXCEEDED"},
+        EnumeratorName{assets::AssetErrorCode::DEPENDENCY_FAILED, "DEPENDENCY_FAILED"},
+        EnumeratorName{assets::AssetErrorCode::DEPENDENCY_DEPTH, "DEPENDENCY_DEPTH"},
+        EnumeratorName{assets::AssetErrorCode::UPLOAD_FAILED, "UPLOAD_FAILED"},
     };
 };
 
@@ -371,6 +463,8 @@ struct EnumerationTraits<assets::PackSection>
         EnumeratorName{assets::PackSection::CHUNKS, "CHUNKS"},
         EnumeratorName{assets::PackSection::PATHS, "PATHS"},
         EnumeratorName{assets::PackSection::PATH_INDEX, "PATH_INDEX"},
+        EnumeratorName{assets::PackSection::DEPENDENCIES, "DEPENDENCIES"},
+        EnumeratorName{assets::PackSection::DEPENDENCY_RANGES, "DEPENDENCY_RANGES"},
     };
 };
 
@@ -457,6 +551,84 @@ struct EnumerationTraits<assets::MountAccess>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::AssetDependencyFlag>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::AssetDependencyFlag::HARD, "HARD"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::UploadStatus>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::UploadStatus::DONE, "DONE"},
+        EnumeratorName{assets::UploadStatus::DEFERRED, "DEFERRED"},
+        EnumeratorName{assets::UploadStatus::FAILURE, "FAILURE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::GpuBufferUsage>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GpuBufferUsage::VERTICES, "VERTICES"},
+        EnumeratorName{assets::GpuBufferUsage::INDICES, "INDICES"},
+        EnumeratorName{assets::GpuBufferUsage::STORAGE, "STORAGE"},
+        EnumeratorName{assets::GpuBufferUsage::UNIFORM, "UNIFORM"},
+        EnumeratorName{assets::GpuBufferUsage::INDIRECT, "INDIRECT"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::GpuTextureFlag>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GpuTextureFlag::CUBE, "CUBE"},
+        EnumeratorName{assets::GpuTextureFlag::VOLUME, "VOLUME"},
+        EnumeratorName{assets::GpuTextureFlag::SPARSE, "SPARSE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ResidencyPressure>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ResidencyPressure::NORMAL, "NORMAL"},
+        EnumeratorName{assets::ResidencyPressure::HIGH, "HIGH"},
+        EnumeratorName{assets::ResidencyPressure::CRITICAL, "CRITICAL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MemoryTier>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MemoryTier::CPU, "CPU"},
+        EnumeratorName{assets::MemoryTier::GPU, "GPU"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::LatencyStage>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::LatencyStage::QUEUE, "QUEUE"},
+        EnumeratorName{assets::LatencyStage::IO, "IO"},
+        EnumeratorName{assets::LatencyStage::DECODE, "DECODE"},
+        EnumeratorName{assets::LatencyStage::UPLOAD, "UPLOAD"},
+        EnumeratorName{assets::LatencyStage::TOTAL, "TOTAL"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -476,4 +648,11 @@ static_assert(verify<assets::IoBackendKind>(), "EnumerationTraits<assets::IoBack
 static_assert(verify<assets::IoOpenFlag>(), "EnumerationTraits<assets::IoOpenFlag>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MountKind>(), "EnumerationTraits<assets::MountKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MountAccess>(), "EnumerationTraits<assets::MountAccess>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::AssetDependencyFlag>(), "EnumerationTraits<assets::AssetDependencyFlag>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::UploadStatus>(), "EnumerationTraits<assets::UploadStatus>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GpuBufferUsage>(), "EnumerationTraits<assets::GpuBufferUsage>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GpuTextureFlag>(), "EnumerationTraits<assets::GpuTextureFlag>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ResidencyPressure>(), "EnumerationTraits<assets::ResidencyPressure>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MemoryTier>(), "EnumerationTraits<assets::MemoryTier>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::LatencyStage>(), "EnumerationTraits<assets::LatencyStage>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

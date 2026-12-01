@@ -1,7 +1,8 @@
 // The AssetManager: the asset table (chunks of slots, structure of arrays; one 64-bit hot word per slot), the entry words
 // (one per source entry: the slot of the asset loaded from it, swapped with one compare-and-swap — deduplication), the
-// pending and completion stacks, and the owning thread's work in pump(): reclamation, publication, filing, cancellation,
-// dispatch, coroutine resumption. Profiler scopes "Assets: ...".
+// pending and completion stacks, the IO stage (an IO thread, or the pump, driving an asynchronous source's fetches), the
+// decoding jobs, and the owning thread's work in pump(): reclamation, publication, filing, cancellation, dispatch under
+// budgets, dependencies, uploads and fences, coroutine resumption, stall detection. Profiler scopes "Assets: ...".
 module;
 
 #define GFX_PROFILE_CATEGORY ::gfx::profiler::ProfilerCategory::ASSETS
@@ -64,6 +65,14 @@ hot_payload(std::uint64_t hot) noexcept -> std::uint32_t
     return static_cast<std::uint32_t>(hot & 0xFFFFFFFFULL);
 }
 
+/// The hot word @p hot with state @p state.
+constexpr auto
+with_state(std::uint64_t hot,
+           AssetState state) noexcept -> std::uint64_t
+{
+    return make_hot(hot_generation(hot), state, hot_type(hot), hot_payload(hot));
+}
+
 /// A handle's value (as entry words store it): generation << 24 | slot index; 0 for none.
 constexpr auto
 handle_value(std::uint32_t index,
@@ -98,9 +107,15 @@ constexpr std::uint32_t DEAD_REFERENCES = 1U << 31U;
 constexpr std::uint64_t NO_DEADLINE = std::numeric_limits<std::uint64_t>::max();
 
 /// The owning thread's lists of slots: one per request priority (QUEUED slots, by deadline then request order), the
-/// cached unreferenced slots (least recently released first), the retired slots (oldest first).
-constexpr std::uint8_t LIST_UNREFERENCED = static_cast<std::uint8_t>(ENUMERATOR_COUNT<RequestPriority>);
-constexpr std::uint8_t LIST_RETIRED = LIST_UNREFERENCED + 1;
+/// cached unreferenced slots (those only ever requested at PREFETCH, evicted first, then the others; least recently
+/// released first), the decoded slots waiting for their hard dependencies, for their upload, for their copies' fence,
+/// and the retired slots (oldest first).
+constexpr std::uint8_t LIST_UNREFERENCED_PREFETCH = static_cast<std::uint8_t>(ENUMERATOR_COUNT<RequestPriority>);
+constexpr std::uint8_t LIST_UNREFERENCED = LIST_UNREFERENCED_PREFETCH + 1;
+constexpr std::uint8_t LIST_DEPENDENCIES = LIST_UNREFERENCED + 1;
+constexpr std::uint8_t LIST_UPLOAD = LIST_DEPENDENCIES + 1;
+constexpr std::uint8_t LIST_FENCE = LIST_UPLOAD + 1;
+constexpr std::uint8_t LIST_RETIRED = LIST_FENCE + 1;
 constexpr std::uint8_t LIST_COUNT = LIST_RETIRED + 1;
 constexpr std::uint8_t NO_LIST = 0xFF;
 
@@ -112,6 +127,18 @@ constexpr std::uint32_t PAYLOAD_SHIFT = 8;
 static_assert((1U << PAYLOAD_SHIFT) == ASSET_PAYLOAD_CHUNK_ITEMS);
 constexpr std::uint32_t PAYLOAD_MASK = ASSET_PAYLOAD_CHUNK_ITEMS - 1;
 
+/// Fetches handed to an asynchronous source, and completions taken from it, per call.
+constexpr std::size_t FETCH_BATCH = 64;
+
+/// How long the IO thread waits for fetch completions before it looks for new fetches again.
+constexpr std::chrono::microseconds IO_WAIT{250};
+
+/// Unreferenced assets inspected at most per budget eviction (a pump stays short whatever the cache holds).
+constexpr std::uint32_t EVICTION_INSPECTIONS = 1024;
+
+/// Queued assets skipped at most per pump because their type is over its budget.
+constexpr std::uint32_t BUDGET_SKIPS = 64;
+
 // ================================================================================================= Storage
 
 /// Fields of a slot only the owning thread touches.
@@ -120,15 +147,25 @@ struct SlotOwned
     std::uint32_t previous = NO_ASSET_INDEX;
     std::uint32_t next = NO_ASSET_INDEX;
     std::uint8_t list = NO_LIST;
+    std::uint8_t depth = 0;
+    std::uint8_t dependency_count = 0;
+    bool depth_exceeded = false;
+    bool uploaded = false;
+    std::uint32_t pins = 0;
+    std::uint32_t internal_references = 0;
+    std::uint32_t dependencies = NO_ASSET_INDEX;
+    std::uint32_t dispatched_time = 0;
     std::uint64_t filed_deadline = NO_DEADLINE;
-    JobTicket ticket{};
     std::uint64_t requested_frame = 0;
     std::uint64_t ready_frame = 0;
     std::uint64_t retired_frame = 0;
+    std::uint64_t cpu_bytes = 0;
+    std::uint64_t gpu_bytes = 0;
+    std::uint64_t upload_fence = 0;
 };
 
-/// The slots of one chunk, structure of arrays: what resolution reads (hot words) apart from what requests, releases and
-/// the pump touch.
+/// The slots of one chunk, structure of arrays: what resolution reads (hot words) apart from what requests, releases, the
+/// IO stage, the jobs and the pump touch.
 struct SlotChunk
 {
     std::array<std::atomic<std::uint64_t>, ASSET_TABLE_CHUNK_SLOTS> hot{};
@@ -136,6 +173,7 @@ struct SlotChunk
     std::array<std::atomic<std::uint32_t>, ASSET_TABLE_CHUNK_SLOTS> pending_next{};
     std::array<std::atomic<std::uint8_t>, ASSET_TABLE_CHUNK_SLOTS> pending{};
     std::array<std::atomic<std::uint32_t>, ASSET_TABLE_CHUNK_SLOTS> completion_next{};
+    std::array<std::atomic<std::uint8_t>, ASSET_TABLE_CHUNK_SLOTS> handoff{};
     std::array<std::atomic<std::uint8_t>, ASSET_TABLE_CHUNK_SLOTS> priority{};
     std::array<std::atomic<std::uint64_t>, ASSET_TABLE_CHUNK_SLOTS> deadline{};
     std::array<std::atomic<std::uint64_t>, ASSET_TABLE_CHUNK_SLOTS> bytes{};
@@ -145,6 +183,12 @@ struct SlotChunk
     std::array<SourceLocation, ASSET_TABLE_CHUNK_SLOTS> location{};
     std::array<AssetErrorCode, ASSET_TABLE_CHUNK_SLOTS> error_code{};
     std::array<std::string_view, ASSET_TABLE_CHUNK_SLOTS> error_message{};
+    std::array<JobTicket, ASSET_TABLE_CHUNK_SLOTS> ticket{};
+    std::array<std::uint64_t, ASSET_TABLE_CHUNK_SLOTS> token{};
+    std::array<std::uint8_t, ASSET_TABLE_CHUNK_SLOTS> constructed{};
+    std::array<std::uint32_t, ASSET_TABLE_CHUNK_SLOTS> requested_time{};
+    std::array<std::uint32_t, ASSET_TABLE_CHUNK_SLOTS> fetched_time{};
+    std::array<std::uint32_t, ASSET_TABLE_CHUNK_SLOTS> decoded_time{};
     std::array<SlotOwned, ASSET_TABLE_CHUNK_SLOTS> owned{};
 };
 
@@ -155,7 +199,7 @@ struct EntryChunk
     std::array<std::atomic<std::uint32_t>, ASSET_TABLE_CHUNK_SLOTS> slot{};
 };
 
-/// A registered asset type: its operations, its payloads (chunks that never move) and placeholder.
+/// A registered asset type: its operations, its payloads (chunks that never move), placeholder, memory and latencies.
 struct TypeRecord
 {
     AssetTypeOperations operations{};
@@ -167,6 +211,9 @@ struct TypeRecord
     std::byte* placeholder = nullptr;
     std::vector<std::uint32_t> free_payloads{}; // owning thread
     std::uint32_t fresh_payloads = 0;          // owning thread
+    std::atomic<std::uint64_t> cpu_bytes{0};
+    std::atomic<std::uint64_t> gpu_bytes{0};
+    std::unique_ptr<LatencyHistogram> latency{};
 
     [[nodiscard]] auto payload(std::uint32_t index) const noexcept -> std::byte*
     {
@@ -250,9 +297,109 @@ struct PendingChain
     std::uint32_t last = NO_ASSET_INDEX;
 };
 
+/// The dependencies of a loading asset: its dependencies' handles (each holding a reference) and which are hard. Blocks of
+/// three sizes, in chunks that never move (decoders read the handles through a span).
+struct DependencyBlocks
+{
+    static constexpr std::array<std::uint32_t, 3> CAPACITIES{4, 16, MAXIMUM_ASSET_DEPENDENCIES};
+    static constexpr std::uint32_t BLOCKS_PER_CHUNK = 256;
+    static constexpr std::uint32_t CLASS_SHIFT = 30;
+    static constexpr std::uint32_t INDEX_MASK = (1U << CLASS_SHIFT) - 1;
+
+    struct Size
+    {
+        std::vector<std::unique_ptr<UntypedAssetHandle[]>> chunks{};
+        std::vector<std::uint64_t> hard{};
+        std::vector<std::uint32_t> free{};
+        std::uint32_t fresh = 0;
+    };
+
+    std::array<Size, CAPACITIES.size()> sizes{};
+
+    /// A block for @p count handles (filled with null handles), or NO_ASSET_INDEX when out of memory.
+    [[nodiscard]] auto allocate(std::uint32_t count) noexcept -> std::uint32_t
+    {
+        const auto size_class = static_cast<std::uint32_t>(std::ranges::find_if(CAPACITIES, [&](std::uint32_t capacity) { return count <= capacity; }) - CAPACITIES.begin());
+        Size& size = sizes[size_class];
+        std::uint32_t index = 0;
+        if (!size.free.empty())
+        {
+            index = size.free.back();
+            size.free.pop_back();
+        }
+        else
+        {
+            try
+            {
+                if (size.fresh % BLOCKS_PER_CHUNK == 0 && size.fresh / BLOCKS_PER_CHUNK == size.chunks.size())
+                {
+                    size.chunks.push_back(std::make_unique<UntypedAssetHandle[]>(std::size_t{BLOCKS_PER_CHUNK} * CAPACITIES[size_class]));
+                    size.hard.resize(size.chunks.size() * BLOCKS_PER_CHUNK);
+                    size.free.reserve(size.chunks.size() * BLOCKS_PER_CHUNK);
+                }
+            }
+            catch (...)
+            {
+                return NO_ASSET_INDEX;
+            }
+            index = size.fresh++;
+        }
+        const std::uint32_t block = (size_class << CLASS_SHIFT) | index;
+        std::ranges::fill(handles(block), UntypedAssetHandle{});
+        size.hard[index] = 0;
+        return block;
+    }
+
+    void release(std::uint32_t block) noexcept
+    {
+        sizes[block >> CLASS_SHIFT].free.push_back(block & INDEX_MASK);
+    }
+
+    [[nodiscard]] auto handles(std::uint32_t block) const noexcept -> std::span<UntypedAssetHandle>
+    {
+        const std::uint32_t size_class = block >> CLASS_SHIFT;
+        const std::uint32_t index = block & INDEX_MASK;
+        const std::uint32_t capacity = CAPACITIES[size_class];
+        return {sizes[size_class].chunks[index / BLOCKS_PER_CHUNK].get() + std::size_t{index % BLOCKS_PER_CHUNK} * capacity, capacity};
+    }
+
+    [[nodiscard]] auto hard(std::uint32_t block) noexcept -> std::uint64_t&
+    {
+        return sizes[block >> CLASS_SHIFT].hard[block & INDEX_MASK];
+    }
+
+    [[nodiscard]] auto hard(std::uint32_t block) const noexcept -> std::uint64_t
+    {
+        return sizes[block >> CLASS_SHIFT].hard[block & INDEX_MASK];
+    }
+};
+
 constexpr std::string_view ORIGIN = "gfx::assets::CORE";
 
+/// The GUID formatted 8-4-4-4-12 into a log line's arguments.
+struct GuidText
+{
+    AssetGuid guid;
+};
+
 } // namespace
+
+} // namespace gfx::assets
+
+template<>
+struct std::formatter<gfx::assets::GuidText, char> : std::formatter<std::string_view, char>
+{
+    auto format(const gfx::assets::GuidText& text,
+                std::format_context& context) const
+    {
+        const gfx::assets::AssetGuid guid = text.guid;
+        return std::format_to(context.out(), "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", guid.high() >> 32U, (guid.high() >> 16U) & 0xFFFFU, guid.high() & 0xFFFFU,
+                              guid.low() >> 48U, guid.low() & 0xFFFFFFFFFFFFULL);
+    }
+};
+
+namespace gfx::assets
+{
 
 // ================================================================================================= State
 
@@ -263,11 +410,16 @@ struct AssetManager::State : private HandleIssuer
         : configuration{resolved}
         , source{description.source}
         , jobs{description.jobs}
+        , sink{description.gpu}
+        , asynchronous{description.source->fetches_asynchronously()}
+        , in_flight_limit{resolved.jobs_in_flight + (asynchronous ? resolved.fetches_in_flight : 0)}
         , chunk_capacity{(resolved.maximum_assets + CHUNK_MASK) >> CHUNK_SHIFT}
         , chunks{std::make_unique<std::atomic<SlotChunk*>[]>(chunk_capacity)}
         , free_slots{resolved.maximum_assets}
         , entry_chunks{std::make_unique<std::atomic<EntryChunk*>[]>(MAXIMUM_ASSET_SOURCE_ENTRIES >> CHUNK_SHIFT)}
+        , start{std::chrono::steady_clock::now()}
     {
+        io_waiting.reserve(in_flight_limit);
     }
 
     // ------------------------------------------------------------------------------------------------- Configuration
@@ -275,6 +427,9 @@ struct AssetManager::State : private HandleIssuer
     AssetManagerConfiguration configuration;
     AssetSource* source = nullptr;
     JobScheduler* jobs = nullptr;
+    GpuSink* sink = nullptr;
+    bool asynchronous = false;
+    std::uint32_t in_flight_limit = 0;
 
     // ------------------------------------------------------------------------------------------------- Table
 
@@ -285,11 +440,25 @@ struct AssetManager::State : private HandleIssuer
     std::unique_ptr<std::atomic<EntryChunk*>[]> entry_chunks;
     std::array<TypeRecord, MAXIMUM_ASSET_TYPES> types{};
     std::atomic<std::uint32_t> type_count{0};
+    std::chrono::steady_clock::time_point start;
 
     // ------------------------------------------------------------------------------------------------- Stacks
 
     IndexStack pending{};
     IndexStack completions{};
+
+    // ------------------------------------------------------------------------------------------------- IO stage
+
+    IndexStack io_queue{};                       // dispatched slots to fetch (links: completion_next)
+    std::atomic<std::uint32_t> io_signal{0};     // bumped when the queue gets work or the stage must stop
+    std::atomic<bool> io_stopping{false};
+    std::vector<std::uint32_t> io_waiting{};     // IO stage: taken, not yet accepted by the source
+    std::size_t io_waiting_first = 0;            // IO stage
+    std::uint32_t io_in_flight = 0;              // IO stage: accepted, completion not taken
+    std::atomic<std::uint32_t> fetching{0};
+    std::array<FetchRequest, FETCH_BATCH> io_batch{};
+    std::array<FetchCompletion, FETCH_BATCH> io_done{};
+    std::jthread io_thread{};
 
     // ------------------------------------------------------------------------------------------------- Owning thread
 
@@ -306,6 +475,10 @@ struct AssetManager::State : private HandleIssuer
     std::atomic<const AssetRedirects*> redirects{nullptr};
     std::unique_ptr<AssetRedirects> current_redirects{};
     std::vector<std::pair<std::uint64_t, std::unique_ptr<AssetRedirects>>> retired_redirects{};
+    DependencyBlocks dependency_blocks{};
+    std::array<AssetDependency, MAXIMUM_ASSET_DEPENDENCIES> declared{};
+    std::uint64_t last_fence = 0;
+    bool fence_contract_reported = false;
 
     // ------------------------------------------------------------------------------------------------- Counters
 
@@ -314,18 +487,37 @@ struct AssetManager::State : private HandleIssuer
     mutable ShardedCounter capacity_failures{};
     mutable ShardedCounter stale_handles{};
     mutable ShardedCounter placeholders_served{};
+    mutable ShardedCounter request_stalls{};
     std::atomic<std::uint64_t> started{0};
     std::atomic<std::uint64_t> ready{0};
     std::atomic<std::uint64_t> failed{0};
     std::atomic<std::uint64_t> cancelled{0};
     std::atomic<std::uint64_t> evicted{0};
     std::atomic<std::uint64_t> deadlines_missed{0};
+    std::atomic<std::uint64_t> bytes_dispatched{0};
+    std::atomic<std::uint64_t> dependency_requests{0};
+    std::atomic<std::uint64_t> dependency_failures{0};
+    std::atomic<std::uint64_t> uploads{0};
+    std::atomic<std::uint64_t> upload_deferrals{0};
+    std::atomic<std::uint64_t> budget_deferrals{0};
+    std::atomic<std::uint64_t> overcommits{0};
+    std::atomic<std::uint64_t> budget_evictions{0};
+    std::atomic<std::uint64_t> stalls{0};
+    std::atomic<std::int64_t> longest_pump{0};
+    std::atomic<std::uint64_t> cpu_bytes{0};
+    std::atomic<std::uint64_t> gpu_bytes{0};
     std::atomic<std::uint32_t> live{0};
     std::atomic<std::uint32_t> queued{0};
     std::atomic<std::uint32_t> in_flight_count{0};
     std::atomic<std::uint32_t> unreferenced{0};
+    std::atomic<std::uint32_t> waiting_dependencies{0};
+    std::atomic<std::uint32_t> uploading{0};
+    std::atomic<std::uint32_t> fenced{0};
+    std::atomic<std::uint32_t> pinned{0};
     std::atomic<std::uint32_t> slot_chunk_count{0};
     std::atomic<std::uint32_t> entry_chunk_count{0};
+    std::array<LatencyHistogram, ENUMERATOR_COUNT<LatencyStage>> stage_latency{};
+    std::array<LatencyHistogram, ENUMERATOR_COUNT<RequestPriority>> priority_latency{};
 
     /// Bytes of metadata allocated: slot chunks, entry chunks, the chunk pointer arrays and the free list.
     [[nodiscard]] auto metadata_bytes() const noexcept -> std::uint64_t
@@ -335,6 +527,12 @@ struct AssetManager::State : private HandleIssuer
                + std::uint64_t{chunk_capacity} * sizeof(std::atomic<SlotChunk*>)
                + std::uint64_t{MAXIMUM_ASSET_SOURCE_ENTRIES >> CHUNK_SHIFT} * sizeof(std::atomic<EntryChunk*>)
                + free_slots.capacity() * (sizeof(std::atomic<std::size_t>) + sizeof(std::uint32_t));
+    }
+
+    /// Microseconds since the manager was made (32 bits: differences stay exact for 71 minutes).
+    [[nodiscard]] auto now_microseconds() const noexcept -> std::uint32_t
+    {
+        return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
     }
 
     // ------------------------------------------------------------------------------------------------- Slots
@@ -347,6 +545,11 @@ struct AssetManager::State : private HandleIssuer
     [[nodiscard]] auto owned(std::uint32_t index) const noexcept -> SlotOwned&
     {
         return chunk_of(index)->owned[index & CHUNK_MASK];
+    }
+
+    [[nodiscard]] auto type_of(std::uint32_t index) noexcept -> TypeRecord&
+    {
+        return types[hot_type(chunk_of(index)->hot[index & CHUNK_MASK].load(std::memory_order_relaxed))];
     }
 
     /// The chunk of @p index, allocated by the first thread that needs it; nullptr when memory runs out.
@@ -449,6 +652,8 @@ struct AssetManager::State : private HandleIssuer
         chunk->bytes[at].store(refusal ? 0 : location.size, std::memory_order_relaxed);
         chunk->error_code[at] = refusal.code;
         chunk->error_message[at] = refusal.message;
+        chunk->constructed[at] = 0;
+        chunk->requested_time[at] = now_microseconds();
         chunk->pending[at].store(1, std::memory_order_relaxed);
         chunk->hot[at].store(make_hot(generation, AssetState::QUEUED, type, NO_ASSET_PAYLOAD), std::memory_order_release);
         chunk->references[at].store(1, std::memory_order_release);
@@ -670,6 +875,11 @@ struct AssetManager::State : private HandleIssuer
         return handle ? handle_value(handle.index(handle_key()), handle.generation(handle_key())) : 0;
     }
 
+    [[nodiscard]] static auto index_of(UntypedAssetHandle handle) noexcept -> std::uint32_t
+    {
+        return handle.index(handle_key());
+    }
+
     /// The hot word of @p handle's slot when the handle is current; std::nullopt when null, out of range or stale.
     [[nodiscard]] auto current_hot(UntypedAssetHandle handle) const noexcept -> std::optional<std::uint64_t>
     {
@@ -782,9 +992,128 @@ struct AssetManager::State : private HandleIssuer
         slot.next = NO_ASSET_INDEX;
     }
 
-    // ------------------------------------------------------------------------------------------------- Pump (owning thread)
+    /// Files @p index (published, nobody references it) among the cached assets: those only ever requested at PREFETCH
+    /// apart (evicted first).
+    void link_unreferenced(std::uint32_t index) noexcept
+    {
+        unlink(index);
+        const bool prefetch = chunk_of(index)->priority[index & CHUNK_MASK].load(std::memory_order_relaxed) == std::to_underlying(RequestPriority::PREFETCH);
+        link_back(prefetch ? LIST_UNREFERENCED_PREFETCH : LIST_UNREFERENCED, index);
+    }
 
-    /// Frees what was retired reclamation_frames ago: payloads destroyed, generations bumped, slots back on the free list.
+    [[nodiscard]] static constexpr auto is_unreferenced_list(std::uint8_t list) noexcept -> bool
+    {
+        return list == LIST_UNREFERENCED || list == LIST_UNREFERENCED_PREFETCH;
+    }
+
+    // ------------------------------------------------------------------------------------------------- Memory accounting (owning thread)
+
+    /// Counts @p bytes of @p tier for @p index (its type's and the manager's totals follow).
+    void account(std::uint32_t index,
+                 MemoryTier tier,
+                 std::uint64_t bytes) noexcept
+    {
+        SlotOwned& slot = owned(index);
+        TypeRecord& type = type_of(index);
+        std::uint64_t& held = tier == MemoryTier::CPU ? slot.cpu_bytes : slot.gpu_bytes;
+        std::atomic<std::uint64_t>& type_total = tier == MemoryTier::CPU ? type.cpu_bytes : type.gpu_bytes;
+        std::atomic<std::uint64_t>& total = tier == MemoryTier::CPU ? cpu_bytes : gpu_bytes;
+        type_total.fetch_add(bytes - held, std::memory_order_relaxed);
+        total.fetch_add(bytes - held, std::memory_order_relaxed);
+        held = bytes;
+    }
+
+    /// Whether @p bytes more of @p tier for an asset of @p type stay within the budgets.
+    [[nodiscard]] auto fits(MemoryTier tier,
+                            const TypeRecord& type,
+                            std::uint64_t bytes) const noexcept -> bool
+    {
+        const std::uint64_t budget = tier == MemoryTier::CPU ? configuration.budgets.cpu_bytes : configuration.budgets.gpu_bytes;
+        const std::uint64_t type_budget = tier == MemoryTier::CPU ? type.options.cpu_budget : type.options.gpu_budget;
+        const std::uint64_t used = (tier == MemoryTier::CPU ? cpu_bytes : gpu_bytes).load(std::memory_order_relaxed);
+        const std::uint64_t type_used = (tier == MemoryTier::CPU ? type.cpu_bytes : type.gpu_bytes).load(std::memory_order_relaxed);
+        return (budget == 0 || used + bytes <= budget) && (type_budget == 0 || type_used + bytes <= type_budget);
+    }
+
+    /// Room for @p bytes of @p tier for an asset of type @p type: cached unreferenced assets evicted first; whether it fits.
+    auto make_room(MemoryTier tier,
+                   std::uint8_t type,
+                   std::uint64_t bytes,
+                   std::uint64_t now) noexcept -> bool
+    {
+        if (fits(tier, types[type], bytes))
+        {
+            return true;
+        }
+        // Evict whatever holds that tier's memory when the manager's budget is exceeded, the type's own assets when only its
+        // budget is (one pass each: assets of other types do not help a type's budget).
+        const std::uint64_t budget = tier == MemoryTier::CPU ? configuration.budgets.cpu_bytes : configuration.budgets.gpu_bytes;
+        const std::uint64_t used = (tier == MemoryTier::CPU ? cpu_bytes : gpu_bytes).load(std::memory_order_relaxed);
+        if (budget != 0 && used + bytes > budget)
+        {
+            evict_for(tier, NO_ASSET_TYPE, used + bytes - budget, now);
+        }
+        const TypeRecord& record = types[type];
+        const std::uint64_t type_budget = tier == MemoryTier::CPU ? record.options.cpu_budget : record.options.gpu_budget;
+        const std::uint64_t type_used = (tier == MemoryTier::CPU ? record.cpu_bytes : record.gpu_bytes).load(std::memory_order_relaxed);
+        if (type_budget != 0 && type_used + bytes > type_budget)
+        {
+            evict_for(tier, type, type_used + bytes - type_budget, now);
+        }
+        return fits(tier, types[type], bytes);
+    }
+
+    /// Evicts cached unreferenced assets holding @p tier memory (of @p type, or any: NO_ASSET_TYPE) until @p bytes are
+    /// given back or EVICTION_INSPECTIONS were looked at; the bytes given back.
+    auto evict_for(MemoryTier tier,
+                   std::uint8_t type,
+                   std::uint64_t bytes,
+                   std::uint64_t now) noexcept -> std::uint64_t
+    {
+        std::uint64_t freed = 0;
+        std::uint32_t inspected = 0;
+        for (const std::uint8_t list : {LIST_UNREFERENCED_PREFETCH, LIST_UNREFERENCED})
+        {
+            std::uint32_t index = lists[list].head;
+            while (index != NO_ASSET_INDEX && freed < bytes && inspected < EVICTION_INSPECTIONS)
+            {
+                const std::uint32_t next = owned(index).next;
+                ++inspected;
+                const std::uint64_t held = tier == MemoryTier::CPU ? owned(index).cpu_bytes : owned(index).gpu_bytes;
+                if (held > 0 && (type == NO_ASSET_TYPE || hot_type(chunk_of(index)->hot[index & CHUNK_MASK].load(std::memory_order_relaxed)) == type)
+                    && evict_one(index, now))
+                {
+                    freed += held;
+                    budget_evictions.fetch_add(1, std::memory_order_relaxed);
+                }
+                index = next;
+            }
+        }
+        return freed;
+    }
+
+    /// Evicts @p index (in an unreferenced list) unless it was referenced meanwhile; whether it was.
+    auto evict_one(std::uint32_t index,
+                   std::uint64_t now) noexcept -> bool
+    {
+        unlink(index);
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        std::uint32_t expected = 0;
+        if (!chunk.references[at].compare_exchange_strong(expected, DEAD_REFERENCES, std::memory_order_acq_rel))
+        {
+            return false;
+        }
+        chunk.hot[at].store(with_state(chunk.hot[at].load(std::memory_order_relaxed), AssetState::EVICTING), std::memory_order_release);
+        retire(index, now);
+        evicted.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // ------------------------------------------------------------------------------------------------- Retirement (owning thread)
+
+    /// Frees what was retired reclamation_frames ago: GPU parts released, payloads destroyed, generations bumped, slots back
+    /// on the free list.
     void reclaim(std::uint64_t now) noexcept
     {
         while (lists[LIST_RETIRED].head != NO_ASSET_INDEX)
@@ -802,7 +1131,10 @@ struct AssetManager::State : private HandleIssuer
             if (hot_payload(hot) != NO_ASSET_PAYLOAD)
             {
                 TypeRecord& type = types[hot_type(hot)];
-                type.operations.destroy(type.payload(hot_payload(hot)));
+                if (chunk.constructed[at] != 0)
+                {
+                    destroy_payload(index);
+                }
                 type.free_payload(hot_payload(hot));
             }
             chunk.hot[at].store(make_hot(next_generation(hot_generation(hot)), AssetState::UNLOADED, NO_ASSET_TYPE, NO_ASSET_PAYLOAD),
@@ -814,7 +1146,27 @@ struct AssetManager::State : private HandleIssuer
         std::erase_if(retired_redirects, [&](const auto& retired) { return retired.first + configuration.reclamation_frames <= now; });
     }
 
-    /// Retires @p index (its entry's word cleared, its references dead): reclaimed reclamation_frames frames later.
+    /// Destroys @p index's constructed payload (its GPU part released first through the sink, which defers the GPU's own
+    /// destruction until its copies are done). The payload index stays allocated.
+    void destroy_payload(std::uint32_t index) noexcept
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
+        TypeRecord& type = types[hot_type(hot)];
+        std::byte* payload = type.payload(hot_payload(hot));
+        SlotOwned& slot = chunk.owned[at];
+        if (slot.uploaded && type.operations.release_gpu != nullptr && sink != nullptr)
+        {
+            type.operations.release_gpu(payload, *sink);
+        }
+        slot.uploaded = false;
+        type.operations.destroy(payload);
+        chunk.constructed[at] = 0;
+    }
+
+    /// Retires @p index (its entry's word cleared, its references dead): its memory uncounted now, its dependencies
+    /// released, reclaimed reclamation_frames frames later.
     void retire(std::uint32_t index,
                 std::uint64_t now) noexcept
     {
@@ -825,15 +1177,178 @@ struct AssetManager::State : private HandleIssuer
             std::uint32_t value = handle_value(index, hot_generation(chunk.hot[at].load(std::memory_order_relaxed)));
             entry_word(chunk.entry[at])->compare_exchange_strong(value, 0, std::memory_order_acq_rel, std::memory_order_relaxed);
         }
+        account(index, MemoryTier::CPU, 0);
+        account(index, MemoryTier::GPU, 0);
+        release_dependencies(index);
         unlink(index);
         owned(index).retired_frame = now;
         link_back(LIST_RETIRED, index);
     }
 
-    /// Publishes a finished job's asset: READY with its payload, or LOAD_FAILED (the payload, never constructed, freed).
+    // ------------------------------------------------------------------------------------------------- Dependencies (owning thread)
+
+    /// Releases the references @p index holds on its dependencies (its block goes back).
+    void release_dependencies(std::uint32_t index) noexcept
+    {
+        SlotOwned& slot = owned(index);
+        if (slot.dependencies == NO_ASSET_INDEX)
+        {
+            return;
+        }
+        for (const UntypedAssetHandle dependency : dependency_blocks.handles(slot.dependencies).first(slot.dependency_count))
+        {
+            if (dependency)
+            {
+                --owned(index_of(dependency)).internal_references;
+                release_index(index_of(dependency));
+            }
+        }
+        dependency_blocks.release(slot.dependencies);
+        slot.dependencies = NO_ASSET_INDEX;
+        slot.dependency_count = 0;
+    }
+
+    /// Raises @p index's depth in the dependency graph to @p depth, and its dependencies' below it; beyond
+    /// MAXIMUM_DEPENDENCY_DEPTH (a cycle, or a chain too deep) it is marked to fail.
+    void raise_depth(std::uint32_t index,
+                     std::uint32_t depth) noexcept
+    {
+        SlotOwned& slot = owned(index);
+        if (depth <= slot.depth || slot.depth_exceeded)
+        {
+            return;
+        }
+        if (depth > MAXIMUM_DEPENDENCY_DEPTH)
+        {
+            slot.depth_exceeded = true;
+            return;
+        }
+        slot.depth = static_cast<std::uint8_t>(depth);
+        if (slot.dependencies != NO_ASSET_INDEX)
+        {
+            for (const UntypedAssetHandle dependency : dependency_blocks.handles(slot.dependencies).first(slot.dependency_count))
+            {
+                if (dependency)
+                {
+                    raise_depth(index_of(dependency), depth + 1);
+                }
+            }
+        }
+    }
+
+    /// Requests what @p index declares (its priority and deadline for hard dependencies, LOW at most for soft ones): the
+    /// handles held in its block. An error when a hard dependency cannot be requested (unknown, of an unregistered type,
+    /// the table full) or the declaration is out of bounds.
+    auto request_dependencies(std::uint32_t index) noexcept -> AssetError
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        const AssetKey key{.guid = chunk.guid[at], .variant = chunk.variant[at]};
+        const std::uint32_t count = source->dependencies(key, chunk.location[at], declared);
+        if (count == 0)
+        {
+            return AssetError{};
+        }
+        if (count > MAXIMUM_ASSET_DEPENDENCIES)
+        {
+            return AssetError{.code = AssetErrorCode::DEPENDENCY_FAILED, .message = "the asset declares more than MAXIMUM_ASSET_DEPENDENCIES dependencies"};
+        }
+        const std::uint32_t block = dependency_blocks.allocate(count);
+        if (block == NO_ASSET_INDEX)
+        {
+            return AssetError{.code = AssetErrorCode::OUT_OF_MEMORY, .message = "no memory for the asset's dependencies"};
+        }
+        SlotOwned& slot = chunk.owned[at];
+        slot.dependencies = block;
+        slot.dependency_count = static_cast<std::uint8_t>(count);
+        const std::span<UntypedAssetHandle> handles = dependency_blocks.handles(block);
+        const auto priority = static_cast<RequestPriority>(chunk.priority[at].load(std::memory_order_relaxed));
+        const std::uint64_t deadline = chunk.deadline[at].load(std::memory_order_relaxed);
+        PendingChain chain{};
+        AssetError error{};
+        for (std::uint32_t dependency = 0; dependency < count; ++dependency)
+        {
+            const bool hard = has_any(declared[dependency].flags, AssetDependencyFlag::HARD);
+            const AssetKey wanted{.guid = resolve_guid(declared[dependency].guid), .variant = declared[dependency].variant};
+            const std::expected<SourceLocation, AssetError> located = source->locate(wanted);
+            const std::uint8_t type = located ? find_type(located->type) : NO_ASSET_TYPE;
+            std::uint32_t value = 0;
+            if (type != NO_ASSET_TYPE)
+            {
+                const RequestPriority wanted_priority = hard ? priority : std::max(priority, RequestPriority::LOW);
+                value = request(type, wanted, wanted_priority, hard ? deadline : NO_DEADLINE, chain, &located);
+                dependency_requests.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (value == 0)
+            {
+                if (hard && !error)
+                {
+                    error = AssetError{.code = AssetErrorCode::DEPENDENCY_FAILED,
+                                       .message = type == NO_ASSET_TYPE ? "a hard dependency is unknown or of an unregistered type" : "a hard dependency was refused: the table is full"};
+                }
+                continue;
+            }
+            handles[dependency] = handle_of(value);
+            ++owned(value_index(value)).internal_references;
+            if (hard)
+            {
+                dependency_blocks.hard(block) |= std::uint64_t{1} << dependency;
+            }
+            raise_depth(value_index(value), std::uint32_t{slot.depth} + 1);
+        }
+        push(chain);
+        return error;
+    }
+
+    /// The type index of type id @p type, or NO_ASSET_TYPE.
+    [[nodiscard]] auto find_type(AssetTypeId type) const noexcept -> std::uint8_t
+    {
+        const std::uint32_t count = type_count.load(std::memory_order_acquire);
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            if (types[index].operations.id == type)
+            {
+                return static_cast<std::uint8_t>(index);
+            }
+        }
+        return NO_ASSET_TYPE;
+    }
+
+    /// Whether @p index's hard dependencies are all READY (std::nullopt while some load; false when one failed).
+    [[nodiscard]] auto dependencies_ready(std::uint32_t index) const noexcept -> std::optional<bool>
+    {
+        const SlotOwned& slot = owned(index);
+        if (slot.dependencies == NO_ASSET_INDEX)
+        {
+            return true;
+        }
+        const std::span<UntypedAssetHandle> handles = dependency_blocks.handles(slot.dependencies);
+        const std::uint64_t hard = dependency_blocks.hard(slot.dependencies);
+        bool waiting = false;
+        for (std::uint32_t dependency = 0; dependency < slot.dependency_count; ++dependency)
+        {
+            if ((hard & (std::uint64_t{1} << dependency)) == 0)
+            {
+                continue;
+            }
+            const std::optional<std::uint64_t> hot = current_hot(handles[dependency]);
+            if (!hot || hot_state(*hot) == AssetState::LOAD_FAILED || hot_state(*hot) == AssetState::UNLOADED)
+            {
+                return false;
+            }
+            waiting = waiting || hot_state(*hot) != AssetState::READY;
+        }
+        return waiting ? std::nullopt : std::optional<bool>{true};
+    }
+
+    // ------------------------------------------------------------------------------------------------- Publication (owning thread)
+
+    /// Publishes @p index: READY with its payload (latencies recorded), or LOAD_FAILED (its payload, never constructed or
+    /// destroyed already, freed; its dependencies released). Cached when nobody references it.
     void publish(std::uint32_t index,
                  std::uint64_t now)
     {
+        unlink(index);
         SlotChunk& chunk = *chunk_of(index);
         const std::uint32_t at = index & CHUNK_MASK;
         const std::uint64_t hot = chunk.hot[at].load(std::memory_order_acquire);
@@ -842,12 +1357,13 @@ struct AssetManager::State : private HandleIssuer
         slot.ready_frame = now;
         if (chunk.error_code[at] == AssetErrorCode::NONE)
         {
-            chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::READY, hot_type(hot), hot_payload(hot)), std::memory_order_release);
+            chunk.hot[at].store(with_state(hot, AssetState::READY), std::memory_order_release);
             ready.fetch_add(1, std::memory_order_relaxed);
             if (chunk.deadline[at].load(std::memory_order_relaxed) < now)
             {
                 deadlines_missed.fetch_add(1, std::memory_order_relaxed);
             }
+            record_latencies(index);
         }
         else
         {
@@ -857,31 +1373,66 @@ struct AssetManager::State : private HandleIssuer
             }
             chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::LOAD_FAILED, hot_type(hot), NO_ASSET_PAYLOAD), std::memory_order_release);
             failed.fetch_add(1, std::memory_order_relaxed);
-            const AssetGuid guid = chunk.guid[at];
-            log_message(LogSeverity::WARNING, ORIGIN, "asset {:08x}-{:04x}-{:04x}-{:04x}-{:012x} ({}) failed: {}: {}", guid.high() >> 32U,
-                        (guid.high() >> 16U) & 0xFFFFU, guid.high() & 0xFFFFU, guid.low() >> 48U, guid.low() & 0xFFFFFFFFFFFFULL,
-                        type.operations.name, to_string(chunk.error_code[at]), chunk.error_message[at]);
+            account(index, MemoryTier::CPU, 0);
+            account(index, MemoryTier::GPU, 0);
+            release_dependencies(index);
+            if (chunk.error_code[at] == AssetErrorCode::DEPENDENCY_FAILED || chunk.error_code[at] == AssetErrorCode::DEPENDENCY_DEPTH)
+            {
+                dependency_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (chunk.error_code[at] != AssetErrorCode::CANCELLED)
+            {
+                log_message(LogSeverity::WARNING, ORIGIN, "asset {} ({}) failed: {}: {}", GuidText{chunk.guid[at]}, type.operations.name,
+                            to_string(chunk.error_code[at]), chunk.error_message[at]);
+            }
         }
 
         // Nobody wants it any more: cached, evictable.
         if (chunk.references[at].load(std::memory_order_acquire) == 0)
         {
-            unlink(index);
-            link_back(LIST_UNREFERENCED, index);
+            link_unreferenced(index);
         }
     }
 
-    /// Fails @p index at once (before its job starts).
-    void fail_now(std::uint32_t index,
-                  const AssetError& error,
-                  std::uint64_t now)
+    /// Records the stages of @p index's load (now READY) in the histograms.
+    void record_latencies(std::uint32_t index) noexcept
+    {
+        const SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        const SlotOwned& slot = chunk.owned[at];
+        const std::uint32_t now = now_microseconds();
+        const auto microseconds = [](std::uint32_t from, std::uint32_t to) { return std::chrono::microseconds{static_cast<std::uint32_t>(to - from)}; };
+        const std::chrono::nanoseconds total = microseconds(chunk.requested_time[at], now);
+        stage_latency[std::to_underlying(LatencyStage::QUEUE)].record(microseconds(chunk.requested_time[at], slot.dispatched_time));
+        stage_latency[std::to_underlying(LatencyStage::IO)].record(microseconds(slot.dispatched_time, chunk.fetched_time[at]));
+        stage_latency[std::to_underlying(LatencyStage::DECODE)].record(microseconds(chunk.fetched_time[at], chunk.decoded_time[at]));
+        stage_latency[std::to_underlying(LatencyStage::UPLOAD)].record(microseconds(chunk.decoded_time[at], now));
+        stage_latency[std::to_underlying(LatencyStage::TOTAL)].record(total);
+        priority_latency[std::min<std::size_t>(chunk.priority[at].load(std::memory_order_relaxed), priority_latency.size() - 1)].record(total);
+        const TypeRecord& type = types[hot_type(chunk.hot[at].load(std::memory_order_relaxed))];
+        if (type.latency)
+        {
+            type.latency->record(total);
+        }
+    }
+
+    /// Fails @p index with @p error (before its load started, or after: a constructed payload is destroyed first).
+    void fail(std::uint32_t index,
+              const AssetError& error,
+              std::uint64_t now)
     {
         SlotChunk& chunk = *chunk_of(index);
         const std::uint32_t at = index & CHUNK_MASK;
+        if (chunk.constructed[at] != 0)
+        {
+            destroy_payload(index);
+        }
         chunk.error_code[at] = error.code == AssetErrorCode::NONE ? AssetErrorCode::READ_FAILED : error.code;
         chunk.error_message[at] = error.message;
         publish(index, now);
     }
+
+    // ------------------------------------------------------------------------------------------------- Completions (owning thread)
 
     void process_completions(std::uint64_t now)
     {
@@ -889,17 +1440,203 @@ struct AssetManager::State : private HandleIssuer
         while (index != NO_ASSET_INDEX)
         {
             const std::uint32_t next = completion_link(index).load(std::memory_order_relaxed);
-            SlotOwned& slot = owned(index);
-            if (jobs != nullptr && slot.ticket.generation != 0)
+            SlotChunk& chunk = *chunk_of(index);
+            const std::uint32_t at = index & CHUNK_MASK;
+            if (jobs != nullptr && chunk.ticket[at].generation != 0)
             {
-                jobs->finish(slot.ticket);
+                jobs->finish(chunk.ticket[at]);
             }
-            slot.ticket = JobTicket{};
+            chunk.ticket[at] = JobTicket{};
             --in_flight;
-            publish(index, now);
+            finish_load(index, now);
             index = next;
         }
     }
+
+    /// A decoded (or failed) load: failed, or counted at its real CPU memory and routed: dependencies, upload, READY.
+    void finish_load(std::uint32_t index,
+                     std::uint64_t now)
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        if (chunk.error_code[at] != AssetErrorCode::NONE)
+        {
+            fail(index, AssetError{.code = chunk.error_code[at], .message = chunk.error_message[at]}, now);
+            return;
+        }
+        const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
+        const TypeRecord& type = types[hot_type(hot)];
+        account(index, MemoryTier::CPU,
+                type.operations.memory_bytes != nullptr ? type.operations.memory_bytes(type.payload(hot_payload(hot))) : chunk.location[at].size);
+        chunk.hot[at].store(with_state(hot, AssetState::UPLOADING), std::memory_order_release);
+        if (owned(index).dependencies != NO_ASSET_INDEX || owned(index).depth_exceeded)
+        {
+            link_back(LIST_DEPENDENCIES, index);
+            advance_dependencies_of(index, now);
+            return;
+        }
+        after_dependencies(index, now);
+    }
+
+    /// A decoded asset whose hard dependencies are READY: to the upload list, or READY.
+    void after_dependencies(std::uint32_t index,
+                            std::uint64_t now)
+    {
+        unlink(index);
+        if (sink != nullptr && type_of(index).operations.upload != nullptr)
+        {
+            link_back(LIST_UPLOAD, index);
+            return;
+        }
+        publish(index, now);
+    }
+
+    /// Moves @p index (in LIST_DEPENDENCIES) on when its hard dependencies are READY, fails it when one failed or its depth
+    /// was exceeded.
+    void advance_dependencies_of(std::uint32_t index,
+                                 std::uint64_t now)
+    {
+        if (owned(index).depth_exceeded)
+        {
+            fail(index, AssetError{.code = AssetErrorCode::DEPENDENCY_DEPTH, .message = "its hard dependencies chain deeper than MAXIMUM_DEPENDENCY_DEPTH (a cycle?)"}, now);
+            return;
+        }
+        const std::optional<bool> ready_now = dependencies_ready(index);
+        if (!ready_now)
+        {
+            return;
+        }
+        if (!*ready_now)
+        {
+            fail(index, AssetError{.code = AssetErrorCode::DEPENDENCY_FAILED, .message = "a hard dependency failed"}, now);
+            return;
+        }
+        after_dependencies(index, now);
+    }
+
+    void advance_dependencies(std::uint64_t now)
+    {
+        std::uint32_t index = lists[LIST_DEPENDENCIES].head;
+        while (index != NO_ASSET_INDEX)
+        {
+            const std::uint32_t next = owned(index).next;
+            advance_dependencies_of(index, now);
+            index = next;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------- Uploads and fences (owning thread)
+
+    /// Calls upload() of the assets waiting for it, within the frame's budgets; submits the copies recorded once.
+    void process_uploads(std::uint64_t now)
+    {
+        if (sink == nullptr || lists[LIST_UPLOAD].head == NO_ASSET_INDEX)
+        {
+            return;
+        }
+        PROFILE_SCOPE("Assets: upload");
+        GpuUploadContext context{*sink, now, configuration.budgets.upload_bytes_per_frame};
+        const std::uint64_t expected_fence = last_fence + 1;
+        bool recorded = false;
+        std::uint32_t calls = 0;
+        std::uint32_t index = lists[LIST_UPLOAD].head;
+        while (index != NO_ASSET_INDEX && (configuration.budgets.uploads_per_frame == 0 || calls < configuration.budgets.uploads_per_frame))
+        {
+            const std::uint32_t next = owned(index).next;
+            SlotChunk& chunk = *chunk_of(index);
+            const std::uint32_t at = index & CHUNK_MASK;
+            const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
+            TypeRecord& type = types[hot_type(hot)];
+            SlotOwned& slot = chunk.owned[at];
+
+            // Room in the GPU budgets (its cooked size as the estimate until it reports its own), else put off unless CRITICAL.
+            if (slot.gpu_bytes == 0 && !make_room(MemoryTier::GPU, hot_type(hot), chunk.location[at].size, now))
+            {
+                if (chunk.priority[at].load(std::memory_order_relaxed) != std::to_underlying(RequestPriority::CRITICAL))
+                {
+                    upload_deferrals.fetch_add(1, std::memory_order_relaxed);
+                    index = next;
+                    continue;
+                }
+                overcommits.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            context.begin_asset(chunk.guid[at]);
+            const UploadResult result = type.operations.upload(type.payload(hot_payload(hot)), context);
+            ++calls;
+            uploads.fetch_add(1, std::memory_order_relaxed);
+            slot.uploaded = true;
+            if (context.recorded())
+            {
+                slot.upload_fence = expected_fence;
+                recorded = true;
+            }
+            account(index, MemoryTier::GPU, result.gpu_bytes);
+            switch (result.status)
+            {
+                case UploadStatus::DONE:
+                    unlink(index);
+                    if (slot.upload_fence > last_fence)
+                    {
+                        link_back(LIST_FENCE, index);
+                    }
+                    else
+                    {
+                        publish(index, now);
+                    }
+                    break;
+                case UploadStatus::DEFERRED:
+                    upload_deferrals.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case UploadStatus::FAILURE:
+                {
+                    AssetError error = result.error;
+                    if (error.code == AssetErrorCode::NONE)
+                    {
+                        error.code = AssetErrorCode::UPLOAD_FAILED;
+                    }
+                    if (error.message.empty())
+                    {
+                        error.message = "the asset's upload failed";
+                    }
+                    fail(index, error, now);
+                    break;
+                }
+            }
+            if (context.refused())
+            {
+                break;
+            }
+            index = next;
+        }
+        if (recorded)
+        {
+            const GpuFence fence = sink->submit();
+            if (fence.value != expected_fence && !fence_contract_reported)
+            {
+                fence_contract_reported = true;
+                log_message(LogSeverity::CRITICAL, ORIGIN, "the GPU sink's submit() returned fence {} where {} was expected (the previous fence plus one): "
+                            "assets may be published before their copies are done", fence.value, expected_fence);
+            }
+            last_fence = std::max(last_fence, fence.value);
+        }
+    }
+
+    /// Publishes the uploaded assets whose copies the GPU finished (the list is in fence order).
+    void process_fences(std::uint64_t now)
+    {
+        if (sink == nullptr)
+        {
+            return;
+        }
+        const std::uint64_t completed = sink->completed().value;
+        while (lists[LIST_FENCE].head != NO_ASSET_INDEX && owned(lists[LIST_FENCE].head).upload_fence <= completed)
+        {
+            publish(lists[LIST_FENCE].head, now);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------- Filing (owning thread)
 
     /// Looks again at every slot pushed since the last pump, in request order.
     void process_pending(std::uint64_t now)
@@ -926,7 +1663,7 @@ struct AssetManager::State : private HandleIssuer
     }
 
     /// Files a queued request (or drops it when nobody wants it any more); moves a published asset into or out of the
-    /// unreferenced list.
+    /// unreferenced lists.
     void evaluate(std::uint32_t index,
                   std::uint64_t now)
     {
@@ -939,11 +1676,11 @@ struct AssetManager::State : private HandleIssuer
         {
             case AssetState::QUEUED:
             {
-                // Dropped before its job started: cancelled, at no cost.
+                // Dropped before its load started: cancelled, at no cost.
                 std::uint32_t expected = 0;
                 if (references == 0 && chunk.references[at].compare_exchange_strong(expected, DEAD_REFERENCES, std::memory_order_acq_rel))
                 {
-                    chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::UNLOADED, hot_type(hot), NO_ASSET_PAYLOAD), std::memory_order_release);
+                    chunk.hot[at].store(with_state(hot, AssetState::UNLOADED), std::memory_order_release);
                     cancelled.fetch_add(1, std::memory_order_relaxed);
                     retire(index, now);
                     return;
@@ -968,10 +1705,9 @@ struct AssetManager::State : private HandleIssuer
             case AssetState::LOAD_FAILED:
                 if (references == 0)
                 {
-                    unlink(index);
-                    link_back(LIST_UNREFERENCED, index);
+                    link_unreferenced(index);
                 }
-                else if (slot.list == LIST_UNREFERENCED)
+                else if (is_unreferenced_list(slot.list))
                 {
                     unlink(index);
                 }
@@ -981,31 +1717,79 @@ struct AssetManager::State : private HandleIssuer
         }
     }
 
-    /// Starts jobs, most urgent first, within jobs_in_flight and dispatches_per_frame.
-    void dispatch(std::uint64_t now)
+    // ------------------------------------------------------------------------------------------------- Dispatch (owning thread)
+
+    /// Starts loads, most urgent first, within the loads in flight, the loads per frame, the IO bytes per frame and the CPU
+    /// budgets; whether a load started (its dependencies may wait to be filed).
+    auto dispatch(std::uint64_t now) -> bool
     {
         std::uint32_t dispatched = 0;
-        for (std::uint8_t list = 0; list < LIST_UNREFERENCED; ++list)
+        std::uint64_t dispatched_bytes = 0;
+        std::uint32_t skipped = 0;
+        bool queued_io = false;
+        for (std::uint8_t list = 0; list < LIST_UNREFERENCED_PREFETCH; ++list)
         {
-            while (lists[list].head != NO_ASSET_INDEX)
+            std::uint32_t index = lists[list].head;
+            while (index != NO_ASSET_INDEX)
             {
-                if (in_flight >= configuration.jobs_in_flight
-                    || (configuration.dispatches_per_frame != 0 && dispatched >= configuration.dispatches_per_frame))
+                if (in_flight >= in_flight_limit || (configuration.dispatches_per_frame != 0 && dispatched >= configuration.dispatches_per_frame))
                 {
-                    return;
+                    return finish_dispatch(dispatched, queued_io);
                 }
-                const std::uint32_t index = lists[list].head;
+                const std::uint32_t next = owned(index).next;
+                SlotChunk& chunk = *chunk_of(index);
+                const std::uint32_t at = index & CHUNK_MASK;
+                const std::uint64_t size = chunk.error_code[at] == AssetErrorCode::NONE ? chunk.location[at].size : 0;
+
+                // The frame's IO bytes (at least one load a frame), then the CPU budgets (cached assets evicted first; else
+                // the load waits, unless CRITICAL).
+                if (configuration.budgets.io_bytes_per_frame != 0 && dispatched > 0 && dispatched_bytes + size > configuration.budgets.io_bytes_per_frame)
+                {
+                    budget_deferrals.fetch_add(1, std::memory_order_relaxed);
+                    return finish_dispatch(dispatched, queued_io);
+                }
+                const std::uint8_t type = hot_type(chunk.hot[at].load(std::memory_order_relaxed));
+                if (size > 0 && !make_room(MemoryTier::CPU, type, size, now))
+                {
+                    if (list != std::to_underlying(RequestPriority::CRITICAL))
+                    {
+                        budget_deferrals.fetch_add(1, std::memory_order_relaxed);
+                        if (++skipped >= BUDGET_SKIPS)
+                        {
+                            return finish_dispatch(dispatched, queued_io);
+                        }
+                        index = next;
+                        continue;
+                    }
+                    overcommits.fetch_add(1, std::memory_order_relaxed);
+                }
                 unlink(index);
-                start_job(index, now);
+                queued_io = start_load(index, now) || queued_io;
+                dispatched_bytes += size;
                 ++dispatched;
+                index = next;
             }
         }
+        return finish_dispatch(dispatched, queued_io);
     }
 
-    /// Fails a request its source refused (unknown, another type) or whose version the type does not accept; else takes
-    /// its payload and starts its job (or runs it here).
-    void start_job(std::uint32_t index,
-                   std::uint64_t now)
+    /// Wakes the IO thread when loads were queued for it; whether loads started.
+    auto finish_dispatch(std::uint32_t dispatched,
+                         bool queued_io) noexcept -> bool
+    {
+        if (queued_io && io_thread.joinable())
+        {
+            io_signal.fetch_add(1, std::memory_order_release);
+            io_signal.notify_one();
+        }
+        return dispatched > 0;
+    }
+
+    /// Fails a request its source refused (unknown, another type), whose version the type does not accept, or whose hard
+    /// dependencies cannot be requested; else takes its payload, requests its dependencies and starts its load: queued for
+    /// the IO stage (true), or its job (read and decode) started. Its cooked size is reserved against the CPU budgets.
+    auto start_load(std::uint32_t index,
+                    std::uint64_t now) -> bool
     {
         SlotChunk& chunk = *chunk_of(index);
         const std::uint32_t at = index & CHUNK_MASK;
@@ -1015,46 +1799,113 @@ struct AssetManager::State : private HandleIssuer
         if (chunk.error_code[at] != AssetErrorCode::NONE)
         {
             publish(index, now);
-            return;
+            return false;
         }
         if (located.version < type.options.minimum_version || located.version > type.options.maximum_version)
         {
-            fail_now(index, {.code = AssetErrorCode::UNSUPPORTED_VERSION, .message = "the cooked format version is outside the type's range"}, now);
-            return;
+            fail(index, {.code = AssetErrorCode::UNSUPPORTED_VERSION, .message = "the cooked format version is outside the type's range"}, now);
+            return false;
+        }
+        if (const AssetError refused = request_dependencies(index); refused)
+        {
+            fail(index, refused, now);
+            return false;
+        }
+        if (owned(index).depth_exceeded)
+        {
+            fail(index, {.code = AssetErrorCode::DEPENDENCY_DEPTH, .message = "its hard dependencies chain deeper than MAXIMUM_DEPENDENCY_DEPTH (a cycle?)"}, now);
+            return false;
         }
         const std::uint32_t payload = type.allocate_payload();
         if (payload == NO_ASSET_PAYLOAD)
         {
-            fail_now(index, {.code = AssetErrorCode::OUT_OF_MEMORY, .message = "no memory for the asset's payload"}, now);
-            return;
+            fail(index, {.code = AssetErrorCode::OUT_OF_MEMORY, .message = "no memory for the asset's payload"}, now);
+            return false;
         }
 
-        // READING, then the job (a worker's, or this thread's when there is no scheduler).
-        SlotOwned& slot = chunk.owned[at];
+        // READING: its cooked size reserved, then queued for the IO stage or its job started.
         chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::READING, hot_type(hot), payload), std::memory_order_release);
+        account(index, MemoryTier::CPU, located.size);
+        owned(index).dispatched_time = now_microseconds();
         ++in_flight;
         started.fetch_add(1, std::memory_order_relaxed);
+        bytes_dispatched.fetch_add(located.size, std::memory_order_relaxed);
+        if (asynchronous)
+        {
+            fetching.fetch_add(1, std::memory_order_relaxed);
+            io_queue.push(index, [this](std::uint32_t linked) -> std::atomic<std::uint32_t>& { return completion_link(linked); });
+            return true;
+        }
+        start_decode(index);
         if (jobs == nullptr)
         {
-            run_job(index);
             process_completions(now);
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------------------------------------- Jobs (any thread)
+
+    /// Starts @p index's decoding job (the IO stage, or the dispatch for a synchronous source), or decodes here without a
+    /// scheduler. The completion is pushed by whichever of the starter and the job arrives second, so the ticket is stored
+    /// before the owning thread reads it.
+    void start_decode(std::uint32_t index) noexcept
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        chunk.handoff[at].store(0, std::memory_order_relaxed);
+        chunk.ticket[at] = JobTicket{};
+        if (jobs == nullptr)
+        {
+            run_decode(index);
+            arrive(index);
             return;
         }
         try
         {
-            slot.ticket = jobs->start([state = this, index] { state->run_job(index); });
+            chunk.ticket[at] = jobs->start([state = this, index] { state->run_decode(index); });
         }
         catch (...)
         {
-            // The scheduler refused (out of memory): the asset fails, its payload goes back.
-            --in_flight;
-            chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::QUEUED, hot_type(hot), payload), std::memory_order_relaxed);
-            fail_now(index, {.code = AssetErrorCode::OUT_OF_MEMORY, .message = "the job scheduler could not start the job"}, now);
+            // The scheduler refused (out of memory): the load fails here, as if its job had run.
+            chunk.ticket[at] = JobTicket{};
+            if (asynchronous)
+            {
+                source->release_fetch(fetch_request(index));
+            }
+            chunk.error_code[at] = AssetErrorCode::OUT_OF_MEMORY;
+            chunk.error_message[at] = "the job scheduler could not start the decoding job";
+            chunk.decoded_time[at] = now_microseconds();
+            chunk.handoff[at].store(1, std::memory_order_relaxed);
+        }
+        arrive(index);
+    }
+
+    /// One of the two arrivals at the end of a load's job; the second pushes the completion.
+    void arrive(std::uint32_t index) noexcept
+    {
+        if (chunk_of(index)->handoff[index & CHUNK_MASK].fetch_add(1, std::memory_order_acq_rel) == 1)
+        {
+            push_completion(index);
         }
     }
 
-    /// A job (any thread): reads the bytes, decodes them into the payload, records the outcome, pushes the completion.
-    void run_job(std::uint32_t index) noexcept
+    void push_completion(std::uint32_t index) noexcept
+    {
+        completions.push(index, [this](std::uint32_t linked) -> std::atomic<std::uint32_t>& { return completion_link(linked); });
+    }
+
+    /// The fetch request of @p index (what the IO stage submitted).
+    [[nodiscard]] auto fetch_request(std::uint32_t index) const noexcept -> FetchRequest
+    {
+        const SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        return FetchRequest{.key = AssetKey{.guid = chunk.guid[at], .variant = chunk.variant[at]}, .location = chunk.location[at], .tag = index, .token = chunk.token[at]};
+    }
+
+    /// A job (any thread): gets the bytes (expanded from the fetch, or read), decodes them into the payload (its dependencies'
+    /// handles given), records the outcome and arrives.
+    void run_decode(std::uint32_t index) noexcept
     {
         SlotChunk& chunk = *chunk_of(index);
         const std::uint32_t at = index & CHUNK_MASK;
@@ -1062,10 +1913,19 @@ struct AssetManager::State : private HandleIssuer
         const TypeRecord& type = types[hot_type(hot)];
         const AssetKey key{.guid = chunk.guid[at], .variant = chunk.variant[at]};
         const SourceLocation location = chunk.location[at];
+        const SlotOwned& slot = chunk.owned[at];
+        const std::span<const UntypedAssetHandle> dependencies =
+            slot.dependencies != NO_ASSET_INDEX ? std::span<const UntypedAssetHandle>{dependency_blocks.handles(slot.dependencies).first(slot.dependency_count)}
+                                                : std::span<const UntypedAssetHandle>{};
         AssetError error{};
         {
-            PROFILE_SCOPE("Assets: read");
-            const std::expected<std::span<const std::byte>, AssetError> bytes = source->read(key, location);
+            PROFILE_SCOPE("Assets: decode");
+            const FetchRequest request = asynchronous ? fetch_request(index) : FetchRequest{};
+            const std::expected<std::span<const std::byte>, AssetError> bytes = asynchronous ? source->expand(request) : source->read(key, location);
+            if (!asynchronous)
+            {
+                chunk.fetched_time[at] = now_microseconds();
+            }
             if (!bytes)
             {
                 error = bytes.error();
@@ -1076,16 +1936,199 @@ struct AssetManager::State : private HandleIssuer
             }
             else
             {
-                chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::DECODING, hot_type(hot), hot_payload(hot)), std::memory_order_release);
-                PROFILE_SCOPE("Assets: decode");
-                const DecodeInput input{.bytes = *bytes, .guid = key.guid, .variant = key.variant, .version = location.version};
+                chunk.hot[at].store(with_state(hot, AssetState::DECODING), std::memory_order_release);
+                const DecodeInput input{.bytes = *bytes, .guid = key.guid, .variant = key.variant, .version = location.version, .dependencies = dependencies};
                 error = type.operations.decode(input, type.payload(hot_payload(hot)));
+                chunk.constructed[at] = error.code == AssetErrorCode::NONE ? 1 : 0;
+            }
+            if (asynchronous)
+            {
+                source->release_fetch(request);
+            }
+            else if (bytes)
+            {
                 source->release(key, location);
             }
         }
         chunk.error_code[at] = error.code;
         chunk.error_message[at] = error.message;
-        completions.push(index, [this](std::uint32_t linked) -> std::atomic<std::uint32_t>& { return completion_link(linked); });
+        chunk.decoded_time[at] = now_microseconds();
+        arrive(index);
+    }
+
+    // ------------------------------------------------------------------------------------------------- IO stage (one thread)
+
+    /// One round of the IO stage: takes the slots dispatched since the last round, submits what the source accepts (in
+    /// dispatch order, batches of FETCH_BATCH), waits up to @p timeout for completions (not at all when nothing is in flight)
+    /// and starts the decoding of each fetched asset (a failed fetch completes the load with its error).
+    void io_step(std::chrono::microseconds timeout) noexcept
+    {
+        take_io_queue();
+        submit_waiting();
+        if (io_in_flight == 0)
+        {
+            return;
+        }
+        const std::size_t taken = source->wait_fetches(io_done, timeout);
+        for (std::size_t completion = 0; completion < taken; ++completion)
+        {
+            --io_in_flight;
+            const auto index = static_cast<std::uint32_t>(io_done[completion].tag);
+            SlotChunk& chunk = *chunk_of(index);
+            const std::uint32_t at = index & CHUNK_MASK;
+            chunk.fetched_time[at] = now_microseconds();
+            fetching.fetch_sub(1, std::memory_order_relaxed);
+            if (io_done[completion].error)
+            {
+                complete_without_job(index, io_done[completion].error);
+                continue;
+            }
+            start_decode(index);
+        }
+        if (taken > 0)
+        {
+            submit_waiting();
+        }
+    }
+
+    /// Moves the queued slots to the waiting list, in dispatch order.
+    void take_io_queue() noexcept
+    {
+        std::uint32_t index = io_queue.take_all();
+        if (index == NO_ASSET_INDEX)
+        {
+            return;
+        }
+        if (io_waiting_first > 0)
+        {
+            io_waiting.erase(io_waiting.begin(), io_waiting.begin() + static_cast<std::ptrdiff_t>(io_waiting_first));
+            io_waiting_first = 0;
+        }
+        const std::size_t first = io_waiting.size();
+        while (index != NO_ASSET_INDEX)
+        {
+            // Room was reserved for every load in flight: never grows.
+            io_waiting.push_back(index);
+            index = completion_link(index).load(std::memory_order_relaxed);
+        }
+        std::reverse(io_waiting.begin() + static_cast<std::ptrdiff_t>(first), io_waiting.end());
+    }
+
+    /// Submits waiting slots while the source accepts them.
+    void submit_waiting() noexcept
+    {
+        while (io_waiting_first < io_waiting.size())
+        {
+            const std::size_t count = std::min(FETCH_BATCH, io_waiting.size() - io_waiting_first);
+            for (std::size_t request = 0; request < count; ++request)
+            {
+                io_batch[request] = fetch_request(io_waiting[io_waiting_first + request]);
+            }
+            const std::size_t accepted = std::min(count, source->submit_fetches(std::span{io_batch}.first(count)));
+            for (std::size_t request = 0; request < accepted; ++request)
+            {
+                const auto index = static_cast<std::uint32_t>(io_batch[request].tag);
+                chunk_of(index)->token[index & CHUNK_MASK] = io_batch[request].token;
+            }
+            io_waiting_first += accepted;
+            io_in_flight += static_cast<std::uint32_t>(accepted);
+            if (accepted < count)
+            {
+                break;
+            }
+        }
+        if (io_waiting_first == io_waiting.size())
+        {
+            io_waiting.clear();
+            io_waiting_first = 0;
+        }
+    }
+
+    /// Completes @p index's load with @p error without a job (a failed or cancelled fetch).
+    void complete_without_job(std::uint32_t index,
+                              const AssetError& error) noexcept
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        chunk.error_code[at] = error.code == AssetErrorCode::NONE ? AssetErrorCode::READ_FAILED : error.code;
+        chunk.error_message[at] = error.message;
+        chunk.ticket[at] = JobTicket{};
+        chunk.decoded_time[at] = now_microseconds();
+        push_completion(index);
+    }
+
+    /// The IO thread: rounds of the IO stage, asleep while nothing is queued or in flight; at stop, drains.
+    void io_loop() noexcept
+    {
+        profiler::set_thread_name("asset io");
+        while (true)
+        {
+            const std::uint32_t seen = io_signal.load(std::memory_order_acquire);
+            if (io_stopping.load(std::memory_order_acquire))
+            {
+                drain_io();
+                return;
+            }
+            {
+                PROFILE_SCOPE("Assets: fetch");
+                io_step(IO_WAIT);
+            }
+            if (io_in_flight == 0 && io_waiting_first == io_waiting.size())
+            {
+                io_signal.wait(seen, std::memory_order_acquire);
+            }
+        }
+    }
+
+    /// Ends the IO stage: loads not submitted yet and fetches in flight (once completed) end CANCELLED.
+    void drain_io() noexcept
+    {
+        take_io_queue();
+        for (std::size_t waiting = io_waiting_first; waiting < io_waiting.size(); ++waiting)
+        {
+            fetching.fetch_sub(1, std::memory_order_relaxed);
+            complete_without_job(io_waiting[waiting], AssetError{.code = AssetErrorCode::CANCELLED, .message = "the manager was destroyed during the load"});
+        }
+        io_waiting.clear();
+        io_waiting_first = 0;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (io_in_flight > 0 && std::chrono::steady_clock::now() < give_up)
+        {
+            const std::size_t taken = source->wait_fetches(io_done, std::chrono::milliseconds{10});
+            for (std::size_t completion = 0; completion < taken; ++completion)
+            {
+                --io_in_flight;
+                const auto index = static_cast<std::uint32_t>(io_done[completion].tag);
+                fetching.fetch_sub(1, std::memory_order_relaxed);
+                if (!io_done[completion].error)
+                {
+                    source->release_fetch(fetch_request(index));
+                }
+                complete_without_job(index, AssetError{.code = AssetErrorCode::CANCELLED, .message = "the manager was destroyed during the load"});
+            }
+        }
+        if (io_in_flight > 0)
+        {
+            log_message(LogSeverity::CRITICAL, ORIGIN, "{} fetches never completed while the manager was destroyed", io_in_flight);
+        }
+    }
+
+    /// Stops the IO thread (or drains the pump's IO stage).
+    void stop_io() noexcept
+    {
+        if (!asynchronous)
+        {
+            return;
+        }
+        if (io_thread.joinable())
+        {
+            io_stopping.store(true, std::memory_order_release);
+            io_signal.fetch_add(1, std::memory_order_release);
+            io_signal.notify_one();
+            io_thread.join();
+            return;
+        }
+        drain_io();
     }
 
     // ------------------------------------------------------------------------------------------------- Waiters (owning thread)
@@ -1167,25 +2210,33 @@ struct AssetManager::State : private HandleIssuer
     void update_counts() noexcept
     {
         std::uint32_t queued_now = 0;
-        for (std::uint8_t list = 0; list < LIST_UNREFERENCED; ++list)
+        for (std::uint8_t list = 0; list < LIST_UNREFERENCED_PREFETCH; ++list)
         {
             queued_now += lists[list].size;
         }
         queued.store(queued_now, std::memory_order_relaxed);
         in_flight_count.store(in_flight, std::memory_order_relaxed);
-        unreferenced.store(lists[LIST_UNREFERENCED].size, std::memory_order_relaxed);
+        unreferenced.store(lists[LIST_UNREFERENCED].size + lists[LIST_UNREFERENCED_PREFETCH].size, std::memory_order_relaxed);
+        waiting_dependencies.store(lists[LIST_DEPENDENCIES].size, std::memory_order_relaxed);
+        uploading.store(lists[LIST_UPLOAD].size, std::memory_order_relaxed);
+        fenced.store(lists[LIST_FENCE].size, std::memory_order_relaxed);
     }
 
     /// Throws when the caller is not the owning thread (once one has pumped).
     void require_owner(std::string_view operation) const
     {
-        if (owner != std::thread::id{} && owner != std::this_thread::get_id())
+        if (!is_owner())
         {
             throw InvalidUsageError({.backend = BackendIdentity{AssetSubsystem::CORE},
                                      .operation = std::string{operation},
                                      .problem = "called from another thread than the owning thread (the first to call pump())",
-                                     .suggestion = "call pump(), evict_unreferenced(), set_redirects(), information() and load_async() on one thread"});
+                                     .suggestion = "call pump(), evict_unreferenced(), set_redirects(), pin(), unpin(), information() and load_async() on one thread"});
         }
+    }
+
+    [[nodiscard]] auto is_owner() const noexcept -> bool
+    {
+        return owner == std::thread::id{} || owner == std::this_thread::get_id();
     }
 };
 
@@ -1212,12 +2263,16 @@ resolved_configuration(const AssetManagerDescription& description) -> AssetManag
     {
         problems.emplace_back("reclamation_frames is 0 (a pointer get() returned must stay valid until the end of its frame)");
     }
+    if (description.source != nullptr && description.source->fetches_asynchronously() && configuration.fetches_in_flight == 0)
+    {
+        problems.emplace_back("fetches_in_flight is 0 with an asynchronous source (nothing would ever be fetched)");
+    }
     if (!problems.empty())
     {
         throw AssetManagerError({.subsystem = AssetSubsystem::CORE,
                                  .operation = "AssetManager::AssetManager",
                                  .problems = std::move(problems),
-                                 .suggestion = "give the manager a source, at most MAXIMUM_ASSET_SLOTS assets and reclamation_frames >= 1"});
+                                 .suggestion = "give the manager a source, at most MAXIMUM_ASSET_SLOTS assets, reclamation_frames >= 1 and fetches_in_flight >= 1"});
     }
     if (configuration.jobs_in_flight == 0)
     {
@@ -1231,10 +2286,16 @@ resolved_configuration(const AssetManagerDescription& description) -> AssetManag
 AssetManager::AssetManager(AssetManagerDescription description)
     : m_state{std::make_unique<State>(description, resolved_configuration(description))}
 {
-    // The scheduler gets room for every job in flight now: starting them allocates nothing later, whatever the timing.
-    if (m_state->jobs != nullptr)
+    // The scheduler gets room for every load in flight now (each may become a job): starting them allocates nothing later,
+    // whatever the timing. The IO thread starts last.
+    State& state = *m_state;
+    if (state.jobs != nullptr)
     {
-        m_state->jobs->reserve(m_state->configuration.jobs_in_flight);
+        state.jobs->reserve(state.in_flight_limit);
+    }
+    if (state.asynchronous && state.configuration.io_thread)
+    {
+        state.io_thread = std::jthread{[&state] { state.io_loop(); }};
     }
 }
 
@@ -1242,28 +2303,32 @@ AssetManager::~AssetManager()
 {
     State& state = *m_state;
 
-    // Jobs in flight first: their completions name payloads being constructed.
+    // The IO stage first (loads not fetched end CANCELLED), then the jobs in flight: their completions name payloads being
+    // constructed.
+    state.stop_io();
     const std::uint32_t allocated = std::min(state.fresh.load(std::memory_order_acquire), state.configuration.maximum_assets);
     if (state.jobs != nullptr)
     {
         for (std::uint32_t index = 0; index < allocated; ++index)
         {
-            const SlotChunk* chunk = state.chunk_of(index);
+            SlotChunk* chunk = state.chunk_of(index);
             if (chunk == nullptr)
             {
                 continue;
             }
-            const AssetState asset = hot_state(chunk->hot[index & CHUNK_MASK].load(std::memory_order_acquire));
-            if (asset == AssetState::READING || asset == AssetState::DECODING)
+            const std::uint32_t at = index & CHUNK_MASK;
+            const AssetState asset = hot_state(chunk->hot[at].load(std::memory_order_acquire));
+            if ((asset == AssetState::READING || asset == AssetState::DECODING) && chunk->ticket[at].generation != 0)
             {
                 try
                 {
-                    state.jobs->finish(state.owned(index).ticket);
+                    state.jobs->finish(chunk->ticket[at]);
                 }
                 catch (...)
                 {
-                    // run_job() throws nothing; a scheduler failing to wait is ignored here.
+                    // run_decode() throws nothing; a scheduler failing to wait is ignored here.
                 }
+                chunk->ticket[at] = JobTicket{};
             }
         }
     }
@@ -1289,7 +2354,8 @@ AssetManager::~AssetManager()
         }
     }
 
-    // Leaks reported, payloads destroyed, memory freed.
+    // Leaks reported (references the manager holds itself — dependencies, pins — excepted), GPU parts released, payloads
+    // destroyed, memory freed.
     std::uint32_t leaked = 0;
     for (std::uint32_t index = 0; index < allocated; ++index)
     {
@@ -1306,20 +2372,18 @@ AssetManager::~AssetManager()
         {
             continue;
         }
-        if ((references & DEAD_REFERENCES) == 0 && references != 0)
+        const SlotOwned& slot = chunk.owned[at];
+        if ((references & DEAD_REFERENCES) == 0 && references > slot.internal_references + slot.pins)
         {
             if (++leaked <= 10)
             {
-                const AssetGuid guid = chunk.guid[at];
-                log_message(LogSeverity::WARNING, ORIGIN, "asset {:08x}-{:04x}-{:04x}-{:04x}-{:012x} ({}) still has {} references at shutdown",
-                            guid.high() >> 32U, (guid.high() >> 16U) & 0xFFFFU, guid.high() & 0xFFFFU, guid.low() >> 48U,
-                            guid.low() & 0xFFFFFFFFFFFFULL, state.types[hot_type(hot)].operations.name, references);
+                log_message(LogSeverity::WARNING, ORIGIN, "asset {} ({}) still has {} references at shutdown", GuidText{chunk.guid[at]},
+                            state.types[hot_type(hot)].operations.name, references - slot.internal_references - slot.pins);
             }
         }
-        if (hot_payload(hot) != NO_ASSET_PAYLOAD && (hot_state(hot) == AssetState::READY || hot_state(hot) == AssetState::EVICTING))
+        if (hot_payload(hot) != NO_ASSET_PAYLOAD && chunk.constructed[at] != 0)
         {
-            TypeRecord& type = state.types[hot_type(hot)];
-            type.operations.destroy(type.payload(hot_payload(hot)));
+            state.destroy_payload(index);
         }
     }
     if (leaked > 0)
@@ -1371,7 +2435,7 @@ AssetManager::register_type_operations(const AssetTypeOperations& operations,
                                  .suggestion = "register each asset type once, before the first request, and give types distinct names"});
     }
 
-    // Its record: payload chunks reserved for the configured maximum, the placeholder made now.
+    // Its record: payload chunks reserved for the configured maximum, the placeholder made now, its latency histogram.
     TypeRecord& record = state.types[count];
     record.operations = operations;
     record.options = options;
@@ -1379,6 +2443,7 @@ AssetManager::register_type_operations(const AssetTypeOperations& operations,
     record.chunk_bytes = record.stride * ASSET_PAYLOAD_CHUNK_ITEMS;
     record.chunk_capacity = (state.configuration.maximum_assets + PAYLOAD_MASK) >> PAYLOAD_SHIFT;
     record.chunks = std::make_unique<std::atomic<std::byte*>[]>(record.chunk_capacity);
+    record.latency = std::make_unique<LatencyHistogram>();
     auto* placeholder = static_cast<std::byte*>(::operator new(std::max<std::size_t>(operations.size, 1), std::align_val_t{operations.alignment}));
     try
     {
@@ -1387,7 +2452,9 @@ AssetManager::register_type_operations(const AssetTypeOperations& operations,
     catch (...)
     {
         ::operator delete(placeholder, std::align_val_t{operations.alignment});
-        record = TypeRecord{};
+        record.operations = AssetTypeOperations{};
+        record.chunks.reset();
+        record.latency.reset();
         throw;
     }
     record.placeholder = placeholder;
@@ -1404,16 +2471,7 @@ AssetManager::register_type_operations(const AssetTypeOperations& operations,
 auto
 AssetManager::find_type(AssetTypeId type) const noexcept -> std::uint8_t
 {
-    const State& state = *m_state;
-    const std::uint32_t count = state.type_count.load(std::memory_order_acquire);
-    for (std::uint32_t index = 0; index < count; ++index)
-    {
-        if (state.types[index].operations.id == type)
-        {
-            return static_cast<std::uint8_t>(index);
-        }
-    }
-    return NO_ASSET_TYPE;
+    return m_state->find_type(type);
 }
 
 auto
@@ -1437,10 +2495,16 @@ AssetManager::request_one(std::uint8_t type,
                           const RequestOptions& options) noexcept -> UntypedAssetHandle
 {
     State& state = *m_state;
+    const bool timed = state.configuration.measure_requests;
+    const auto began = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     PendingChain chain{};
     const std::uint32_t value =
         state.request(type, AssetKey{.guid = state.resolve_guid(guid), .variant = options.variant}, options.priority, state.deadline_of(options), chain);
     state.push(chain);
+    if (timed && std::chrono::steady_clock::now() - began > state.configuration.stall_threshold)
+    {
+        state.request_stalls.add();
+    }
     return state.handle_of(value);
 }
 
@@ -1560,6 +2624,13 @@ AssetManager::placeholder_of(AssetTypeId type) const noexcept -> const void*
 }
 
 auto
+AssetManager::type_latency(AssetTypeId type) const noexcept -> LatencySummary
+{
+    const std::uint8_t index = find_type(type);
+    return index == NO_ASSET_TYPE || !m_state->types[index].latency ? LatencySummary{} : m_state->types[index].latency->summary();
+}
+
+auto
 AssetManager::state(UntypedAssetHandle handle) const noexcept -> AssetState
 {
     const std::optional<std::uint64_t> hot = m_state->current_hot(handle);
@@ -1624,50 +2695,84 @@ AssetManager::pump(std::uint64_t frame)
         }
     } pumping{state.pumping};
     state.pumping = true;
+    const auto began = std::chrono::steady_clock::now();
 
-    PROFILE_SCOPE("Assets: pump");
-    state.frame.store(frame, std::memory_order_relaxed);
-    state.reclaim(frame);
-    state.process_completions(frame);
-    state.process_pending(frame);
     {
-        PROFILE_SCOPE("Assets: dispatch");
-        state.dispatch(frame);
+        PROFILE_SCOPE("Assets: pump");
+        state.frame.store(frame, std::memory_order_relaxed);
+        state.reclaim(frame);
+        if (state.sink != nullptr)
+        {
+            state.sink->begin_frame(frame);
+        }
+        const bool pump_io = state.asynchronous && !state.io_thread.joinable();
+        if (pump_io)
+        {
+            state.io_step(std::chrono::microseconds{0});
+        }
+        state.process_completions(frame);
+        state.process_pending(frame);
+        {
+            // Loads started request their dependencies: filed and dispatched in the same pump, level after level.
+            PROFILE_SCOPE("Assets: dispatch");
+            for (std::uint32_t round = 0; round <= MAXIMUM_DEPENDENCY_DEPTH; ++round)
+            {
+                if (!state.dispatch(frame) || state.pending.empty())
+                {
+                    break;
+                }
+                state.process_pending(frame);
+            }
+        }
+        if (pump_io)
+        {
+            state.io_step(std::chrono::microseconds{0});
+        }
+        state.process_completions(frame);
+        state.advance_dependencies(frame);
+        state.process_uploads(frame);
+        state.process_fences(frame);
+        state.update_counts();
+        state.resume_waiters();
+        PROFILE_COUNTER("Assets: queued", state.queued.load(std::memory_order_relaxed));
+        PROFILE_COUNTER("Assets: in flight", state.in_flight);
+        PROFILE_COUNTER("Assets: live", state.live.load(std::memory_order_relaxed));
+        PROFILE_COUNTER("Assets: CPU bytes", state.cpu_bytes.load(std::memory_order_relaxed));
+        PROFILE_COUNTER("Assets: GPU bytes", state.gpu_bytes.load(std::memory_order_relaxed));
     }
-    state.process_completions(frame);
-    state.update_counts();
-    state.resume_waiters();
-    PROFILE_COUNTER("Assets: queued", state.queued.load(std::memory_order_relaxed));
-    PROFILE_COUNTER("Assets: in flight", state.in_flight);
-    PROFILE_COUNTER("Assets: live", state.live.load(std::memory_order_relaxed));
+
+    // Stall detection: counted; logged (INFORMATION) when a pump is the longest yet, then every 1024th stall.
+    const auto took = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began);
+    if (took > state.configuration.stall_threshold)
+    {
+        const std::uint64_t stalls = state.stalls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (took.count() > state.longest_pump.load(std::memory_order_relaxed) || stalls % 1024 == 0)
+        {
+            log_message(LogSeverity::INFORMATION, ORIGIN, "pump() of frame {} took {} µs (stall threshold {} µs; {} stalls so far)", frame, took.count() / 1000,
+                        state.configuration.stall_threshold.count(), stalls);
+        }
+    }
+    state.longest_pump.store(std::max(state.longest_pump.load(std::memory_order_relaxed), took.count()), std::memory_order_relaxed);
 }
 
 auto
 AssetManager::evict_unreferenced(std::uint32_t maximum) -> std::uint32_t
 {
-    // Least recently released first; a slot referenced again meanwhile only leaves the list.
+    // PREFETCH-only assets first, then least recently released; a slot referenced again meanwhile only leaves the list.
     State& state = *m_state;
     state.require_owner("AssetManager::evict_unreferenced");
     const std::uint64_t now = state.frame.load(std::memory_order_relaxed);
     std::uint32_t evicted = 0;
-    std::uint32_t index = state.lists[LIST_UNREFERENCED].head;
-    while (index != NO_ASSET_INDEX && evicted < maximum)
+    for (const std::uint8_t list : {LIST_UNREFERENCED_PREFETCH, LIST_UNREFERENCED})
     {
-        const std::uint32_t next = state.owned(index).next;
-        state.unlink(index);
-        SlotChunk& chunk = *state.chunk_of(index);
-        const std::uint32_t at = index & CHUNK_MASK;
-        std::uint32_t expected = 0;
-        if (chunk.references[at].compare_exchange_strong(expected, DEAD_REFERENCES, std::memory_order_acq_rel))
+        std::uint32_t index = state.lists[list].head;
+        while (index != NO_ASSET_INDEX && evicted < maximum)
         {
-            const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
-            chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::EVICTING, hot_type(hot), hot_payload(hot)), std::memory_order_release);
-            state.retire(index, now);
-            ++evicted;
+            const std::uint32_t next = state.owned(index).next;
+            evicted += state.evict_one(index, now) ? 1U : 0U;
+            index = next;
         }
-        index = next;
     }
-    state.evicted.fetch_add(evicted, std::memory_order_relaxed);
     state.update_counts();
     return evicted;
 }
@@ -1684,6 +2789,108 @@ AssetManager::set_redirects(AssetRedirects redirects)
         state.retired_redirects.emplace_back(state.frame.load(std::memory_order_relaxed), std::move(state.current_redirects));
     }
     state.current_redirects = std::move(table);
+}
+
+auto
+AssetManager::pin(UntypedAssetHandle handle) -> bool
+{
+    // A pin is a reference the manager holds itself.
+    State& state = *m_state;
+    state.require_owner("AssetManager::pin");
+    const std::uint32_t value = state.value_of(handle);
+    if (!state.current_hot(handle) || !state.try_acquire(value))
+    {
+        return false;
+    }
+    if (state.owned(value_index(value)).pins++ == 0)
+    {
+        state.pinned.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+auto
+AssetManager::unpin(UntypedAssetHandle handle) -> bool
+{
+    State& state = *m_state;
+    state.require_owner("AssetManager::unpin");
+    if (!state.current_hot(handle))
+    {
+        return false;
+    }
+    const std::uint32_t index = handle.index(handle_key());
+    SlotOwned& slot = state.owned(index);
+    if (slot.pins == 0)
+    {
+        return false;
+    }
+    if (--slot.pins == 0)
+    {
+        state.pinned.fetch_sub(1, std::memory_order_relaxed);
+    }
+    state.release_index(index);
+    return true;
+}
+
+auto
+AssetManager::latency(LatencyStage stage) const noexcept -> LatencySummary
+{
+    return m_state->stage_latency[std::to_underlying(stage)].summary();
+}
+
+auto
+AssetManager::latency(RequestPriority priority) const noexcept -> LatencySummary
+{
+    return m_state->priority_latency[std::to_underlying(priority)].summary();
+}
+
+void
+AssetManager::clear_latencies() noexcept
+{
+    State& state = *m_state;
+    for (LatencyHistogram& histogram : state.stage_latency)
+    {
+        histogram.clear();
+    }
+    for (LatencyHistogram& histogram : state.priority_latency)
+    {
+        histogram.clear();
+    }
+    const std::uint32_t types = state.type_count.load(std::memory_order_acquire);
+    for (std::uint32_t type = 0; type < types; ++type)
+    {
+        if (state.types[type].latency)
+        {
+            state.types[type].latency->clear();
+        }
+    }
+}
+
+auto
+AssetManager::residency_name() const noexcept -> std::string_view
+{
+    return "assets";
+}
+
+auto
+AssetManager::usage(MemoryTier tier) const noexcept -> std::uint64_t
+{
+    return (tier == MemoryTier::CPU ? m_state->cpu_bytes : m_state->gpu_bytes).load(std::memory_order_relaxed);
+}
+
+auto
+AssetManager::shrink(MemoryTier tier,
+                     std::uint64_t bytes,
+                     [[maybe_unused]] ResidencyPressure pressure) noexcept -> std::uint64_t
+{
+    State& state = *m_state;
+    if (!state.is_owner() || state.pumping)
+    {
+        return 0;
+    }
+    const std::uint64_t freed = state.evict_for(tier, NO_ASSET_TYPE, bytes, state.frame.load(std::memory_order_relaxed));
+    state.update_counts();
+    return freed;
 }
 
 auto
@@ -1710,6 +2917,23 @@ AssetManager::statistics() const noexcept -> AssetManagerStatistics
         .waiting_coroutines = state.waiting_count.load(std::memory_order_relaxed),
         .slots_allocated = state.slot_chunk_count.load(std::memory_order_relaxed) * ASSET_TABLE_CHUNK_SLOTS,
         .metadata_bytes = state.metadata_bytes(),
+        .bytes_dispatched = state.bytes_dispatched.load(std::memory_order_relaxed),
+        .dependency_requests = state.dependency_requests.load(std::memory_order_relaxed),
+        .dependency_failures = state.dependency_failures.load(std::memory_order_relaxed),
+        .uploads = state.uploads.load(std::memory_order_relaxed),
+        .upload_deferrals = state.upload_deferrals.load(std::memory_order_relaxed),
+        .budget_deferrals = state.budget_deferrals.load(std::memory_order_relaxed),
+        .overcommits = state.overcommits.load(std::memory_order_relaxed),
+        .budget_evictions = state.budget_evictions.load(std::memory_order_relaxed),
+        .stalls = state.stalls.load(std::memory_order_relaxed) + state.request_stalls.total(),
+        .longest_pump = std::chrono::nanoseconds{state.longest_pump.load(std::memory_order_relaxed)},
+        .cpu_bytes = state.cpu_bytes.load(std::memory_order_relaxed),
+        .gpu_bytes = state.gpu_bytes.load(std::memory_order_relaxed),
+        .fetching = state.fetching.load(std::memory_order_relaxed),
+        .waiting_dependencies = state.waiting_dependencies.load(std::memory_order_relaxed),
+        .uploading = state.uploading.load(std::memory_order_relaxed),
+        .fenced = state.fenced.load(std::memory_order_relaxed),
+        .pinned = state.pinned.load(std::memory_order_relaxed),
     };
 }
 
@@ -1727,6 +2951,7 @@ AssetManager::information(UntypedAssetHandle handle) const -> std::optional<Asse
     const SlotChunk& chunk = *state.chunk_of(index);
     const std::uint32_t at = index & CHUNK_MASK;
     const std::uint32_t references = chunk.references[at].load(std::memory_order_relaxed);
+    const SlotOwned& slot = chunk.owned[at];
     return AssetInformation{
         .guid = chunk.guid[at],
         .variant = chunk.variant[at],
@@ -1737,8 +2962,13 @@ AssetManager::information(UntypedAssetHandle handle) const -> std::optional<Asse
         .bytes = chunk.bytes[at].load(std::memory_order_relaxed),
         .error = hot_state(*hot) == AssetState::LOAD_FAILED ? AssetError{.code = chunk.error_code[at], .message = chunk.error_message[at], .guid = chunk.guid[at]}
                                                       : AssetError{},
-        .requested_frame = chunk.owned[at].requested_frame,
-        .ready_frame = chunk.owned[at].ready_frame,
+        .requested_frame = slot.requested_frame,
+        .ready_frame = slot.ready_frame,
+        .cpu_bytes = slot.cpu_bytes,
+        .gpu_bytes = slot.gpu_bytes,
+        .dependencies = slot.dependency_count,
+        .depth = slot.depth,
+        .pinned = slot.pins > 0,
     };
 }
 

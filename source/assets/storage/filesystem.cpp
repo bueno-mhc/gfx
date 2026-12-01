@@ -486,7 +486,6 @@ VirtualFilesystem::read(const VirtualEntry& entry,
     {
         return AssetErrorCode::READ_FAILED;
     }
-    const PackEntry pack_entry = mount->view.entry(entry.pack_entry);
     const auto [first, end] = mount->view.data_range(entry.pack_entry);
     std::span<const std::byte> stored{};
     std::uint64_t base = 0;
@@ -514,10 +513,88 @@ VirtualFilesystem::read(const VirtualEntry& entry,
             return AssetErrorCode::OUT_OF_MEMORY;
         }
     }
+    return expand(entry, stored, base, destination);
+}
+
+auto
+VirtualFilesystem::stored_range(const VirtualEntry& entry) const noexcept -> std::optional<StoredRange>
+{
+    const Mount* mount = m_state->mount_of(entry.mount);
+    if (mount == nullptr || mount->description.kind != MountKind::PACK || entry.pack_entry >= mount->view.entry_count())
+    {
+        return std::nullopt;
+    }
+    const auto [first, end] = mount->view.data_range(entry.pack_entry);
+    if (mount->description.access == MountAccess::MAPPED)
+    {
+        return StoredRange{.first = first, .end = end, .alignment = 1, .mapped = mount->mapped.bytes()};
+    }
+    return StoredRange{.file = mount->file, .first = first, .end = end, .alignment = mount->alignment};
+}
+
+auto
+VirtualFilesystem::stored_uncompressed(const VirtualEntry& entry) const noexcept -> bool
+{
+    const Mount* mount = m_state->mount_of(entry.mount);
+    if (mount == nullptr || mount->description.kind != MountKind::PACK || entry.pack_entry >= mount->view.entry_count())
+    {
+        return false;
+    }
+    const PackEntry pack_entry = mount->view.entry(entry.pack_entry);
+    for (std::uint32_t index = pack_entry.first_chunk; index < pack_entry.first_chunk + pack_entry.chunk_count; ++index)
+    {
+        if (mount->view.chunk(index).compression != CompressionKind::NONE)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto
+VirtualFilesystem::verify(const VirtualEntry& entry,
+                          std::span<const std::byte> stored,
+                          std::uint64_t base) const noexcept -> AssetErrorCode
+{
+    const Mount* mount = m_state->mount_of(entry.mount);
+    if (mount == nullptr || mount->description.kind != MountKind::PACK || entry.pack_entry >= mount->view.entry_count())
+    {
+        return AssetErrorCode::READ_FAILED;
+    }
+    const PackEntry pack_entry = mount->view.entry(entry.pack_entry);
+    for (std::uint32_t index = pack_entry.first_chunk; index < pack_entry.first_chunk + pack_entry.chunk_count; ++index)
+    {
+        const PackChunk chunk = mount->view.chunk(index);
+        if (chunk.offset < base || chunk.offset - base > stored.size() || chunk.stored_bytes > stored.size() - (chunk.offset - base)
+            || xxh3_64(stored.subspan(static_cast<std::size_t>(chunk.offset - base), chunk.stored_bytes)) != chunk.checksum)
+        {
+            return AssetErrorCode::CORRUPT;
+        }
+    }
+    return AssetErrorCode::NONE;
+}
+
+auto
+VirtualFilesystem::expand(const VirtualEntry& entry,
+                          std::span<const std::byte> stored,
+                          std::uint64_t base,
+                          std::span<std::byte> destination) const noexcept -> AssetErrorCode
+{
+    // Each chunk checked and decompressed in place (its stored bytes located relative to base).
+    const Mount* mount = m_state->mount_of(entry.mount);
+    if (mount == nullptr || mount->description.kind != MountKind::PACK || entry.pack_entry >= mount->view.entry_count() || destination.size() != entry.size)
+    {
+        return AssetErrorCode::READ_FAILED;
+    }
+    const PackEntry pack_entry = mount->view.entry(entry.pack_entry);
     std::size_t cursor = 0;
     for (std::uint32_t index = pack_entry.first_chunk; index < pack_entry.first_chunk + pack_entry.chunk_count; ++index)
     {
         const PackChunk chunk = mount->view.chunk(index);
+        if (chunk.offset < base || chunk.offset - base > stored.size() || chunk.stored_bytes > stored.size() - (chunk.offset - base))
+        {
+            return AssetErrorCode::READ_FAILED;
+        }
         const AssetErrorCode decoded = decode_chunk(chunk, stored.subspan(static_cast<std::size_t>(chunk.offset - base), chunk.stored_bytes),
                                                     destination.subspan(cursor, chunk.bytes));
         if (decoded != AssetErrorCode::NONE)
@@ -527,6 +604,24 @@ VirtualFilesystem::read(const VirtualEntry& entry,
         cursor += chunk.bytes;
     }
     return AssetErrorCode::NONE;
+}
+
+auto
+VirtualFilesystem::dependencies(const VirtualEntry& entry,
+                                std::span<AssetDependency> dependencies) const noexcept -> std::uint32_t
+{
+    const Mount* mount = m_state->mount_of(entry.mount);
+    if (mount == nullptr || mount->description.kind != MountKind::PACK || entry.pack_entry >= mount->view.entry_count())
+    {
+        return 0;
+    }
+    return mount->view.dependencies(entry.pack_entry, dependencies);
+}
+
+auto
+VirtualFilesystem::io() const noexcept -> IoBackend&
+{
+    return *m_state->io;
 }
 
 auto
