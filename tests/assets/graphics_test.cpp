@@ -2,7 +2,8 @@
 // validation layers: meshes and textures (every mip level and layer) uploaded through the asset manager and read back
 // exactly; staging reused only once its copies completed (uploads spread over frames when it runs out); objects of evicted
 // assets destroyed once the GPU is done; and the whole path — a pack on disk read asynchronously, decoded on workers,
-// uploaded — ending in GPU memory.
+// uploaded — ending in GPU memory. AM4.2: TextureAsset (KTX2) in every shape — BC7 blocks with their mip chain, a cube, a
+// volume, an array of half floats — uploaded band by band and read back byte for byte.
 #include "vulkan_test.hpp"
 
 import std;
@@ -181,6 +182,7 @@ protected:
         m_manager = std::make_unique<AssetManager>(AssetManagerDescription{.configuration = configuration, .source = &source, .jobs = jobs, .gpu = m_sink.get()});
         m_manager->register_type<TestMesh>();
         m_manager->register_type<TestTexture>();
+        m_manager->register_type<TextureAsset>();
     }
 
     /// Pumps until @p done() (each frame yields to the GPU); false when @p frames passed first.
@@ -239,6 +241,36 @@ protected:
         readback->invalidate_mapped_range();
         const std::span<std::uint32_t> words = readback->mapped_elements<std::uint32_t>();
         return {words.begin(), words.begin() + static_cast<std::ptrdiff_t>(std::uint64_t{width} * height)};
+    }
+
+    /// The bytes of @p level and array layer @p layer of @p image in @p format (every depth slice; blocks tightly packed),
+    /// left in SHADER_SAMPLED_READ, after the sink's uploads.
+    auto read_image_bytes(const Image& image,
+                          TextureFormat format,
+                          std::uint32_t level,
+                          std::uint32_t layer) -> std::vector<std::byte>
+    {
+        const std::uint32_t width = std::max(1U, image.extent().width >> level);
+        const std::uint32_t height = std::max(1U, image.extent().height >> level);
+        const std::uint32_t depth = std::max(1U, image.extent().depth >> level);
+        const std::uint64_t size = texture_level_bytes(format, width, height, depth);
+        std::unique_ptr<Buffer> readback =
+            m_device->create_buffer({.size = size, .usage = BufferUsage::TRANSFER_DESTINATION, .location = MemoryLocation::HOST_READBACK, .bindless = false});
+        const ImageSubresourceRange range{.base_mip_level = level, .mip_level_count = 1, .base_array_layer = layer, .array_layer_count = 1};
+        submit_after_uploads([&](GraphicsRecorder& recorder)
+        {
+            const std::array before{image_barrier(image.handle(), ResourceState::SHADER_SAMPLED_READ, ResourceState::TRANSFER_SOURCE, range)};
+            recorder.barrier({.image_barriers = before});
+            const std::array regions{BufferImageCopyRegion{.image_subresource = {.mip_level = level, .base_array_layer = layer},
+                                                           .image_extent = Extent{.width = width, .height = height, .depth = depth}}};
+            recorder.copy_image_to_buffer(image.handle(), ImageLayout::TRANSFER_SOURCE, readback->handle(), regions);
+            const std::array after{image_barrier(image.handle(), ResourceState::TRANSFER_SOURCE, ResourceState::SHADER_SAMPLED_READ, range)};
+            const std::array readable{buffer_barrier(readback->handle(), ResourceState::TRANSFER_DESTINATION, ResourceState::HOST_READ)};
+            recorder.barrier({.buffer_barriers = readable, .image_barriers = after});
+        });
+        readback->invalidate_mapped_range();
+        const std::span<std::byte> bytes = readback->mapped_memory();
+        return {bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size)};
     }
 
     /// Records @p recording on the graphics queue, submits it waiting for the sink's uploads, waits for it.
@@ -335,6 +367,89 @@ TEST_P(AssetGraphicsTest, TexturesAreUploadedWithEveryMipLevelAndLayer)
         }
     }
     EXPECT_EQ(m_sink->statistics().textures_created, 2U);
+    EXPECT_EQ(m_sink->statistics().misuses, 0U);
+}
+
+TEST_P(AssetGraphicsTest, KtxTexturesAreUploadedByteForByte)
+{
+    // Cooked KTX2 textures of every shape through 4 KiB of staging a frame (bands of block rows over many frames): every
+    // level, layer, face and slice read back as the file held it.
+    const auto texture = [](TextureFormat format,
+                            std::uint32_t width,
+                            std::uint32_t height,
+                            std::uint32_t depth,
+                            std::uint32_t layers,
+                            std::uint32_t faces,
+                            std::uint32_t levels,
+                            std::uint32_t seed)
+    {
+        TextureAsset asset{};
+        asset.format = format;
+        asset.width = width;
+        asset.height = height;
+        asset.depth = depth;
+        asset.layers = layers;
+        asset.faces = faces;
+        asset.mip_levels = levels;
+        asset.texels.resize(static_cast<std::size_t>(asset.total_bytes()));
+        std::uint32_t value = seed;
+        for (std::byte& byte : asset.texels)
+        {
+            value = value * 1664525U + 1013904223U;
+            byte = static_cast<std::byte>(value >> 24U);
+        }
+        return asset;
+    };
+    const std::array textures{
+        texture(TextureFormat::BC7_SRGB_BLOCK, 64, 48, 1, 1, 1, 7, 1),
+        texture(TextureFormat::R8G8B8A8_UNORM, 16, 16, 1, 1, 6, 5, 2),
+        texture(TextureFormat::R8_UNORM, 8, 8, 8, 1, 1, 4, 3),
+        texture(TextureFormat::R16G16B16A16_SFLOAT, 20, 12, 1, 3, 1, 3, 4),
+        texture(TextureFormat::BC1_RGBA_UNORM_BLOCK, 13, 9, 1, 2, 1, 4, 5),
+    };
+    MemoryAssetSource source;
+    for (std::size_t index = 0; index < textures.size(); ++index)
+    {
+        const std::expected<std::vector<std::byte>, AssetError> bytes = write_texture(textures[index]);
+        ASSERT_TRUE(bytes) << bytes.error().message;
+        source.add<TextureAsset>({.guid = guid(static_cast<std::uint32_t>(index + 1))}, *bytes);
+    }
+    make(source, 4 * 1024);
+    std::vector<AssetReference<TextureAsset>> references;
+    for (std::size_t index = 0; index < textures.size(); ++index)
+    {
+        references.push_back(m_manager->request<TextureAsset>(guid(static_cast<std::uint32_t>(index + 1))));
+    }
+    ASSERT_TRUE(pump_until([&] { return m_manager->statistics().ready == textures.size(); }));
+    for (std::size_t index = 0; index < textures.size(); ++index)
+    {
+        const TextureAsset& expected = textures[index];
+        SCOPED_TRACE(to_string(expected.format));
+        const TextureAsset& loaded = m_manager->get(references[index]);
+        ASSERT_EQ(loaded.texels, expected.texels);
+        const Image* image = m_sink->image(loaded.texture);
+        ASSERT_NE(image, nullptr);
+        EXPECT_EQ(image->mip_level_count(), expected.mip_levels);
+        EXPECT_EQ(image->array_layer_count(), expected.layers * expected.faces);
+        for (std::uint32_t level = 0; level < expected.mip_levels; ++level)
+        {
+            for (std::uint32_t layer = 0; layer < expected.layers; ++layer)
+            {
+                for (std::uint32_t face = 0; face < expected.faces; ++face)
+                {
+                    std::vector<std::byte> stored;
+                    for (std::uint32_t slice = 0; slice < expected.level_depth(level); ++slice)
+                    {
+                        const std::span<const std::byte> part = expected.image(level, layer, face, slice);
+                        stored.insert(stored.end(), part.begin(), part.end());
+                    }
+                    ASSERT_EQ(read_image_bytes(*image, expected.format, level, layer * expected.faces + face), stored)
+                        << "level " << level << " layer " << layer << " face " << face;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(m_sink->statistics().textures_created, textures.size());
     EXPECT_EQ(m_sink->statistics().misuses, 0U);
 }
 

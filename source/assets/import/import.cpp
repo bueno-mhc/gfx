@@ -167,6 +167,8 @@ ImporterRegistry::with_builtins() -> ImporterRegistry
 {
     ImporterRegistry registry;
     registry.add(make_stb_image_importer());
+    registry.add(make_directxtex_importer());
+    registry.add(make_ktx_importer());
     registry.add(make_glslang_importer());
     registry.add(make_json_blob_importer());
     registry.add(make_binary_blob_importer());

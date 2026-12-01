@@ -176,3 +176,22 @@ its pipeline layout against the bindings.
 
 The asset is exactly as long as its sections; a reader refuses anything else (counts, names out of the names, unknown kinds
 or stage, a missing SPIR-V magic).
+
+## Cooked textures (`TextureAsset`): KTX2
+
+Textures are cooked as standard **KTX 2.0** files (Khronos), written and read by libktx 4.4.0:
+
+- `vkFormat`: one of `TextureFormat` (Vulkan format numbers: 8-, 16- and 32-bit uncompressed formats, BC1–BC7, ASTC 4×4);
+  no Basis Universal (`vkFormat` 0) and no KTX1 (refused by its identifier).
+- Levels, array layers, cube faces (`faceCount` 6) or depth slices (`pixelDepth` > 1: a volume, without layers), as the
+  specification lays them out; the runtime holds them level after level, each level its layers, each layer its faces, each
+  face its slices, rows top to bottom, tightly packed.
+- Supercompression: zstd at `TEXTURE_SUPERCOMPRESSION_LEVEL` (10) by default, none, or zlib (read only).
+- `KTXwriter`: `gfx asset cooker / libktx v4.4.0`. The bytes depend only on the texture and the level (no time stamps).
+
+The reader checks, before libktx parses anything, that every range of the header (data format descriptor, key/value data,
+supercompression global data) and of the level index lies within the file after the level index, the levels in the
+specification's order (smallest first, each after the one before); then that each level's uncompressed size is its shape's
+(and its stored size too, uncompressed). It refuses textures larger than `MAXIMUM_TEXTURE_DIMENSION` (65 536) a side,
+`MAXIMUM_TEXTURE_LAYERS` (2 048) layers or `MAXIMUM_TEXTURE_BYTES` (4 GiB), more levels than the size allows, cubes that are
+not square, and 2 to 5 faces.

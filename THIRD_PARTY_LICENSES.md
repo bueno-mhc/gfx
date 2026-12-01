@@ -46,6 +46,7 @@ On this machine, MSYS2 provides Vulkan-Headers, Vulkan Memory Allocator, SPIRV-C
 | [zstd](https://github.com/facebook/zstd) | 1.5.7 | BSD-3-Clause (dual-licensed with GPL-2.0; gfx uses the BSD license) | Meta Platforms, Inc. and affiliates | Pack chunks (cold data) |
 | [LZ4](https://github.com/lz4/lz4) (the library, `lib/`) | 1.10.0 | BSD-2-Clause | 2011-2024 Yann Collet | Pack chunks (latency-critical data); the GPL-2.0 command-line program is not built |
 | [xxHash](https://github.com/Cyan4973/xxHash) (the library) | 0.8.3 | BSD-2-Clause | 2012-2024 Yann Collet | XXH3 checksums and path hashes; the GPL-2.0 command-line program is not built |
+| [libktx](https://github.com/KhronosGroup/KTX-Software) (KTX-Software, `lib/` and `external/dfdutils/` only) | 4.4.0 | Apache-2.0; `uthash.h`: BSD-1-Clause; its miniz (from Basis Universal): Apache-2.0 | 2010-2025 The Khronos Group Inc., Mark Callow; 2003-2010 Troy D. Hanson; 2019-2021 Binomial LLC | KTX2 textures: read by TextureAsset, written by the cooker; Basis Universal, astcenc and the tools are not built |
 
 ### The platform library (`gfx::platform`)
 
@@ -129,6 +130,18 @@ formats below into `.gfxanim` files at build time. Programs contain the assets i
 | poly2tri (in assimp) | 0.3 | BSD-3-Clause | 2009-2018 the Poly2Tri contributors | Compiled with assimp (polygon triangulation) |
 | Clipper (in assimp) | 6.4 | BSL-1.0 | 2010-2017 Angus Johnson | Compiled with assimp, unused by the formats built |
 | Open3DGC (in assimp) | — | MIT | 2013 Khaled Mammou, Advanced Micro Devices, Inc. | Compiled with assimp (compressed glTF 1 meshes) |
+
+The asset cooker's library (`gfx::asset_import`, option `GFX_BUILD_ASSET_IMPORT`) imports images, shaders and data and cooks
+them into the runtime's formats. Programs contain what it cooks, not its code, unless they link it themselves.
+
+| Component | Version | License | Copyright | Notes |
+|---|---|---|---|---|
+| [DirectXTex](https://github.com/microsoft/DirectXTex) | may2026 | MIT | Microsoft Corporation | DDS, TGA and HDR reading, mip levels, BC1–BC7 encoding (built without OpenMP, Direct3D or WIC use) |
+| [DirectXMath](https://github.com/microsoft/DirectXMath) | jun2026 | MIT | Microsoft Corporation | Headers DirectXTex needs |
+| stb_image | 2.30 | as above | as above | PNG, JPEG, TGA, BMP, HDR |
+| glslang, SPIRV-Cross | as above | as above | as above | GLSL and HLSL to SPIR-V, reflection |
+| nlohmann/json | as above | as above | as above | Canonical JSON blobs |
+| libktx | as above | as above | as above | KTX2 writing |
 
 ## Tests
 

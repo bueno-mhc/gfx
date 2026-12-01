@@ -624,6 +624,101 @@ function(gfx_require_lz4)
     message(STATUS "gfx: LZ4 1.10.0 fetched and built as a static library")
 endfunction()
 
+# gfx_require_ktx()
+#   Provides gfx::ktx: libktx of KTX-Software 4.4.0 (Apache-2.0) reduced to KTX2 reading and writing — textures cooked by the
+#   asset cooker and read by gfx::assets' TextureAsset —, with zstd supercompression through the project's zstd (KTX-Software
+#   bundles its own amalgamated copy, which would clash) and zlib through its miniz wrapper; KTX1 files are recognized and refused. Not built:
+#   Basis Universal (encoder and transcoder), astcenc, ETC unpacking, OpenGL and Vulkan uploads, the tools (their CMake
+#   project needs Bash and git to make version.h: written here). Fetched and pinned; the archive is large (212 MB: tests).
+function(gfx_require_ktx)
+    if(TARGET gfx::ktx)
+        return()
+    endif()
+    gfx_require_zstd()
+    FetchContent_Declare(gfx_ktx
+        URL https://github.com/KhronosGroup/KTX-Software/archive/refs/tags/v4.4.0.tar.gz
+        URL_HASH SHA256=3585d76edcdcbe3a671479686f8c81c1c10339f419e4b02a9a6f19cc6e4e0612
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_ktx)
+    set(_gfx_ktx ${gfx_ktx_SOURCE_DIR})
+    set(_gfx_ktx_generated ${CMAKE_BINARY_DIR}/gfx_ktx_generated)
+    file(WRITE ${_gfx_ktx_generated}/version.h.in
+         "#define LIBKTX_VERSION v4.4.0\n#define LIBKTX_DEFAULT_VERSION v4.4.0.__default__\n")
+    configure_file(${_gfx_ktx_generated}/version.h.in ${_gfx_ktx_generated}/version.h COPYONLY)
+    add_library(gfx_ktx STATIC
+        ${_gfx_ktx}/lib/checkheader.c
+        ${_gfx_ktx}/lib/filestream.c
+        ${_gfx_ktx}/lib/hashlist.c
+        ${_gfx_ktx}/lib/info.c
+        ${_gfx_ktx}/lib/memstream.c
+        ${_gfx_ktx}/lib/strings.c
+        ${_gfx_ktx}/lib/swap.c
+        ${_gfx_ktx}/lib/texture.c
+        ${_gfx_ktx}/lib/texture1.c
+        ${_gfx_ktx}/lib/texture2.c
+        ${_gfx_ktx}/lib/vkformat_check.c
+        ${_gfx_ktx}/lib/vkformat_check_variant.c
+        ${_gfx_ktx}/lib/vkformat_str.c
+        ${_gfx_ktx}/lib/vkformat_typesize.c
+        ${_gfx_ktx}/lib/writer2.c
+        ${_gfx_ktx}/lib/miniz_wrapper.cpp
+        ${_gfx_ktx}/external/dfdutils/createdfd.c
+        ${_gfx_ktx}/external/dfdutils/colourspaces.c
+        ${_gfx_ktx}/external/dfdutils/interpretdfd.c
+        ${_gfx_ktx}/external/dfdutils/printdfd.c
+        ${_gfx_ktx}/external/dfdutils/queries.c
+        ${_gfx_ktx}/external/dfdutils/vk2dfd.c)
+    add_library(gfx::ktx ALIAS gfx_ktx)
+    target_include_directories(gfx_ktx SYSTEM PUBLIC ${_gfx_ktx}/include)
+    target_include_directories(gfx_ktx PRIVATE ${_gfx_ktx_generated} ${_gfx_ktx}/lib ${_gfx_ktx}/utils ${_gfx_ktx}/external
+                                               ${_gfx_ktx}/external/basisu/transcoder ${_gfx_ktx}/external/basisu
+                                               ${_gfx_ktx}/external/dfdutils)
+    target_compile_definitions(gfx_ktx PUBLIC KHRONOS_STATIC
+                                       PRIVATE LIBKTX KTX_FEATURE_KTX1 KTX_FEATURE_KTX2 KTX_OMIT_VULKAN=1 SUPPORT_SOFTWARE_ETC_UNPACK=0)
+    # The writer for KTX2 only: KTX1's writer functions keep texture1.c's stubs, and miniz_wrapper.cpp compiles miniz itself
+    # (with the writer feature it expects Basis Universal's encoder to provide it).
+    set_source_files_properties(${_gfx_ktx}/lib/texture2.c ${_gfx_ktx}/lib/writer2.c ${_gfx_ktx}/lib/texture.c
+                                PROPERTIES COMPILE_DEFINITIONS KTX_FEATURE_WRITE)
+    target_link_libraries(gfx_ktx PRIVATE gfx::zstd)
+    set_target_properties(gfx_ktx PROPERTIES C_STANDARD 11 CXX_STANDARD 17 CXX_SCAN_FOR_MODULES OFF POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: libktx 4.4.0 (KTX2 reading and writing, zstd and zlib supercompression) fetched and built as a static library")
+endfunction()
+
+# gfx_require_directxtex()
+#   Provides gfx::directxtex: DirectXTex (may2026; MIT) and the DirectXMath headers it needs (jun2026; MIT) — DDS, TGA and
+#   Radiance HDR reading, format conversion, mip generation and the BC1–BC7 encoders of the asset cooker. Built here from
+#   its sources (its CMake project wants the DirectX-Headers package on MinGW; MinGW's own DXGI headers serve): no OpenMP,
+#   no Direct3D 11/12 or GPU compression, no OpenEXR/libjpeg/libpng. Its header includes <windows.h>: plain translation
+#   units only (CLAUDE.md §6, defect 2). Fetched and pinned.
+function(gfx_require_directxtex)
+    if(TARGET gfx::directxtex)
+        return()
+    endif()
+    FetchContent_Declare(gfx_directxmath
+        URL https://github.com/microsoft/DirectXMath/archive/refs/tags/jun2026.tar.gz
+        URL_HASH SHA256=cb46002679b16a25fd11d0a2a13f6a7c7bf9c51bf04258fb5485e5b839da8474
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_Declare(gfx_directxtex
+        URL https://github.com/microsoft/DirectXTex/archive/refs/tags/may2026.tar.gz
+        URL_HASH SHA256=204ae68a66fb15d87867d836efbac9ae5aa799ca2a1867024d96a8168fa3651f
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_directxmath gfx_directxtex)
+    set(_gfx_directxtex ${gfx_directxtex_SOURCE_DIR}/DirectXTex)
+    set(_gfx_directxtex_sources)
+    foreach(_gfx_name IN ITEMS BC BC4BC5 BC6HBC7 DirectXTexCompress DirectXTexConvert DirectXTexDDS DirectXTexHDR DirectXTexImage
+                               DirectXTexMipmaps DirectXTexMisc DirectXTexNormalMaps DirectXTexPMAlpha DirectXTexResize DirectXTexTGA
+                               DirectXTexUtil DirectXTexFlipRotate DirectXTexWIC)
+        list(APPEND _gfx_directxtex_sources ${_gfx_directxtex}/${_gfx_name}.cpp)
+    endforeach()
+    add_library(gfx_directxtex STATIC ${_gfx_directxtex_sources})
+    add_library(gfx::directxtex ALIAS gfx_directxtex)
+    target_include_directories(gfx_directxtex SYSTEM PUBLIC ${_gfx_directxtex} ${gfx_directxmath_SOURCE_DIR}/Inc)
+    target_link_libraries(gfx_directxtex PUBLIC ole32 windowscodecs uuid)
+    target_compile_options(gfx_directxtex PRIVATE -w)
+    set_target_properties(gfx_directxtex PROPERTIES CXX_STANDARD 17 CXX_SCAN_FOR_MODULES OFF POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: DirectXTex may2026 (+ DirectXMath jun2026) fetched and built as a static library")
+endfunction()
+
 # gfx_require_xxhash()
 #   Provides gfx::xxhash: xxHash 0.8.3 (the library: BSD-2-Clause; the command-line program, GPL-2.0, is not built), XXH3
 #   checksums and hashes of asset packs at run time (core's constexpr xxhash64 stays for compile-time checks). Fetched and

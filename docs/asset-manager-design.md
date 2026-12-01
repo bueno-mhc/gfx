@@ -1054,3 +1054,60 @@ of one file differed. GCC 16's jump threading (-O2) miscompiles stb_image's flat
 branch enters: the rows past the first are written at twice their offset, out of the image. The codec's translation unit is
 compiled with `-fno-thread-jumps`; a toolchain defect detector (`CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto`,
 a 100-line reproducer built at -O2) passes while the defect exists.
+
+### AM4.2 as built (2026-12-01): textures
+
+**Built.** Runtime (`gfx::assets`): **`TextureAsset`** in `gfx.assets.types` (`:texture`, texture.cpp) — KTX2 read through
+libktx (plain translation unit `types/ktx_codec.cpp` behind the std-free `ktx_codec.hpp`), shape and texels on the CPU, a
+GPU asset: `upload()` makes the texture (CUBE for six faces, VOLUME for depth) and copies image after image (level, layer,
+face, slice) in bands of whole block rows no larger than `largest_staging()`, resuming in the next frames when the frame's
+staging runs out; `release_gpu()`, `memory_bytes()`, `image()`, `consistent()`; `write_texture()` the deterministic writer
+(docs/asset-formats.md "Cooked textures"). `TextureFormat` gains R16, R16G16, R32, R32G32, BC2, BC3, BC4/BC5 SNORM and BC6H
+SFLOAT; constants `MAXIMUM_TEXTURE_LAYERS`, `MAXIMUM_TEXTURE_BYTES`, `TEXTURE_SUPERCOMPRESSION_LEVEL`,
+`TEXTURE_ENCODE_BAND_BLOCK_ROWS`, `TEXTURE_WRITER`; enumerations `TextureContent`, `TextureEncoding`, `MipmapFilter`,
+`BlockCompressionQuality`.
+
+Import side (`gfx::asset_import`): **texture.directxtex** (DirectXTex: DDS with legacy and DX10 headers — BC1–BC7 blocks
+kept, arrays, cubes, volumes, levels; formats TextureFormat lacks converted, BGRA to RGBA —, TGA, Radiance HDR; plain
+translation unit `import/directxtex_codec.cpp`), **texture.ktx** (KTX2 through TextureAsset's reader); the texture cooker
+(`texture_cook.cpp`): `TextureCookSettings` {encoding, content, generate_mipmaps, filter, quality, supercompression_level},
+`cooked_texture_format()` (AUTOMATIC: BC7 for color — sRGB kept —, BC6H for floating-point color, BC5 for normal maps and
+two channels, BC4 for one; BC sources that already fit stay as they are), `process_texture()` (BC blocks decoded when the
+texture must change; the full mip chain made by DirectXTex's own filters — never WIC: thread-safe, sRGB formats filtered in
+linear light; BOX on power-of-two sizes, else LINEAR —; normal maps renormalized; BC encoding in bands of
+TEXTURE_ENCODE_BAND_BLOCK_ROWS block rows on the application's `JobScheduler`, each band on its own),
+`cook_texture()` (KTX2 bytes), `decode_texture_blocks()`. Dependencies: **`gfx_require_ktx()`** (KTX-Software 4.4.0, built by
+gfx as a KTX2 subset: reading, writing, zstd through the project's zstd and zlib through its miniz wrapper; its CMake project
+needs Bash and git and bundles its own zstd), **`gfx_require_directxtex()`** (DirectXTex may2026 + DirectXMath jun2026 built
+from their sources, no OpenMP, MinGW's DXGI headers).
+
+Tests (all mutation-checked where they guard a path): gfx_asset_import_tests + 11 — KTX2 written and read back in seven
+shapes (levels, layers, cube, volume, BC7, BC1, two channels) with and without zstd, the same bytes twice, inconsistent
+shapes refused; 64 truncations and 5 000 mutations of cooked files never crash; texture.directxtex and texture.ktx through
+the conformance harness; DDS levels, a BC7 cube (DDS face-major order to the asset's level-major order), a legacy DXT1 file,
+a volume, BGRA converted; the swap test (TGA identical to stb_image's, HDR within RGBE's 8-bit mantissas); mip levels
+(a black-and-white checker averages to sRGB 188, linear 128; 13 × 7 gets four levels; arrays, cubes, volumes); every BC
+encoder within its error on smooth images; AUTOMATIC's choices; normal maps renormalized and cooked to BC5; the cooked bytes
+the same on one thread and on eight (301 × 203, nine levels); cooked textures loaded and uploaded by the AssetManager through
+1 KiB of staging a frame. gfx_assets_graphics_tests + 4 — `KtxTexturesAreUploadedByteForByte` on both GPUs and both queues
+with the validation layers: BC7 sRGB with its chain, an RGBA cube, an R8 volume, a half-float array, BC1 of odd sizes, every
+level, layer, face and slice read back as the file held it (copying every slice to z = 0 fails it).
+
+**Found.** libktx trusts a KTX2 file's ranges: a mutated level offset sent zstd reading before or far past the file (a crash
+in the damaged-file test, at two places). The reader now checks every range itself before libktx parses the file (above).
+BC1's one bit of alpha makes texels under half opacity transparent black (the encoder test uses an opaque image); DirectXTex's
+BC6H follows one line through RGB per block, so steep gradients in two channels at once lose up to 10 % (measured; the same
+outside gfx).
+
+**Deviations, for validation.**
+
+1. **No ASTC or Basis Universal / UASTC encoding** (libktx's astcenc and basisu are not built): the desktop targets use BC;
+   ASTC sources are kept as they are or refused when they must change; Basis-compressed KTX2 files are UNSUPPORTED. They
+   come back with the platform variants, if wanted.
+2. **libktx is built by gfx as a KTX2 subset** (its CMake needs Bash and git and bundles its own zstd); **KTX1 files are
+   refused** (OpenGL formats).
+3. **libktx is linked by the runtime `gfx::assets`** (TextureAsset's decoder runs in the decode jobs), not by
+   `gfx::assets_graphics` as §2.1 said.
+4. **The OpenEXR importer moves to AM4.3** (with the derived-data cache and the cooker); AM4.2 brings DDS, TGA and HDR
+   through DirectXTex and KTX2.
+5. **Normal maps are renormalized** for RGBA8 UNORM and RGBA32F sources only (other formats are filtered as they are).

@@ -73,21 +73,34 @@ texture_format_block(TextureFormat format) noexcept -> TextureFormatBlock
         case TextureFormat::R8_UNORM:
             return {.bytes = 1};
         case TextureFormat::R8G8_UNORM:
+        case TextureFormat::R16_UNORM:
+        case TextureFormat::R16_SFLOAT:
             return {.bytes = 2};
         case TextureFormat::R8G8B8A8_UNORM:
         case TextureFormat::R8G8B8A8_SRGB:
+        case TextureFormat::R16G16_UNORM:
+        case TextureFormat::R16G16_SFLOAT:
+        case TextureFormat::R32_SFLOAT:
             return {.bytes = 4};
         case TextureFormat::R16G16B16A16_UNORM:
         case TextureFormat::R16G16B16A16_SFLOAT:
+        case TextureFormat::R32G32_SFLOAT:
             return {.bytes = 8};
         case TextureFormat::R32G32B32A32_SFLOAT:
             return {.bytes = 16};
         case TextureFormat::BC1_RGBA_UNORM_BLOCK:
         case TextureFormat::BC1_RGBA_SRGB_BLOCK:
         case TextureFormat::BC4_UNORM_BLOCK:
+        case TextureFormat::BC4_SNORM_BLOCK:
             return {.width = 4, .height = 4, .bytes = 8};
+        case TextureFormat::BC2_UNORM_BLOCK:
+        case TextureFormat::BC2_SRGB_BLOCK:
+        case TextureFormat::BC3_UNORM_BLOCK:
+        case TextureFormat::BC3_SRGB_BLOCK:
         case TextureFormat::BC5_UNORM_BLOCK:
+        case TextureFormat::BC5_SNORM_BLOCK:
         case TextureFormat::BC6H_UFLOAT_BLOCK:
+        case TextureFormat::BC6H_SFLOAT_BLOCK:
         case TextureFormat::BC7_UNORM_BLOCK:
         case TextureFormat::BC7_SRGB_BLOCK:
         case TextureFormat::ASTC_4x4_UNORM_BLOCK:

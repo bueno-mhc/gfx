@@ -15,6 +15,7 @@ include(GfxDependencies)
 gfx_require_zstd()
 gfx_require_lz4()
 gfx_require_xxhash()
+gfx_require_ktx()
 
 set(GFX_ASSETS_FORBIDDEN_DEPENDENCIES gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
     gfx_physics_common gfx_physics_components gfx_physics gfx_camera
@@ -53,6 +54,7 @@ target_sources(gfx_assets
             types/types.cppm
             types/blob.cppm
             types/shader.cppm
+            types/texture.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -67,6 +69,8 @@ target_sources(gfx_assets
         storage/filesystem.cpp
         storage/pack_source.cpp
         types/types.cpp
+        types/texture.cpp
+        types/ktx_codec.cpp        # plain translation unit: libktx
         storage/codecs.cpp         # plain translation unit: xxHash, zstd and LZ4 headers
         storage/native_files.cpp)  # plain translation unit: <windows.h> (or POSIX) files, completion ports, mappings
 
@@ -74,16 +78,18 @@ target_compile_features(gfx_assets PUBLIC cxx_std_23)
 target_link_libraries(gfx_assets
     PUBLIC gfx::core gfx::profiler
     # xxHash before LZ4: LZ4's lib/ holds an older xxhash.h of its own, and include directories follow this order.
-    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4)
+    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 
 # ------------------------------------------------------------------------------
 # gfx::asset_import (AM4, tools only): the importer interface, intermediate representations, the registry, adapters over
-# permissively licensed libraries (stb_image; glslang + SPIRV-Cross; nlohmann/json) and cooking into the runtime's formats
+# permissively licensed libraries (stb_image; DirectXTex; glslang + SPIRV-Cross; nlohmann/json; libktx through the runtime's
+# TextureAsset) and cooking into the runtime's formats — textures: mip levels and BC1–BC7 encoding, KTX2 (AM4.2)
 # (`import gfx.assets.import;`). Third-party headers only in plain translation units behind std-free headers.
 # ------------------------------------------------------------------------------
 if(GFX_BUILD_ASSET_IMPORT)
     gfx_require_stb_image()
+    gfx_require_directxtex()
     gfx_require_glslang()
     gfx_require_spirv_cross()
     gfx_require_nlohmann_json()
@@ -106,13 +112,17 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/stb_image_importer.cpp
             import/glslang_importer.cpp
             import/blob_importers.cpp
+            import/directxtex_importer.cpp
+            import/ktx_importer.cpp
+            import/texture_cook.cpp
             import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
+            import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
             import/json_canonical.cpp)   # plain translation unit: nlohmann/json
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets
-        PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json)
+        PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json gfx::directxtex)
     # GCC 16's jump threading miscompiles stb_image's flat HDR loop, which a goto enters from the run-length branch: rows
     # past the first land at twice their offset, out of the image (toolchain defect 18,
     # CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto).

@@ -65,6 +65,20 @@ struct TextureImportSettings
     bool keep_channels = false;                     ///< Keep one and two channels as R8 and R8G8 (else everything is RGBA).
 };
 
+/// @brief How an imported texture is cooked (process_texture(), cook_texture()).
+struct TextureCookSettings
+{
+    TextureEncoding encoding = TextureEncoding::AUTOMATIC;               ///< The format it is cooked to.
+    TextureContent content = TextureContent::COLOR;                      ///< What it holds (AUTOMATIC's choice, normal maps' mips).
+    bool generate_mipmaps = true;                                        ///< Make the full chain when it has one level.
+    MipmapFilter filter = MipmapFilter::BOX;                             ///< The filter making them (BOX on power-of-two sizes,
+                                                                         ///< else LINEAR).
+    BlockCompressionQuality quality = BlockCompressionQuality::HIGH;     ///< How long BC7 may take.
+    int supercompression_level = TEXTURE_SUPERCOMPRESSION_LEVEL;         ///< zstd level of the KTX2 file (0: none).
+
+    [[nodiscard]] auto operator==(const TextureCookSettings&) const -> bool = default;
+};
+
 /// @brief An imported shader: the cooked shader (SPIR-V and interface) and the files its source included.
 struct ImportedShader
 {

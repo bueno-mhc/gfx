@@ -290,14 +290,27 @@ enum class TextureFormat : std::uint32_t
     R8G8_UNORM = 16,            ///< 8-bit two channels, unsigned normalized.
     R8G8B8A8_UNORM = 37,        ///< 8-bit RGBA, unsigned normalized.
     R8G8B8A8_SRGB = 43,         ///< 8-bit RGBA, sRGB-encoded color.
+    R16_UNORM = 70,             ///< 16-bit single channel, unsigned normalized.
+    R16_SFLOAT = 76,            ///< 16-bit single channel, half-precision floating point.
+    R16G16_UNORM = 77,          ///< 16-bit two channels, unsigned normalized.
+    R16G16_SFLOAT = 83,         ///< 16-bit two channels, half-precision floating point.
     R16G16B16A16_UNORM = 91,    ///< 16-bit RGBA, unsigned normalized.
     R16G16B16A16_SFLOAT = 97,   ///< 16-bit RGBA, half-precision floating point.
+    R32_SFLOAT = 100,           ///< 32-bit single channel, single-precision floating point.
+    R32G32_SFLOAT = 103,        ///< 32-bit two channels, single-precision floating point.
     R32G32B32A32_SFLOAT = 109,  ///< 32-bit RGBA, single-precision floating point.
     BC1_RGBA_UNORM_BLOCK = 133, ///< BC1 (DXT1) RGBA, unsigned normalized.
     BC1_RGBA_SRGB_BLOCK = 134,  ///< BC1 (DXT1) RGBA, sRGB.
+    BC2_UNORM_BLOCK = 135,      ///< BC2 (DXT3) RGBA with explicit alpha, unsigned normalized.
+    BC2_SRGB_BLOCK = 136,       ///< BC2 (DXT3) RGBA with explicit alpha, sRGB.
+    BC3_UNORM_BLOCK = 137,      ///< BC3 (DXT5) RGBA with interpolated alpha, unsigned normalized.
+    BC3_SRGB_BLOCK = 138,       ///< BC3 (DXT5) RGBA with interpolated alpha, sRGB.
     BC4_UNORM_BLOCK = 139,      ///< BC4 single channel, unsigned normalized.
+    BC4_SNORM_BLOCK = 140,      ///< BC4 single channel, signed normalized.
     BC5_UNORM_BLOCK = 141,      ///< BC5 two channels, unsigned normalized (normal maps).
+    BC5_SNORM_BLOCK = 142,      ///< BC5 two channels, signed normalized.
     BC6H_UFLOAT_BLOCK = 143,    ///< BC6H HDR RGB, unsigned floating point.
+    BC6H_SFLOAT_BLOCK = 144,    ///< BC6H HDR RGB, signed floating point.
     BC7_UNORM_BLOCK = 145,      ///< BC7 RGBA, unsigned normalized.
     BC7_SRGB_BLOCK = 146,       ///< BC7 RGBA, sRGB.
     ASTC_4x4_UNORM_BLOCK = 157, ///< ASTC 4x4 RGBA, unsigned normalized.
@@ -359,6 +372,42 @@ enum class ShaderSourceLanguage : std::uint8_t
 {
     GLSL, ///< OpenGL Shading Language (Vulkan rules).
     HLSL, ///< High-Level Shading Language (through glslang).
+};
+
+/// @brief What a texture holds: it decides AUTOMATIC encodings and how mip levels are filtered.
+enum class TextureContent : std::uint8_t
+{
+    COLOR,      ///< Color (sRGB or linear as imported): BC7, BC6H when floating point.
+    NORMAL_MAP, ///< Tangent-space normals in red and green: BC5; mip levels renormalized.
+    DATA,       ///< Other data (masks, roughness, heights): BC4 for one channel, BC5 for two, else BC7 (linear).
+};
+
+/// @brief The format a texture is cooked to.
+enum class TextureEncoding : std::uint8_t
+{
+    KEEP,      ///< The imported format, as it is (uncompressed texels or blocks).
+    AUTOMATIC, ///< Chosen from the content and the channels (see TextureContent).
+    BC1,       ///< BC1: RGB with one bit of alpha, 8 bytes a block.
+    BC3,       ///< BC3: RGBA, 16 bytes a block.
+    BC4,       ///< BC4: one channel, 8 bytes a block.
+    BC5,       ///< BC5: two channels, 16 bytes a block.
+    BC6H,      ///< BC6H: HDR RGB (unsigned), 16 bytes a block.
+    BC7,       ///< BC7: RGBA, 16 bytes a block.
+};
+
+/// @brief The filter that makes mip levels.
+enum class MipmapFilter : std::uint8_t
+{
+    BOX,    ///< The average of each 2 x 2 texels (3D: 2 x 2 x 2).
+    LINEAR, ///< Linear interpolation.
+    CUBIC,  ///< Cubic interpolation.
+};
+
+/// @brief How much time block compression may take.
+enum class BlockCompressionQuality : std::uint8_t
+{
+    FAST, ///< BC7 in its RGBA mode 6 only; BC6H without its two-region modes.
+    HIGH, ///< Every BC7 mode but the three-subset ones, every BC6H mode.
 };
 
 // =================================================================================================
@@ -526,6 +575,22 @@ inline constexpr std::uint32_t MAXIMUM_SHADER_NAME_BYTES = 256;
 
 /// @brief Payload-size limit of an asset type (larger types keep their data behind a pointer or a span).
 inline constexpr std::uint32_t MAXIMUM_ASSET_PAYLOAD_BYTES = 1U << 16U;
+
+/// @brief The most array layers of a texture the runtime reads.
+inline constexpr std::uint32_t MAXIMUM_TEXTURE_LAYERS = 2048;
+
+/// @brief The most bytes of texels a texture the runtime reads holds (every level, layer and face).
+inline constexpr std::uint64_t MAXIMUM_TEXTURE_BYTES = 4ULL << 30U;
+
+/// @brief The zstd level of cooked KTX2 textures' supercompression.
+inline constexpr int TEXTURE_SUPERCOMPRESSION_LEVEL = 10;
+
+/// @brief Block rows a job of the texture cooker encodes at once (a band: encoded independently, so the bytes do not depend
+///        on the number of threads).
+inline constexpr std::uint32_t TEXTURE_ENCODE_BAND_BLOCK_ROWS = 16;
+
+/// @brief The KTXwriter of cooked textures (libktx adds its own version).
+inline constexpr std::string_view TEXTURE_WRITER = "gfx asset cooker";
 
 } // namespace gfx::assets
 
@@ -860,14 +925,27 @@ struct EnumerationTraits<assets::TextureFormat>
         EnumeratorName{assets::TextureFormat::R8G8_UNORM, "R8G8_UNORM"},
         EnumeratorName{assets::TextureFormat::R8G8B8A8_UNORM, "R8G8B8A8_UNORM"},
         EnumeratorName{assets::TextureFormat::R8G8B8A8_SRGB, "R8G8B8A8_SRGB"},
+        EnumeratorName{assets::TextureFormat::R16_UNORM, "R16_UNORM"},
+        EnumeratorName{assets::TextureFormat::R16_SFLOAT, "R16_SFLOAT"},
+        EnumeratorName{assets::TextureFormat::R16G16_UNORM, "R16G16_UNORM"},
+        EnumeratorName{assets::TextureFormat::R16G16_SFLOAT, "R16G16_SFLOAT"},
         EnumeratorName{assets::TextureFormat::R16G16B16A16_UNORM, "R16G16B16A16_UNORM"},
         EnumeratorName{assets::TextureFormat::R16G16B16A16_SFLOAT, "R16G16B16A16_SFLOAT"},
+        EnumeratorName{assets::TextureFormat::R32_SFLOAT, "R32_SFLOAT"},
+        EnumeratorName{assets::TextureFormat::R32G32_SFLOAT, "R32G32_SFLOAT"},
         EnumeratorName{assets::TextureFormat::R32G32B32A32_SFLOAT, "R32G32B32A32_SFLOAT"},
         EnumeratorName{assets::TextureFormat::BC1_RGBA_UNORM_BLOCK, "BC1_RGBA_UNORM_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC1_RGBA_SRGB_BLOCK, "BC1_RGBA_SRGB_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC2_UNORM_BLOCK, "BC2_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC2_SRGB_BLOCK, "BC2_SRGB_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC3_UNORM_BLOCK, "BC3_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC3_SRGB_BLOCK, "BC3_SRGB_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC4_UNORM_BLOCK, "BC4_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC4_SNORM_BLOCK, "BC4_SNORM_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC5_UNORM_BLOCK, "BC5_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC5_SNORM_BLOCK, "BC5_SNORM_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC6H_UFLOAT_BLOCK, "BC6H_UFLOAT_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC6H_SFLOAT_BLOCK, "BC6H_SFLOAT_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC7_UNORM_BLOCK, "BC7_UNORM_BLOCK"},
         EnumeratorName{assets::TextureFormat::BC7_SRGB_BLOCK, "BC7_SRGB_BLOCK"},
         EnumeratorName{assets::TextureFormat::ASTC_4x4_UNORM_BLOCK, "ASTC_4x4_UNORM_BLOCK"},
@@ -947,6 +1025,54 @@ struct EnumerationTraits<assets::ShaderSourceLanguage>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::TextureContent>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::TextureContent::COLOR, "COLOR"},
+        EnumeratorName{assets::TextureContent::NORMAL_MAP, "NORMAL_MAP"},
+        EnumeratorName{assets::TextureContent::DATA, "DATA"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::TextureEncoding>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::TextureEncoding::KEEP, "KEEP"},
+        EnumeratorName{assets::TextureEncoding::AUTOMATIC, "AUTOMATIC"},
+        EnumeratorName{assets::TextureEncoding::BC1, "BC1"},
+        EnumeratorName{assets::TextureEncoding::BC3, "BC3"},
+        EnumeratorName{assets::TextureEncoding::BC4, "BC4"},
+        EnumeratorName{assets::TextureEncoding::BC5, "BC5"},
+        EnumeratorName{assets::TextureEncoding::BC6H, "BC6H"},
+        EnumeratorName{assets::TextureEncoding::BC7, "BC7"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MipmapFilter>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MipmapFilter::BOX, "BOX"},
+        EnumeratorName{assets::MipmapFilter::LINEAR, "LINEAR"},
+        EnumeratorName{assets::MipmapFilter::CUBIC, "CUBIC"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::BlockCompressionQuality>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::BlockCompressionQuality::FAST, "FAST"},
+        EnumeratorName{assets::BlockCompressionQuality::HIGH, "HIGH"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -983,4 +1109,8 @@ static_assert(verify<assets::ShaderAssetStage>(), "EnumerationTraits<assets::Sha
 static_assert(verify<assets::ShaderBindingKind>(), "EnumerationTraits<assets::ShaderBindingKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::ShaderConstantKind>(), "EnumerationTraits<assets::ShaderConstantKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::ShaderSourceLanguage>(), "EnumerationTraits<assets::ShaderSourceLanguage>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::TextureContent>(), "EnumerationTraits<assets::TextureContent>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::TextureEncoding>(), "EnumerationTraits<assets::TextureEncoding>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MipmapFilter>(), "EnumerationTraits<assets::MipmapFilter>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::BlockCompressionQuality>(), "EnumerationTraits<assets::BlockCompressionQuality>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification
