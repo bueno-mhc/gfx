@@ -478,7 +478,8 @@
                 { "label": "animation embedded asset - AnimationEmbedTest.*", "value": "animation/gfx_animation_embed_tests.exe" },
                 { "label": "animation GPU - Gpu/GpuSkinningTest.*, Gpu/TextureAnimationTest.* (every GPU)", "value": "animation/gfx_animation_gpu_tests.exe" },
                 { "label": "animation physics - Backends/PhysicsProbeTest.*, RagdollTest.*, ActiveRagdollTest.*", "value": "animation/gfx_animation_physics_tests.exe" },
-                { "label": "assets  - AssetFoundationTest.*, AssetManagerTest.*, AssetConcurrencyTest.*, AssetStorageTest.*, AssetPackTest.*, AssetIoTest.*, AssetFilesystemTest.*, AssetPackSourceTest.*", "value": "assets/gfx_assets_tests.exe" },
+                { "label": "assets  - AssetFoundationTest.*, AssetManagerTest.*, AssetConcurrencyTest.*, AssetStorageTest.*, AssetPackTest.*, AssetIoTest.*, AssetFilesystemTest.*, AssetPackSourceTest.*, AssetPipelineTest.*, AssetResidencyTest.*, LatencyHistogramTest.*", "value": "assets/gfx_assets_tests.exe" },
+                { "label": "assets graphics - Gpu/AssetGraphicsTest.*, GraphicsGpuSinkTest.* (GPU sink on every GPU, validation)", "value": "assets/gfx_assets_graphics_tests.exe" },
                 { "label": "assets allocations - AssetAllocationTest.* (option GFX_BUILD_ASSETS)", "value": "assets/gfx_assets_allocation_tests.exe" },
                 { "label": "assets fuzzer - AssetFuzzTest.* (GFX_FUZZ_ITERATIONS for a longer campaign)", "value": "assets/gfx_assets_fuzz_tests.exe" },
                 { "label": "toolchain  - ToolchainTest.*", "value": "toolchain/gfx_toolchain_tests.exe" }

@@ -4,8 +4,8 @@ Status: **answers given 2026-11-30: every question of §14 as recommended** ("An
 everything referencing the gfx engine": every reference of the prompt to the engine — `ren`, its renderer, its modules — is
 read as gfx). Phases are validated one by one (Q1). **AM0 accepted with its 6 deviations (2026-11-30).** The user then asked
 (2026-11-30) to assume everything as recommended, commit and push after each phase and go on without waiting for feedback:
-AM1 (storage) and AM2 (pipeline and residency) are built and committed that way, their deviations listed in their "as built"
-sections.
+AM1 (storage), AM2 (pipeline and residency) and AM3 (graphics bridge) are built and committed that way, their deviations
+listed in their "as built" sections.
 
 The request (prompt file "Asset Manager: Production Implementation Prompt", 2026-11-28, sixteen sections): a production asset
 management system that is the single path by which every module loads, caches, streams and releases data, with three pillars
@@ -946,3 +946,51 @@ its pacing (both trees' asset tests rerun: 91/91 each).
 | a latency recorded | — | 7.1 ns |
 | heap allocations per steady-state frame, whole pipeline | 0 | 0 |
 | metadata per asset | ≤ 128 B | 253.5 B (AM10) |
+
+### AM3 as built (2026-12-01)
+
+**Built.** Target **`gfx::assets_graphics`** (`source/assets/graphics/`, option `GFX_BUILD_ASSETS_GRAPHICS`, ON when the assets and
+the Vulkan backend are built; on `gfx::assets` and the graphics library, forbidden platform, UI, physics and animation; import
+scan `AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets`, the runtime's scan now excludes `graphics/`), module
+**`gfx.assets.graphics`** (`export import gfx.assets; export import gfx.interface;`): **`GraphicsGpuSink`** —
+
+- objects in a table with generations (gfx buffers, images and their views owned there), made with CONCURRENT sharing (any
+  queue family, no ownership transfer), as copy sources and destinations (readbacks, moves; textures sampled), storage buffers
+  and textures' views registered in the bindless table; `buffer()`, `image()`, `view()` give the renderer the gfx objects of
+  the handles asset types keep;
+- staging: one persistently mapped HOST_UPLOAD buffer, a region per frame in flight, reused only once the copies of the frame
+  that last used it completed (else `allocate_staging()` refuses and the uploads wait a frame); the largest allocation that can
+  succeed is the region (`GpuUploadContext::largest_staging()`, new: types split larger copies — buffer ranges, texture bands
+  of rows);
+- copies recorded into command buffers of a pool per region, on the sink's queue (`queue_type`, TRANSFER by default — the
+  graphics family itself on a GPU with one family); a texture moves to TRANSFER_DESTINATION before its first copy of a
+  submission (from UNDEFINED, or SHADER_SAMPLED_READ keeping what earlier uploads wrote) and to SHADER_SAMPLED_READ when the
+  submission is made; each submission signals the sink's timeline semaphore with the previous value plus one (the fence
+  contract), `completed()` reads it; a submission that fails is signaled from the CPU and logged (its copies are lost, nothing
+  waits for ever);
+- destruction held until the submissions made before it (the open recording's included) completed, then the device's deleter
+  waits for the GPU's other uses;
+- `uploads_wait(stages)`: the timeline wait an application's submission adds before using uploaded objects (already reached,
+  it gives the memory dependency); the destructor submits what was recorded and waits for every submission.
+
+Tests `gfx_assets_graphics_tests` (17: 4 scenarios × every GPU × copies on the transfer and on the graphics queue, with the
+validation layers, + a refused description): 20 meshes uploaded in parts through 8 KiB of staging a frame and read back
+byte for byte; textures of seven levels and three layers (and a 256 × 256 one uploaded in bands through 128 KiB) read back
+texel for texel at every level and layer; evicted assets' buffers and textures destroyed once the GPU is done, nothing
+counted; the whole path — a pack on disk read through a completion port by the IO thread in merged reads, decoded on four
+workers, uploaded, read back from GPU memory (Debug 1 922/1 922, Release 1 922/1 922 with the whole project). A mutation check: without the sink's final texture transition the validation
+layers report the layout at the next submission and the test fails.
+
+**Deviations, for validation.**
+
+1. **No sparse commits and no GPU timestamps yet**: `GpuSink` has no page-commit operation (sparse textures are refused at
+   `create_texture()` with UPLOAD_FAILED); they come with virtual textures (AM6), where they are exercised. GPU timestamps of
+   the uploads (through the profiler bridge's `GpuTimer`) wait for AM10's profiling; the CPU scope "Assets: GPU submit" exists.
+2. **Copies on the sink's own queue, not on the application's recorder**: the sink records and submits on a queue of the
+   device (transfer by default); the application orders its use with `uploads_wait()`. Recording into the application's
+   command buffer (one submission less) can be added when a renderer wants it.
+3. **The texture state is per texture, not per subresource**: a whole texture moves to TRANSFER_DESTINATION and back around
+   a submission that writes any part of it. A texture sampled while later parts of it upload (progressive textures) needs the
+   per-tile scheme of AM6.
+4. **New API in the runtime**: `GpuUploadContext::largest_staging()` (found by the tests: a 256 KiB level through 128 KiB of
+   staging a frame never uploaded — the asset stayed UPLOADING; types must split larger copies).

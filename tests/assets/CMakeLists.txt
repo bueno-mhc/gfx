@@ -26,5 +26,27 @@ gfx_add_test(gfx_assets_allocation_tests
 # The runtime's sources import only core, the profiler and the asset modules (the link check is gfx_require_decoupled in
 # source/assets/CMakeLists.txt).
 add_test(NAME AssetsDecoupling.RuntimeImportsOnlyCoreAndAssets
-         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/assets "-DALLOWED=gfx.core;gfx.profiler;gfx.assets"
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/assets "-DALLOWED=gfx.core;gfx.profiler;gfx.assets" "-DEXCLUDE=graphics"
                  -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
+
+# The graphics bridge imports the asset runtime and the graphics library's modules only.
+add_test(NAME AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/assets/graphics
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.assets;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
+
+# GraphicsGpuSink on every GPU of the machine with the Vulkan validation layers (found by tests/graphics/vulkan; its
+# fixtures in vulkan_test.hpp).
+if(TARGET gfx_assets_graphics)
+    gfx_add_test(gfx_assets_graphics_tests
+        SOURCES graphics_test.cpp
+        MODULES assets_test_support.cppm
+        LIBRARIES gfx::assets_graphics
+        GPU_TESTS ^Gpu/)
+    set(_gfx_assets_layer_directory "")
+    if(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY)
+        set(_gfx_assets_layer_directory "${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+    endif()
+    target_compile_definitions(gfx_assets_graphics_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_assets_layer_directory}")
+    target_include_directories(gfx_assets_graphics_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+endif()

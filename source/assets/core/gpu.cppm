@@ -259,6 +259,14 @@ public:
         return m_sink->create_texture(description);
     }
 
+    /// @brief The largest staging allocation that can ever succeed (the sink's staging per frame): a copy larger than it
+    ///        must be split (buffer ranges; texture regions of rows).
+    [[nodiscard]] auto largest_staging() const noexcept -> std::uint64_t
+    {
+        const std::uint64_t sink = m_sink->capabilities().staging_bytes_per_frame;
+        return sink == 0 ? std::numeric_limits<std::uint64_t>::max() : sink;
+    }
+
     /// @brief Staging bytes used this frame.
     [[nodiscard]] auto staging_used() const noexcept -> std::uint64_t
     {
