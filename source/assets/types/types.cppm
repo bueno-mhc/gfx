@@ -1,0 +1,15 @@
+/// @file types.cppm
+/// @brief The asset types the asset libraries ship (layer "types" of docs/asset-manager-design.md): their CPU sides, cooked
+///        formats (docs/asset-formats.md), decoders (for the AssetManager) and writers (for the cooker).
+///
+/// - BlobAsset: bytes of a schema the application knows (a JSON document made canonical, a binary table), with the
+///   schema's id (blob_schema(): FNV-1a of its name).
+/// - ShaderAsset: a shader compiled to SPIR-V with its interface — stage, entry point, descriptor bindings (with names),
+///   specialization constants, push-constant bytes, workgroup size.
+///
+/// Readers validate a whole cooked asset before accepting it (sizes, counts, names, enumerations, the SPIR-V magic); writers
+/// are deterministic.
+export module gfx.assets.types;
+
+export import :blob;
+export import :shader;

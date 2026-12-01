@@ -35,6 +35,14 @@ add_test(NAME AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets
                  "-DALLOWED=gfx.core;gfx.profiler;gfx.assets;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
                  -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 
+# The import side: importers, the registry, cooking (tools only).
+if(TARGET gfx_asset_import)
+    gfx_add_test(gfx_asset_import_tests
+        SOURCES import_test.cpp
+        MODULES assets_test_support.cppm
+        LIBRARIES gfx::asset_import)
+endif()
+
 # GraphicsGpuSink on every GPU of the machine with the Vulkan validation layers (found by tests/graphics/vulkan; its
 # fixtures in vulkan_test.hpp).
 if(TARGET gfx_assets_graphics)

@@ -51,10 +51,64 @@ struct GpuTextureDescription
     std::uint32_t depth = 1;                   ///< Texels (VOLUME textures).
     std::uint32_t layers = 1;                  ///< Array layers (cube textures: 6 per cube).
     std::uint32_t mip_levels = 1;              ///< Mip levels.
-    std::uint32_t format = 0;                  ///< The texel format (the graphics library's Format value: the sink's meaning).
+    TextureFormat format = TextureFormat::UNDEFINED; ///< The texel format (a Vulkan format: the graphics bridge maps it).
     GpuTextureFlag flags = GpuTextureFlag::NONE; ///< Cube, volume, sparse.
     std::string_view name{};                   ///< For debuggers (may be empty).
 };
+
+/// @brief The block of a texture format: texels per block across and down, bytes per block (uncompressed formats: 1 × 1).
+struct TextureFormatBlock
+{
+    std::uint32_t width = 1;  ///< Texels across.
+    std::uint32_t height = 1; ///< Texels down.
+    std::uint32_t bytes = 0;  ///< Bytes (0: UNDEFINED).
+};
+
+/// @brief The block of @p format.
+[[nodiscard]] constexpr auto
+texture_format_block(TextureFormat format) noexcept -> TextureFormatBlock
+{
+    switch (format)
+    {
+        case TextureFormat::R8_UNORM:
+            return {.bytes = 1};
+        case TextureFormat::R8G8_UNORM:
+            return {.bytes = 2};
+        case TextureFormat::R8G8B8A8_UNORM:
+        case TextureFormat::R8G8B8A8_SRGB:
+            return {.bytes = 4};
+        case TextureFormat::R16G16B16A16_UNORM:
+        case TextureFormat::R16G16B16A16_SFLOAT:
+            return {.bytes = 8};
+        case TextureFormat::R32G32B32A32_SFLOAT:
+            return {.bytes = 16};
+        case TextureFormat::BC1_RGBA_UNORM_BLOCK:
+        case TextureFormat::BC1_RGBA_SRGB_BLOCK:
+        case TextureFormat::BC4_UNORM_BLOCK:
+            return {.width = 4, .height = 4, .bytes = 8};
+        case TextureFormat::BC5_UNORM_BLOCK:
+        case TextureFormat::BC6H_UFLOAT_BLOCK:
+        case TextureFormat::BC7_UNORM_BLOCK:
+        case TextureFormat::BC7_SRGB_BLOCK:
+        case TextureFormat::ASTC_4x4_UNORM_BLOCK:
+        case TextureFormat::ASTC_4x4_SRGB_BLOCK:
+            return {.width = 4, .height = 4, .bytes = 16};
+        case TextureFormat::UNDEFINED:
+            break;
+    }
+    return {.bytes = 0};
+}
+
+/// @brief Bytes of a @p width × @p height × @p depth image in @p format (whole blocks).
+[[nodiscard]] constexpr auto
+texture_level_bytes(TextureFormat format,
+                    std::uint32_t width,
+                    std::uint32_t height,
+                    std::uint32_t depth = 1) noexcept -> std::uint64_t
+{
+    const TextureFormatBlock block = texture_format_block(format);
+    return (std::uint64_t{width} + block.width - 1) / block.width * ((std::uint64_t{height} + block.height - 1) / block.height) * depth * block.bytes;
+}
 
 /// @brief Where in a texture a copy lands.
 struct GpuTextureRegion

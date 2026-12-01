@@ -50,6 +50,9 @@ target_sources(gfx_assets
             storage/io.cppm
             storage/filesystem.cppm
             storage/pack_source.cppm
+            types/types.cppm
+            types/blob.cppm
+            types/shader.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -63,6 +66,7 @@ target_sources(gfx_assets
         storage/io.cpp
         storage/filesystem.cpp
         storage/pack_source.cpp
+        types/types.cpp
         storage/codecs.cpp         # plain translation unit: xxHash, zstd and LZ4 headers
         storage/native_files.cpp)  # plain translation unit: <windows.h> (or POSIX) files, completion ports, mappings
 
@@ -72,6 +76,53 @@ target_link_libraries(gfx_assets
     # xxHash before LZ4: LZ4's lib/ holds an older xxhash.h of its own, and include directories follow this order.
     PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
+
+# ------------------------------------------------------------------------------
+# gfx::asset_import (AM4, tools only): the importer interface, intermediate representations, the registry, adapters over
+# permissively licensed libraries (stb_image; glslang + SPIRV-Cross; nlohmann/json) and cooking into the runtime's formats
+# (`import gfx.assets.import;`). Third-party headers only in plain translation units behind std-free headers.
+# ------------------------------------------------------------------------------
+if(GFX_BUILD_ASSET_IMPORT)
+    gfx_require_stb_image()
+    gfx_require_glslang()
+    gfx_require_spirv_cross()
+    gfx_require_nlohmann_json()
+    add_library(gfx_asset_import)
+    add_library(gfx::asset_import ALIAS gfx_asset_import)
+    target_sources(gfx_asset_import
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES
+                import/import.cppm
+                import/context.cppm
+                import/imported.cppm
+                import/importer.cppm
+                import/registry.cppm
+                import/adapters.cppm
+                import/cook.cppm
+        PRIVATE
+            import/import.cpp
+            import/stb_image_importer.cpp
+            import/glslang_importer.cpp
+            import/blob_importers.cpp
+            import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
+            import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
+            import/json_canonical.cpp)   # plain translation unit: nlohmann/json
+    target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
+    target_link_libraries(gfx_asset_import
+        PUBLIC gfx::assets
+        PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json)
+    # GCC 16's jump threading miscompiles stb_image's flat HDR loop, which a goto enters from the run-length branch: rows
+    # past the first land at twice their offset, out of the image (toolchain defect 18,
+    # CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto).
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set_source_files_properties(import/stb_image_codec.cpp PROPERTIES COMPILE_OPTIONS -fno-thread-jumps)
+    endif()
+    gfx_require_decoupled(gfx_asset_import FORBIDDEN gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
+                          gfx_physics_common gfx_physics_components gfx_physics gfx_camera
+                          gfx_animation gfx_animation_import gfx_animation_gpu gfx_animation_physics)
+endif()
 
 # ------------------------------------------------------------------------------
 # gfx::assets_graphics (AM3): the bridge to the graphics library — GraphicsGpuSink, the GpuSink of gfx::assets over a

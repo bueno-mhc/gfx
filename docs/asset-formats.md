@@ -136,3 +136,43 @@ run time (`DEPENDENCY_DEPTH`).
 - Anything else (a record's layout, a new compression kind — older readers refuse unknown kinds) bumps the major version;
   readers refuse it and the assets are cooked again.
 - Writers are deterministic: the same entries in the same order give the same bytes.
+
+## Cooked blobs (`BlobAsset`)
+
+Bytes of a schema the application knows (canonical JSON from `blob.json`, any bytes from `blob.binary`).
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GBLB` |
+| 4 | u16 | version (1) |
+| 6 | u16 | flags (0) |
+| 8 | u64 | schema id: FNV-1a 64 of the schema's name (`blob_schema()`; 0: none) |
+| 16 | u64 | size of the bytes that follow (the rest of the asset exactly) |
+| 24 | | the bytes |
+
+## Cooked shaders (`ShaderAsset`)
+
+A shader compiled to SPIR-V with its interface; the application makes its graphics `ShaderModule` from the words and checks
+its pipeline layout against the bindings.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GSHD` |
+| 4 | u16 | version (1) |
+| 6 | u8 | stage (`ShaderAssetStage`) |
+| 7 | u8 | reserved (0) |
+| 8 | u32 | SPIR-V words (at least 5; the first is the SPIR-V magic `0x07230203`) |
+| 12 | u32 | binding records |
+| 16 | u32 | specialization-constant records |
+| 20 | u32 | push-constant bytes read (from offset 0) |
+| 24 | u32[3] | workgroup size (compute, task and mesh shaders; else 0) |
+| 36 | u32 | entry point's length (its name is at offset 0 of the names) |
+| 40 | u32 | bytes of the names |
+| 44 | u32 | reserved (0) |
+| 48 | u32[] | the SPIR-V words |
+| | 24 B each | bindings, by set then binding: set u32 (0), binding u32 (4), kind u8 (8, `ShaderBindingKind`), reserved[3], element count u32 (12; 0: runtime-sized), name offset u32 (16), name length u32 (20) |
+| | 16 B each | constants, by id: constant_id u32 (0), kind u8 (4, `ShaderConstantKind`), reserved[3], default u32 (8; a float's bits), name offset u16 (12), name length u16 (14) |
+| | | the names (UTF-8, no terminators; each at most 256 bytes, all at most 64 KiB) |
+
+The asset is exactly as long as its sections; a reader refuses anything else (counts, names out of the names, unknown kinds
+or stage, a missing SPIR-V magic).

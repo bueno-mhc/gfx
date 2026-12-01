@@ -5,6 +5,16 @@ if(NOT (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
     return()
 endif()
 
+# GCC 16 at -O2 (jump threading) miscompiles a loop nest that a goto from another branch enters (stb_image's HDR loader):
+# the rows past the first are written at twice their offset. The program exits 0 while it reads its rows back wrong.
+# Workaround: -fno-thread-jumps on source/assets/import/stb_image_codec.cpp (source/assets/CMakeLists.txt).
+add_executable(gfx_toolchain_defect_jump_threading jump_threading_loop_entered_by_goto.cpp)
+target_compile_features(gfx_toolchain_defect_jump_threading PRIVATE cxx_std_23)
+set_target_properties(gfx_toolchain_defect_jump_threading PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+# After the configuration's flags, so -O2 is the level in every configuration.
+target_compile_options(gfx_toolchain_defect_jump_threading PRIVATE -O2)
+add_test(NAME CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto COMMAND gfx_toolchain_defect_jump_threading)
+
 # Workaround: -Wl,--allow-multiple-definition in cmake/GfxProjectOptions.cmake.
 gfx_add_compilation_failure_test(ImportStdDuplicatesStaticLocals
     SOURCES import_std_first_formatter.cpp import_std_second_formatter.cpp

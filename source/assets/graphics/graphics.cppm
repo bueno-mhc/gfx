@@ -13,6 +13,8 @@
 /// const Buffer* vertices = sink.buffer(manager.get(mesh).vertices);   // READY assets' copies are done on the GPU
 /// @endcode
 ///
+/// Texture formats are Vulkan formats (TextureFormat, as KTX2 stores them), mapped to the graphics library's Format by name.
+///
 /// **How it works.** Buffers and textures are made on the device with CONCURRENT sharing (any queue family uses them without
 /// ownership transfers), as copy sources and destinations (uploads, readbacks, moves; textures also sampled), storage
 /// buffers and textures' views registered in the bindless table. Staging is one persistently mapped HOST_UPLOAD buffer split into

@@ -76,7 +76,7 @@ struct TestTexture
                                                          .height = height,
                                                          .layers = layers,
                                                          .mip_levels = mip_levels,
-                                                         .format = static_cast<std::uint32_t>(std::to_underlying(Format::R8G8B8A8_UNORM)),
+                                                         .format = TextureFormat::R8G8B8A8_UNORM,
                                                          .name = "TestTexture"});
             if (!created)
             {

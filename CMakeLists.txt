@@ -64,6 +64,9 @@ cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
 
 # The asset libraries (docs/asset-manager-design.md): the runtime depends on gfx::core and the profiler only.
 option(GFX_BUILD_ASSETS "Build the asset libraries (asset manager: typed requests, residency, streaming)" ON)
+cmake_dependent_option(GFX_BUILD_ASSET_IMPORT
+                       "Build the asset libraries' import side (importers, intermediate representations, cooking; tools only)" ON
+                       "GFX_BUILD_ASSETS" OFF)
 cmake_dependent_option(GFX_BUILD_ASSETS_GRAPHICS
                        "Build the asset libraries' bridge to the graphics library (GraphicsGpuSink: uploads on a Vulkan queue)" ON
                        "GFX_BUILD_ASSETS;GFX_BACKEND_VULKAN" OFF)

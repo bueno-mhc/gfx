@@ -64,6 +64,17 @@ buffer_usage(GpuBufferUsage usage) noexcept -> BufferUsage
     return translated;
 }
 
+/// The gfx format of the Vulkan format @p format (both name their formats as Vulkan does), if gfx has it.
+auto
+graphics_format(TextureFormat format) noexcept -> std::optional<Format>
+{
+    if (format == TextureFormat::UNDEFINED)
+    {
+        return std::nullopt;
+    }
+    return from_string<Format>(to_string(format));
+}
+
 /// The bytes of a texture of @p description in @p format (every mip level, layer and face).
 auto
 texture_bytes(const GpuTextureDescription& description,
@@ -443,8 +454,8 @@ GraphicsGpuSink::create_texture(const GpuTextureDescription& description) noexce
     // An image of the description's format and shape (cube: six layers per layer; volume: 3D), sampled, and its view of
     // every level and layer (registered in the bindless table).
     State& state = *m_state;
-    if (description.width == 0 || description.height == 0 || description.depth == 0 || description.format == 0
-        || description.format >= ENUMERATOR_COUNT<Format>)
+    const std::optional<Format> mapped = graphics_format(description.format);
+    if (description.width == 0 || description.height == 0 || description.depth == 0 || !mapped)
     {
         ++state.statistics.creation_failures;
         return std::unexpected(AssetError{.code = AssetErrorCode::UPLOAD_FAILED, .message = "a texture of 0 texels or of an unknown format"});
@@ -460,7 +471,7 @@ GraphicsGpuSink::create_texture(const GpuTextureDescription& description) noexce
         ++state.statistics.creation_failures;
         return std::unexpected(AssetError{.code = AssetErrorCode::LIMIT_EXCEEDED, .message = "the sink holds maximum_objects objects"});
     }
-    const auto format = static_cast<Format>(description.format);
+    const Format format = *mapped;
     const bool cube = has_any(description.flags, GpuTextureFlag::CUBE);
     const bool volume = has_any(description.flags, GpuTextureFlag::VOLUME);
     const std::uint32_t layers = std::max(1U, description.layers) * (cube ? 6U : 1U);

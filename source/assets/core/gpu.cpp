@@ -25,17 +25,18 @@ align_up(std::uint64_t value,
     return alignment <= 1 ? value : (value + alignment - 1) / alignment * alignment;
 }
 
-/// The bytes a texture holds (4 bytes a texel, every mip level).
+/// The bytes a texture holds (every mip level, layer and face; 4 bytes a texel when its format is UNDEFINED).
 constexpr auto
 texture_bytes(const GpuTextureDescription& description) noexcept -> std::uint64_t
 {
+    const TextureFormat format = description.format == TextureFormat::UNDEFINED ? TextureFormat::R8G8B8A8_UNORM : description.format;
     std::uint64_t total = 0;
     for (std::uint32_t level = 0; level < std::max(1U, description.mip_levels); ++level)
     {
-        total += std::uint64_t{std::max(1U, description.width >> level)} * std::max(1U, description.height >> level) * std::max(1U, description.depth >> level);
+        total += texture_level_bytes(format, std::max(1U, description.width >> level), std::max(1U, description.height >> level), std::max(1U, description.depth >> level));
     }
     const std::uint32_t faces = has_any(description.flags, GpuTextureFlag::CUBE) ? 6 : 1;
-    return total * std::max(1U, description.layers) * faces * 4;
+    return total * std::max(1U, description.layers) * faces;
 }
 
 } // namespace

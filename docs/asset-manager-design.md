@@ -994,3 +994,63 @@ layers report the layout at the next submission and the test fails.
    per-tile scheme of AM6.
 4. **New API in the runtime**: `GpuUploadContext::largest_staging()` (found by the tests: a 256 KiB level through 128 KiB of
    staging a frame never uploaded — the asset stayed UPLOADING; types must split larger copies).
+
+### AM4.1 as built (2026-12-01): the import side's core, shaders, blobs, images
+
+AM4 is built and committed in four steps (a deviation from one phase: four large library integrations): **AM4.1** the
+import side's core with the adapters over libraries already in the project; AM4.2 textures cooked to KTX2 with mip levels
+and block compression (KTX-Software, DirectXTex, OpenEXR); AM4.3 the derived-data cache, `.meta` sidecars, variants,
+`gfx_asset_cooker` and `gfx_add_assets()`; AM4.4 the license audit and the SBOM.
+
+**Built (AM4.1).** Target **`gfx::asset_import`** (`source/assets/import/`, option `GFX_BUILD_ASSET_IMPORT`; tools only; on
+`gfx::assets`, private stb_image, glslang, SPIRV-Cross, nlohmann/json — each in a plain translation unit behind a std-free
+header —; decoupled from graphics and the other libraries), module **`gfx.assets.import`**:
+
+- `:context` — `ImportError` {`ImportErrorCode`, message, path}, `Diagnostics`, `ImportLimits` (bytes, pixels, dimension,
+  nesting), `ByteSource`, `FileSource` (references resolved next to the referencing file, then in search directories,
+  lexically normalized and refused outside the root; every file read listed: what a cooked asset depends on),
+  `ImportContext` (files, diagnostics, `std::stop_token`, limits);
+- `:imported` — `ImportedTexture` (shape, `TextureFormat` = Vulkan formats, color space, texels level after level),
+  `ImportedShader` (a `ShaderAsset` and the files included), `ImportedBlob`; their settings;
+- `:importer` — `ImporterInformation` (identifier, kind, version, library, library version, SPDX license, extensions,
+  signatures, capabilities), `Importer<Imported, Settings>` (`probe()`, `import()` noexcept → `std::expected`);
+- `:registry` — `ImporterRegistry`: a pinned importer alone, else CERTAIN probes then POSSIBLE ones in order, NOT_THIS_FORMAT
+  and UNSUPPORTED passing to the next; choices noted; `kind_of()`; `with_builtins()`;
+- `:adapters` — **texture.stb_image** (PNG 8/16 bits, JPEG, TGA, BMP, HDR: RGBA8 sRGB by default, or R8/R8G8 kept;
+  R16G16B16A16; R32G32B32A32 floats; limits checked from the header before decoding), **shader.glslang** (GLSL and HLSL to
+  SPIR-V 1.6 for Vulkan 1.3, stage from the settings or the extension, definitions, includes through the FileSource;
+  reflection by SPIRV-Cross: bindings with their variables' names, push-constant bytes, specialization constants with names
+  and defaults, workgroup size; compiler errors INVALID_CONTENT with glslang's log), **blob.json** (canonical: keys sorted,
+  no whitespace; depth limited), **blob.binary**;
+- `:cook` — `cook_blob()`, `cook_shader()`.
+
+Runtime (in `gfx::assets`): module **`gfx.assets.types`** — `BlobAsset` and `ShaderAsset` (decoders validating everything,
+deterministic writers `write_blob()`/`write_shader()`, `blob_schema()`); formats in docs/asset-formats.md. Enumerations
+ImportKind, ImportErrorCode (the design's list + `INVALID_CONTENT`), ProbeResult, ImporterCapability, **TextureFormat** (sparse:
+Vulkan numbers and names, as KTX2 stores them), TextureColorSpace, ShaderAssetStage, ShaderBindingKind, ShaderConstantKind,
+ShaderSourceLanguage. **`GpuTextureDescription::format` is now a `TextureFormat`** (AM3 took a graphics `Format` value): the
+graphics bridge maps it to gfx's Format by name (both name their formats as Vulkan does); `texture_format_block()` and
+`texture_level_bytes()` size textures in the runtime.
+
+Tests `gfx_asset_import_tests` (10): a **conformance harness** every importer passes (its corpus imported and probed,
+deterministic, the same on eight threads, cancelled, refused one byte over the limit, safe on 48 truncations and 300
+mutations of each source); images written here byte by byte (PNG with stored deflate blocks, TGA, BMP, Radiance HDR) read
+texel for texel; limits before decoding; a compute shader's whole interface; includes inside and outside the root; HLSL;
+compiler errors; canonical JSON; the registry's choices; damaged cooked shaders and blobs refused; cooked assets loaded by the
+AssetManager.
+
+**Deviations, for validation.**
+
+1. **AM4 split into four committed steps** (above).
+2. **No JPEG content test**: the tests write their images themselves (no image writer is fetched); JPEG decoding is stb_image's
+   and is covered by its probe and refusal tests only. stb_image_write (same repository) would add it.
+3. **`ImportErrorCode::INVALID_CONTENT`** beside the design's codes: a shader that does not compile is well-formed text that
+   is refused, neither CORRUPT nor UNSUPPORTED.
+4. **Binding names are the variables' names** (`buffer Values { … } values;` reports `values`), the block's type name only
+   when the variable has none.
+
+**Found while testing.** The Radiance HDR test failed in Release only: texels past the first row were garbage and two imports
+of one file differed. GCC 16's jump threading (-O2) miscompiles stb_image's flat HDR loop, which a `goto` from the run-length
+branch enters: the rows past the first are written at twice their offset, out of the image. The codec's translation unit is
+compiled with `-fno-thread-jumps`; a toolchain defect detector (`CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto`,
+a 100-line reproducer built at -O2) passes while the defect exists.

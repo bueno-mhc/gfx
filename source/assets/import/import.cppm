@@ -1,0 +1,14 @@
+/// @file import.cppm
+/// @brief `import gfx.assets.import;` — the asset libraries' import side (tools only, never linked into applications): the
+///        importer interface and its context, the intermediate representations, the registry choosing importers, the
+///        adapters over permissively licensed libraries, and cooking into the runtime's formats (docs/asset-manager-design.md
+///        §5). Re-exports the asset runtime (its types are what cooking produces).
+export module gfx.assets.import;
+
+export import gfx.assets;
+export import :context;
+export import :imported;
+export import :importer;
+export import :registry;
+export import :adapters;
+export import :cook;

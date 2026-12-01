@@ -235,6 +235,132 @@ enum class LatencyStage : std::uint8_t
     TOTAL,  ///< From its request to READY.
 };
 
+/// @brief What an importer reads (an importer serves one kind).
+enum class ImportKind : std::uint8_t
+{
+    SCENE,       ///< Nodes, meshes, materials, skeletons, animations (ImportedScene).
+    TEXTURE,     ///< An image with its levels, layers and faces (ImportedTexture).
+    TILED_IMAGE, ///< An image too large to load whole, read tile by tile (virtual textures).
+    AUDIO,       ///< Sound (ImportedAudio).
+    SHADER,      ///< A shader compiled to SPIR-V with its interface (ImportedShader).
+    MATERIAL,    ///< Surface parameters and their textures (ImportedMaterial).
+    PHYSICS,     ///< Collision shapes and soft-body descriptions (ImportedPhysics).
+    WORLD,       ///< Cells, instances and layers (ImportedWorld).
+    BLOB,        ///< Bytes of a schema the application knows (ImportedBlob).
+};
+
+/// @brief Why an import failed.
+enum class ImportErrorCode : std::uint8_t
+{
+    NONE,            ///< No error.
+    UNSUPPORTED,     ///< The format is this importer's, but not this variant of it (the next importer may try).
+    NOT_THIS_FORMAT, ///< Not this importer's format (the next importer tries).
+    CORRUPT,         ///< The bytes are damaged or inconsistent.
+    TRUNCATED,       ///< The bytes end too early.
+    INVALID_CONTENT, ///< Well-formed, but its content is refused (a shader that does not compile, a schema mismatch).
+    LIMIT_EXCEEDED,  ///< Larger than the import limits allow (bytes, pixels, dimensions, nesting).
+    INPUT_OUTPUT,    ///< A file could not be read (the source or a reference).
+    CANCELLED,       ///< The import was cancelled.
+    INTERNAL,        ///< The library failed in a way the importer cannot explain (a defect).
+};
+
+/// @brief How sure an importer is that bytes are its format (from their first bytes and the path).
+enum class ProbeResult : std::uint8_t
+{
+    NOT_THIS_FORMAT, ///< Not its format.
+    POSSIBLE,        ///< Possibly its format (an extension matched, no signature to check).
+    CERTAIN,         ///< Its format (a signature matched).
+};
+
+/// @brief What an importer supports. Bitmask.
+enum class ImporterCapability : std::uint32_t
+{
+    NONE = 0,                      ///< Nothing listed.
+    THREAD_SAFE = 1U << 0,         ///< import() may run on several threads at once.
+    CANCELLATION = 1U << 1,        ///< import() stops early when cancelled.
+    EXTERNAL_REFERENCES = 1U << 2, ///< The format names other files (read through the context's FileSource).
+    HIGH_DYNAMIC_RANGE = 1U << 3,  ///< It produces floating-point data.
+};
+
+/// @brief A texel format of cooked textures: the Vulkan format's number (as KTX2 stores it) and name.
+enum class TextureFormat : std::uint32_t
+{
+    UNDEFINED = 0,              ///< No format.
+    R8_UNORM = 9,               ///< 8-bit single channel, unsigned normalized.
+    R8G8_UNORM = 16,            ///< 8-bit two channels, unsigned normalized.
+    R8G8B8A8_UNORM = 37,        ///< 8-bit RGBA, unsigned normalized.
+    R8G8B8A8_SRGB = 43,         ///< 8-bit RGBA, sRGB-encoded color.
+    R16G16B16A16_UNORM = 91,    ///< 16-bit RGBA, unsigned normalized.
+    R16G16B16A16_SFLOAT = 97,   ///< 16-bit RGBA, half-precision floating point.
+    R32G32B32A32_SFLOAT = 109,  ///< 32-bit RGBA, single-precision floating point.
+    BC1_RGBA_UNORM_BLOCK = 133, ///< BC1 (DXT1) RGBA, unsigned normalized.
+    BC1_RGBA_SRGB_BLOCK = 134,  ///< BC1 (DXT1) RGBA, sRGB.
+    BC4_UNORM_BLOCK = 139,      ///< BC4 single channel, unsigned normalized.
+    BC5_UNORM_BLOCK = 141,      ///< BC5 two channels, unsigned normalized (normal maps).
+    BC6H_UFLOAT_BLOCK = 143,    ///< BC6H HDR RGB, unsigned floating point.
+    BC7_UNORM_BLOCK = 145,      ///< BC7 RGBA, unsigned normalized.
+    BC7_SRGB_BLOCK = 146,       ///< BC7 RGBA, sRGB.
+    ASTC_4x4_UNORM_BLOCK = 157, ///< ASTC 4x4 RGBA, unsigned normalized.
+    ASTC_4x4_SRGB_BLOCK = 158,  ///< ASTC 4x4 RGBA, sRGB.
+};
+
+/// @brief How a texture's color channels are encoded.
+enum class TextureColorSpace : std::uint8_t
+{
+    LINEAR, ///< Linear values (data, normals, HDR color).
+    SRGB,   ///< sRGB-encoded color (most 8-bit color images).
+};
+
+/// @brief The stage a cooked shader runs in.
+enum class ShaderAssetStage : std::uint8_t
+{
+    VERTEX,                  ///< Vertex shader.
+    TESSELLATION_CONTROL,    ///< Tessellation control shader.
+    TESSELLATION_EVALUATION, ///< Tessellation evaluation shader.
+    GEOMETRY,                ///< Geometry shader.
+    FRAGMENT,                ///< Fragment shader.
+    COMPUTE,                 ///< Compute shader.
+    TASK,                    ///< Task shader.
+    MESH,                    ///< Mesh shader.
+    RAY_GENERATION,          ///< Ray generation shader.
+    ANY_HIT,                 ///< Any-hit shader.
+    CLOSEST_HIT,             ///< Closest-hit shader.
+    MISS,                    ///< Miss shader.
+    INTERSECTION,            ///< Intersection shader.
+    CALLABLE,                ///< Callable shader.
+};
+
+/// @brief What a cooked shader's descriptor binding holds.
+enum class ShaderBindingKind : std::uint8_t
+{
+    UNIFORM_BUFFER,         ///< A uniform buffer.
+    STORAGE_BUFFER,         ///< A storage buffer.
+    SAMPLED_IMAGE,          ///< A sampled image (separate from its sampler).
+    COMBINED_IMAGE_SAMPLER, ///< An image with its sampler.
+    STORAGE_IMAGE,          ///< A storage image.
+    SAMPLER,                ///< A sampler.
+    UNIFORM_TEXEL_BUFFER,   ///< A uniform texel buffer.
+    STORAGE_TEXEL_BUFFER,   ///< A storage texel buffer.
+    INPUT_ATTACHMENT,       ///< An input attachment.
+    ACCELERATION_STRUCTURE, ///< A ray tracing acceleration structure.
+};
+
+/// @brief The type of a cooked shader's specialization constant.
+enum class ShaderConstantKind : std::uint8_t
+{
+    BOOLEAN,  ///< A boolean (0 or 1).
+    SIGNED,   ///< A 32-bit signed integer.
+    UNSIGNED, ///< A 32-bit unsigned integer.
+    FLOAT,    ///< A 32-bit float (its bits).
+};
+
+/// @brief The language a shader source is written in.
+enum class ShaderSourceLanguage : std::uint8_t
+{
+    GLSL, ///< OpenGL Shading Language (Vulkan rules).
+    HLSL, ///< High-Level Shading Language (through glslang).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -361,6 +487,42 @@ inline constexpr std::uint32_t LATENCY_HISTOGRAM_OCTAVES = 40;
 
 /// @brief Share of a pool's budget above which its pressure is HIGH.
 inline constexpr double RESIDENCY_HIGH_WATER = 0.9;
+
+/// @brief Bytes an import reads at most by default (ImportLimits::maximum_bytes).
+inline constexpr std::uint64_t DEFAULT_MAXIMUM_IMPORT_BYTES = 1ULL << 30U;
+
+/// @brief Pixels an imported image may have at most by default (ImportLimits::maximum_pixels): 16 384 × 16 384.
+inline constexpr std::uint64_t DEFAULT_MAXIMUM_IMAGE_PIXELS = 1ULL << 28U;
+
+/// @brief Largest width, height or depth of a texture.
+inline constexpr std::uint32_t MAXIMUM_TEXTURE_DIMENSION = 65536;
+
+/// @brief Magic of a cooked blob ("GBLB").
+inline constexpr std::array<char, 4> BLOB_MAGIC{'G', 'B', 'L', 'B'};
+
+/// @brief Version of the cooked blob format.
+inline constexpr std::uint16_t BLOB_FORMAT_VERSION = 1;
+
+/// @brief Bytes of a cooked blob's header.
+inline constexpr std::uint32_t BLOB_HEADER_BYTES = 24;
+
+/// @brief Magic of a cooked shader ("GSHD").
+inline constexpr std::array<char, 4> SHADER_MAGIC{'G', 'S', 'H', 'D'};
+
+/// @brief Version of the cooked shader format.
+inline constexpr std::uint16_t SHADER_FORMAT_VERSION = 1;
+
+/// @brief Bytes of a cooked shader's header.
+inline constexpr std::uint32_t SHADER_HEADER_BYTES = 48;
+
+/// @brief Bytes of a cooked shader's binding record.
+inline constexpr std::uint32_t SHADER_BINDING_RECORD_BYTES = 24;
+
+/// @brief Bytes of a cooked shader's specialization-constant record.
+inline constexpr std::uint32_t SHADER_CONSTANT_RECORD_BYTES = 16;
+
+/// @brief Longest name in a cooked shader (entry point, binding, constant).
+inline constexpr std::uint32_t MAXIMUM_SHADER_NAME_BYTES = 256;
 
 /// @brief Payload-size limit of an asset type (larger types keep their data behind a pointer or a span).
 inline constexpr std::uint32_t MAXIMUM_ASSET_PAYLOAD_BYTES = 1U << 16U;
@@ -629,6 +791,162 @@ struct EnumerationTraits<assets::LatencyStage>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::ImportKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ImportKind::SCENE, "SCENE"},
+        EnumeratorName{assets::ImportKind::TEXTURE, "TEXTURE"},
+        EnumeratorName{assets::ImportKind::TILED_IMAGE, "TILED_IMAGE"},
+        EnumeratorName{assets::ImportKind::AUDIO, "AUDIO"},
+        EnumeratorName{assets::ImportKind::SHADER, "SHADER"},
+        EnumeratorName{assets::ImportKind::MATERIAL, "MATERIAL"},
+        EnumeratorName{assets::ImportKind::PHYSICS, "PHYSICS"},
+        EnumeratorName{assets::ImportKind::WORLD, "WORLD"},
+        EnumeratorName{assets::ImportKind::BLOB, "BLOB"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ImportErrorCode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ImportErrorCode::NONE, "NONE"},
+        EnumeratorName{assets::ImportErrorCode::UNSUPPORTED, "UNSUPPORTED"},
+        EnumeratorName{assets::ImportErrorCode::NOT_THIS_FORMAT, "NOT_THIS_FORMAT"},
+        EnumeratorName{assets::ImportErrorCode::CORRUPT, "CORRUPT"},
+        EnumeratorName{assets::ImportErrorCode::TRUNCATED, "TRUNCATED"},
+        EnumeratorName{assets::ImportErrorCode::INVALID_CONTENT, "INVALID_CONTENT"},
+        EnumeratorName{assets::ImportErrorCode::LIMIT_EXCEEDED, "LIMIT_EXCEEDED"},
+        EnumeratorName{assets::ImportErrorCode::INPUT_OUTPUT, "INPUT_OUTPUT"},
+        EnumeratorName{assets::ImportErrorCode::CANCELLED, "CANCELLED"},
+        EnumeratorName{assets::ImportErrorCode::INTERNAL, "INTERNAL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ProbeResult>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ProbeResult::NOT_THIS_FORMAT, "NOT_THIS_FORMAT"},
+        EnumeratorName{assets::ProbeResult::POSSIBLE, "POSSIBLE"},
+        EnumeratorName{assets::ProbeResult::CERTAIN, "CERTAIN"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ImporterCapability>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ImporterCapability::THREAD_SAFE, "THREAD_SAFE"},
+        EnumeratorName{assets::ImporterCapability::CANCELLATION, "CANCELLATION"},
+        EnumeratorName{assets::ImporterCapability::EXTERNAL_REFERENCES, "EXTERNAL_REFERENCES"},
+        EnumeratorName{assets::ImporterCapability::HIGH_DYNAMIC_RANGE, "HIGH_DYNAMIC_RANGE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::TextureFormat>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr bool IS_SPARSE = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::TextureFormat::UNDEFINED, "UNDEFINED"},
+        EnumeratorName{assets::TextureFormat::R8_UNORM, "R8_UNORM"},
+        EnumeratorName{assets::TextureFormat::R8G8_UNORM, "R8G8_UNORM"},
+        EnumeratorName{assets::TextureFormat::R8G8B8A8_UNORM, "R8G8B8A8_UNORM"},
+        EnumeratorName{assets::TextureFormat::R8G8B8A8_SRGB, "R8G8B8A8_SRGB"},
+        EnumeratorName{assets::TextureFormat::R16G16B16A16_UNORM, "R16G16B16A16_UNORM"},
+        EnumeratorName{assets::TextureFormat::R16G16B16A16_SFLOAT, "R16G16B16A16_SFLOAT"},
+        EnumeratorName{assets::TextureFormat::R32G32B32A32_SFLOAT, "R32G32B32A32_SFLOAT"},
+        EnumeratorName{assets::TextureFormat::BC1_RGBA_UNORM_BLOCK, "BC1_RGBA_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC1_RGBA_SRGB_BLOCK, "BC1_RGBA_SRGB_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC4_UNORM_BLOCK, "BC4_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC5_UNORM_BLOCK, "BC5_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC6H_UFLOAT_BLOCK, "BC6H_UFLOAT_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC7_UNORM_BLOCK, "BC7_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::BC7_SRGB_BLOCK, "BC7_SRGB_BLOCK"},
+        EnumeratorName{assets::TextureFormat::ASTC_4x4_UNORM_BLOCK, "ASTC_4x4_UNORM_BLOCK"},
+        EnumeratorName{assets::TextureFormat::ASTC_4x4_SRGB_BLOCK, "ASTC_4x4_SRGB_BLOCK"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::TextureColorSpace>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::TextureColorSpace::LINEAR, "LINEAR"},
+        EnumeratorName{assets::TextureColorSpace::SRGB, "SRGB"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ShaderAssetStage>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ShaderAssetStage::VERTEX, "VERTEX"},
+        EnumeratorName{assets::ShaderAssetStage::TESSELLATION_CONTROL, "TESSELLATION_CONTROL"},
+        EnumeratorName{assets::ShaderAssetStage::TESSELLATION_EVALUATION, "TESSELLATION_EVALUATION"},
+        EnumeratorName{assets::ShaderAssetStage::GEOMETRY, "GEOMETRY"},
+        EnumeratorName{assets::ShaderAssetStage::FRAGMENT, "FRAGMENT"},
+        EnumeratorName{assets::ShaderAssetStage::COMPUTE, "COMPUTE"},
+        EnumeratorName{assets::ShaderAssetStage::TASK, "TASK"},
+        EnumeratorName{assets::ShaderAssetStage::MESH, "MESH"},
+        EnumeratorName{assets::ShaderAssetStage::RAY_GENERATION, "RAY_GENERATION"},
+        EnumeratorName{assets::ShaderAssetStage::ANY_HIT, "ANY_HIT"},
+        EnumeratorName{assets::ShaderAssetStage::CLOSEST_HIT, "CLOSEST_HIT"},
+        EnumeratorName{assets::ShaderAssetStage::MISS, "MISS"},
+        EnumeratorName{assets::ShaderAssetStage::INTERSECTION, "INTERSECTION"},
+        EnumeratorName{assets::ShaderAssetStage::CALLABLE, "CALLABLE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ShaderBindingKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ShaderBindingKind::UNIFORM_BUFFER, "UNIFORM_BUFFER"},
+        EnumeratorName{assets::ShaderBindingKind::STORAGE_BUFFER, "STORAGE_BUFFER"},
+        EnumeratorName{assets::ShaderBindingKind::SAMPLED_IMAGE, "SAMPLED_IMAGE"},
+        EnumeratorName{assets::ShaderBindingKind::COMBINED_IMAGE_SAMPLER, "COMBINED_IMAGE_SAMPLER"},
+        EnumeratorName{assets::ShaderBindingKind::STORAGE_IMAGE, "STORAGE_IMAGE"},
+        EnumeratorName{assets::ShaderBindingKind::SAMPLER, "SAMPLER"},
+        EnumeratorName{assets::ShaderBindingKind::UNIFORM_TEXEL_BUFFER, "UNIFORM_TEXEL_BUFFER"},
+        EnumeratorName{assets::ShaderBindingKind::STORAGE_TEXEL_BUFFER, "STORAGE_TEXEL_BUFFER"},
+        EnumeratorName{assets::ShaderBindingKind::INPUT_ATTACHMENT, "INPUT_ATTACHMENT"},
+        EnumeratorName{assets::ShaderBindingKind::ACCELERATION_STRUCTURE, "ACCELERATION_STRUCTURE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ShaderConstantKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ShaderConstantKind::BOOLEAN, "BOOLEAN"},
+        EnumeratorName{assets::ShaderConstantKind::SIGNED, "SIGNED"},
+        EnumeratorName{assets::ShaderConstantKind::UNSIGNED, "UNSIGNED"},
+        EnumeratorName{assets::ShaderConstantKind::FLOAT, "FLOAT"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::ShaderSourceLanguage>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::ShaderSourceLanguage::GLSL, "GLSL"},
+        EnumeratorName{assets::ShaderSourceLanguage::HLSL, "HLSL"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -655,4 +973,14 @@ static_assert(verify<assets::GpuTextureFlag>(), "EnumerationTraits<assets::GpuTe
 static_assert(verify<assets::ResidencyPressure>(), "EnumerationTraits<assets::ResidencyPressure>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MemoryTier>(), "EnumerationTraits<assets::MemoryTier>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::LatencyStage>(), "EnumerationTraits<assets::LatencyStage>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ImportKind>(), "EnumerationTraits<assets::ImportKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ImportErrorCode>(), "EnumerationTraits<assets::ImportErrorCode>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ProbeResult>(), "EnumerationTraits<assets::ProbeResult>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ImporterCapability>(), "EnumerationTraits<assets::ImporterCapability>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::TextureFormat>(), "EnumerationTraits<assets::TextureFormat>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::TextureColorSpace>(), "EnumerationTraits<assets::TextureColorSpace>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ShaderAssetStage>(), "EnumerationTraits<assets::ShaderAssetStage>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ShaderBindingKind>(), "EnumerationTraits<assets::ShaderBindingKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ShaderConstantKind>(), "EnumerationTraits<assets::ShaderConstantKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::ShaderSourceLanguage>(), "EnumerationTraits<assets::ShaderSourceLanguage>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification
