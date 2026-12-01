@@ -787,3 +787,56 @@ while it was built: two other sessions built and tested in this checkout meanwhi
 Debug and Release: every asset test passes (41 with the core scheduler tests and the naming check, in build/assets-debug and
 build/assets-release), the stress tests ran repeatedly at `-j 16`; the whole project's suites (assets off) pass with the
 core and profiler changes: Debug 1819/1819 (821 s), Release 1819/1819 (777 s).
+
+### AM1 as built (2026-11-30)
+
+**Built.** Module `gfx.assets.storage` (in `gfx::assets`, re-exported by `gfx.assets`): `:codecs` (XXH3 64/128 through
+xxHash 0.8.3, zstd and LZ4 1.10 block compression — exact-size decompression into the caller's memory, a zstd context
+per thread, nothing allocated per chunk), `:paths` (normalization into a caller buffer, ASCII case folded, refusals per
+`PathProblem`), `:pack` (`.gfxpack`: docs/asset-formats.md; `PackView` validating header, checksums, section table,
+records, order, references, chunk limits and the 255× expansion limit once; `decode_chunk()`; deterministic `PackWriter`
+to a file or to memory), `:io` (`IoBackend`: submit/poll/wait from one driving thread, positional `read()` from any;
+`CompletionPortIoBackend`, `ThreadPoolIoBackend`, `FaultInjectingIoBackend` deciding failures and damage by seed in
+submission order, `MappedFile`, `AlignedBuffer`, `plan_reads()`), `:filesystem` (`VirtualFilesystem`: pack mounts read
+or mapped, unbuffered by default, directory mounts listed; priorities and mount points; winners in an immutable snapshot
+published by an atomic pointer, lookups lock-free; entry numbers once per GUID and variant; reads staged through a
+caller's `ReadScratch`), `:pack_source` (`PackAssetSource`: the manager's source, reading into per-thread memory).
+Plain translation units behind std-free headers: `native_files` (Win32 overlapped files with a per-thread event, long
+paths, completion ports, mappings; POSIX open/pread/mmap elsewhere, untested here) and `codecs`. Dependencies fetched and
+pinned: `gfx_require_lz4()`, `gfx_require_xxhash()` (their libraries only; xxHash ahead of LZ4 on the include path: LZ4's
+`lib/` holds an older `xxhash.h`). Tests: 17 storage tests in `gfx_assets_tests`, `gfx_assets_fuzz_tests` (2),
+`AssetBenchmark.IoSmoke`; micro benchmarks for XXH3, chunk decompression, pack lookups, path normalization, read planning;
+`gfx_asset_io_benchmark`.
+
+**Deviations, for validation.**
+
+1. **Reads are synchronous on the decoding worker for now**: `PackAssetSource::read()` makes one positional read of the
+   entry's chunks and decompresses them in the job. The asynchronous IO stage (requests sorted and merged by
+   `plan_reads()`, submitted by an IO thread, completions handed to decoders) belongs to AM2's pipeline; the backends'
+   queue interface and the planner are built and tested now.
+2. **Unmounting hides, files close with the filesystem**: unmounted packs stay open and old snapshots stay in memory until
+   the filesystem goes (mount changes are rare; a lookup made just before an unmount never reads a closed handle). At most
+   256 mounts per filesystem.
+3. **Directory mounts serve paths only**: loose files have no GUID until the cooker's `.meta` sidecars (AM4).
+4. **Case-insensitive lookups fold ASCII letters only** (no Unicode case folding); **`PathProblem::ROOTED`**, not
+   `ABSOLUTE` (a `<windows.h>` macro).
+5. **Not built**: pack signatures (a signature library, Q20), trained zstd dictionaries (the cooker's choice in AM4: an
+   optional section), io_uring and DirectStorage (Q5).
+6. **The path index is checked against its entries** (each record's hash = its entry's path's hash): found by the fuzzer,
+   whose resealed mutations produced packs that parsed but whose index pointed at paths it did not hash.
+
+**Measured** (Release, Micron NVMe 512 GB, i9-14900HX; `gfx_asset_io_benchmark --size 2048`, unbuffered, the file just
+written — the drive's own cache may hold part of it):
+
+| Read | MB/s | Share of the device's best |
+|---|---|---|
+| device's best sequential read (512 KiB, 16 in flight) | 6 718 | 100 % |
+| completion port, 128 KiB, 8 / 16 / 32 in flight | 5 224 / 6 694 / 6 702 | 77.8 / 99.7 / 99.8 % |
+| completion port, 128 KiB random, 32 in flight | 6 246 | 93.0 % |
+| thread pool, 128 KiB, 8 / 16 / 32 in flight | 5 071 / 6 687 / 6 699 | 75.5 / 99.5 / 99.7 % |
+
+The prompt's "≥ 90 % at 128 KiB and queue depth 8 or more" holds from 16 in flight (the backends' default is 32); at 8 the
+drive is not saturated. Micro (Release, medians): XXH3 34 GiB/s; one chunk decompressed — zstd 1.66/1.86/1.77 GiB/s at
+64/128/256 KiB (ratio 6.5 on text-like data), LZ4 2.72/3.46/3.18 GiB/s (ratio 2.5); a GUID among 100 000 pack entries
+94 ns; a path normalized 71 ns; 1 000 ranges planned 24.5 µs. Fuzzing: 160 000 mutated packs (`GFX_FUZZ_ITERATIONS=10000`)
+refused or read safely, every refusal kind reached.

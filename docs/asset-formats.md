@@ -1,0 +1,109 @@
+# gfx asset formats
+
+The cooked formats of the asset libraries (docs/asset-manager-design.md). Standard formats are used wherever one exists
+(KTX2 textures, SPIR-V shaders, Ogg audio, meshopt streams); the formats below exist because none does, and stay minimal:
+fixed-size little-endian records, 64-bit offsets, explicit versions, checksums, layouts that can be mapped and read with
+unbuffered IO.
+
+Every reader validates a file once — sizes, offsets, order, references, limits, checksums — and trusts it afterwards (no
+check per access). A damaged or hostile file is refused with the problem found, never read out of bounds: the readers are
+under a mutation fuzzer (`gfx_assets_fuzz_tests`).
+
+## Asset packs (`.gfxpack`)
+
+A pack holds cooked assets ("entries"), each split into chunks compressed independently.
+
+```text
+offset 0            header (64 bytes)
+offset 64           data: each entry's chunks, contiguous, the entry's first chunk aligned (4 KiB by default),
+                    entries in the order the writer was given (the streaming order)
+metadata_offset     metadata (64-aligned): section table, then the sections (each 64-aligned)
+file_size           end
+```
+
+### Header (64 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[8] | magic `GFXPACK\0` |
+| 8 | u16 | major version (1): a reader refuses other majors |
+| 10 | u16 | minor version (0): compatible additions |
+| 12 | u32 | endianness tag `0x01020304` |
+| 16 | u64 | file size |
+| 24 | u64 | metadata offset |
+| 32 | u64 | metadata size |
+| 40 | u32 | section count |
+| 44 | u32 | flags (0) |
+| 48 | u64 | XXH3-64 of the metadata |
+| 56 | u64 | XXH3-64 of bytes [0, 56) |
+
+### Section table (32 bytes per section, at the start of the metadata)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | kind (`PackSection`) |
+| 4 | u32 | flags (`PackSectionFlag`: `REQUIRED` = 1) |
+| 8 | u64 | offset from the metadata's start |
+| 16 | u64 | size in bytes |
+| 24 | u64 | count of records |
+
+A reader skips sections of kinds it does not know unless they are `REQUIRED`, which it refuses: optional sections can be
+added in a minor version without breaking older readers. Each kind appears at most once.
+
+| Kind | Name | Required | Content |
+|---|---|---|---|
+| 0 | `ENTRIES` | yes | entry records, sorted by GUID then variant (strictly: each key once) |
+| 1 | `CHUNKS` | yes | chunk records, each entry's chunks consecutive |
+| 2 | `PATHS` | no | source paths: at an entry's path offset, a u16 length then that many UTF-8 bytes (normalized) |
+| 3 | `PATH_INDEX` | no | path-index records sorted by hash |
+
+### Entry (64 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u64 | GUID, high 64 bits |
+| 8 | u64 | GUID, low 64 bits |
+| 16 | u32 | variant |
+| 20 | u32 | flags (0) |
+| 24 | u64 | type id (FNV-1a 64 of the asset type's name) |
+| 32 | u16 | cooked format version |
+| 34 | u16 | reserved (0) |
+| 36 | u32 | first chunk |
+| 40 | u32 | chunk count |
+| 44 | u32 | path offset in `PATHS` (`0xFFFFFFFF`: none) |
+| 48 | u64 | size, uncompressed (the sum of its chunks') |
+| 56 | u64 | prefetch bytes (a hint for a first read; 0: all) |
+
+### Chunk (32 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u64 | offset of its stored bytes in the pack |
+| 8 | u32 | stored bytes |
+| 12 | u32 | bytes once decompressed (≤ 16 MiB) |
+| 16 | u64 | XXH3-64 of the stored bytes |
+| 24 | u8 | compression (`CompressionKind`: 0 none, 1 zstd, 2 LZ4) |
+| 25 | u8[7] | reserved (0) |
+
+A chunk's stored bytes lie in the data region; stored chunks need equal sizes; a compressed chunk may expand at most 255
+times (a decompression bomb is refused before anything is decompressed). The writer stores a chunk uncompressed when
+compression does not shrink it. Chunks default to 128 KiB uncompressed (64–256 KiB recommended: reads can be partial,
+decompression parallel).
+
+### Path index (16 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u64 | XXH3-64 of the normalized path |
+| 8 | u32 | entry |
+| 12 | u32 | reserved (0) |
+
+Each record's hash must be its entry's path's hash. Paths are normalized: UTF-8, `/` separators, no empty, `.` or `..`
+segment, ASCII letters in lower case, at most 1 024 bytes; lookups normalize the query first.
+
+### Versioning
+
+- A change readers of the same major version can ignore (a new optional section) bumps the minor version.
+- Anything else (a record's layout, a new compression kind — older readers refuse unknown kinds) bumps the major version;
+  readers refuse it and the assets are cooked again.
+- Writers are deterministic: the same entries in the same order give the same bytes.

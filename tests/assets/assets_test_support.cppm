@@ -8,6 +8,7 @@
 export module gfx.tests.assets_support;
 
 import std;
+import gfx.core.binary;
 import gfx.assets;
 
 export namespace gfx::tests
@@ -102,6 +103,109 @@ add_numbers(gfx::assets::MemoryAssetSource& source,
         const std::array<std::byte, 8> bytes = number_bytes(base + number);
         source.add<TestNumber>({.guid = guid(number, series)}, bytes);
     }
+}
+
+/// @brief A directory of its own for a test (made empty, removed with everything in it at the end).
+class ScratchDirectory
+{
+public:
+    /// @param name A name unique among the tests running at once (the test's).
+    explicit ScratchDirectory(std::string_view name)
+        : m_path{std::filesystem::current_path() / std::format("scratch_{}", name)}
+    {
+        std::error_code error;
+        std::filesystem::remove_all(m_path, error);
+        std::filesystem::create_directories(m_path);
+    }
+
+    ScratchDirectory(const ScratchDirectory&) = delete;
+    auto operator=(const ScratchDirectory&) -> ScratchDirectory& = delete;
+
+    ~ScratchDirectory()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(m_path, error);
+    }
+
+    /// @brief The directory.
+    [[nodiscard]] auto path() const -> const std::filesystem::path&
+    {
+        return m_path;
+    }
+
+    /// @brief @p name in the directory, as UTF-8.
+    [[nodiscard]] auto file(std::string_view name) const -> std::string
+    {
+        const std::u8string text = (m_path / name).generic_u8string();
+        return std::string{text.begin(), text.end()};
+    }
+
+private:
+    std::filesystem::path m_path;
+};
+
+/// @brief Writes @p bytes to @p path (UTF-8).
+inline void
+write_file(const std::string& path,
+           std::span<const std::byte> bytes)
+{
+    std::ofstream file{std::filesystem::path{std::u8string{path.begin(), path.end()}}, std::ios::binary | std::ios::trunc};
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+/// @brief @p size bytes of a pattern that depends on @p seed and the position (incompressible).
+inline auto
+noise(std::size_t size,
+      std::uint64_t seed) -> std::vector<std::byte>
+{
+    std::vector<std::byte> bytes(size);
+    std::mt19937_64 random{seed};
+    for (std::byte& byte : bytes)
+    {
+        byte = static_cast<std::byte>(random() & 0xFFU);
+    }
+    return bytes;
+}
+
+/// @brief @p size bytes of text-like data (compressible).
+inline auto
+prose(std::size_t size,
+      std::uint64_t seed) -> std::vector<std::byte>
+{
+    static constexpr std::string_view WORDS[] = {"asset ", "pack ", "chunk ", "stream ", "texture ", "mesh ", "world ", "cell "};
+    std::vector<std::byte> bytes;
+    bytes.reserve(size);
+    std::mt19937_64 random{seed};
+    while (bytes.size() < size)
+    {
+        for (const char character : WORDS[random() % std::size(WORDS)])
+        {
+            if (bytes.size() < size)
+            {
+                bytes.push_back(static_cast<std::byte>(character));
+            }
+        }
+    }
+    return bytes;
+}
+
+/// @brief Recomputes a pack's metadata and header checksums after a test changed its metadata (so the structure checks,
+///        not the checksums, judge the change). Offsets per docs/asset-formats.md.
+inline void
+reseal_pack(std::span<std::byte> pack)
+{
+    if (pack.size() < 64)
+    {
+        return;
+    }
+    const std::uint64_t metadata_offset = gfx::load_little_endian<std::uint64_t>(pack, 24);
+    const std::uint64_t metadata_size = gfx::load_little_endian<std::uint64_t>(pack, 32);
+    if (metadata_offset > pack.size() || metadata_size > pack.size() - metadata_offset)
+    {
+        return;
+    }
+    gfx::store_little_endian<std::uint64_t>(pack, 48, gfx::assets::xxh3_64(pack.subspan(metadata_offset, metadata_size)));
+    gfx::store_little_endian<std::uint64_t>(pack, 56, gfx::assets::xxh3_64(pack.first(56)));
 }
 
 /// @brief Pumps @p manager until @p done() or @p frames frames; returns the frames pumped.

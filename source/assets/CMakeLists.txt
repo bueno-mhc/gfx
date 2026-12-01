@@ -5,8 +5,16 @@
 #                 requests, references, bundles, coroutine loads, the pump) (`import gfx.assets;`), on gfx::core and the
 #                 profiler only: no graphics, platform, UI, physics or animation, which the build checks
 #                 (gfx_require_decoupled) along with the modules its sources import (tests/assets).
+#                 AM1 adds the storage layer (`gfx.assets.storage`): XXH3 checksums, zstd and LZ4 chunks, normalized paths,
+#                 the `.gfxpack` format (docs/asset-formats.md), IO backends (completion port, thread pool, fault
+#                 injection), mapped files, the read planner, the virtual filesystem and PackAssetSource; the operating
+#                 system's files and the codecs in plain translation units behind std-free headers (native_files, codecs).
 # ==============================================================================
 include(GfxDecoupling)
+include(GfxDependencies)
+gfx_require_zstd()
+gfx_require_lz4()
+gfx_require_xxhash()
 
 set(GFX_ASSETS_FORBIDDEN_DEPENDENCIES gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
     gfx_physics_common gfx_physics_components gfx_physics gfx_camera
@@ -32,14 +40,30 @@ target_sources(gfx_assets
             core/types.cppm
             core/source.cppm
             core/manager.cppm
+            storage/storage.cppm
+            storage/codecs.cppm
+            storage/paths.cppm
+            storage/pack.cppm
+            storage/io.cppm
+            storage/filesystem.cppm
+            storage/pack_source.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
         core/source.cpp
-        core/manager.cpp)
+        core/manager.cpp
+        storage/codecs_module.cpp
+        storage/paths.cpp
+        storage/pack.cpp
+        storage/io.cpp
+        storage/filesystem.cpp
+        storage/pack_source.cpp
+        storage/codecs.cpp         # plain translation unit: xxHash, zstd and LZ4 headers
+        storage/native_files.cpp)  # plain translation unit: <windows.h> (or POSIX) files, completion ports, mappings
 
 target_compile_features(gfx_assets PUBLIC cxx_std_23)
 target_link_libraries(gfx_assets
     PUBLIC gfx::core gfx::profiler
-    PRIVATE gfx::project_options)
+    # xxHash before LZ4: LZ4's lib/ holds an older xxhash.h of its own, and include directories follow this order.
+    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})

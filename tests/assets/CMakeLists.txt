@@ -4,6 +4,14 @@ gfx_add_test(gfx_assets_tests
         foundation_test.cpp
         manager_test.cpp
         concurrency_test.cpp
+        storage_test.cpp
+    MODULES assets_test_support.cppm
+    LIBRARIES gfx::assets)
+
+# The storage layer's readers under a deterministic mutation fuzzer (400 mutations per seed here; GFX_FUZZ_ITERATIONS=40000
+# for a long campaign).
+gfx_add_test(gfx_assets_fuzz_tests
+    SOURCES fuzz_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
 

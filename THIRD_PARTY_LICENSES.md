@@ -39,6 +39,14 @@ the fonts are listed separately.
 On this machine, MSYS2 provides Vulkan-Headers, Vulkan Memory Allocator, SPIRV-Cross, glslang and SPIRV-Tools
 (the same projects, licensed the same way); volk and the RenderDoc header are always fetched.
 
+### The asset libraries (`gfx::assets`)
+
+| Component | Version | License | Copyright | Notes |
+|---|---|---|---|---|
+| [zstd](https://github.com/facebook/zstd) | 1.5.7 | BSD-3-Clause (dual-licensed with GPL-2.0; gfx uses the BSD license) | Meta Platforms, Inc. and affiliates | Pack chunks (cold data) |
+| [LZ4](https://github.com/lz4/lz4) (the library, `lib/`) | 1.10.0 | BSD-2-Clause | 2011-2024 Yann Collet | Pack chunks (latency-critical data); the GPL-2.0 command-line program is not built |
+| [xxHash](https://github.com/Cyan4973/xxHash) (the library) | 0.8.3 | BSD-2-Clause | 2012-2024 Yann Collet | XXH3 checksums and path hashes; the GPL-2.0 command-line program is not built |
+
 ### The platform library (`gfx::platform`)
 
 | Component | Version | License | Copyright | Notes |

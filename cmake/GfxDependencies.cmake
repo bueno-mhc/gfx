@@ -604,6 +604,46 @@ function(gfx_require_zstd)
     message(STATUS "gfx: zstd 1.5.7 fetched and built as a static library")
 endfunction()
 
+# gfx_require_lz4()
+#   Provides gfx::lz4: the LZ4 library 1.10.0 (lib/: BSD-2-Clause; the command-line program, GPL-2.0, is not built), fast
+#   and high-compression (HC) block compression, for latency-critical chunks of asset packs. Fetched and pinned; its two
+#   sources compiled here as a static library.
+function(gfx_require_lz4)
+    if(TARGET gfx::lz4)
+        return()
+    endif()
+    FetchContent_Declare(gfx_lz4
+        URL https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz
+        URL_HASH SHA256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_lz4)
+    add_library(gfx_lz4 STATIC ${gfx_lz4_SOURCE_DIR}/lib/lz4.c ${gfx_lz4_SOURCE_DIR}/lib/lz4hc.c)
+    add_library(gfx::lz4 ALIAS gfx_lz4)
+    target_include_directories(gfx_lz4 SYSTEM PUBLIC ${gfx_lz4_SOURCE_DIR}/lib)
+    set_target_properties(gfx_lz4 PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: LZ4 1.10.0 fetched and built as a static library")
+endfunction()
+
+# gfx_require_xxhash()
+#   Provides gfx::xxhash: xxHash 0.8.3 (the library: BSD-2-Clause; the command-line program, GPL-2.0, is not built), XXH3
+#   checksums and hashes of asset packs at run time (core's constexpr xxhash64 stays for compile-time checks). Fetched and
+#   pinned; xxhash.c compiled here as a static library.
+function(gfx_require_xxhash)
+    if(TARGET gfx::xxhash)
+        return()
+    endif()
+    FetchContent_Declare(gfx_xxhash
+        URL https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz
+        URL_HASH SHA256=aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_xxhash)
+    add_library(gfx_xxhash STATIC ${gfx_xxhash_SOURCE_DIR}/xxhash.c)
+    add_library(gfx::xxhash ALIAS gfx_xxhash)
+    target_include_directories(gfx_xxhash SYSTEM PUBLIC ${gfx_xxhash_SOURCE_DIR})
+    set_target_properties(gfx_xxhash PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: xxHash 0.8.3 fetched and built as a static library")
+endfunction()
+
 # gfx_require_google_benchmark()
 #   Provides gfx::google_benchmark: Google Benchmark 1.9.5 (Apache-2.0), the micro benchmarks' harness (asset manager,
 #   docs/asset-manager-design.md §12). Fetched and pinned, built static without its own tests, installation or -Werror.

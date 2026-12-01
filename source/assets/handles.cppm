@@ -41,6 +41,24 @@ struct UntypedAssetTag
 /// @brief Names an asset of any type (bundle members, debug views).
 using UntypedAssetHandle = Handle<UntypedAssetTag>;
 
+/// @brief Tag of IoFile.
+struct IoFileTag
+{
+    static constexpr std::string_view NAME = "IoFile";
+};
+
+/// @brief Names a file opened by an IO backend.
+using IoFile = Handle<IoFileTag>;
+
+/// @brief Tag of MountHandle.
+struct MountTag
+{
+    static constexpr std::string_view NAME = "Mount";
+};
+
+/// @brief Names a mount of a virtual filesystem.
+using MountHandle = Handle<MountTag>;
+
 // ================================================================================================= GUIDs
 
 /// @brief The stable identity of an asset: 128 bits, the nil GUID (all zero) naming nothing.
@@ -192,3 +210,5 @@ struct std::formatter<gfx::assets::AssetGuid, char> : std::formatter<std::string
 
 // The untyped asset handle instantiated here, once (CLAUDE.md §6, defect 13).
 template class gfx::Handle<gfx::assets::UntypedAssetTag>;
+template class gfx::Handle<gfx::assets::IoFileTag>;
+template class gfx::Handle<gfx::assets::MountTag>;

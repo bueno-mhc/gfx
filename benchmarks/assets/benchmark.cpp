@@ -290,6 +290,124 @@ pump_with_100000_live_assets(benchmark::State& state)
 }
 BENCHMARK(pump_with_100000_live_assets)->UseManualTime()->Unit(benchmark::kMicrosecond);
 
+// ================================================================================================= Storage
+
+/// @p size bytes of text-like data (compressible like most cooked assets' metadata and meshes).
+auto
+compressible(std::size_t size) -> std::vector<std::byte>
+{
+    static constexpr std::string_view WORDS[] = {"vertex ", "index ", "normal ", "cluster ", "page ", "tile ", "cell ", "mip "};
+    std::vector<std::byte> bytes;
+    bytes.reserve(size);
+    std::mt19937_64 random{3};
+    while (bytes.size() < size)
+    {
+        for (const char character : WORDS[random() % std::size(WORDS)])
+        {
+            if (bytes.size() < size)
+            {
+                bytes.push_back(static_cast<std::byte>(character));
+            }
+        }
+    }
+    return bytes;
+}
+
+void
+checksum_xxh3(benchmark::State& state)
+{
+    // XXH3 over 1 MiB: bytes a second.
+    const std::vector<std::byte> bytes = compressible(1024 * 1024);
+    for (auto _ : state)
+    {
+        std::uint64_t hash = xxh3_64(bytes);
+        benchmark::DoNotOptimize(hash);
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) * static_cast<std::int64_t>(bytes.size()));
+}
+BENCHMARK(checksum_xxh3);
+
+void
+decompress_chunk(benchmark::State& state)
+{
+    // One chunk of state.range(1) KiB decompressed (zstd level 3 or LZ4 fast): uncompressed bytes a second.
+    const auto kind = static_cast<CompressionKind>(state.range(0));
+    const std::vector<std::byte> input = compressible(static_cast<std::size_t>(state.range(1)) * 1024);
+    std::vector<std::byte> stored(compress_bound(kind, input.size()));
+    stored.resize(compress(kind, kind == CompressionKind::ZSTD ? 3 : 0, input, stored));
+    std::vector<std::byte> output(input.size());
+    for (auto _ : state)
+    {
+        bool decompressed = decompress(kind, stored, output);
+        benchmark::DoNotOptimize(decompressed);
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) * static_cast<std::int64_t>(input.size()));
+    state.counters["ratio"] = static_cast<double>(input.size()) / static_cast<double>(stored.size());
+}
+BENCHMARK(decompress_chunk)
+    ->ArgsProduct({{static_cast<std::int64_t>(CompressionKind::ZSTD), static_cast<std::int64_t>(CompressionKind::LZ4)}, {64, 128, 256}})
+    ->ArgNames({"kind", "KiB"});
+
+void
+pack_lookup(benchmark::State& state)
+{
+    // A GUID found among 100 000 entries of a pack (binary search over the records).
+    std::vector<std::byte> pack;
+    {
+        PackWriter writer{pack, {.entry_alignment = 16}};
+        const std::array<std::byte, 16> bytes{};
+        for (std::uint64_t number = 0; number < 100000; ++number)
+        {
+            writer.add({.guid = guid(number), .type = asset_type_id<Number>(), .compression = CompressionKind::NONE, .bytes = bytes});
+        }
+        static_cast<void>(writer.finish());
+    }
+    const PackView view = *PackView::parse(pack);
+    std::mt19937_64 random{4};
+    for (auto _ : state)
+    {
+        std::optional<std::uint32_t> found = view.find({.guid = guid(random() % 100000)});
+        benchmark::DoNotOptimize(found);
+    }
+}
+BENCHMARK(pack_lookup);
+
+void
+path_normalization(benchmark::State& state)
+{
+    // A typical cooked path (backslashes, upper case, eight segments) normalized into a buffer.
+    std::array<char, MAXIMUM_ASSET_PATH_BYTES> output{};
+    const std::string_view valid = "Content\\Worlds\\Island\\Cells\\Cell_0042_0017\\Props\\Rock_Large_03.MESH";
+    for (auto _ : state)
+    {
+        std::expected<std::size_t, PathProblem> length = normalize_path(valid, output);
+        benchmark::DoNotOptimize(length);
+    }
+}
+BENCHMARK(path_normalization);
+
+void
+read_planning(benchmark::State& state)
+{
+    // 1 000 ranges of 4 files in random order planned into merged reads.
+    std::mt19937_64 random{5};
+    std::vector<ReadRange> source(1000);
+    for (std::uint32_t index = 0; index < source.size(); ++index)
+    {
+        source[index] = ReadRange{.offset = random() % (1ULL << 30U), .size = 4096 + random() % 200000, .index = index};
+    }
+    std::vector<ReadRange> ranges(source.size());
+    std::vector<PlannedRead> reads(source.size());
+    for (auto _ : state)
+    {
+        std::ranges::copy(source, ranges.begin());
+        std::size_t planned = plan_reads(ranges, {.alignment = 4096}, reads);
+        benchmark::DoNotOptimize(planned);
+    }
+    state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) * 1000);
+}
+BENCHMARK(read_planning);
+
 } // namespace
 
 BENCHMARK_MAIN();
