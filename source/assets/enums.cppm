@@ -589,6 +589,12 @@ inline constexpr int TEXTURE_SUPERCOMPRESSION_LEVEL = 10;
 ///        on the number of threads).
 inline constexpr std::uint32_t TEXTURE_ENCODE_BAND_BLOCK_ROWS = 16;
 
+/// @brief The `format` of `.meta` sidecars.
+inline constexpr std::string_view ASSET_META_FORMAT = "gfx.asset.meta";
+
+/// @brief The `version` of `.meta` sidecars this library writes (and the newest it reads).
+inline constexpr std::int64_t ASSET_META_VERSION = 1;
+
 /// @brief The KTXwriter of cooked textures (libktx adds its own version).
 inline constexpr std::string_view TEXTURE_WRITER = "gfx asset cooker";
 

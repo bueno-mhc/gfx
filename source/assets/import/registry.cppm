@@ -79,6 +79,10 @@ public:
     ///        one (std::nullopt when none recognizes it).
     [[nodiscard]] auto kind_of(const ByteSource& source) const noexcept -> std::optional<ImportKind>;
 
+    /// @brief The importers of @p kind in the order they are tried, as text ("identifier version library library_version;"
+    ///        each): part of derived-data cache keys, so adding, removing, reordering or upgrading one cooks again.
+    [[nodiscard]] auto fingerprint(ImportKind kind) const -> std::string;
+
 private:
     /// Probes, orders and tries the candidates of one kind.
     template<class Imported, class Settings>

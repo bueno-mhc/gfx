@@ -138,6 +138,10 @@ them into the runtime's formats. Programs contain what it cooks, not its code, u
 |---|---|---|---|---|
 | [DirectXTex](https://github.com/microsoft/DirectXTex) | may2026 | MIT | Microsoft Corporation | DDS, TGA and HDR reading, mip levels, BC1–BC7 encoding (built without OpenMP, Direct3D or WIC use) |
 | [DirectXMath](https://github.com/microsoft/DirectXMath) | jun2026 | MIT | Microsoft Corporation | Headers DirectXTex needs |
+| [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr) | 3.4.19 | BSD-3-Clause | Contributors to the OpenEXR Project | EXR reading (built without tools, examples or tests) |
+| [Imath](https://github.com/AcademySoftwareFoundation/Imath) | 3.2.2 | BSD-3-Clause | Contributors to the OpenEXR Project | OpenEXR's math and half floats |
+| [libdeflate](https://github.com/ebiggers/libdeflate) (in OpenEXR) | 1.25 | MIT | 2016 Eric Biggers, 2024 Google LLC | OpenEXR's ZIP compression |
+| [OpenJPH](https://github.com/aous72/OpenJPH) (in OpenEXR) | 0.31 | BSD-2-Clause | 2019 Aous Naman, Kakadu Software Pty Ltd, The University of New South Wales | OpenEXR's HTJ2K compression |
 | stb_image | 2.30 | as above | as above | PNG, JPEG, TGA, BMP, HDR |
 | glslang, SPIRV-Cross | as above | as above | as above | GLSL and HLSL to SPIR-V, reflection |
 | nlohmann/json | as above | as above | as above | Canonical JSON blobs |

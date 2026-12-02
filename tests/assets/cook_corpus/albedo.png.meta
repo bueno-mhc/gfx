@@ -1,0 +1,9 @@
+{
+  "format": "gfx.asset.meta",
+  "version": 1,
+  "guid": "3f1c9a2e-6b4d-4c8e-9a10-2b3c4d5e6f70",
+  "cook": {"quality": "FAST"},
+  "variants": [
+    {"variant": 1, "drop_mip_levels": 1}
+  ]
+}

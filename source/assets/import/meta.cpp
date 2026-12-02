@@ -1,0 +1,543 @@
+// `.meta` sidecars: JSON flattened by nlohmann/json (json_canonical.cpp) into (path, value) leaves read here field by field;
+// written back with only what differs from the defaults.
+module;
+
+#include "json_canonical.hpp"
+
+module gfx.assets.import;
+
+import std;
+import gfx.core.enums;
+import gfx.assets.enums;
+
+namespace gfx::assets
+{
+
+namespace
+{
+
+/// One leaf of a sidecar.
+struct Leaf
+{
+    std::string path{};
+    int kind = GFX_JSON_NULL;
+    std::string value{};
+};
+
+/// A field that is wrong.
+[[nodiscard]] auto
+wrong(const Leaf& leaf,
+      std::string_view expectation) -> std::unexpected<ImportError>
+{
+    return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("'{}': {} expected", leaf.path, expectation));
+}
+
+/// The string of @p leaf.
+[[nodiscard]] auto
+read_string(const Leaf& leaf) -> std::expected<std::string, ImportError>
+{
+    if (leaf.kind != GFX_JSON_STRING)
+    {
+        return wrong(leaf, "a string");
+    }
+    return leaf.value;
+}
+
+/// The boolean of @p leaf.
+[[nodiscard]] auto
+read_boolean(const Leaf& leaf) -> std::expected<bool, ImportError>
+{
+    if (leaf.kind != GFX_JSON_BOOLEAN)
+    {
+        return wrong(leaf, "true or false");
+    }
+    return leaf.value == "true";
+}
+
+/// The integer of @p leaf within [@p minimum, @p maximum].
+[[nodiscard]] auto
+read_integer(const Leaf& leaf,
+             std::int64_t minimum,
+             std::int64_t maximum) -> std::expected<std::int64_t, ImportError>
+{
+    std::int64_t value = 0;
+    const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), value);
+    if (leaf.kind != GFX_JSON_INTEGER || problem != std::errc{} || end != leaf.value.data() + leaf.value.size() || value < minimum || value > maximum)
+    {
+        return wrong(leaf, std::format("an integer from {} to {}", minimum, maximum));
+    }
+    return value;
+}
+
+/// The enumerator of @p leaf (its name).
+template<class Enumeration>
+[[nodiscard]] auto
+read_enumerator(const Leaf& leaf) -> std::expected<Enumeration, ImportError>
+{
+    const std::optional<Enumeration> value = leaf.kind == GFX_JSON_STRING ? from_string<Enumeration>(leaf.value) : std::nullopt;
+    if (!value)
+    {
+        std::string names;
+        for (const auto& entry : EnumerationTraits<Enumeration>::NAMES)
+        {
+            names += names.empty() ? "" : ", ";
+            names += entry.name;
+        }
+        return wrong(leaf, std::format("one of {}", names));
+    }
+    return *value;
+}
+
+/// @p text as a JSON string (quoted, escaped).
+[[nodiscard]] auto
+json_string(std::string_view text) -> std::string
+{
+    std::string quoted = "\"";
+    for (const char character : text)
+    {
+        switch (character)
+        {
+            case '"':
+                quoted += "\\\"";
+                break;
+            case '\\':
+                quoted += "\\\\";
+                break;
+            case '\n':
+                quoted += "\\n";
+                break;
+            case '\t':
+                quoted += "\\t";
+                break;
+            case '\r':
+                quoted += "\\r";
+                break;
+            default:
+                if (static_cast<unsigned char>(character) < 0x20)
+                {
+                    quoted += std::format("\\u{:04x}", static_cast<unsigned>(static_cast<unsigned char>(character)));
+                }
+                else
+                {
+                    quoted += character;
+                }
+        }
+    }
+    return quoted + "\"";
+}
+
+/// Applies the leaf @p leaf (its path split into @p parts) to @p meta.
+[[nodiscard]] auto
+apply(AssetMeta& meta,
+      const Leaf& leaf,
+      const std::vector<std::string_view>& parts,
+      bool& has_format,
+      bool& has_version,
+      bool& has_guid) -> std::expected<void, ImportError>
+{
+    // Containers left empty ({} or []) are allowed where a container belongs.
+    const std::string_view head = parts[0];
+    if (leaf.kind == GFX_JSON_EMPTY)
+    {
+        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "variants")
+                                                  : (parts.size() == 2 && head == "shader" && parts[1] == "definitions");
+        return container ? std::expected<void, ImportError>{} : std::expected<void, ImportError>{wrong(leaf, "a value")};
+    }
+    const auto set = [](auto& target, auto read) -> std::expected<void, ImportError>
+    {
+        auto value = read();
+        if (!value)
+        {
+            return std::unexpected(value.error());
+        }
+        target = std::move(*value);
+        return {};
+    };
+    if (parts.size() == 1)
+    {
+        if (head == "format")
+        {
+            if (leaf.kind != GFX_JSON_STRING || leaf.value != ASSET_META_FORMAT)
+            {
+                return wrong(leaf, std::format("\"{}\"", ASSET_META_FORMAT));
+            }
+            has_format = true;
+            return {};
+        }
+        if (head == "version")
+        {
+            const std::expected<std::int64_t, ImportError> version = read_integer(leaf, 1, ASSET_META_VERSION);
+            has_version = version.has_value();
+            return version ? std::expected<void, ImportError>{} : std::unexpected(version.error());
+        }
+        if (head == "guid")
+        {
+            const std::optional<AssetGuid> guid = leaf.kind == GFX_JSON_STRING ? AssetGuid::parse(leaf.value) : std::nullopt;
+            if (!guid || !*guid)
+            {
+                return wrong(leaf, "a GUID (8-4-4-4-12 hexadecimal digits, not nil)");
+            }
+            meta.guid = *guid;
+            has_guid = true;
+            return {};
+        }
+        if (head == "importer")
+        {
+            return set(meta.importer, [&] { return read_string(leaf); });
+        }
+    }
+    else if (parts.size() == 2 && head == "texture")
+    {
+        if (parts[1] == "color_space")
+        {
+            return set(meta.texture.color_space, [&] -> std::expected<std::optional<TextureColorSpace>, ImportError> {
+                const std::expected<TextureColorSpace, ImportError> space = read_enumerator<TextureColorSpace>(leaf);
+                return space ? std::expected<std::optional<TextureColorSpace>, ImportError>{*space} : std::unexpected(space.error());
+            });
+        }
+        if (parts[1] == "keep_channels")
+        {
+            return set(meta.texture.keep_channels, [&] { return read_boolean(leaf); });
+        }
+    }
+    else if (parts.size() == 2 && head == "cook")
+    {
+        if (parts[1] == "encoding")
+        {
+            return set(meta.cook.encoding, [&] { return read_enumerator<TextureEncoding>(leaf); });
+        }
+        if (parts[1] == "content")
+        {
+            return set(meta.cook.content, [&] { return read_enumerator<TextureContent>(leaf); });
+        }
+        if (parts[1] == "generate_mipmaps")
+        {
+            return set(meta.cook.generate_mipmaps, [&] { return read_boolean(leaf); });
+        }
+        if (parts[1] == "filter")
+        {
+            return set(meta.cook.filter, [&] { return read_enumerator<MipmapFilter>(leaf); });
+        }
+        if (parts[1] == "quality")
+        {
+            return set(meta.cook.quality, [&] { return read_enumerator<BlockCompressionQuality>(leaf); });
+        }
+        if (parts[1] == "supercompression_level")
+        {
+            return set(meta.cook.supercompression_level, [&] -> std::expected<int, ImportError> {
+                const std::expected<std::int64_t, ImportError> level = read_integer(leaf, 0, 22);
+                return level ? std::expected<int, ImportError>{static_cast<int>(*level)} : std::unexpected(level.error());
+            });
+        }
+    }
+    else if (head == "shader" && parts.size() >= 2)
+    {
+        if (parts.size() == 2 && parts[1] == "stage")
+        {
+            return set(meta.shader.stage, [&] -> std::expected<std::optional<ShaderAssetStage>, ImportError> {
+                const std::expected<ShaderAssetStage, ImportError> stage = read_enumerator<ShaderAssetStage>(leaf);
+                return stage ? std::expected<std::optional<ShaderAssetStage>, ImportError>{*stage} : std::unexpected(stage.error());
+            });
+        }
+        if (parts.size() == 2 && parts[1] == "language")
+        {
+            return set(meta.shader.language, [&] { return read_enumerator<ShaderSourceLanguage>(leaf); });
+        }
+        if (parts.size() == 2 && parts[1] == "entry_point")
+        {
+            return set(meta.shader.entry_point, [&] { return read_string(leaf); });
+        }
+        if (parts.size() == 2 && parts[1] == "debug_information")
+        {
+            return set(meta.shader.debug_information, [&] { return read_boolean(leaf); });
+        }
+        if (parts.size() == 3 && parts[1] == "definitions")
+        {
+            const std::expected<std::string, ImportError> value = read_string(leaf);
+            if (!value)
+            {
+                return std::unexpected(value.error());
+            }
+            meta.shader.definitions.push_back(ShaderDefinition{.name = std::string{parts[2]}, .value = *value});
+            return {};
+        }
+    }
+    else if (parts.size() == 2 && head == "blob" && parts[1] == "schema")
+    {
+        return set(meta.blob.schema, [&] { return read_string(leaf); });
+    }
+    else if (parts.size() == 3 && head == "variants")
+    {
+        std::size_t index = 0;
+        const auto [end, problem] = std::from_chars(parts[1].data(), parts[1].data() + parts[1].size(), index);
+        if (problem != std::errc{} || end != parts[1].data() + parts[1].size() || index > 1024)
+        {
+            return wrong(leaf, "a variant index");
+        }
+        if (meta.variants.size() <= index)
+        {
+            meta.variants.resize(index + 1, AssetVariantMeta{.variant = 0});
+        }
+        AssetVariantMeta& variant = meta.variants[index];
+        if (parts[2] == "variant")
+        {
+            return set(variant.variant, [&] -> std::expected<std::uint32_t, ImportError> {
+                const std::expected<std::int64_t, ImportError> number = read_integer(leaf, 1, std::numeric_limits<std::uint32_t>::max());
+                return number ? std::expected<std::uint32_t, ImportError>{static_cast<std::uint32_t>(*number)} : std::unexpected(number.error());
+            });
+        }
+        if (parts[2] == "source")
+        {
+            return set(variant.source, [&] { return read_string(leaf); });
+        }
+        if (parts[2] == "drop_mip_levels")
+        {
+            return set(variant.drop_mip_levels, [&] -> std::expected<std::uint32_t, ImportError> {
+                const std::expected<std::int64_t, ImportError> levels = read_integer(leaf, 0, 31);
+                return levels ? std::expected<std::uint32_t, ImportError>{static_cast<std::uint32_t>(*levels)} : std::unexpected(levels.error());
+            });
+        }
+    }
+    return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("'{}': unknown field", leaf.path));
+}
+
+} // namespace
+
+auto
+parse_meta(std::string_view text) -> std::expected<AssetMeta, ImportError>
+{
+    // Flattened into leaves, each applied; then what must be there and what must not repeat.
+    std::vector<Leaf> leaves;
+    std::array<char, 512> error{};
+    const int status = gfx_flatten_json(text.data(), text.size(), 16, &leaves,
+                                        [](void* context, const char* path, unsigned long long path_length, int kind, const char* value, unsigned long long value_length)
+                                        {
+                                            static_cast<std::vector<Leaf>*>(context)->push_back(
+                                                Leaf{.path = std::string{path, static_cast<std::size_t>(path_length)},
+                                                     .kind = kind,
+                                                     .value = std::string{value, static_cast<std::size_t>(value_length)}});
+                                        },
+                                        error.data(), error.size());
+    if (status != 0)
+    {
+        return import_failure(status == 1 ? ImportErrorCode::CORRUPT : ImportErrorCode::INVALID_CONTENT, std::format("not a sidecar: {}", error.data()));
+    }
+    AssetMeta meta{};
+    bool has_format = false;
+    bool has_version = false;
+    bool has_guid = false;
+    for (const Leaf& leaf : leaves)
+    {
+        if (leaf.path.empty())
+        {
+            return import_failure(ImportErrorCode::INVALID_CONTENT, "a sidecar is a JSON object");
+        }
+        std::vector<std::string_view> parts;
+        for (const auto part : std::views::split(std::string_view{leaf.path}, '/'))
+        {
+            parts.emplace_back(part.begin(), part.end());
+        }
+        const std::expected<void, ImportError> applied = apply(meta, leaf, parts, has_format, has_version, has_guid);
+        if (!applied)
+        {
+            return std::unexpected(applied.error());
+        }
+    }
+    if (!has_format || !has_version || !has_guid)
+    {
+        return import_failure(ImportErrorCode::INVALID_CONTENT, "a sidecar needs 'format', 'version' and 'guid'");
+    }
+    std::set<std::uint32_t> numbers;
+    for (std::size_t index = 0; index < meta.variants.size(); ++index)
+    {
+        if (meta.variants[index].variant == 0 || !numbers.insert(meta.variants[index].variant).second)
+        {
+            return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("'variants/{}': a distinct 'variant' from 1 up is needed", index));
+        }
+    }
+    std::ranges::sort(meta.shader.definitions, {}, &ShaderDefinition::name);
+    return meta;
+}
+
+auto
+format_meta(const AssetMeta& meta) -> std::string
+{
+    // Fixed field order; objects written only when one of their fields differs from its default.
+    const AssetMeta defaults{};
+    std::vector<std::string> sections;
+    sections.push_back(std::format("  \"format\": {},\n  \"version\": {},\n  \"guid\": \"{}\"", json_string(ASSET_META_FORMAT), ASSET_META_VERSION, meta.guid));
+    if (!meta.importer.empty())
+    {
+        sections.push_back(std::format("  \"importer\": {}", json_string(meta.importer)));
+    }
+    const auto object = [&](std::string_view name, const std::vector<std::string>& fields)
+    {
+        if (!fields.empty())
+        {
+            std::string joined;
+            for (const std::string& field : fields)
+            {
+                joined += joined.empty() ? field : ", " + field;
+            }
+            sections.push_back(std::format("  \"{}\": {{{}}}", name, joined));
+        }
+    };
+    std::vector<std::string> texture;
+    if (meta.texture.color_space)
+    {
+        texture.push_back(std::format("\"color_space\": \"{}\"", to_string(*meta.texture.color_space)));
+    }
+    if (meta.texture.keep_channels != defaults.texture.keep_channels)
+    {
+        texture.push_back(std::format("\"keep_channels\": {}", meta.texture.keep_channels));
+    }
+    object("texture", texture);
+    std::vector<std::string> cook;
+    if (meta.cook.encoding != defaults.cook.encoding)
+    {
+        cook.push_back(std::format("\"encoding\": \"{}\"", to_string(meta.cook.encoding)));
+    }
+    if (meta.cook.content != defaults.cook.content)
+    {
+        cook.push_back(std::format("\"content\": \"{}\"", to_string(meta.cook.content)));
+    }
+    if (meta.cook.generate_mipmaps != defaults.cook.generate_mipmaps)
+    {
+        cook.push_back(std::format("\"generate_mipmaps\": {}", meta.cook.generate_mipmaps));
+    }
+    if (meta.cook.filter != defaults.cook.filter)
+    {
+        cook.push_back(std::format("\"filter\": \"{}\"", to_string(meta.cook.filter)));
+    }
+    if (meta.cook.quality != defaults.cook.quality)
+    {
+        cook.push_back(std::format("\"quality\": \"{}\"", to_string(meta.cook.quality)));
+    }
+    if (meta.cook.supercompression_level != defaults.cook.supercompression_level)
+    {
+        cook.push_back(std::format("\"supercompression_level\": {}", meta.cook.supercompression_level));
+    }
+    object("cook", cook);
+    std::vector<std::string> shader;
+    if (meta.shader.stage)
+    {
+        shader.push_back(std::format("\"stage\": \"{}\"", to_string(*meta.shader.stage)));
+    }
+    if (meta.shader.language != defaults.shader.language)
+    {
+        shader.push_back(std::format("\"language\": \"{}\"", to_string(meta.shader.language)));
+    }
+    if (meta.shader.entry_point != defaults.shader.entry_point)
+    {
+        shader.push_back(std::format("\"entry_point\": {}", json_string(meta.shader.entry_point)));
+    }
+    if (!meta.shader.definitions.empty())
+    {
+        std::vector<ShaderDefinition> definitions = meta.shader.definitions;
+        std::ranges::sort(definitions, {}, &ShaderDefinition::name);
+        std::string list;
+        for (const ShaderDefinition& definition : definitions)
+        {
+            list += std::format("{}{}: {}", list.empty() ? "" : ", ", json_string(definition.name), json_string(definition.value));
+        }
+        shader.push_back(std::format("\"definitions\": {{{}}}", list));
+    }
+    if (meta.shader.debug_information != defaults.shader.debug_information)
+    {
+        shader.push_back(std::format("\"debug_information\": {}", meta.shader.debug_information));
+    }
+    object("shader", shader);
+    std::vector<std::string> blob;
+    if (meta.blob.schema != defaults.blob.schema)
+    {
+        blob.push_back(std::format("\"schema\": {}", json_string(meta.blob.schema)));
+    }
+    object("blob", blob);
+    if (!meta.variants.empty())
+    {
+        std::string list;
+        for (const AssetVariantMeta& variant : meta.variants)
+        {
+            std::string fields = std::format("\"variant\": {}", variant.variant);
+            if (!variant.source.empty())
+            {
+                fields += std::format(", \"source\": {}", json_string(variant.source));
+            }
+            if (variant.drop_mip_levels != 0)
+            {
+                fields += std::format(", \"drop_mip_levels\": {}", variant.drop_mip_levels);
+            }
+            list += std::format("{}\n    {{{}}}", list.empty() ? "" : ",", fields);
+        }
+        sections.push_back(std::format("  \"variants\": [{}\n  ]", list));
+    }
+    std::string text = "{\n";
+    for (std::size_t index = 0; index < sections.size(); ++index)
+    {
+        text += sections[index] + (index + 1 < sections.size() ? ",\n" : "\n");
+    }
+    return text + "}\n";
+}
+
+auto
+meta_path(std::string_view source) -> std::string
+{
+    return std::string{source} + ".meta";
+}
+
+auto
+generate_asset_guid() -> AssetGuid
+{
+    // 122 random bits, the version (4) and variant (RFC 4122) bits set.
+    static std::mutex mutex;
+    static std::mt19937_64 generator{[] {
+        std::random_device device;
+        std::seed_seq seed{device(), device(), device(), device(), device(), device(), device(), device()};
+        return std::mt19937_64{seed};
+    }()};
+    const std::scoped_lock lock{mutex};
+    std::uint64_t high = generator();
+    std::uint64_t low = generator();
+    high = (high & ~0xF000ULL) | 0x4000ULL;
+    low = (low & ~(0xC0ULL << 56U)) | (0x80ULL << 56U);
+    return AssetGuid{high, low};
+}
+
+auto
+settings_text(const AssetMeta& meta,
+              ImportKind kind) -> std::string
+{
+    // Every setting of the kind, defaults included, in a fixed order.
+    std::string text = std::format("importer={};", meta.importer);
+    switch (kind)
+    {
+        case ImportKind::TEXTURE:
+            text += std::format("color_space={};keep_channels={};encoding={};content={};generate_mipmaps={};filter={};quality={};supercompression_level={};",
+                                meta.texture.color_space ? std::string{to_string(*meta.texture.color_space)} : std::string{"DEFAULT"},
+                                meta.texture.keep_channels, to_string(meta.cook.encoding), to_string(meta.cook.content), meta.cook.generate_mipmaps,
+                                to_string(meta.cook.filter), to_string(meta.cook.quality), meta.cook.supercompression_level);
+            break;
+        case ImportKind::SHADER:
+        {
+            text += std::format("stage={};language={};entry_point={};debug_information={};",
+                                meta.shader.stage ? std::string{to_string(*meta.shader.stage)} : std::string{"FROM_EXTENSION"},
+                                to_string(meta.shader.language), meta.shader.entry_point, meta.shader.debug_information);
+            std::vector<ShaderDefinition> definitions = meta.shader.definitions;
+            std::ranges::sort(definitions, {}, &ShaderDefinition::name);
+            for (const ShaderDefinition& definition : definitions)
+            {
+                text += std::format("define {}={};", definition.name, definition.value);
+            }
+            break;
+        }
+        case ImportKind::BLOB:
+            text += std::format("schema={};", meta.blob.schema);
+            break;
+        default:
+            text += std::format("kind={};", to_string(kind));
+            break;
+    }
+    return text;
+}
+
+} // namespace gfx::assets

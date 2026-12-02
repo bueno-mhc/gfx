@@ -1,0 +1,73 @@
+/// @file meta.cppm
+/// @brief `.meta` sidecars: beside each source file `<source>.meta` (JSON) holds what identifies and cooks it — its GUID
+///        (kept when the source moves: the sidecar moves with it), an importer pin, the settings of its kind, its variants.
+///
+/// @code{.json}
+/// {
+///   "format": "gfx.asset.meta",
+///   "version": 1,
+///   "guid": "0f8e2a4c-5b6d-4e7f-8091-a2b3c4d5e6f7",
+///   "importer": "texture.directxtex",
+///   "texture": {"color_space": "LINEAR", "keep_channels": true},
+///   "cook": {"encoding": "BC5", "content": "NORMAL_MAP", "filter": "CUBIC", "quality": "FAST", "supercompression_level": 19},
+///   "shader": {"stage": "FRAGMENT", "language": "HLSL", "entry_point": "main", "definitions": {"QUALITY": "2"}, "debug_information": false},
+///   "blob": {"schema": "level"},
+///   "variants": [{"variant": 1, "drop_mip_levels": 1}, {"variant": 2, "source": "albedo_fr.png"}]
+/// }
+/// @endcode
+///
+/// Every field but `format`, `version` and `guid` may be left out (its default); unknown fields are errors, named by their
+/// path. Enumerations are written by their enumerators' names. format_meta() writes only what differs from the defaults.
+export module gfx.assets.import:meta;
+
+import std;
+import gfx.assets;
+import :context;
+import :imported;
+
+export namespace gfx::assets
+{
+
+/// @brief A variant of an asset beside its base (variant 0): another source, or fewer texture levels (a lower quality tier).
+struct AssetVariantMeta
+{
+    std::uint32_t variant = 1;         ///< Its number (1 and up).
+    std::string source{};              ///< Its own source, relative to the asset's directory (empty: the asset's).
+    std::uint32_t drop_mip_levels = 0; ///< Texture levels dropped from the top after cooking.
+
+    [[nodiscard]] auto operator==(const AssetVariantMeta&) const -> bool = default;
+};
+
+/// @brief What a sidecar says (see the file's description).
+struct AssetMeta
+{
+    AssetGuid guid{};                          ///< The asset's GUID (not nil).
+    std::string importer{};                    ///< The importer pinned (empty: chosen by probing).
+    TextureImportSettings texture{};           ///< How a texture is imported.
+    TextureCookSettings cook{};                ///< How a texture is cooked.
+    ShaderImportSettings shader{};             ///< How a shader is imported.
+    BlobImportSettings blob{};                 ///< How a blob is imported.
+    std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
+
+    [[nodiscard]] auto operator==(const AssetMeta&) const -> bool = default;
+};
+
+/// @brief Reads a sidecar's text: INVALID_CONTENT naming the field that is wrong (unknown, of the wrong kind, out of range,
+///        missing), CORRUPT when it is not JSON.
+[[nodiscard]] auto parse_meta(std::string_view text) -> std::expected<AssetMeta, ImportError>;
+
+/// @brief The text of @p meta's sidecar (the fields that differ from the defaults; the same text for the same meta).
+[[nodiscard]] auto format_meta(const AssetMeta& meta) -> std::string;
+
+/// @brief The sidecar of the source @p source: `<source>.meta`.
+[[nodiscard]] auto meta_path(std::string_view source) -> std::string;
+
+/// @brief A new random GUID (RFC 4122 version 4).
+[[nodiscard]] auto generate_asset_guid() -> AssetGuid;
+
+/// @brief The settings an import and cook of @p kind uses, as canonical text (part of the derived-data cache key): the pin
+///        and the settings of that kind, defaults included.
+[[nodiscard]] auto settings_text(const AssetMeta& meta,
+                                 ImportKind kind) -> std::string;
+
+} // namespace gfx::assets

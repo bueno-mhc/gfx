@@ -719,6 +719,40 @@ function(gfx_require_directxtex)
     message(STATUS "gfx: DirectXTex may2026 (+ DirectXMath jun2026) fetched and built as a static library")
 endfunction()
 
+# gfx_require_openexr()
+#   Provides gfx::openexr: OpenEXR 3.4.19 (BSD-3-Clause; its vendored libdeflate: MIT, OpenJPH: BSD-2-Clause) and Imath
+#   3.2.2 (BSD-3-Clause), the asset cooker's EXR reader (texture.openexr). Fetched and pinned — Imath declared here first, so
+#   OpenEXR's own unpinned git fetch of it is not used —, built static without tools, examples, tests, Python or installation.
+function(gfx_require_openexr)
+    if(TARGET gfx::openexr)
+        return()
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
+    foreach(_gfx_option IN ITEMS OPENEXR_BUILD_TOOLS OPENEXR_INSTALL_TOOLS OPENEXR_BUILD_EXAMPLES OPENEXR_INSTALL OPENEXR_INSTALL_PKG_CONFIG
+                                 OPENEXR_BUILD_PYTHON OPENEXR_TEST_LIBRARIES OPENEXR_TEST_TOOLS OPENEXR_TEST_PYTHON OPENEXR_BUILD_OSS_FUZZ
+                                 IMATH_INSTALL IMATH_INSTALL_PKG_CONFIG IMATH_INSTALL_TOOLS PYTHON BUILD_WEBSITE OPENEXR_INSTALL_DOCS)
+        set(${_gfx_option} OFF CACHE BOOL "Set by gfx_require_openexr()" FORCE)
+    endforeach()
+    foreach(_gfx_option IN ITEMS OPENEXR_FORCE_INTERNAL_DEFLATE OPENEXR_FORCE_INTERNAL_OPENJPH OPENEXR_FORCE_INTERNAL_IMATH)
+        set(${_gfx_option} ON CACHE BOOL "Set by gfx_require_openexr()" FORCE)
+    endforeach()
+    FetchContent_Declare(Imath
+        URL https://github.com/AcademySoftwareFoundation/Imath/archive/refs/tags/v3.2.2.tar.gz
+        URL_HASH SHA256=b4275d83fb95521510e389b8d13af10298ed5bed1c8e13efd961d91b1105e462
+        SYSTEM)
+    FetchContent_Declare(gfx_openexr
+        URL https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/v3.4.19.tar.gz
+        URL_HASH SHA256=edcab6ca8ccdf69ee8d3efe93f7e31744716c03102aa7497a000a1f22a250754
+        SYSTEM)
+    FetchContent_MakeAvailable(gfx_openexr)
+    _gfx_require_targets("OpenEXR" OpenEXR::OpenEXR)
+    _gfx_exclude_from_modules(OpenEXR OpenEXRCore OpenEXRUtil Iex IlmThread Imath openjph)
+    add_library(gfx_openexr INTERFACE)
+    add_library(gfx::openexr ALIAS gfx_openexr)
+    target_link_libraries(gfx_openexr INTERFACE OpenEXR::OpenEXR)
+    message(STATUS "gfx: OpenEXR 3.4.19 (+ Imath 3.2.2) fetched and built as static libraries")
+endfunction()
+
 # gfx_require_xxhash()
 #   Provides gfx::xxhash: xxHash 0.8.3 (the library: BSD-2-Clause; the command-line program, GPL-2.0, is not built), XXH3
 #   checksums and hashes of asset packs at run time (core's constexpr xxhash64 stays for compile-time checks). Fetched and

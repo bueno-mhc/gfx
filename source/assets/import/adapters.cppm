@@ -7,6 +7,7 @@
 /// | texture.stb_image | stb_image 2.30 (MIT or public domain) | PNG (8 and 16 bits), JPEG, TGA, BMP, Radiance HDR |
 /// | texture.directxtex | DirectXTex may2026 (MIT) | DDS (legacy and DX10 headers: BC1–BC7, uncompressed, arrays, cubes, volumes, mip levels), TGA, Radiance HDR |
 /// | texture.ktx | libktx 4.4.0 (Apache-2.0), through TextureAsset's reader | KTX2 (zstd and zlib supercompression; not Basis Universal) |
+/// | texture.openexr | OpenEXR 3.4.19 (BSD-3-Clause) | OpenEXR (scanlines and tiles, every compression; the first part; not deep data) |
 /// | shader.glslang | glslang + SPIRV-Cross (BSD-3-Clause, Apache-2.0) | GLSL and HLSL (.vert .tesc .tese .geom .frag .comp .task .mesh .rgen .rahit .rchit .rmiss .rint .rcall .glsl .hlsl), includes through the FileSource |
 /// | blob.json | nlohmann/json 3.12 (MIT) | JSON, made canonical (keys sorted, no whitespace) |
 /// | blob.binary | — | any bytes, as they are (.bin) |
@@ -31,6 +32,10 @@ export namespace gfx::assets
 
 /// @brief texture.ktx (see the file's description): the texture as cooked, its color space from its format.
 [[nodiscard]] auto make_ktx_importer() -> std::unique_ptr<TextureImporter>;
+
+/// @brief texture.openexr (see the file's description): the data window's R, G, B and A (missing color 0, missing alpha
+///        1; luminance Y repeated into R, G and B) as R32G32B32A32_SFLOAT, linear; dimensions checked before decoding.
+[[nodiscard]] auto make_openexr_importer() -> std::unique_ptr<TextureImporter>;
 
 /// @brief shader.glslang (see the file's description): Vulkan 1.3 / SPIR-V 1.6, reflection by SPIRV-Cross (bindings with
 ///        names, specialization constants, push-constant bytes, workgroup size); compiler errors are INVALID_CONTENT with

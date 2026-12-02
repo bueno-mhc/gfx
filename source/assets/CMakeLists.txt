@@ -83,13 +83,14 @@ gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 
 # ------------------------------------------------------------------------------
 # gfx::asset_import (AM4, tools only): the importer interface, intermediate representations, the registry, adapters over
-# permissively licensed libraries (stb_image; DirectXTex; glslang + SPIRV-Cross; nlohmann/json; libktx through the runtime's
+# permissively licensed libraries (stb_image; DirectXTex; OpenEXR; glslang + SPIRV-Cross; nlohmann/json; libktx through the runtime's
 # TextureAsset) and cooking into the runtime's formats — textures: mip levels and BC1–BC7 encoding, KTX2 (AM4.2)
 # (`import gfx.assets.import;`). Third-party headers only in plain translation units behind std-free headers.
 # ------------------------------------------------------------------------------
 if(GFX_BUILD_ASSET_IMPORT)
     gfx_require_stb_image()
     gfx_require_directxtex()
+    gfx_require_openexr()
     gfx_require_glslang()
     gfx_require_spirv_cross()
     gfx_require_nlohmann_json()
@@ -107,28 +108,41 @@ if(GFX_BUILD_ASSET_IMPORT)
                 import/registry.cppm
                 import/adapters.cppm
                 import/cook.cppm
+                import/meta.cppm
+                import/cache.cppm
+                import/cooker.cppm
         PRIVATE
             import/import.cpp
             import/stb_image_importer.cpp
             import/glslang_importer.cpp
             import/blob_importers.cpp
             import/directxtex_importer.cpp
+            import/openexr_importer.cpp
             import/ktx_importer.cpp
             import/texture_cook.cpp
+            import/meta.cpp
+            import/cache.cpp
+            import/cooker.cpp
             import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
             import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
+            import/openexr_codec.cpp     # plain translation unit: OpenEXR
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
             import/json_canonical.cpp)   # plain translation unit: nlohmann/json
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets
-        PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json gfx::directxtex)
+        PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json gfx::directxtex gfx::openexr)
     # GCC 16's jump threading miscompiles stb_image's flat HDR loop, which a goto enters from the run-length branch: rows
     # past the first land at twice their offset, out of the image (toolchain defect 18,
     # CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto).
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         set_source_files_properties(import/stb_image_codec.cpp PROPERTIES COMPILE_OPTIONS -fno-thread-jumps)
     endif()
+    # The build-time tool behind gfx_add_assets() (cmake/GfxAssets.cmake).
+    add_executable(gfx_asset_cooker import/tools/cooker_tool.cpp)
+    target_link_libraries(gfx_asset_cooker PRIVATE gfx::asset_import gfx::project_options)
+    include(GfxRuntimeDeployment)
+    gfx_deploy_runtime_dependencies(gfx_asset_cooker)
     gfx_require_decoupled(gfx_asset_import FORBIDDEN gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
                           gfx_physics_common gfx_physics_components gfx_physics gfx_camera
                           gfx_animation gfx_animation_import gfx_animation_gpu gfx_animation_physics)

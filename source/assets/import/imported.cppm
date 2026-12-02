@@ -63,6 +63,8 @@ struct TextureImportSettings
 {
     std::optional<TextureColorSpace> color_space{}; ///< Forced (else: sRGB for 8-bit color images, linear otherwise).
     bool keep_channels = false;                     ///< Keep one and two channels as R8 and R8G8 (else everything is RGBA).
+
+    [[nodiscard]] auto operator==(const TextureImportSettings&) const -> bool = default;
 };
 
 /// @brief How an imported texture is cooked (process_texture(), cook_texture()).
@@ -93,6 +95,8 @@ struct ShaderDefinition
 {
     std::string name{};  ///< The macro.
     std::string value{}; ///< Its value (may be empty).
+
+    [[nodiscard]] auto operator==(const ShaderDefinition&) const -> bool = default;
 };
 
 /// @brief How a shader is imported.
@@ -103,6 +107,8 @@ struct ShaderImportSettings
     std::string entry_point = "main";                       ///< Its entry point (GLSL: always main).
     std::vector<ShaderDefinition> definitions{};            ///< Preprocessor definitions.
     bool debug_information = false;                         ///< Keep line information and the source in the SPIR-V.
+
+    [[nodiscard]] auto operator==(const ShaderImportSettings&) const -> bool = default;
 };
 
 /// @brief An imported blob: canonical bytes of a schema.
@@ -118,6 +124,8 @@ struct ImportedBlob
 struct BlobImportSettings
 {
     std::string schema{}; ///< Its schema's name (blob_schema() makes the id cooked with it).
+
+    [[nodiscard]] auto operator==(const BlobImportSettings&) const -> bool = default;
 };
 
 } // namespace gfx::assets

@@ -7,6 +7,8 @@
 // (DDS, TGA, HDR) and texture.ktx through the harness; DDS levels, faces, slices and blocks in the asset order; the swap test
 // against stb_image; mip levels filtered in linear light; every BC encoder within its error; normal maps renormalized; the
 // cooked bytes the same on one thread or eight; cooked textures uploaded by the AssetManager band by band.
+#include "exr_writer.hpp"
+
 #include <gtest/gtest.h>
 
 import std;
@@ -628,7 +630,7 @@ TEST(AssetImportTest, JsonBlobsAreCanonical)
 TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
 {
     const ImporterRegistry registry = ImporterRegistry::with_builtins();
-    EXPECT_EQ(registry.importers().size(), 6U);
+    EXPECT_EQ(registry.importers().size(), 7U);
     Diagnostics diagnostics;
     const ImportContext context{.diagnostics = &diagnostics};
     const std::vector<std::byte> png = write_png(4, 4, 4, 8, pattern(64, 1));
@@ -1320,6 +1322,128 @@ TEST(TextureCookTest, CookedTexturesAreLoadedAndUploadedByTheManager)
     }
     EXPECT_EQ(sink.statistics().live_textures, 0U);
     EXPECT_EQ(sink.statistics().misuses, 0U);
+}
+
+// ================================================================================================= OpenEXR (AM4.3)
+
+/// An EXR file of @p rgba (see gfx_test_write_exr()).
+auto
+write_exr(std::uint32_t width,
+          std::uint32_t height,
+          std::span<const float> rgba,
+          const char* channels,
+          bool half,
+          int compression,
+          bool tiled,
+          int x = 0,
+          int y = 0) -> std::vector<std::byte>
+{
+    std::vector<std::byte> bytes;
+    const int written = gfx_test_write_exr(width, height, rgba.data(), channels, half ? 1 : 0, compression, tiled ? 1 : 0, x, y, &bytes,
+                                           [](void* context, const char* data, unsigned long long count)
+                                           {
+                                               auto* output = static_cast<std::vector<std::byte>*>(context);
+                                               const auto* begin = reinterpret_cast<const std::byte*>(data);
+                                               output->insert(output->end(), begin, begin + count);
+                                           });
+    EXPECT_EQ(written, 0);
+    return bytes;
+}
+
+/// Light whose values are exact in half precision (multiples of 1/64 up to 32).
+auto
+exr_light(std::uint32_t width,
+          std::uint32_t height) -> std::vector<float>
+{
+    std::vector<float> rgba(std::size_t{width} * height * 4);
+    for (std::size_t index = 0; index < rgba.size(); ++index)
+    {
+        rgba[index] = static_cast<float>((index * 37) % 2048) / 64.0F;
+    }
+    return rgba;
+}
+
+/// EXR files of several layouts and compressions.
+auto
+exr_corpus() -> std::vector<std::pair<std::string, std::vector<std::byte>>>
+{
+    std::vector<std::pair<std::string, std::vector<std::byte>>> corpus;
+    const std::vector<float> light = exr_light(23, 17);
+    corpus.emplace_back("plain.exr", write_exr(23, 17, light, "RGBA", false, 0, false));
+    corpus.emplace_back("zip.exr", write_exr(23, 17, light, "RGB", true, 3, false));
+    corpus.emplace_back("piz_tiles.exr", write_exr(23, 17, light, "RGBA", true, 4, true));
+    corpus.emplace_back("luminance.exr", write_exr(23, 17, light, "Y", false, 2, false, 5, -3));
+    return corpus;
+}
+
+TEST(TextureImportTest, OpenExrImagesAreReadInEveryLayoutAndCompression)
+{
+    const std::unique_ptr<TextureImporter> importer = make_openexr_importer();
+    const ImportContext context{};
+    const std::vector<float> light = exr_light(23, 17);
+    struct Case
+    {
+        const char* channels;
+        bool half;
+        int compression;
+        bool tiled;
+        int x;
+        int y;
+    };
+    for (const Case& layout : {Case{"RGBA", false, 0, false, 0, 0}, Case{"RGBA", true, 3, false, 0, 0}, Case{"RGBA", true, 4, true, 0, 0},
+                               Case{"RGB", false, 1, true, 0, 0}, Case{"RGBA", false, 2, false, 7, 11}, Case{"Y", true, 3, false, -4, 2}})
+    {
+        SCOPED_TRACE(std::format("{} half {} compression {} tiled {}", layout.channels, layout.half, layout.compression, layout.tiled));
+        const std::vector<std::byte> file = write_exr(23, 17, light, layout.channels, layout.half, layout.compression, layout.tiled, layout.x, layout.y);
+        const std::expected<ImportedTexture, ImportError> texture = importer->import({.bytes = file, .path = "light.exr"}, {}, context);
+        ASSERT_TRUE(texture) << texture.error().message;
+        EXPECT_EQ(texture->width, 23U);
+        EXPECT_EQ(texture->height, 17U);
+        EXPECT_EQ(texture->format, TextureFormat::R32G32B32A32_SFLOAT);
+        EXPECT_EQ(texture->color_space, TextureColorSpace::LINEAR);
+        const std::string_view channels{layout.channels};
+        for (std::size_t texel = 0; texel < 23 * 17; ++texel)
+        {
+            std::array<float, 4> read{};
+            std::memcpy(read.data(), texture->texels.data() + texel * 16, 16);
+            for (std::size_t channel = 0; channel < 4; ++channel)
+            {
+                float expected = light[texel * 4 + channel];
+                if (channels == "Y")
+                {
+                    expected = channel == 3 ? 1.0F : light[texel * 4];
+                }
+                else if (channel == 3 && channels == "RGB")
+                {
+                    expected = 1.0F;
+                }
+                ASSERT_EQ(read[channel], expected) << "texel " << texel << " channel " << channel;
+            }
+        }
+    }
+
+    // Not EXR: NOT_THIS_FORMAT; truncated: CORRUPT; over the limits before decoding.
+    const std::vector<std::byte> png = write_png(4, 4, 4, 8, pattern(64, 1));
+    std::expected<ImportedTexture, ImportError> refused = importer->import({.bytes = png, .path = "a.exr"}, {}, context);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ImportErrorCode::NOT_THIS_FORMAT);
+    const std::vector<std::byte> file = write_exr(23, 17, light, "RGBA", true, 3, false);
+    refused = importer->import({.bytes = std::span{file}.first(file.size() / 2), .path = "a.exr"}, {}, context);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ImportErrorCode::CORRUPT);
+    refused = importer->import({.bytes = file, .path = "a.exr"}, {}, ImportContext{.limits = {.maximum_dimension = 20}});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ImportErrorCode::LIMIT_EXCEEDED);
+
+    // Through the harness, and cooked: BC6H by default.
+    const auto corpus = exr_corpus();
+    check_conformance(*importer, std::span{corpus}, TextureImportSettings{});
+    const std::expected<ImportedTexture, ImportError> imported = importer->import({.bytes = corpus[1].second, .path = "zip.exr"}, {}, context);
+    ASSERT_TRUE(imported);
+    const std::expected<TextureAsset, ImportError> cooked = process_texture(*imported, TextureCookSettings{.quality = BlockCompressionQuality::FAST});
+    ASSERT_TRUE(cooked) << cooked.error().message;
+    EXPECT_EQ(cooked->format, TextureFormat::BC6H_UFLOAT_BLOCK);
+    EXPECT_EQ(cooked->mip_levels, 5U);
 }
 
 } // namespace

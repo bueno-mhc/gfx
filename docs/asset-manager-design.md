@@ -1111,3 +1111,61 @@ outside gfx).
 4. **The OpenEXR importer moves to AM4.3** (with the derived-data cache and the cooker); AM4.2 brings DDS, TGA and HDR
    through DirectXTex and KTX2.
 5. **Normal maps are renormalized** for RGBA8 UNORM and RGBA32F sources only (other formats are filtered as they are).
+
+### AM4.3 as built (2026-12-01): OpenEXR, the derived-data cache, sidecars, the cooker and gfx_add_assets()
+
+**Built.** **texture.openexr** (OpenEXR 3.4.19 through its C++ reader over an in-memory stream; plain translation unit
+`import/openexr_codec.cpp`): the first part's data window as R32G32B32A32_SFLOAT (missing color 0, missing alpha 1,
+luminance Y repeated into R, G, B), scanlines or tiles, every compression OpenEXR reads (its own libdeflate and OpenJPH
+built in); deep data and subsampled channels UNSUPPORTED; OpenEXR's header size limits set (65 536 a side) so a damaged
+header cannot ask for gigabytes. `gfx_require_openexr()`: OpenEXR and Imath 3.2.2 fetched and pinned (Imath declared before
+OpenEXR, whose own git fetch of it is then unused), static, without tools, examples, tests or installation.
+
+Module partitions of `gfx.assets.import`:
+- **`:meta`** — `AssetMeta` {guid, importer pin, texture import, cook, shader and blob settings, `AssetVariantMeta`s},
+  `parse_meta()` (JSON flattened into leaves by nlohmann/json — `gfx_flatten_json()` in the plain translation unit
+  json_canonical.cpp —, every field checked, unknown or wrong fields named by their path), `format_meta()` (only what
+  differs from the defaults; deterministic), `meta_path()`, `generate_asset_guid()` (version 4), `settings_text()` (every
+  setting of a kind, for keys). Format in docs/asset-formats.md "Sidecars".
+- **`:cache`** — `DerivedDataCache` (content-addressed entries written to a temporary file and renamed: concurrent cookers
+  safe; damaged entries are misses and removed; statistics), `derived_data_key()`, `hash_text()`; entries hold the files
+  the import read (shader includes) with their XXH3-128 — format in docs/asset-formats.md.
+- **`:cooker`** — `AssetCooker` (per source: the sidecar read, made only with `create_missing_meta`, else INVALID_CONTENT
+  naming `--create-meta`; the kind from probing or the pin; each variant — the base, another source, top mip levels dropped
+  — found in the cache when its recorded dependencies still hash the same, else imported through the registry, cooked —
+  textures by `process_texture()` with the sidecar's settings, shaders and blobs by `cook_shader()`/`cook_blob()` — and
+  stored), `write_asset_pack()` (sorted by GUID and variant; KTX2 textures stored as they are, the rest zstd; two assets of
+  one key refused). `ImporterRegistry::fingerprint(kind)`; equality on the import settings.
+
+Tool **`gfx_asset_cooker`** (`--output`, `--root`, `--cache`, `--threads`, `--depfile`, `--search`, `--create-meta`,
+`--quiet`; directories walked for files with a sidecar, in sorted order; exit 1 naming the source and the reason, 2 for the
+command line) and **`gfx_add_assets(<target> NAME SOURCES [ROOT] [SEARCH_DIRECTORIES] [CACHE dir|OFF] [THREADS]
+[OUTPUT_VARIABLE])`** (cmake/GfxAssets.cmake): checks at configure time that each file has its sidecar, cooks at build time
+with a depfile (sources, sidecars, includes) through `<build>/gfx_derived_data` by default, adds the pack to the target.
+
+Tests: gfx_asset_import_tests + 7 — EXR in six layouts (float/half, none/RLE/ZIPS/ZIP/PIZ, scanlines/tiles, a data window
+off the origin, RGB, luminance) read value for value, refused when not EXR, truncated or over the limits, through the
+conformance harness, cooked to BC6H; sidecars round-tripped and every kind of mistake named; the cache found, damaged,
+written by eight threads at once; the cooker (everything cooked once, then from the cache, then only what an include or a
+sidecar changed — ignoring the recorded includes fails it: mutation-checked; variants with a level fewer; sidecars required
+or made once); packs the same on one thread and eight and loaded through PackAssetSource and the AssetManager (both texture
+variants, the shader, the blob); the pack gfx_add_assets() cooked when the test executable was built. CTest
+`AssetCooker.ToolCooksTheSamePackOnAnyNumberOfThreads` (cmake/scripts/GfxCheckAssetCooker.cmake): the tool's pack the same
+on 1 and 8 threads, with and without the cache; the depfile names the include and sidecars; exit 1 for a source without a
+sidecar, 2 for a wrong command line. Corpus: tests/assets/cook_corpus (a PNG with a lower-quality variant, a fragment shader
+with an include and a definition, a JSON blob).
+
+**Deviations, for validation.**
+
+1. **Small packs are not embedded** into C++ modules yet: the runtime has no in-memory pack mount (gfx_add_assets() makes
+   pack files; embedding comes with such a mount).
+2. **Variants are another source or fewer top mip levels** (language and quality tiers); platform variants (ASTC) follow
+   AM4.2's deviation 1.
+3. **Deleted sources leave no redirects**: the runtime's AssetRedirects exist, but the cooker keeps no project manifest to
+   notice deletions (a later step, with world streaming's manifests).
+4. **Sources are cooked one after another**; the parallelism is inside each (texture bands on the scheduler). A job graph
+   over sources comes when packs grow large enough to need it.
+5. **Cache keys name every importer of the kind** (the registry's fingerprint), not only the one that read the source:
+   adding or upgrading any importer of a kind cooks that kind again (conservative, and known before importing).
+6. **OpenEXR: the first part's R, G, B, A or Y only** (no layers, no deep data); tiled sources for virtual textures come
+   with AM6.

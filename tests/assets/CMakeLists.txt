@@ -39,8 +39,23 @@ add_test(NAME AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets
 if(TARGET gfx_asset_import)
     gfx_add_test(gfx_asset_import_tests
         SOURCES import_test.cpp
+                cooker_test.cpp
+                exr_writer.cpp   # plain translation unit: OpenEXR's writer
         MODULES assets_test_support.cppm
-        LIBRARIES gfx::asset_import)
+        LIBRARIES gfx::asset_import gfx::openexr)
+    # The cooking corpus: copied by the cooker tests, and cooked at build time by gfx_add_assets() (no cache: the test
+    # checks the cooker itself).
+    include(GfxAssets)
+    gfx_add_assets(gfx_asset_import_tests NAME cook_corpus SOURCES cook_corpus ROOT cook_corpus SEARCH_DIRECTORIES cook_corpus CACHE OFF
+                   OUTPUT_VARIABLE _gfx_cooked_pack)
+    target_compile_definitions(gfx_asset_import_tests PRIVATE GFX_TEST_COOK_CORPUS="${CMAKE_CURRENT_SOURCE_DIR}/cook_corpus"
+                                                              GFX_TEST_COOKED_PACK="${_gfx_cooked_pack}")
+
+    # The tool: the same pack on one thread and eight; a source without a sidecar and a wrong command line refused.
+    add_test(NAME AssetCooker.ToolCooksTheSamePackOnAnyNumberOfThreads
+             COMMAND ${CMAKE_COMMAND} -DCOOKER=$<TARGET_FILE:gfx_asset_cooker> -DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/cook_corpus
+                     -DDIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/asset_cooker_check
+                     -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckAssetCooker.cmake)
 endif()
 
 # GraphicsGpuSink on every GPU of the machine with the Vulkan validation layers (found by tests/graphics/vulkan; its

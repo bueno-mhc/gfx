@@ -12,3 +12,6 @@ export import :importer;
 export import :registry;
 export import :adapters;
 export import :cook;
+export import :meta;
+export import :cache;
+export import :cooker;

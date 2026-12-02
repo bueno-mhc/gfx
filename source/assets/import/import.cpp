@@ -169,10 +169,26 @@ ImporterRegistry::with_builtins() -> ImporterRegistry
     registry.add(make_stb_image_importer());
     registry.add(make_directxtex_importer());
     registry.add(make_ktx_importer());
+    registry.add(make_openexr_importer());
     registry.add(make_glslang_importer());
     registry.add(make_json_blob_importer());
     registry.add(make_binary_blob_importer());
     return registry;
+}
+
+auto
+ImporterRegistry::fingerprint(ImportKind kind) const -> std::string
+{
+    std::string text;
+    for (const ImporterInformation* information : importers())
+    {
+        if (information->kind == kind)
+        {
+            text += std::format("{} {}.{}.{} {} {};", information->identifier, information->version.major, information->version.minor,
+                                information->version.patch, information->library, information->library_version);
+        }
+    }
+    return text;
 }
 
 auto

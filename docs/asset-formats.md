@@ -195,3 +195,40 @@ specification's order (smallest first, each after the one before); then that eac
 (and its stored size too, uncompressed). It refuses textures larger than `MAXIMUM_TEXTURE_DIMENSION` (65 536) a side,
 `MAXIMUM_TEXTURE_LAYERS` (2 048) layers or `MAXIMUM_TEXTURE_BYTES` (4 GiB), more levels than the size allows, cubes that are
 not square, and 2 to 5 faces.
+
+## Sidecars (`<source>.meta`)
+
+Each source the cooker reads has a sidecar beside it: JSON, written by hand or once by `gfx_asset_cooker --create-meta`,
+committed with the source (it moves with it, so the GUID survives renames). Fields (only `format`, `version` and `guid`
+are required; enumerations by their enumerators' names; unknown fields are errors):
+
+| Field | Value |
+|---|---|
+| `format` | `"gfx.asset.meta"` |
+| `version` | `1` |
+| `guid` | the asset's GUID, 8-4-4-4-12 hexadecimal digits (version 4 when made by the cooker) |
+| `importer` | an importer to pin (`texture.directxtex`, ...); else probing chooses |
+| `texture` | `color_space` (`LINEAR`, `SRGB`), `keep_channels` (boolean) |
+| `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
+| `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
+| `blob` | `schema` (the name whose `blob_schema()` is stored) |
+| `variants` | an array of `{"variant": n (1 and up, distinct), "source": "other file beside this one", "drop_mip_levels": k}`: variant 0 is the source itself |
+
+## Derived-data cache entries (`<cache>/<xx>/<32 hex digits>.gddc`)
+
+The key is the XXH3-128 of `gfx-derived-data-1|` + the source's own XXH3-128 + the length-prefixed fingerprint of the
+importers of its kind (identifier, version, library and library version of each, in the order tried), the settings text of
+its kind (every setting, defaults included) and the variant (number, levels dropped). The entry:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GDDC` |
+| 4 | u32 | version (1) |
+| 8 | u32 | dependencies (files read while importing: includes) |
+| 12 | u32 | reserved (0) |
+| 16 | u64 | bytes of the cooked asset |
+| 24 | u64 × 2 | XXH3-128 of the payload (high, low) |
+| 40 | | the payload: each dependency (path length u32, UTF-8 path, its contents' XXH3-128 as high u64 then low u64), then the cooked bytes |
+
+Entries are written to a temporary file in the same directory and renamed into place; a damaged entry is a miss and is
+removed. A hit is used only while every dependency's contents still hash the same.
