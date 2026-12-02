@@ -450,6 +450,32 @@ enum class BlockCompressionQuality : std::uint8_t
     HIGH, ///< Every BC7 mode but the three-subset ones, every BC6H mode.
 };
 
+/// @brief How a cooked sound's samples are stored (docs/asset-formats.md "Cooked sounds"). The values are stored in cooked
+///        sounds: never renumbered.
+enum class AudioCodec : std::uint8_t
+{
+    PCM16,  ///< Interleaved signed 16-bit samples: short sounds, played from memory.
+    OPUS,   ///< An Ogg Opus stream (48 kHz): music and ambience, decoded while they play.
+    VORBIS, ///< An Ogg Vorbis stream, kept as it was imported.
+};
+
+/// @brief What a sound is cooked to.
+enum class AudioEncoding : std::uint8_t
+{
+    AUTOMATIC, ///< PCM16 when shorter than the streaming threshold; else an Opus or Vorbis source kept, any other encoded as Opus.
+    PCM16,     ///< Interleaved signed 16-bit samples at the source's rate.
+    OPUS,      ///< Ogg Opus (resampled to 48 kHz when needed).
+    KEEP,      ///< An Opus or Vorbis source's stream as it is (other sources are refused).
+};
+
+/// @brief What an audio stream is doing.
+enum class AudioStreamState : std::uint8_t
+{
+    PLAYING, ///< Decoding and delivering samples.
+    ENDED,   ///< Every sample delivered (a stream that does not loop).
+    DECODE_FAILED, ///< Its data could not be decoded: silence from then on (FAILED is a windows.h macro).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -658,6 +684,51 @@ inline constexpr std::uint32_t MAXIMUM_MESH_INDICES = 1U << 28U;
 
 /// @brief The KTXwriter of cooked textures (libktx adds its own version).
 inline constexpr std::string_view TEXTURE_WRITER = "gfx asset cooker";
+
+/// @brief Magic of a cooked sound ("GAUD").
+inline constexpr std::array<char, 4> AUDIO_MAGIC{'G', 'A', 'U', 'D'};
+
+/// @brief Version of the cooked sound format.
+inline constexpr std::uint16_t AUDIO_FORMAT_VERSION = 1;
+
+/// @brief Bytes of a cooked sound's header (docs/asset-formats.md "Cooked sounds").
+inline constexpr std::uint32_t AUDIO_HEADER_BYTES = 48;
+
+/// @brief The most channels a sound has (Opus' and Vorbis' surround mappings go to 7.1).
+inline constexpr std::uint32_t MAXIMUM_AUDIO_CHANNELS = 8;
+
+/// @brief The lowest sample rate of a sound.
+inline constexpr std::uint32_t MINIMUM_AUDIO_SAMPLE_RATE = 8000;
+
+/// @brief The highest sample rate of a sound.
+inline constexpr std::uint32_t MAXIMUM_AUDIO_SAMPLE_RATE = 192000;
+
+/// @brief The sample rate Opus streams decode to.
+inline constexpr std::uint32_t OPUS_SAMPLE_RATE = 48000;
+
+/// @brief Samples (at 48 kHz) of each Opus packet the cooker writes: 20 ms.
+inline constexpr std::uint32_t OPUS_FRAME_SAMPLES = 960;
+
+/// @brief The Opus bit rate the cooker uses per channel by default.
+inline constexpr std::uint32_t DEFAULT_OPUS_BITRATE_PER_CHANNEL = 64000;
+
+/// @brief Sounds at least this long are streamed (AudioEncoding::AUTOMATIC): shorter ones are cooked as PCM16.
+inline constexpr double DEFAULT_AUDIO_STREAMING_SECONDS = 5.0;
+
+/// @brief The most frames (samples per channel) an import may decode: 30 minutes at 48 kHz.
+inline constexpr std::uint64_t DEFAULT_MAXIMUM_AUDIO_FRAMES = 48000ULL * 60 * 30;
+
+/// @brief Milliseconds of audio an AudioStream's ring holds at least: the decode thread keeps it full, the consumer reads it.
+inline constexpr std::uint32_t AUDIO_STREAM_RING_MILLISECONDS = 250;
+
+/// @brief Frames the decode thread decodes at once into a stream's ring.
+inline constexpr std::uint32_t AUDIO_STREAM_DECODE_FRAMES = 1024;
+
+/// @brief Milliseconds the decode thread waits between passes over its streams.
+inline constexpr std::uint32_t AUDIO_STREAM_POLL_MILLISECONDS = 5;
+
+/// @brief Taps on each side of the cooker's windowed-sinc resampler (Kaiser window).
+inline constexpr std::uint32_t AUDIO_RESAMPLER_HALF_TAPS = 32;
 
 } // namespace gfx::assets
 
@@ -1189,6 +1260,40 @@ struct EnumerationTraits<assets::BlockCompressionQuality>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::AudioCodec>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::AudioCodec::PCM16, "PCM16"},
+        EnumeratorName{assets::AudioCodec::OPUS, "OPUS"},
+        EnumeratorName{assets::AudioCodec::VORBIS, "VORBIS"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::AudioEncoding>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::AudioEncoding::AUTOMATIC, "AUTOMATIC"},
+        EnumeratorName{assets::AudioEncoding::PCM16, "PCM16"},
+        EnumeratorName{assets::AudioEncoding::OPUS, "OPUS"},
+        EnumeratorName{assets::AudioEncoding::KEEP, "KEEP"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::AudioStreamState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::AudioStreamState::PLAYING, "PLAYING"},
+        EnumeratorName{assets::AudioStreamState::ENDED, "ENDED"},
+        EnumeratorName{assets::AudioStreamState::DECODE_FAILED, "DECODE_FAILED"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -1233,4 +1338,7 @@ static_assert(verify<assets::TextureContent>(), "EnumerationTraits<assets::Textu
 static_assert(verify<assets::TextureEncoding>(), "EnumerationTraits<assets::TextureEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MipmapFilter>(), "EnumerationTraits<assets::MipmapFilter>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::BlockCompressionQuality>(), "EnumerationTraits<assets::BlockCompressionQuality>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::AudioCodec>(), "EnumerationTraits<assets::AudioCodec>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioEncoding>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

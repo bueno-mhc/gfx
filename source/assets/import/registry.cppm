@@ -24,7 +24,7 @@ public:
     ImporterRegistry(ImporterRegistry&&) noexcept = default;
     auto operator=(ImporterRegistry&&) noexcept -> ImporterRegistry& = default;
 
-    /// @brief A registry of the built-in adapters: texture.stb_image, shader.glslang, blob.json, blob.binary.
+    /// @brief A registry of the built-in adapters (adapters.cppm): textures, scenes, sounds, shaders, blobs.
     [[nodiscard]] static auto with_builtins() -> ImporterRegistry;
 
     /// @brief Adds @p importer (tried after those of its kind added before).
@@ -49,6 +49,12 @@ public:
     void add(std::unique_ptr<SceneImporter> importer)
     {
         m_scenes.push_back(std::move(importer));
+    }
+
+    /// @brief Adds @p importer.
+    void add(std::unique_ptr<AudioImporter> importer)
+    {
+        m_audio.push_back(std::move(importer));
     }
 
     /// @brief Imports @p source as a texture (see the file's description); @p pinned names the only importer to use.
@@ -76,6 +82,15 @@ public:
                                     std::string_view pinned = {}) const -> std::expected<ImportedScene, ImportError>
     {
         return import_with(m_scenes, source, settings, context, pinned);
+    }
+
+    /// @brief Imports @p source as a sound.
+    [[nodiscard]] auto import_audio(const ByteSource& source,
+                                    const AudioImportSettings& settings,
+                                    const ImportContext& context,
+                                    std::string_view pinned = {}) const -> std::expected<ImportedAudio, ImportError>
+    {
+        return import_with(m_audio, source, settings, context, pinned);
     }
 
     /// @brief Imports @p source as a blob.
@@ -166,6 +181,7 @@ private:
     std::vector<std::unique_ptr<ShaderImporter>> m_shaders{};
     std::vector<std::unique_ptr<BlobImporter>> m_blobs{};
     std::vector<std::unique_ptr<SceneImporter>> m_scenes{};
+    std::vector<std::unique_ptr<AudioImporter>> m_audio{};
 };
 
 } // namespace gfx::assets

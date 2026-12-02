@@ -191,6 +191,47 @@ struct SceneCookSettings
     [[nodiscard]] auto operator==(const SceneCookSettings&) const -> bool = default;
 };
 
+/// @brief An imported sound: its samples as floats, its loop region and comments; an Ogg Opus or Vorbis source's stream kept
+///        (AudioEncoding::KEEP stores it as it is).
+struct ImportedAudio
+{
+    std::uint32_t channels = 0;               ///< Interleaved channels.
+    std::uint32_t sample_rate = 0;            ///< Frames a second.
+    std::vector<float> samples{};             ///< frames × channels, interleaved, nominally in [-1, 1].
+    std::uint64_t loop_start = 0;             ///< The first frame of its loop region.
+    std::uint64_t loop_end = 0;               ///< One past its loop region (no region when not past loop_start).
+    std::vector<std::string> tags{};          ///< Its comments, "KEY=value" (Vorbis comment style), in order.
+    std::optional<AudioCodec> stream_codec{}; ///< OPUS or VORBIS when the source is such an Ogg stream.
+    std::vector<std::byte> stream{};          ///< That stream's bytes.
+
+    /// @brief Its length in frames.
+    [[nodiscard]] auto frames() const noexcept -> std::uint64_t
+    {
+        return channels == 0 ? 0 : samples.size() / channels;
+    }
+
+    [[nodiscard]] auto operator==(const ImportedAudio&) const -> bool = default;
+};
+
+/// @brief How a sound is imported.
+struct AudioImportSettings
+{
+    bool downmix = false; ///< Mix every channel into one (the source's stream is then not kept).
+
+    [[nodiscard]] auto operator==(const AudioImportSettings&) const -> bool = default;
+};
+
+/// @brief How a sound is cooked.
+struct AudioCookSettings
+{
+    AudioEncoding encoding = AudioEncoding::AUTOMATIC;           ///< What it is cooked to.
+    std::uint32_t bitrate = 0;                                   ///< Opus bits a second (0: DEFAULT_OPUS_BITRATE_PER_CHANNEL each channel).
+    std::uint32_t complexity = 10;                               ///< Opus' encoder complexity (0 to 10).
+    double streaming_seconds = DEFAULT_AUDIO_STREAMING_SECONDS;   ///< AUTOMATIC: sounds at least this long are streamed.
+
+    [[nodiscard]] auto operator==(const AudioCookSettings&) const -> bool = default;
+};
+
 /// @brief An imported shader: the cooked shader (SPIR-V and interface) and the files its source included.
 struct ImportedShader
 {

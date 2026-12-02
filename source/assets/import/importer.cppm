@@ -83,4 +83,7 @@ using BlobImporter = Importer<ImportedBlob, BlobImportSettings>;
 /// @brief An importer of scenes (nodes, meshes, materials, images).
 using SceneImporter = Importer<ImportedScene, SceneImportSettings>;
 
+/// @brief Imports sounds.
+using AudioImporter = Importer<ImportedAudio, AudioImportSettings>;
+
 } // namespace gfx::assets

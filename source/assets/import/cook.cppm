@@ -73,6 +73,23 @@ struct CookedScene
                               const ImportContext& context,
                               JobScheduler* scheduler = nullptr) -> std::expected<CookedScene, ImportError>;
 
+/// @brief @p samples (interleaved, @p channels) resampled from @p from_rate to @p to_rate frames a second by a windowed-sinc
+///        filter (AUDIO_RESAMPLER_HALF_TAPS taps on each side, Kaiser window, cut off below the lower Nyquist frequency): the
+///        length scaled and rounded to the nearest frame. Deterministic on any number of threads.
+[[nodiscard]] auto resample_audio(std::span<const float> samples,
+                                  std::uint32_t channels,
+                                  std::uint32_t from_rate,
+                                  std::uint32_t to_rate,
+                                  JobScheduler* scheduler = nullptr) -> std::vector<float>;
+
+/// @brief @p sound cooked with @p settings: PCM16 at its own rate (rounded, clamped), Opus at 48 kHz (resampled when needed;
+///        loop points scaled; packets of 20 ms in an Ogg stream whose last granule position trims the padding), or its Opus or
+///        Vorbis stream kept (KEEP; INVALID_CONTENT when it has none); AUTOMATIC chooses by length (see AudioEncoding).
+///        Deterministic.
+[[nodiscard]] auto cook_audio(const ImportedAudio& sound,
+                              const AudioCookSettings& settings,
+                              JobScheduler* scheduler = nullptr) -> std::expected<AudioAsset, ImportError>;
+
 /// @brief @p texture with its BC blocks decoded (BC1, BC2, BC3, BC7: R8G8B8A8, sRGB as they were; BC4: R8 (SNORM: R32);
 ///        BC5: R8G8 (SNORM: R32G32); BC6H: R32G32B32A32_SFLOAT); uncompressed textures as they are.
 [[nodiscard]] auto decode_texture_blocks(const ImportedTexture& texture) -> std::expected<ImportedTexture, ImportError>;

@@ -49,6 +49,8 @@ struct AssetMeta
     ShaderImportSettings shader{};             ///< How a shader is imported.
     BlobImportSettings blob{};                 ///< How a blob is imported.
     SceneImportSettings scene{};               ///< How a scene is imported (its textures cook with `cook`).
+    AudioImportSettings audio{};               ///< How a sound is imported.
+    AudioCookSettings audio_cook{};            ///< How a sound is cooked (the sidecar's "audio" object holds both).
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 
     [[nodiscard]] auto operator==(const AssetMeta&) const -> bool = default;

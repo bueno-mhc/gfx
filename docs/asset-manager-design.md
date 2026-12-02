@@ -1265,3 +1265,60 @@ frame; mutation-checked: a wrong part offset fails it).
    the first set of joints and weights is read.
 4. **A scene's variants are skipped** (with a warning): scene variants (fewer levels of every texture) come later.
 5. **The contents blob has no dependencies**, so loading it loads no part; an application requests the parts it needs.
+
+### AM5.2 as built (2026-12-02): sounds — importers, cooking, streaming
+
+**Built.** Runtime (`gfx.assets.types`): **`AudioAsset`** (`:audio`; `GAUD`, docs/asset-formats.md "Cooked sounds") — PCM16
+samples (short sounds, played from memory) or an Ogg Opus or Ogg Vorbis stream, with its loop region; the decoder opens Ogg
+streams and checks them against the header. **`AudioDecoder`** — any sound as float frames from any frame (opusfile and
+stb_vorbis in the plain translation unit types/audio_codec.cpp; PCM16 converted); `decode_audio()`, `write_audio()`,
+`audio_stream_comments()`. **Streaming** (`:audio_stream`, design §10, answer 14): **`AudioStreamer`** — one decode thread per
+streamer filling each open stream's ring (at least `AUDIO_STREAM_RING_MILLISECONDS`, 250 ms; chunks of 1024 frames; a pause
+for loading screens); **`AudioStream`** — read by the application's audio thread without locks or allocations (`read()`, or
+`pull()` into an **`AudioStreamConsumer`**, the application's mixer or device: gfx ships none), silence and one counted
+**underrun** per pull when the ring runs dry before the end, ENDED or DECODE_FAILED (damaged data) states, looping over the sound's loop
+region, statistics. Enumerations `AudioCodec` (stored), `AudioEncoding`, `AudioStreamState`; constants for the format, limits,
+Opus, the ring and the resampler.
+
+Import side: **audio.dr_libs** (dr_wav 0.14.6, dr_flac 0.13.4, dr_mp3 0.7.4 — WAV with its `smpl` loop and LIST INFO tags, FLAC
+with its Vorbis comments, MP3), **audio.stb_vorbis** and **audio.opus** (the runtime's decoders; the stream kept for KEEP); loop
+regions from the container or LOOPSTART with LOOPEND/LOOPLENGTH comments; a downmix setting; lengths checked against
+`ImportLimits::maximum_audio_frames` and samples handed over chunk by chunk (memory follows the data, not a damaged header's
+claim). **`cook_audio()`**: PCM16 (rounded, clamped), Opus at 48 kHz (**`resample_audio()`**: windowed sinc, 32 taps a side,
+Kaiser β 8.6, polyphase table, deterministic on any number of threads; loop points scaled) through libopus + libogg in
+import/opus_encode.cpp, or the source's stream kept; AUTOMATIC by length (`DEFAULT_AUDIO_STREAMING_SECONDS`, 5 s). Cooker: the
+AUDIO kind, the sidecar's `audio` object. Dependencies fetched and pinned: libogg 1.3.6, Opus 1.6.1 (no programs, tests, DRED,
+OSCE; SSE/SSE2 assumed, no run-time dispatch), opusfile 0.12 (no HTTP), stb_vorbis 1.22 (runtime); dr_libs (cooker); libvorbis
+1.3.7 (tests only, to make Vorbis inputs).
+
+**Found while testing.** (1) `pull()` counted an underrun per internal piece (a pull of 1 500 frames counted two): one per pull
+now. (2) The decode thread checked its ring's room before the sound's end, so a stream whose last chunk filled the ring stayed
+PLAYING until the consumer read: the end is checked first now. (3) Opus' build flags (C warnings added to its whole directory)
+reached a synthesized `std` module: Opus is kept out of module handling. (4) In 5.1, Vorbis order puts the low-frequency channel
+sixth (Opus codes it narrowly).
+
+Tests: gfx_asset_import_tests + 14 — WAV (8, 16, 24 bits, float; `smpl` loop, LIST INFO title, downmix, the frame limit), FLAC
+(verbatim frames and Vorbis comments written byte by byte, loop points from comments, a loop outside the sound dropped with a
+warning), MP3 (silent frames), Ogg Vorbis (libvorbis) and Opus (the cooker's) read and kept, the three importers through the
+conformance harness, the resampler against analytic sines (44.1 → 48 kHz and 44.1 → 22.05 kHz above 70 dB, a 15 kHz tone removed,
+eight threads = one), cooking (PCM16 levels, AUTOMATIC's choices, KEEP refused without a stream, deterministic Opus, loop points
+scaled, 5.1), AudioAsset round trips with truncations and 400 mutations per codec, streams delivering exactly what the sound
+decodes to (PCM16, Opus, Vorbis), looping (PCM16 bit for bit, Opus and Vorbis within their quantization), underruns while decoding
+is paused (mutation-checked: two counted before the fix), a real-time consumer of four streams, damaged data DECODE_FAILED, sixteen
+streams closed while decoding, sounds cooked into a pack and played after the AssetManager loads them; gfx_assets_allocation_tests
++ 1 (`PlayingStreamsAllocateNothing`: four looping streams, decode thread and pulls).
+
+**Deviations, for validation.**
+
+1. **Streams decode from the sound's bytes in memory**: the AssetManager loads a sound whole (an Opus stream is about 16 KB a
+   second for stereo, 3 MB for three minutes), the streamer decodes it into the ring; pages are not fetched from the pack while
+   playing.
+2. **No seeking while a stream plays** (a start frame when it opens).
+3. **The cooker encodes Opus only**: Vorbis sources are kept or re-encoded as Opus (no Vorbis encoder in the cooker; libvorbis
+   is a test-only dependency, not in the design's list).
+4. **Opus is built without its SSE4.1 and AVX2 paths** (no run-time CPU dispatch), so cooked bytes do not depend on the machine;
+   decoding is somewhat slower.
+5. **Tags**: WAV's LIST INFO, FLAC's, Vorbis' and Opus' comments; MP3's ID3 tags are not read. FLAC streams without a length are
+   refused.
+6. **Looping Opus and Vorbis sounds repeat their region within the codec's quantization** (36.5 dB measured for Opus), not bit for
+   bit: each pass decodes again from a pre-roll.

@@ -276,6 +276,32 @@ Meshes are cooked from the primitives' triangles: attributes are the union of th
 deduplicated (`meshopt_generateVertexRemap` over the quantized vertices), each submesh's triangles reordered for the vertex
 cache and overdraw, vertices for fetch order; 16-bit indices when the vertices allow.
 
+## Cooked sounds (`AudioAsset`)
+
+A sound is a 48-byte header, then its data. Little-endian:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GAUD` |
+| 4 | u16 | version (1) |
+| 6 | u8 | codec (`AudioCodec`: `PCM16` 0, `OPUS` 1, `VORBIS` 2) |
+| 7 | u8 | channels (1 to 8, interleaved; above 2 in Vorbis order) |
+| 8 | u32 | sample rate (8 to 192 kHz; 48 000 for Opus) |
+| 12 | u32 | reserved (0) |
+| 16 | u64 | frames (samples per channel) |
+| 24 | u64 | loop start (its first frame) |
+| 32 | u64 | loop end (one past its last frame; no loop region when not past the start) |
+| 40 | u64 | bytes of data (the rest of the asset) |
+| 48 | | the data: PCM16 — frames × channels signed 16-bit samples (x / 32768); OPUS or VORBIS — a whole Ogg stream of one link |
+
+The reader checks the header and, for Ogg streams, opens the stream (opusfile, stb_vorbis) and checks its channels, rate and
+length against the header. Opus streams the cooker writes follow RFC 7845: OpusHead alone on the first page (version 1,
+pre-skip = the encoder's lookahead, the source's rate, mapping family 0 for one or two channels, 1 — surround streams in
+Vorbis order — above), OpusTags (libopus' version as the vendor, the source's comments) on the next, then 20 ms packets; the
+last page's granule position trims the padding, so the stream decodes to exactly `frames` frames. The Ogg serial number is
+fixed and the encoder runs without run-time CPU dispatch: the same input gives the same bytes on any x86-64 machine. Packs
+store Opus and Vorbis sounds as they are, PCM16 sounds with zstd.
+
 ## Sidecars (`<source>.meta`)
 
 Each source the cooker reads has a sidecar beside it: JSON, written by hand or once by `gfx_asset_cooker --create-meta`,
@@ -293,6 +319,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
 | `scene` | `scale` (multiplies positions and translations; 1 by default); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
 | `variants` | an array of `{"variant": n (1 and up, distinct), "source": "other file beside this one", "drop_mip_levels": k}`: variant 0 is the source itself |
 
 ## Derived-data cache entries (`<cache>/<xx>/<32 hex digits>.gddc`)

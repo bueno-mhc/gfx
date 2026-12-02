@@ -441,7 +441,7 @@ TEST(AssetImportTest, JsonBlobsAreCanonical)
 TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
 {
     const ImporterRegistry registry = ImporterRegistry::with_builtins();
-    EXPECT_EQ(registry.importers().size(), 8U);
+    EXPECT_EQ(registry.importers().size(), 11U);
     Diagnostics diagnostics;
     const ImportContext context{.diagnostics = &diagnostics};
     const std::vector<std::byte> png = write_png(4, 4, 4, 8, pattern(64, 1));
@@ -458,6 +458,7 @@ TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("{}"), .path = "x.json"}), ImportKind::BLOB);
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("void main() {}"), .path = "x.frag"}), ImportKind::SHADER);
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of(R"({"asset": {"version": "2.0"}})"), .path = "x.gltf"}), ImportKind::SCENE) << "scenes before blobs";
+    EXPECT_EQ(registry.kind_of({.bytes = bytes_of("RIFF0000WAVEfmt "), .path = "x.bin"}), ImportKind::AUDIO) << "a WAV by its signature";
 
     // Pinned: that importer only; an unknown pin: UNSUPPORTED.
     EXPECT_TRUE(registry.import_blob({.bytes = text, .path = "notes.txt"}, {}, context, "blob.binary"));

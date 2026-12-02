@@ -139,7 +139,7 @@ apply(AssetMeta& meta,
     const std::string_view head = parts[0];
     if (leaf.kind == GFX_JSON_EMPTY)
     {
-        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "variants")
+        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "audio" || head == "variants")
                                                   : (parts.size() == 2 && head == "shader" && parts[1] == "definitions");
         return container ? std::expected<void, ImportError>{} : std::expected<void, ImportError>{wrong(leaf, "a value")};
     }
@@ -276,6 +276,42 @@ apply(AssetMeta& meta,
         }
         meta.scene.scale = scale;
         return {};
+    }
+    else if (parts.size() == 2 && head == "audio")
+    {
+        if (parts[1] == "downmix")
+        {
+            return set(meta.audio.downmix, [&] { return read_boolean(leaf); });
+        }
+        if (parts[1] == "encoding")
+        {
+            return set(meta.audio_cook.encoding, [&] { return read_enumerator<AudioEncoding>(leaf); });
+        }
+        if (parts[1] == "bitrate")
+        {
+            return set(meta.audio_cook.bitrate, [&] -> std::expected<std::uint32_t, ImportError> {
+                const std::expected<std::int64_t, ImportError> bits = read_integer(leaf, 0, 2048000);
+                return bits ? std::expected<std::uint32_t, ImportError>{static_cast<std::uint32_t>(*bits)} : std::unexpected(bits.error());
+            });
+        }
+        if (parts[1] == "complexity")
+        {
+            return set(meta.audio_cook.complexity, [&] -> std::expected<std::uint32_t, ImportError> {
+                const std::expected<std::int64_t, ImportError> complexity = read_integer(leaf, 0, 10);
+                return complexity ? std::expected<std::uint32_t, ImportError>{static_cast<std::uint32_t>(*complexity)} : std::unexpected(complexity.error());
+            });
+        }
+        if (parts[1] == "streaming_seconds")
+        {
+            double seconds = 0.0;
+            const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), seconds);
+            if ((leaf.kind != GFX_JSON_NUMBER && leaf.kind != GFX_JSON_INTEGER) || problem != std::errc{} || !std::isfinite(seconds) || seconds < 0.0)
+            {
+                return wrong(leaf, "a number of seconds, 0 or more");
+            }
+            meta.audio_cook.streaming_seconds = seconds;
+            return {};
+        }
     }
     else if (parts.size() == 3 && head == "variants")
     {
@@ -470,6 +506,28 @@ format_meta(const AssetMeta& meta) -> std::string
         scene.push_back(std::format("\"scale\": {}", meta.scene.scale));
     }
     object("scene", scene);
+    std::vector<std::string> audio;
+    if (meta.audio.downmix != defaults.audio.downmix)
+    {
+        audio.push_back(std::format("\"downmix\": {}", meta.audio.downmix));
+    }
+    if (meta.audio_cook.encoding != defaults.audio_cook.encoding)
+    {
+        audio.push_back(std::format("\"encoding\": \"{}\"", to_string(meta.audio_cook.encoding)));
+    }
+    if (meta.audio_cook.bitrate != defaults.audio_cook.bitrate)
+    {
+        audio.push_back(std::format("\"bitrate\": {}", meta.audio_cook.bitrate));
+    }
+    if (meta.audio_cook.complexity != defaults.audio_cook.complexity)
+    {
+        audio.push_back(std::format("\"complexity\": {}", meta.audio_cook.complexity));
+    }
+    if (meta.audio_cook.streaming_seconds != defaults.audio_cook.streaming_seconds)
+    {
+        audio.push_back(std::format("\"streaming_seconds\": {}", meta.audio_cook.streaming_seconds));
+    }
+    object("audio", audio);
     if (!meta.variants.empty())
     {
         std::string list;
@@ -566,6 +624,11 @@ settings_text(const AssetMeta& meta,
             text += std::format("scale={};encoding={};generate_mipmaps={};filter={};quality={};supercompression_level={};", meta.scene.scale,
                                 to_string(meta.cook.encoding), meta.cook.generate_mipmaps, to_string(meta.cook.filter), to_string(meta.cook.quality),
                                 meta.cook.supercompression_level);
+            break;
+        case ImportKind::AUDIO:
+            text += std::format("downmix={};encoding={};bitrate={};complexity={};streaming_seconds={};", meta.audio.downmix,
+                                to_string(meta.audio_cook.encoding), meta.audio_cook.bitrate, meta.audio_cook.complexity,
+                                meta.audio_cook.streaming_seconds);
             break;
         default:
             text += std::format("kind={};", to_string(kind));

@@ -1,10 +1,12 @@
 // The asset manager's steady-state frames allocate nothing: this executable counts every operator new (on every thread:
 // the job scheduler's workers and the IO thread too) while frames request new and cached assets, resolve, release, pump,
 // evict and reclaim — once the warm-up has grown every pool to its working size. A second test runs the whole pipeline:
-// asynchronous fetches through the IO thread, dependencies, GPU uploads through a simulated sink with fence latency.
+// asynchronous fetches through the IO thread, dependencies, GPU uploads through a simulated sink with fence latency. A third
+// plays looping audio streams: the decode thread and the consumer's pulls allocate nothing once the streams are open.
 #include <gtest/gtest.h>
 
 import std;
+import gfx.core.binary;
 import gfx.assets;
 import gfx.tests.assets_support;
 
@@ -220,6 +222,77 @@ TEST(AssetAllocationTest, TheWholePipelineAllocatesNothingOnceWarm)
     EXPECT_EQ(statistics.failed, 0U);
     EXPECT_EQ(sink.statistics().misuses, 0U);
     gfx::tests::pump_until(manager, frame, [&] { return manager.statistics().in_flight == 0; }, 100000);
+}
+
+
+/// A consumer that sums what it receives (allocates nothing).
+class SummingConsumer final : public AudioStreamConsumer
+{
+public:
+    void consume(std::span<const float> frames,
+                 AudioStreamFormat /*format*/) noexcept override
+    {
+        for (const float sample : frames)
+        {
+            m_sum += sample;
+        }
+    }
+
+    [[nodiscard]] auto sum() const noexcept -> double
+    {
+        return m_sum;
+    }
+
+private:
+    double m_sum = 0.0;
+};
+
+TEST(AssetAllocationTest, PlayingStreamsAllocateNothing)
+{
+    // A second of 16-bit stereo with a loop region; four looping streams decoded by the streamer's thread, pulled 10 ms at a time.
+    AudioAsset sound{.codec = AudioCodec::PCM16, .channels = 2, .sample_rate = 48000, .frames = 48000, .loop_start = 4800, .loop_end = 43200};
+    sound.data.resize(48000 * 2 * 2);
+    for (std::size_t at = 0; at < 48000 * 2; ++at)
+    {
+        store_little_endian<std::int16_t>(sound.data, at * 2, static_cast<std::int16_t>((at * 97) % 20000));
+    }
+    AudioStreamer streamer;
+    std::vector<std::unique_ptr<AudioStream>> streams;
+    for (int index = 0; index < 4; ++index)
+    {
+        streams.push_back(*streamer.open(sound, {.loop = true}));
+    }
+    SummingConsumer consumer;
+    const auto wait_for = [](const AudioStream& stream, std::uint64_t frames)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (stream.buffered_frames() < frames && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+    };
+    for (const auto& stream : streams)
+    {
+        wait_for(*stream, stream->capacity_frames());
+    }
+    g_allocations.store(0);
+    g_counting.store(true);
+    for (int tick = 0; tick < 600; ++tick)
+    {
+        for (const auto& stream : streams)
+        {
+            wait_for(*stream, 480);
+            stream->pull(consumer, 480);
+        }
+    }
+    g_counting.store(false);
+    EXPECT_EQ(g_allocations.load(), 0U);
+    for (const auto& stream : streams)
+    {
+        EXPECT_EQ(stream->statistics().frames_delivered, 600U * 480U);
+        EXPECT_EQ(stream->statistics().underruns, 0U);
+    }
+    EXPECT_NE(consumer.sum(), 0.0);
 }
 
 } // namespace

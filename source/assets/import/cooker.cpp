@@ -350,6 +350,9 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
             case ImportKind::SCENE:
                 asset.type = asset_type_id<BlobAsset>();
                 break;
+            case ImportKind::AUDIO:
+                asset.type = asset_type_id<AudioAsset>();
+                break;
             default:
                 return import_failure(ImportErrorCode::UNSUPPORTED, std::format("{} assets are not cooked yet", to_string(*kind)), path_text);
         }
@@ -453,6 +456,28 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 asset.bytes = serialize_scene(*parts);
                 break;
             }
+            case ImportKind::AUDIO:
+            {
+                const std::expected<ImportedAudio, ImportError> sound = registry.import_audio(byte_source, meta.audio, context, pinned);
+                if (!sound)
+                {
+                    return std::unexpected(sound.error());
+                }
+                const std::expected<AudioAsset, ImportError> processed = cook_audio(*sound, meta.audio_cook, m_description.scheduler);
+                if (!processed)
+                {
+                    ImportError error = processed.error();
+                    error.path = path_text;
+                    return std::unexpected(std::move(error));
+                }
+                std::expected<std::vector<std::byte>, AssetError> written = write_audio(*processed);
+                if (!written)
+                {
+                    return import_failure(ImportErrorCode::INTERNAL, std::string{written.error().message}, path_text);
+                }
+                asset.bytes = std::move(*written);
+                break;
+            }
             default:
             {
                 const std::expected<ImportedBlob, ImportError> blob = registry.import_blob(byte_source, meta.blob, context, pinned);
@@ -519,14 +544,17 @@ write_asset_pack(std::span<const CookedAsset> assets,
         PackWriter writer{path_of(path)};
         for (const CookedAsset* asset : sorted)
         {
+            // Textures (supercompressed already) and Opus or Vorbis sounds are stored as they are; the rest with zstd.
             const bool texture = asset->type == asset_type_id<TextureAsset>();
+            const bool encoded_sound = asset->type == asset_type_id<AudioAsset>() && asset->bytes.size() > 6 && asset->bytes[6] != std::byte{0};
+            const bool stored = texture || encoded_sound;
             writer.add(PackEntryDescription{.guid = asset->guid,
                                             .variant = asset->variant,
                                             .type = asset->type,
                                             .version = asset->version,
                                             .path = asset->path,
-                                            .compression = texture ? CompressionKind::NONE : CompressionKind::ZSTD,
-                                            .level = texture ? 0 : 9,
+                                            .compression = stored ? CompressionKind::NONE : CompressionKind::ZSTD,
+                                            .level = stored ? 0 : 9,
                                             .bytes = asset->bytes,
                                             .dependencies = asset->dependencies});
         }

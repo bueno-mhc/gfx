@@ -37,14 +37,18 @@ add_test(NAME AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets
 
 # The import side: importers, the registry, cooking (tools only).
 if(TARGET gfx_asset_import)
+    include(GfxDependencies)
+    gfx_require_vorbis()
     gfx_add_test(gfx_asset_import_tests
         SOURCES import_test.cpp
                 cooker_test.cpp
                 scene_test.cpp
+                audio_test.cpp
                 exr_writer.cpp       # plain translation unit: OpenEXR's writer
                 scene_writers.cpp    # plain translation unit: Draco's encoder, meshoptimizer's codecs
+                audio_writers.cpp    # plain translation unit: libvorbis' encoder
         MODULES assets_test_support.cppm
-        LIBRARIES gfx::asset_import gfx::openexr gfx::draco gfx::meshoptimizer)
+        LIBRARIES gfx::asset_import gfx::openexr gfx::draco gfx::meshoptimizer gfx::vorbis)
     # The cooking corpus: copied by the cooker tests, and cooked at build time by gfx_add_assets() (no cache: the test
     # checks the cooker itself).
     include(GfxAssets)

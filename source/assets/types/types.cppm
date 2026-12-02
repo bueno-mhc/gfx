@@ -9,6 +9,9 @@
 /// - MeshAsset: interleaved, quantized vertices and indices compressed with meshoptimizer's codecs, submeshes naming material
 ///   slots (its dependencies); a GPU asset (a vertex and an index buffer). MaterialAsset: metallic-roughness PBR parameters
 ///   and texture slots naming its dependencies.
+/// - AudioAsset: a sound as 16-bit samples or an Ogg Opus or Vorbis stream with a loop region; AudioDecoder reads any of them
+///   as float frames. AudioStreamer (:audio_stream) decodes playing sounds on its own thread into rings an application's
+///   audio thread reads without locks, delivering them to an AudioStreamConsumer.
 /// - TextureAsset: a texture cooked as KTX2 (libktx), with its mip levels, layers, faces or slices, uncompressed or in BC
 ///   blocks; a GPU asset (uploaded through the GpuSink in bands of block rows).
 ///
@@ -20,3 +23,5 @@ export import :blob;
 export import :shader;
 export import :texture;
 export import :mesh;
+export import :audio;
+export import :audio_stream;

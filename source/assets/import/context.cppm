@@ -93,6 +93,7 @@ struct ImportLimits
     std::uint64_t maximum_pixels = DEFAULT_MAXIMUM_IMAGE_PIXELS;  ///< Pixels of an image (width × height × depth × layers).
     std::uint32_t maximum_dimension = MAXIMUM_TEXTURE_DIMENSION;  ///< Width, height or depth of an image.
     std::uint32_t maximum_nesting = 64;                           ///< Nesting of structured data (JSON depth, include depth).
+    std::uint64_t maximum_audio_frames = DEFAULT_MAXIMUM_AUDIO_FRAMES; ///< Frames (samples per channel) a sound decodes to.
 };
 
 /// @brief What to import: its bytes and the path they came from (for messages, extensions and the files next to it).

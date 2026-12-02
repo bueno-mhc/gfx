@@ -17,6 +17,8 @@ gfx_require_lz4()
 gfx_require_xxhash()
 gfx_require_ktx()
 gfx_require_meshoptimizer()
+gfx_require_opusfile()
+gfx_require_stb_vorbis()
 
 set(GFX_ASSETS_FORBIDDEN_DEPENDENCIES gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
     gfx_physics_common gfx_physics_components gfx_physics gfx_camera
@@ -57,6 +59,8 @@ target_sources(gfx_assets
             types/shader.cppm
             types/texture.cppm
             types/mesh.cppm
+            types/audio.cppm
+            types/audio_stream.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -73,8 +77,11 @@ target_sources(gfx_assets
         types/types.cpp
         types/texture.cpp
         types/mesh.cpp
+        types/audio.cpp
+        types/audio_stream.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
+        types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis
         storage/codecs.cpp         # plain translation unit: xxHash, zstd and LZ4 headers
         storage/native_files.cpp)  # plain translation unit: <windows.h> (or POSIX) files, completion ports, mappings
 
@@ -82,7 +89,7 @@ target_compile_features(gfx_assets PUBLIC cxx_std_23)
 target_link_libraries(gfx_assets
     PUBLIC gfx::core gfx::profiler
     # xxHash before LZ4: LZ4's lib/ holds an older xxhash.h of its own, and include directories follow this order.
-    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx gfx::meshoptimizer)
+    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx gfx::meshoptimizer gfx::opusfile gfx::stb_vorbis)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 
 # ------------------------------------------------------------------------------
@@ -97,6 +104,7 @@ if(GFX_BUILD_ASSET_IMPORT)
     gfx_require_openexr()
     gfx_require_cgltf()
     gfx_require_draco()
+    gfx_require_dr_libs()
     gfx_require_glslang()
     gfx_require_spirv_cross()
     gfx_require_nlohmann_json()
@@ -126,6 +134,8 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/openexr_importer.cpp
             import/gltf_importer.cpp
             import/scene_cook.cpp
+            import/audio_importers.cpp
+            import/audio_cook.cpp
             import/ktx_importer.cpp
             import/texture_cook.cpp
             import/meta.cpp
@@ -135,13 +145,15 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
             import/openexr_codec.cpp     # plain translation unit: OpenEXR
             import/scene_codec.cpp       # plain translation unit: Draco, meshoptimizer
+            import/dr_libs_codec.cpp     # plain translation unit: dr_wav, dr_flac, dr_mp3
+            import/opus_encode.cpp       # plain translation unit: libopus, libogg
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
             import/json_canonical.cpp)   # plain translation unit: nlohmann/json
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets
         PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json gfx::directxtex gfx::openexr gfx::cgltf gfx::draco
-                gfx::meshoptimizer)
+                gfx::meshoptimizer gfx::dr_libs gfx::opus gfx::ogg)
     # GCC 16's jump threading miscompiles stb_image's flat HDR loop, which a goto enters from the run-length branch: rows
     # past the first land at twice their offset, out of the image (toolchain defect 18,
     # CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto).

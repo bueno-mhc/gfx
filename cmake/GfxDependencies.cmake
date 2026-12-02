@@ -802,6 +802,184 @@ function(gfx_require_draco)
     message(STATUS "gfx: Draco 1.5.9 fetched and built as a static library")
 endfunction()
 
+# gfx_require_ogg()
+#   Provides gfx::ogg: libogg 1.3.6 (BSD-3-Clause), the Ogg container — cooked Opus and Vorbis audio, read by gfx::assets
+#   (through opusfile and the stream reader) and written by the asset cooker. Fetched and pinned; its two sources compiled
+#   here, its config_types.h written for <stdint.h>.
+function(gfx_require_ogg)
+    if(TARGET gfx::ogg)
+        return()
+    endif()
+    FetchContent_Declare(gfx_ogg
+        URL https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz
+        URL_HASH SHA256=83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_ogg)
+    set(_gfx_ogg_generated ${CMAKE_BINARY_DIR}/gfx_generated/ogg)
+    string(CONCAT _gfx_ogg_config_types
+        "#ifndef __CONFIG_TYPES_H__\n#define __CONFIG_TYPES_H__\n/* Written by gfx_require_ogg(). */\n#include <stdint.h>\n"
+        "typedef int16_t ogg_int16_t;\ntypedef uint16_t ogg_uint16_t;\ntypedef int32_t ogg_int32_t;\ntypedef uint32_t ogg_uint32_t;\n"
+        "typedef int64_t ogg_int64_t;\ntypedef uint64_t ogg_uint64_t;\n#endif\n")
+    file(CONFIGURE OUTPUT ${_gfx_ogg_generated}/ogg/config_types.h CONTENT "${_gfx_ogg_config_types}")
+    add_library(gfx_ogg STATIC ${gfx_ogg_SOURCE_DIR}/src/bitwise.c ${gfx_ogg_SOURCE_DIR}/src/framing.c)
+    add_library(gfx::ogg ALIAS gfx_ogg)
+    target_include_directories(gfx_ogg SYSTEM PUBLIC ${gfx_ogg_SOURCE_DIR}/include ${_gfx_ogg_generated})
+    set_target_properties(gfx_ogg PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: libogg 1.3.6 fetched and built as a static library")
+endfunction()
+
+# gfx_require_opus()
+#   Provides gfx::opus: libopus 1.6.1 (BSD-3-Clause), the Opus codec — decoded by gfx::assets (through opusfile), encoded by
+#   the asset cooker. Fetched and pinned, built static with its own CMake project without programs, tests, installation, DRED or
+#   OSCE (the deep-learning features), and with SSE/SSE2 assumed and no run-time CPU dispatch (no SSE4.1/AVX2 paths): the
+#   encoder then gives the same bytes on every x86-64 machine, which the derived-data cache relies on. Stack protection and
+#   _FORTIFY_SOURCE off (MinGW would need libssp).
+function(gfx_require_opus)
+    if(TARGET gfx::opus)
+        return()
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF)
+    foreach(_gfx_option IN ITEMS OPUS_BUILD_SHARED_LIBRARY OPUS_BUILD_TESTING OPUS_BUILD_PROGRAMS OPUS_CUSTOM_MODES OPUS_FIXED_POINT
+                                 OPUS_FLOAT_APPROX OPUS_ASSERTIONS OPUS_FUZZING OPUS_CHECK_ASM OPUS_INSTALL_PKG_CONFIG_MODULE
+                                 OPUS_INSTALL_CMAKE_CONFIG_MODULE OPUS_DRED OPUS_OSCE OPUS_FAST_MATH OPUS_STACK_PROTECTOR
+                                 OPUS_FORTIFY_SOURCE OPUS_X86_MAY_HAVE_SSE4_1 OPUS_X86_MAY_HAVE_AVX2)
+        set(${_gfx_option} OFF CACHE BOOL "Set by gfx_require_opus()" FORCE)
+    endforeach()
+    foreach(_gfx_option IN ITEMS OPUS_ENABLE_FLOAT_API OPUS_HARDENING OPUS_X86_PRESUME_SSE OPUS_X86_PRESUME_SSE2)
+        set(${_gfx_option} ON CACHE BOOL "Set by gfx_require_opus()" FORCE)
+    endforeach()
+    FetchContent_Declare(gfx_opus
+        URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+        URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+        SYSTEM)
+    FetchContent_MakeAvailable(gfx_opus)
+    _gfx_require_targets("Opus" opus)
+    # Opus adds C warning flags to its directory: no std module may be synthesized with them.
+    _gfx_exclude_from_modules(opus)
+    add_library(gfx_opus INTERFACE)
+    add_library(gfx::opus ALIAS gfx_opus)
+    target_link_libraries(gfx_opus INTERFACE opus)
+    target_include_directories(gfx_opus SYSTEM INTERFACE ${gfx_opus_SOURCE_DIR}/include)
+    message(STATUS "gfx: Opus 1.6.1 fetched and built as a static library")
+endfunction()
+
+# gfx_require_opusfile()
+#   Provides gfx::opusfile: opusfile 0.12 (BSD-3-Clause), Ogg Opus decoding from memory with seeking, used by gfx::assets'
+#   audio streams. Fetched and pinned; its sources compiled here without the HTTP stream (no OpenSSL).
+function(gfx_require_opusfile)
+    if(TARGET gfx::opusfile)
+        return()
+    endif()
+    gfx_require_ogg()
+    gfx_require_opus()
+    FetchContent_Declare(gfx_opusfile
+        URL https://downloads.xiph.org/releases/opus/opusfile-0.12.tar.gz
+        URL_HASH SHA256=118d8601c12dd6a44f52423e68ca9083cc9f2bfe72da7a8c1acb22a80ae3550b
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_opusfile)
+    set(_gfx_opusfile_generated ${CMAKE_BINARY_DIR}/gfx_generated/opusfile)
+    file(CONFIGURE OUTPUT ${_gfx_opusfile_generated}/config.h CONTENT
+ "/* Written by gfx_require_opusfile(): nothing to configure. */\n")
+    add_library(gfx_opusfile STATIC
+        ${gfx_opusfile_SOURCE_DIR}/src/info.c
+        ${gfx_opusfile_SOURCE_DIR}/src/internal.c
+        ${gfx_opusfile_SOURCE_DIR}/src/opusfile.c
+        ${gfx_opusfile_SOURCE_DIR}/src/stream.c)
+    add_library(gfx::opusfile ALIAS gfx_opusfile)
+    target_include_directories(gfx_opusfile SYSTEM PUBLIC ${gfx_opusfile_SOURCE_DIR}/include)
+    target_include_directories(gfx_opusfile PRIVATE ${_gfx_opusfile_generated})
+    target_compile_definitions(gfx_opusfile PRIVATE HAVE_CONFIG_H OP_DISABLE_HTTP)
+    target_link_libraries(gfx_opusfile PUBLIC gfx::ogg gfx::opus)
+    set_target_properties(gfx_opusfile PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: opusfile 0.12 fetched and built as a static library")
+endfunction()
+
+# gfx_require_stb_vorbis()
+#   Provides gfx::stb_vorbis: stb_vorbis 1.22 (MIT or public domain; the stb commit stb_image uses), Ogg Vorbis decoding from
+#   memory with seeking, compiled once here (STB_VORBIS_NO_STDIO); other translation units include stb_vorbis.c with
+#   STB_VORBIS_HEADER_ONLY defined.
+function(gfx_require_stb_vorbis)
+    if(TARGET gfx::stb_vorbis)
+        return()
+    endif()
+    FetchContent_Declare(gfx_stb_vorbis
+        URL https://raw.githubusercontent.com/nothings/stb/f1c79c02822848a9bed4315b12c8c8f3761e1296/stb_vorbis.c
+        URL_HASH SHA256=4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636
+        DOWNLOAD_NO_EXTRACT TRUE
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_stb_vorbis)
+    set(_gfx_stb_vorbis_generated ${CMAKE_BINARY_DIR}/gfx_generated/stb_vorbis)
+    file(CONFIGURE OUTPUT ${_gfx_stb_vorbis_generated}/gfx_stb_vorbis.c CONTENT
+        "/* Written by gfx_require_stb_vorbis(): stb_vorbis' implementation, compiled once. */\n#include \"stb_vorbis.c\"\n")
+    add_library(gfx_stb_vorbis STATIC ${_gfx_stb_vorbis_generated}/gfx_stb_vorbis.c)
+    add_library(gfx::stb_vorbis ALIAS gfx_stb_vorbis)
+    target_include_directories(gfx_stb_vorbis SYSTEM PUBLIC ${gfx_stb_vorbis_SOURCE_DIR})
+    target_compile_definitions(gfx_stb_vorbis PUBLIC STB_VORBIS_NO_STDIO)
+    set_target_properties(gfx_stb_vorbis PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: stb_vorbis 1.22 fetched and built as a static library")
+endfunction()
+
+# gfx_require_dr_libs()
+#   Provides gfx::dr_libs: dr_wav 0.14.6, dr_flac 0.13.4 and dr_mp3 0.7.4 (public domain or MIT-0; each header from the commit
+#   of its release tag), WAV, FLAC and MP3 decoding for the asset cooker's audio importer. Header only: one translation unit
+#   defines the implementations.
+function(gfx_require_dr_libs)
+    if(TARGET gfx::dr_libs)
+        return()
+    endif()
+    FetchContent_Declare(gfx_dr_wav
+        URL https://raw.githubusercontent.com/mackron/dr_libs/35b5c392cc15456736c440a68dbe073178bbffe0/dr_wav.h
+        URL_HASH SHA256=fad60f1e360d6de726efc1b9a7985610c89c551719e3f110e8b992f0e1f308cd
+        DOWNLOAD_NO_EXTRACT TRUE
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_Declare(gfx_dr_flac
+        URL https://raw.githubusercontent.com/mackron/dr_libs/806ee9ada8ca9827b22f76827f739c290f37ba48/dr_flac.h
+        URL_HASH SHA256=b8078eeb5d523502eb7964508cd7ec8450bc79d383bec90aa17fd9e2fefd9c24
+        DOWNLOAD_NO_EXTRACT TRUE
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_Declare(gfx_dr_mp3
+        URL https://raw.githubusercontent.com/mackron/dr_libs/aec2dd20667f54acfdb66031217df6d240f56c52/dr_mp3.h
+        URL_HASH SHA256=f5c8020eeebb79877184432efdd2651f24869f5bb8f379d45450fd0aed1ee915
+        DOWNLOAD_NO_EXTRACT TRUE
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_dr_wav gfx_dr_flac gfx_dr_mp3)
+    add_library(gfx_dr_libs INTERFACE)
+    add_library(gfx::dr_libs ALIAS gfx_dr_libs)
+    target_include_directories(gfx_dr_libs SYSTEM INTERFACE ${gfx_dr_wav_SOURCE_DIR} ${gfx_dr_flac_SOURCE_DIR} ${gfx_dr_mp3_SOURCE_DIR})
+    message(STATUS "gfx: dr_wav 0.14.6, dr_flac 0.13.4 and dr_mp3 0.7.4 fetched (header only)")
+endfunction()
+
+# gfx_require_vorbis()
+#   Provides gfx::vorbis: libvorbis 1.3.7 (BSD-3-Clause) with its encoder, used only by the tests to make Ogg Vorbis inputs
+#   (the runtime and the cooker decode Vorbis with stb_vorbis). Fetched and pinned; the library's sources compiled here.
+function(gfx_require_vorbis)
+    if(TARGET gfx::vorbis)
+        return()
+    endif()
+    gfx_require_ogg()
+    FetchContent_Declare(gfx_vorbis
+        URL https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz
+        URL_HASH SHA256=0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_vorbis)
+    set(_gfx_vorbis_sources)
+    foreach(_gfx_source IN ITEMS mdct smallft block envelope window lsp lpc analysis synthesis psy info floor1 floor0 res0 mapping0
+                                 registry codebook sharedbook lookup bitrate vorbisenc)
+        list(APPEND _gfx_vorbis_sources ${gfx_vorbis_SOURCE_DIR}/lib/${_gfx_source}.c)
+    endforeach()
+    add_library(gfx_vorbis STATIC ${_gfx_vorbis_sources})
+    add_library(gfx::vorbis ALIAS gfx_vorbis)
+    target_include_directories(gfx_vorbis SYSTEM PUBLIC ${gfx_vorbis_SOURCE_DIR}/include)
+    target_include_directories(gfx_vorbis PRIVATE ${gfx_vorbis_SOURCE_DIR}/lib)
+    target_link_libraries(gfx_vorbis PUBLIC gfx::ogg)
+    set_target_properties(gfx_vorbis PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(gfx_vorbis PRIVATE -w)
+    endif()
+    message(STATUS "gfx: libvorbis 1.3.7 fetched and built as a static library (tests only)")
+endfunction()
+
 # gfx_require_xxhash()
 #   Provides gfx::xxhash: xxHash 0.8.3 (the library: BSD-2-Clause; the command-line program, GPL-2.0, is not built), XXH3
 #   checksums and hashes of asset packs at run time (core's constexpr xxhash64 stays for compile-time checks). Fetched and
