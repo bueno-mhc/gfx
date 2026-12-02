@@ -93,6 +93,7 @@ include(GfxProjectOptions)
 include(GfxShaders)       # gfx_add_shaders(): GLSL / HLSL -> SPIR-V at build time
 
 add_subdirectory(source)
+include(GfxThirdParty)    # the third-party manifest: the SPDX SBOM (gfx_sbom) and the license audit's inputs
 
 if(GFX_BUILD_TESTS)
     include(GfxTesting)

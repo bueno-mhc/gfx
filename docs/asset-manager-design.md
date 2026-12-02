@@ -1169,3 +1169,38 @@ with an include and a definition, a JSON blob).
    adding or upgrading any importer of a kind cooks that kind again (conservative, and known before importing).
 6. **OpenEXR: the first part's R, G, B, A or Y only** (no layers, no deep data); tiled sources for virtual textures come
    with AM6.
+
+### AM4.4 as built (2026-12-01): the license audit and the SBOM
+
+**Built.** **`cmake/third_party.json`** — the third-party manifest: all 42 components gfx fetches, finds or ships (libraries,
+build-time tools, test libraries, fonts, the toolchain's runtime), each with its version, SPDX license expression, copyright,
+kind, the gfx targets using it and its downloads (the FetchContent name, location — `git+<repository>@<tag>` for git — and
+SHA-256). **`cmake/scripts/GfxCheckLicenses.cmake`** — the audit: SPDX expressions parsed by a small recursive-descent
+evaluator (`A OR B` needs one allowed side, `A AND B` both, `X WITH Y` allowed only as listed); the allow-list is permissive
+licenses only (MIT, MIT-0, MIT-Modern-Variant, BSD-1/2/3-Clause, Apache-2.0, Zlib, BSL-1.0, ISC, Unlicense, FTL, OFL-1.1,
+CC0-1.0; the exception GPL-3.0-or-later WITH GCC-exception-3.1 for the GCC runtime); cross-checks: every FetchContent
+declaration of cmake/GfxDependencies.cmake is in the manifest with the same location and hash and every archive or file
+download is pinned by SHA-256, THIRD_PARTY_LICENSES.md names every component, the importers' declared licenses
+(`ImporterInformation::license`) are allowed; every problem listed. **`cmake/GfxThirdParty.cmake`** — the target
+**`gfx_sbom`** (built with everything) writes `<build>/gfx.spdx.json` (SPDX 2.3: gfx, then each component with its version,
+download location, SHA-256, license, copyright, and DEPENDS_ON / BUILD_DEPENDENCY_OF / TEST_DEPENDENCY_OF; the creation date
+is the manifest's, so the same manifest gives the same bytes) by `cmake/scripts/GfxWriteSbom.cmake`.
+
+Tests (tests/licenses): `LicenseAudit.ThirdPartyComponentsUseAllowedLicenses`, `LicenseAudit.ForbiddenAndMalformedLicensesAreFound`
+(a fixture manifest: GPL-3.0-only, MIT AND LGPL-2.1-or-later and a malformed expression refused; MIT OR GPL-2.0-only and the GCC
+exception accepted), `LicenseAudit.TheSbomDescribesEveryComponent`. A copy of the manifest with LZ4 relabeled GPL-2.0-only fails
+the audit (checked).
+
+**Found by the audit.** The RenderDoc in-application API header was downloaded without a SHA-256: pinned now. The GCC runtime
+was named differently in the manifest and the notices: one name now.
+
+**Deviations, for validation.**
+
+1. **The manifest is maintained by hand** (with the build script and the notices it is checked against); the audit reads
+   declared licenses, it does not scan the downloaded sources' files (a ScanCode-like scan is not built).
+2. **AccessKit's Rust crates are one package**: its prebuilt archive does not carry their license texts (THIRD_PARTY_LICENSES.md
+   says how to produce them); the SBOM lists AccessKit's declared expression.
+3. **Dependencies fetched from git** (GoogleTest, Vulkan-Headers, volk, Vulkan Memory Allocator, SPIRV-Cross, glslang, when
+   the system has none) are pinned by tag, not by hash.
+
+AM4 (cooker core, textures, shaders, blobs) is complete with this step.

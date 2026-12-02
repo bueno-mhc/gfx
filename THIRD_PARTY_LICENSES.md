@@ -9,6 +9,11 @@ A program that links a gfx library contains the libraries listed for it below; d
 binary form means giving their copyright notices and license texts with it. The build-time tools, the tests and
 the fonts are listed separately.
 
+The same components are listed, machine-readably, in [cmake/third_party.json](cmake/third_party.json); every build writes
+the SPDX software bill of materials `<build>/gfx.spdx.json` from it (target `gfx_sbom`), and the CTest license audit
+(`LicenseAudit.*`) checks that every license is a permissive one, that the list matches what the build downloads (and that
+every download is pinned by its SHA-256) and that this page names every component.
+
 ## In programs
 
 ### The core library (`gfx::core`, linked by every gfx library)
@@ -86,7 +91,7 @@ on it produces the notices a binary distribution needs.
 
 | Component | License | Notes |
 |---|---|---|
-| `libstdc++-6.dll`, `libgcc_s_seh-1.dll` (GCC 16.1) | GPL-3.0-or-later WITH GCC-exception-3.1 | The GCC Runtime Library Exception allows them in programs under any license |
+| libstdc++ and libgcc (the GCC 16.1 runtime): `libstdc++-6.dll`, `libgcc_s_seh-1.dll` | GPL-3.0-or-later WITH GCC-exception-3.1 | The GCC Runtime Library Exception allows them in programs under any license |
 | `libwinpthread-1.dll` (mingw-w64 winpthreads) | MIT | 2011 mingw-w64 project |
 | `glslang.dll`, `libglslang-default-resource-limits.dll`, `libSPIRV-Tools*.dll` | as above | Debug builds only (MSYS2's shared glslang) |
 

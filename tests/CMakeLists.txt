@@ -21,3 +21,4 @@ if(GFX_BUILD_ASSETS)
     add_subdirectory(assets)    # the asset manager (the runtime decoupled from graphics, physics and animation)
 endif()
 add_subdirectory(compilation)  # code that must not compile, and naming checks
+add_subdirectory(licenses)     # the license audit of every third-party component, and the SBOM

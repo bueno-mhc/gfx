@@ -1,0 +1,721 @@
+{
+  "format": "gfx.third_party",
+  "version": 1,
+  "date": "2026-12-01",
+  "components": [
+    {
+      "name": "cglm",
+      "version": "0.9.6",
+      "license": "MIT",
+      "copyright": "2015 Recep Aslantas",
+      "kind": "library",
+      "used_by": [
+        "gfx::core"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_cglm",
+          "download": "https://github.com/recp/cglm/archive/refs/tags/v0.9.6.tar.gz",
+          "sha256": "be5e7d384561eb0fca59724a92b7fb44bf03e588a7eae5123a7d796002928184"
+        }
+      ]
+    },
+    {
+      "name": "SIMDe",
+      "version": "0.8.2",
+      "license": "MIT",
+      "copyright": "2017-2020 Evan Nemerson and the SIMDe contributors",
+      "kind": "library",
+      "used_by": [
+        "gfx::core",
+        "gfx::physics"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_simde",
+          "download": "https://github.com/simd-everywhere/simde/releases/download/v0.8.2/simde-amalgamated-0.8.2.tar.xz",
+          "sha256": "59068edc3420e75c5ff85ecfd80a77196fb3a151227a666cc20abb313a5360bf"
+        }
+      ]
+    },
+    {
+      "name": "Box3D",
+      "version": "f36d061b",
+      "license": "MIT",
+      "copyright": "2026 Erin Catto",
+      "kind": "library",
+      "used_by": [
+        "gfx::physics"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_box3d",
+          "download": "https://github.com/erincatto/box3d/archive/f36d061ba26998c87cb7dc593a4065aaa03fb7eb.tar.gz",
+          "sha256": "b035dce6997edccc89e17b74ffc18cadc0c2318ecdacfcf5fa5173b824df17ed"
+        }
+      ]
+    },
+    {
+      "name": "volk",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "MIT",
+      "copyright": "2018-2026 Arseny Kapoulkine",
+      "kind": "library",
+      "used_by": [
+        "gfx"
+      ],
+      "downloads": [
+        {
+          "fetch": "volk",
+          "download": "git+https://github.com/zeux/volk.git@vulkan-sdk-1.4.350.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Vulkan Memory Allocator",
+      "version": "3.4.0",
+      "license": "MIT",
+      "copyright": "2017-2026 Advanced Micro Devices, Inc.",
+      "kind": "library",
+      "used_by": [
+        "gfx"
+      ],
+      "downloads": [
+        {
+          "fetch": "VulkanMemoryAllocator",
+          "download": "git+https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git@v3.4.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "SPIRV-Cross",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "Apache-2.0",
+      "copyright": "the SPIRV-Cross authors",
+      "kind": "library",
+      "used_by": [
+        "gfx",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "spirv_cross_c",
+          "download": "git+https://github.com/KhronosGroup/SPIRV-Cross.git@vulkan-sdk-1.4.350.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Vulkan-Headers",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "Apache-2.0 OR MIT",
+      "copyright": "2015-2023 The Khronos Group Inc.",
+      "kind": "library",
+      "used_by": [
+        "gfx"
+      ],
+      "downloads": [
+        {
+          "fetch": "VulkanHeaders",
+          "download": "git+https://github.com/KhronosGroup/Vulkan-Headers.git@vulkan-sdk-1.4.350.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "RenderDoc in-application API header",
+      "version": "1.45",
+      "license": "MIT",
+      "copyright": "2015-2026 Baldur Karlsson",
+      "kind": "library",
+      "used_by": [
+        "gfx"
+      ],
+      "downloads": [
+        {
+          "fetch": "renderdoc_api",
+          "download": "https://raw.githubusercontent.com/baldurk/renderdoc/v1.45/renderdoc/api/app/renderdoc_app.h",
+          "sha256": "b7005e7dc34c3635046868bbd76d81b9b055aede0f56daa0bd39fedee0639ffb"
+        }
+      ]
+    },
+    {
+      "name": "glslang",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0",
+      "copyright": "the glslang authors",
+      "kind": "library",
+      "used_by": [
+        "gfx (Debug)",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "glslang",
+          "download": "git+https://github.com/KhronosGroup/glslang.git@vulkan-sdk-1.4.350.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "SDL",
+      "version": "3.4.10",
+      "license": "Zlib",
+      "copyright": "1997-2026 Sam Lantinga",
+      "kind": "library",
+      "used_by": [
+        "gfx::platform"
+      ],
+      "downloads": [
+        {
+          "fetch": "SDL3",
+          "download": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.10/SDL3-3.4.10.tar.gz",
+          "sha256": "12b34280415ec8418c864408b93d008a20a6530687ee613d60bfbd20411f2785"
+        }
+      ]
+    },
+    {
+      "name": "GLFW",
+      "version": "3.4",
+      "license": "Zlib",
+      "copyright": "2002-2006 Marcus Geelnard, 2006-2019 Camilla Löwy",
+      "kind": "library",
+      "used_by": [
+        "gfx::platform"
+      ],
+      "downloads": [
+        {
+          "fetch": "glfw3",
+          "download": "https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.zip",
+          "sha256": "b5ec004b2712fd08e8861dc271428f048775200a2df719ccf575143ba749a3e9"
+        }
+      ]
+    },
+    {
+      "name": "stb_image",
+      "version": "2.30",
+      "license": "MIT OR Unlicense",
+      "copyright": "2017 Sean Barrett",
+      "kind": "library",
+      "used_by": [
+        "gfx::platform",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "stb_image",
+          "download": "https://raw.githubusercontent.com/nothings/stb/f1c79c02822848a9bed4315b12c8c8f3761e1296/stb_image.h",
+          "sha256": "594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3"
+        }
+      ]
+    },
+    {
+      "name": "nlohmann/json",
+      "version": "3.12.0",
+      "license": "MIT",
+      "copyright": "2013-2025 Niels Lohmann",
+      "kind": "library",
+      "used_by": [
+        "gfx::platform",
+        "gfx::ui",
+        "gfx::animation_import",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "nlohmann_json_header",
+          "download": "https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp",
+          "sha256": "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63"
+        }
+      ]
+    },
+    {
+      "name": "AccessKit C bindings",
+      "version": "0.23.1",
+      "license": "(MIT OR Apache-2.0) AND BSD-3-Clause",
+      "copyright": "the AccessKit authors; 2015 The Chromium Authors",
+      "kind": "library",
+      "used_by": [
+        "gfx::ui_platform"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_accesskit_c",
+          "download": "https://github.com/AccessKit/accesskit-c/releases/download/0.23.1/accesskit-c-0.23.1.zip",
+          "sha256": "35b7ca8a6f1e038b5da35e1e9e5a0adaed9bfcf21e1496d29598fbbadcc7043f"
+        }
+      ]
+    },
+    {
+      "name": "HarfBuzz",
+      "version": "14.2.1",
+      "license": "MIT-Modern-Variant AND MIT",
+      "copyright": "the HarfBuzz authors; Microsoft",
+      "kind": "library",
+      "used_by": [
+        "gfx::ui",
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "harfbuzz",
+          "download": "https://github.com/harfbuzz/harfbuzz/releases/download/14.2.1/harfbuzz-14.2.1.tar.xz",
+          "sha256": "a54a5d8e9380a41fbb762ce367bcbf7704792dfca0d93f1bbca86c5a57902e0e"
+        }
+      ]
+    },
+    {
+      "name": "zstd",
+      "version": "1.5.7",
+      "license": "BSD-3-Clause OR GPL-2.0-only",
+      "copyright": "Meta Platforms, Inc. and affiliates",
+      "kind": "library",
+      "used_by": [
+        "gfx::ui",
+        "gfx::assets"
+      ],
+      "downloads": [
+        {
+          "fetch": "zstd",
+          "download": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+          "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
+        }
+      ]
+    },
+    {
+      "name": "SheenBidi",
+      "version": "3.0.0",
+      "license": "Apache-2.0",
+      "copyright": "2014-2026 Muhammad Tayyab Akram",
+      "kind": "library",
+      "used_by": [
+        "gfx::ui"
+      ],
+      "downloads": [
+        {
+          "fetch": "sheenbidi",
+          "download": "https://github.com/Tehreer/SheenBidi/archive/refs/tags/v3.0.0.tar.gz",
+          "sha256": "86c56014034739ba39a24c23eb00323b0bf6f737354f665786015fca842af786"
+        }
+      ]
+    },
+    {
+      "name": "libunibreak",
+      "version": "7.0",
+      "license": "Zlib",
+      "copyright": "Wu Yongwei, Tom Hacohen, Petr Filipsky, Andreas Röver and contributors",
+      "kind": "library",
+      "used_by": [
+        "gfx::ui"
+      ],
+      "downloads": [
+        {
+          "fetch": "libunibreak",
+          "download": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_7_0/libunibreak-7.0.tar.gz",
+          "sha256": "8c9a6e121736cd0d5c890ae3ae96f3f4010a19aa040f1dbded833a62a87717d3"
+        }
+      ]
+    },
+    {
+      "name": "LZ4",
+      "version": "1.10.0",
+      "license": "BSD-2-Clause",
+      "copyright": "2011-2024 Yann Collet",
+      "kind": "library",
+      "used_by": [
+        "gfx::assets"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_lz4",
+          "download": "https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz",
+          "sha256": "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
+        }
+      ]
+    },
+    {
+      "name": "xxHash",
+      "version": "0.8.3",
+      "license": "BSD-2-Clause",
+      "copyright": "2012-2024 Yann Collet",
+      "kind": "library",
+      "used_by": [
+        "gfx::assets"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_xxhash",
+          "download": "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz",
+          "sha256": "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80"
+        }
+      ]
+    },
+    {
+      "name": "libktx",
+      "version": "4.4.0",
+      "license": "Apache-2.0 AND BSD-1-Clause",
+      "copyright": "2010-2025 The Khronos Group Inc., Mark Callow; 2003-2010 Troy D. Hanson; 2019-2021 Binomial LLC",
+      "kind": "library",
+      "used_by": [
+        "gfx::assets"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_ktx",
+          "download": "https://github.com/KhronosGroup/KTX-Software/archive/refs/tags/v4.4.0.tar.gz",
+          "sha256": "3585d76edcdcbe3a671479686f8c81c1c10339f419e4b02a9a6f19cc6e4e0612"
+        }
+      ]
+    },
+    {
+      "name": "FreeType",
+      "version": "2.14.3",
+      "license": "FTL OR GPL-2.0-or-later",
+      "copyright": "The FreeType Project",
+      "kind": "tool",
+      "used_by": [
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "freetype",
+          "download": "https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz",
+          "sha256": "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f"
+        }
+      ]
+    },
+    {
+      "name": "Brotli",
+      "version": "1.2.0",
+      "license": "MIT",
+      "copyright": "2009, 2010, 2013-2016 the Brotli authors",
+      "kind": "tool",
+      "used_by": [
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_brotli",
+          "download": "https://github.com/google/brotli/archive/refs/tags/v1.2.0.tar.gz",
+          "sha256": "816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec"
+        }
+      ]
+    },
+    {
+      "name": "msdfgen",
+      "version": "1.13",
+      "license": "MIT",
+      "copyright": "2014-2025 Viktor Chlumsky",
+      "kind": "tool",
+      "used_by": [
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "msdfgen",
+          "download": "https://github.com/Chlumsky/msdfgen/archive/refs/tags/v1.13.tar.gz",
+          "sha256": "93cd1ad8918c1a78c5c96e82d4f4c77f0eb86c2e7e8579a0967e54196c4b7167"
+        }
+      ]
+    },
+    {
+      "name": "msdf-atlas-gen",
+      "version": "1.4",
+      "license": "MIT",
+      "copyright": "2020-2026 Viktor Chlumsky",
+      "kind": "tool",
+      "used_by": [
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "msdf_atlas_gen",
+          "download": "https://github.com/Chlumsky/msdf-atlas-gen/archive/refs/tags/v1.4.tar.gz",
+          "sha256": "57db9548b30905b18640ceab5011144e9d362f33a53748bef6be53dd743c9992"
+        }
+      ]
+    },
+    {
+      "name": "stb_truetype",
+      "version": "1.26",
+      "license": "MIT OR Unlicense",
+      "copyright": "2017 Sean Barrett",
+      "kind": "tool",
+      "used_by": [
+        "gfx::ui_atlas_tools"
+      ],
+      "downloads": [
+        {
+          "fetch": "stb_truetype",
+          "download": "https://raw.githubusercontent.com/nothings/stb/f1c79c02822848a9bed4315b12c8c8f3761e1296/stb_truetype.h",
+          "sha256": "ecd30b05e0dd4fea3a13c26810dd9e1992dc379049482c393d5a19e6b5090aab"
+        }
+      ]
+    },
+    {
+      "name": "cgltf",
+      "version": "1.15",
+      "license": "MIT",
+      "copyright": "2018-2021 Johannes Kuhlmann",
+      "kind": "tool",
+      "used_by": [
+        "gfx::animation_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_cgltf",
+          "download": "https://raw.githubusercontent.com/jkuhlmann/cgltf/360db1a95480fe102ae9c69b27c5d101167ff5ba/cgltf.h",
+          "sha256": "e378a21c084bf1f288bb799de827bb26906efb024255f1ecf1705ea13f11c6ec"
+        }
+      ]
+    },
+    {
+      "name": "ufbx",
+      "version": "0.23.1",
+      "license": "MIT OR Unlicense",
+      "copyright": "2020 Samuli Raivio",
+      "kind": "tool",
+      "used_by": [
+        "gfx::animation_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_ufbx_header",
+          "download": "https://raw.githubusercontent.com/ufbx/ufbx/26a482ae66871d7de36eb722aa060bce95bce274/ufbx.h",
+          "sha256": "f787be529af577efc04f3e3e735844a08556718dbb613d1211c2b313d72895dc"
+        },
+        {
+          "fetch": "gfx_ufbx_source",
+          "download": "https://raw.githubusercontent.com/ufbx/ufbx/26a482ae66871d7de36eb722aa060bce95bce274/ufbx.c",
+          "sha256": "4a956c26a708e40d82ecb0aeaee54da709d5ba7c144c9642174970059bda7e1d"
+        }
+      ]
+    },
+    {
+      "name": "assimp",
+      "version": "6.0.6",
+      "license": "BSD-3-Clause AND Zlib AND MIT AND BSL-1.0",
+      "copyright": "2006-2026 the assimp team; bundled: zlib, minizip, pugixml, RapidJSON, utfcpp, stb_image, OpenDDL-Parser, poly2tri, Clipper, Open3DGC",
+      "kind": "tool",
+      "used_by": [
+        "gfx::animation_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_assimp",
+          "download": "https://github.com/assimp/assimp/archive/refs/tags/v6.0.6.tar.gz",
+          "sha256": "5f7ed412b76575621df0525a762b31da5874afff352b3a890c6308db4ac7204c"
+        }
+      ]
+    },
+    {
+      "name": "DirectXTex",
+      "version": "may2026",
+      "license": "MIT",
+      "copyright": "Microsoft Corporation",
+      "kind": "tool",
+      "used_by": [
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_directxtex",
+          "download": "https://github.com/microsoft/DirectXTex/archive/refs/tags/may2026.tar.gz",
+          "sha256": "204ae68a66fb15d87867d836efbac9ae5aa799ca2a1867024d96a8168fa3651f"
+        }
+      ]
+    },
+    {
+      "name": "DirectXMath",
+      "version": "jun2026",
+      "license": "MIT",
+      "copyright": "Microsoft Corporation",
+      "kind": "tool",
+      "used_by": [
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_directxmath",
+          "download": "https://github.com/microsoft/DirectXMath/archive/refs/tags/jun2026.tar.gz",
+          "sha256": "cb46002679b16a25fd11d0a2a13f6a7c7bf9c51bf04258fb5485e5b839da8474"
+        }
+      ]
+    },
+    {
+      "name": "OpenEXR",
+      "version": "3.4.19",
+      "license": "BSD-3-Clause AND MIT AND BSD-2-Clause",
+      "copyright": "Contributors to the OpenEXR Project; libdeflate: 2016 Eric Biggers, 2024 Google LLC; OpenJPH: 2019 Aous Naman, Kakadu Software, UNSW",
+      "kind": "tool",
+      "used_by": [
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_openexr",
+          "download": "https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/v3.4.19.tar.gz",
+          "sha256": "edcab6ca8ccdf69ee8d3efe93f7e31744716c03102aa7497a000a1f22a250754"
+        }
+      ]
+    },
+    {
+      "name": "Imath",
+      "version": "3.2.2",
+      "license": "BSD-3-Clause",
+      "copyright": "Contributors to the OpenEXR Project",
+      "kind": "tool",
+      "used_by": [
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "Imath",
+          "download": "https://github.com/AcademySoftwareFoundation/Imath/archive/refs/tags/v3.2.2.tar.gz",
+          "sha256": "b4275d83fb95521510e389b8d13af10298ed5bed1c8e13efd961d91b1105e462"
+        }
+      ]
+    },
+    {
+      "name": "GoogleTest",
+      "version": "1.17.0",
+      "license": "BSD-3-Clause",
+      "copyright": "2008 Google Inc.",
+      "kind": "test",
+      "used_by": [
+        "tests"
+      ],
+      "downloads": [
+        {
+          "fetch": "googletest",
+          "download": "git+https://github.com/google/googletest.git@v1.17.0",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Google Benchmark",
+      "version": "1.9.5",
+      "license": "Apache-2.0",
+      "copyright": "2015 Google Inc.",
+      "kind": "test",
+      "used_by": [
+        "benchmarks"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_google_benchmark",
+          "download": "https://github.com/google/benchmark/archive/refs/tags/v1.9.5.tar.gz",
+          "sha256": "9631341c82bac4a288bef951f8b26b41f69021794184ece969f8473977eaa340"
+        }
+      ]
+    },
+    {
+      "name": "Noto Sans",
+      "version": "google/fonts 47d54ca1",
+      "license": "OFL-1.1",
+      "copyright": "2022 The Noto Project Authors",
+      "kind": "font",
+      "used_by": [
+        "tests",
+        "examples (embedded atlases)"
+      ],
+      "downloads": [
+        {
+          "fetch": "",
+          "download": "https://github.com/google/fonts/tree/47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl/notosans",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Noto Sans Hebrew",
+      "version": "google/fonts 47d54ca1",
+      "license": "OFL-1.1",
+      "copyright": "2022 The Noto Project Authors",
+      "kind": "font",
+      "used_by": [
+        "tests",
+        "examples (embedded atlases)"
+      ],
+      "downloads": [
+        {
+          "fetch": "",
+          "download": "https://github.com/google/fonts/tree/47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl/notosanshebrew",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Noto Sans Arabic",
+      "version": "google/fonts 47d54ca1",
+      "license": "OFL-1.1",
+      "copyright": "2022 The Noto Project Authors",
+      "kind": "font",
+      "used_by": [
+        "tests",
+        "examples (embedded atlases)"
+      ],
+      "downloads": [
+        {
+          "fetch": "",
+          "download": "https://github.com/google/fonts/tree/47d54ca1ebb14fd864695f1d39dc734f39017c33/ofl/notosansarabic",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "Source Sans 3",
+      "version": "adobe-fonts/source-sans 87b37a2d",
+      "license": "OFL-1.1",
+      "copyright": "2010-2024 Adobe",
+      "kind": "font",
+      "used_by": [
+        "tests",
+        "examples (embedded atlases)"
+      ],
+      "downloads": [
+        {
+          "fetch": "",
+          "download": "https://github.com/adobe-fonts/source-sans/tree/87b37a2daaed80fcb8e8ccb0085c4d72ddade12e",
+          "sha256": ""
+        }
+      ]
+    },
+    {
+      "name": "libstdc++ and libgcc (the GCC 16.1 runtime)",
+      "version": "16.1",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "copyright": "Free Software Foundation, Inc.",
+      "kind": "runtime",
+      "used_by": [
+        "every program (MinGW)"
+      ],
+      "downloads": []
+    },
+    {
+      "name": "mingw-w64 winpthreads",
+      "version": "MSYS2",
+      "license": "MIT",
+      "copyright": "2011 mingw-w64 project",
+      "kind": "runtime",
+      "used_by": [
+        "every program (MinGW)"
+      ],
+      "downloads": []
+    },
+    {
+      "name": "SPIRV-Tools",
+      "version": "MSYS2",
+      "license": "Apache-2.0",
+      "copyright": "the SPIRV-Tools authors",
+      "kind": "runtime",
+      "used_by": [
+        "gfx (Debug), with glslang"
+      ],
+      "downloads": []
+    }
+  ]
+}

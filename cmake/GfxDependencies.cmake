@@ -200,6 +200,7 @@ function(gfx_require_renderdoc_api)
     endif()
     FetchContent_Declare(renderdoc_api
         URL https://raw.githubusercontent.com/baldurk/renderdoc/v1.45/renderdoc/api/app/renderdoc_app.h
+        URL_HASH SHA256=b7005e7dc34c3635046868bbd76d81b9b055aede0f56daa0bd39fedee0639ffb
         DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(renderdoc_api)
     message(STATUS "gfx: RenderDoc in-application API v1.45 fetched")
