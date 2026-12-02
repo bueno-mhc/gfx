@@ -1,7 +1,7 @@
 {
   "format": "gfx.third_party",
   "version": 1,
-  "date": "2026-12-01",
+  "date": "2026-12-02",
   "components": [
     {
       "name": "cglm",
@@ -461,13 +461,49 @@
       "copyright": "2018-2021 Johannes Kuhlmann",
       "kind": "tool",
       "used_by": [
-        "gfx::animation_import"
+        "gfx::animation_import",
+        "gfx::asset_import"
       ],
       "downloads": [
         {
           "fetch": "gfx_cgltf",
           "download": "https://raw.githubusercontent.com/jkuhlmann/cgltf/360db1a95480fe102ae9c69b27c5d101167ff5ba/cgltf.h",
           "sha256": "e378a21c084bf1f288bb799de827bb26906efb024255f1ecf1705ea13f11c6ec"
+        }
+      ]
+    },
+    {
+      "name": "meshoptimizer",
+      "version": "1.1.1",
+      "license": "MIT",
+      "copyright": "2016-2026 Arseny Kapoulkine",
+      "kind": "library",
+      "used_by": [
+        "gfx::assets",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_meshoptimizer",
+          "download": "https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.1.1.tar.gz",
+          "sha256": "30cd4d28fe71bf58c614c23c87fed385bac223acbb2dfaf343d20ffc3584a083"
+        }
+      ]
+    },
+    {
+      "name": "Draco",
+      "version": "1.5.9",
+      "license": "Apache-2.0",
+      "copyright": "2016 The Draco Authors",
+      "kind": "tool",
+      "used_by": [
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_draco",
+          "download": "https://github.com/google/draco/archive/refs/tags/1.5.9.tar.gz",
+          "sha256": "5b84e0e212ccc7b03ace681760a65a66fe2481a5f54df65154cfc8f0cbb87148"
         }
       ]
     },

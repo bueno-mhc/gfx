@@ -3,7 +3,8 @@
 // exactly; staging reused only once its copies completed (uploads spread over frames when it runs out); objects of evicted
 // assets destroyed once the GPU is done; and the whole path — a pack on disk read asynchronously, decoded on workers,
 // uploaded — ending in GPU memory. AM4.2: TextureAsset (KTX2) in every shape — BC7 blocks with their mip chain, a cube, a
-// volume, an array of half floats — uploaded band by band and read back byte for byte.
+// volume, an array of half floats — uploaded band by band and read back byte for byte. AM5.1: MeshAsset's vertex and index
+// buffers uploaded in parts and read back byte for byte.
 #include "vulkan_test.hpp"
 
 import std;
@@ -450,6 +451,98 @@ TEST_P(AssetGraphicsTest, KtxTexturesAreUploadedByteForByte)
         }
     }
     EXPECT_EQ(m_sink->statistics().textures_created, textures.size());
+    EXPECT_EQ(m_sink->statistics().misuses, 0U);
+}
+
+TEST_P(AssetGraphicsTest, CookedMeshesAreUploadedByteForByte)
+{
+    // MeshAssets (every attribute: 48-byte vertices; 32-bit and 16-bit indices) through 4 KiB of staging a frame: the vertex
+    // and index buffers read back as the cooked mesh held them.
+    const auto mesh = [](std::uint32_t vertices,
+                         std::uint32_t index_bytes,
+                         std::uint32_t seed)
+    {
+        MeshAsset asset{};
+        asset.attributes = MeshAttribute::POSITION | MeshAttribute::NORMAL | MeshAttribute::TANGENT | MeshAttribute::UV0 | MeshAttribute::UV1
+                           | MeshAttribute::COLOR | MeshAttribute::SKIN;
+        asset.vertex_count = vertices;
+        asset.index_bytes = index_bytes;
+        asset.vertices.resize(std::size_t{vertices} * asset.stride());
+        std::uint32_t value = seed;
+        for (std::byte& byte : asset.vertices)
+        {
+            value = value * 1664525U + 1013904223U;
+            byte = static_cast<std::byte>(value >> 24U);
+        }
+        // Positions finite (the decoder checks the bounds against them).
+        for (std::uint32_t vertex = 0; vertex < vertices; ++vertex)
+        {
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                store_little_endian<float>(asset.vertices, std::size_t{vertex} * asset.stride() + axis * 4, static_cast<float>((vertex * 7 + axis * 3) % 101));
+            }
+        }
+        asset.bounds_minimum = {0, 0, 0};
+        asset.bounds_maximum = {100, 100, 100};
+        const std::uint32_t triangles = vertices * 2;
+        asset.indices.resize(std::size_t{triangles} * 3 * index_bytes);
+        for (std::uint32_t at = 0; at < triangles * 3; ++at)
+        {
+            const std::uint32_t index = (at * 2654435761U + seed) % vertices;
+            if (index_bytes == 2)
+            {
+                store_little_endian<std::uint16_t>(asset.indices, std::size_t{at} * 2, static_cast<std::uint16_t>(index));
+            }
+            else
+            {
+                store_little_endian<std::uint32_t>(asset.indices, std::size_t{at} * 4, index);
+            }
+        }
+        asset.submeshes = {{.first_index = 0, .index_count = triangles * 3, .material = 0}};
+        return asset;
+    };
+    const std::array meshes{mesh(1500, 4, 1), mesh(300, 2, 2)};
+    MemoryAssetSource source;
+    for (std::size_t index = 0; index < meshes.size(); ++index)
+    {
+        const std::expected<std::vector<std::byte>, AssetError> bytes = write_mesh(meshes[index]);
+        ASSERT_TRUE(bytes) << bytes.error().message;
+        source.add<MeshAsset>({.guid = guid(static_cast<std::uint32_t>(index + 1))}, *bytes);
+    }
+    make(source, 4 * 1024);
+    m_manager->register_type<MeshAsset>();
+    std::vector<AssetReference<MeshAsset>> references;
+    for (std::size_t index = 0; index < meshes.size(); ++index)
+    {
+        references.push_back(m_manager->request<MeshAsset>(guid(static_cast<std::uint32_t>(index + 1))));
+    }
+    ASSERT_TRUE(pump_until([&] { return m_manager->statistics().ready == meshes.size(); }));
+    for (std::size_t index = 0; index < meshes.size(); ++index)
+    {
+        const MeshAsset& loaded = m_manager->get(references[index]);
+        ASSERT_EQ(loaded.vertices, meshes[index].vertices);
+        ASSERT_EQ(loaded.index_count(), meshes[index].index_count());
+        // The triangles as cooked (the index codec may rotate a triangle's corners).
+        const auto triangles = [](const MeshAsset& asset)
+        {
+            std::vector<std::array<std::uint32_t, 3>> list;
+            for (std::uint32_t at = 0; at < asset.index_count(); at += 3)
+            {
+                std::array<std::uint32_t, 3> triangle{asset.index(at), asset.index(at + 1), asset.index(at + 2)};
+                std::ranges::rotate(triangle, std::ranges::min_element(triangle));
+                list.push_back(triangle);
+            }
+            return list;
+        };
+        EXPECT_EQ(triangles(loaded), triangles(meshes[index]));
+        const Buffer* vertices = m_sink->buffer(loaded.vertex_buffer);
+        const Buffer* indices = m_sink->buffer(loaded.index_buffer);
+        ASSERT_NE(vertices, nullptr);
+        ASSERT_NE(indices, nullptr);
+        EXPECT_EQ(read_bytes(*vertices, loaded.vertices.size()), loaded.vertices);
+        EXPECT_EQ(read_bytes(*indices, loaded.indices.size()), loaded.indices);
+    }
+    EXPECT_EQ(m_sink->statistics().buffers_created, 2 * meshes.size());
     EXPECT_EQ(m_sink->statistics().misuses, 0U);
 }
 

@@ -13,6 +13,7 @@ import gfx.core.jobs;
 import gfx.assets;
 import :context;
 import :imported;
+import :registry;
 
 export namespace gfx::assets
 {
@@ -38,6 +39,39 @@ export namespace gfx::assets
 [[nodiscard]] auto cook_texture(const ImportedTexture& texture,
                                 const TextureCookSettings& settings,
                                 JobScheduler* scheduler = nullptr) -> std::expected<std::vector<std::byte>, ImportError>;
+
+/// @brief One asset a scene cooks into.
+struct CookedSceneAsset
+{
+    std::string key{};                        ///< What it is within the scene: "mesh/<index>", "material/<index>",
+                                              ///< "material/default", "texture/<image>/<COLOR|NORMAL|DATA>" (its GUID derives from it).
+    std::string name{};                       ///< The source's name for it (may be empty).
+    AssetTypeId type{};                       ///< MeshAsset, MaterialAsset or TextureAsset.
+    std::vector<std::byte> bytes{};           ///< Its cooked bytes.
+    std::vector<std::uint32_t> dependencies{}; ///< The scene's assets it needs (hard), in its slot order.
+
+    [[nodiscard]] auto operator==(const CookedSceneAsset&) const -> bool = default;
+};
+
+/// @brief What a scene cooks into: its meshes (each naming its materials), materials (each naming its textures) and
+///        textures (each image cooked once per use: color, normal map or data).
+struct CookedScene
+{
+    std::vector<CookedSceneAsset> assets{}; ///< Textures first, then materials, then meshes.
+
+    [[nodiscard]] auto operator==(const CookedScene&) const -> bool = default;
+};
+
+/// @brief @p scene cooked with @p settings: images through @p registry's texture importers and the texture cooker (base color
+///        and emissive as sRGB color, normal maps as NORMAL_MAP, metallic-roughness and occlusion as linear DATA); each mesh's
+///        primitives as submeshes of one MeshAsset (attributes the union of theirs, missing ones defaulted; vertices
+///        deduplicated, quantized, optimized; 16-bit indices when they fit); materials as MaterialAssets (primitives without one
+///        share "material/default"). Deterministic.
+[[nodiscard]] auto cook_scene(const ImportedScene& scene,
+                              const SceneCookSettings& settings,
+                              const ImporterRegistry& registry,
+                              const ImportContext& context,
+                              JobScheduler* scheduler = nullptr) -> std::expected<CookedScene, ImportError>;
 
 /// @brief @p texture with its BC blocks decoded (BC1, BC2, BC3, BC7: R8G8B8A8, sRGB as they were; BC4: R8 (SNORM: R32);
 ///        BC5: R8G8 (SNORM: R32G32); BC6H: R32G32B32A32_SFLOAT); uncompressed textures as they are.

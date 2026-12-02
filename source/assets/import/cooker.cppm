@@ -3,6 +3,10 @@
 ///        cache when nothing it depends on changed, else imported through the registry, cooked (textures processed with
 ///        the sidecar's settings, a variant's top mip levels dropped) and stored there; then packs written from them.
 ///
+/// A scene cooks into several assets: its meshes, materials and textures, with GUIDs derived from the sidecar's
+/// (derive_asset_guid() of their keys) and their dependencies (a mesh needs its materials, a material its textures), and a
+/// BlobAsset under the sidecar's GUID (schema "gfx.scene.contents"): canonical JSON listing each part's key, name, type and GUID.
+///
 /// The bytes depend only on the inputs: the same sources and sidecars cook the same pack on any number of threads.
 export module gfx.assets.import:cooker;
 
@@ -41,6 +45,7 @@ struct CookedAsset
     std::string path{};              ///< Its source, relative to the root ('/' separators).
     std::vector<std::byte> bytes{};  ///< Its cooked bytes.
     std::vector<std::string> files{};///< Every file it depends on: its source, the sidecar, the files read while importing.
+    std::vector<AssetDependency> dependencies{}; ///< The assets it needs (a scene's mesh its materials, a material its textures).
     bool cached = false;             ///< Found in the derived-data cache.
 };
 

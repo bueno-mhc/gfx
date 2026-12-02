@@ -17,12 +17,16 @@ import gfx.core.jobs;
 import gfx.assets.import;
 import gfx.tests.assets_support;
 
+#include "import_conformance.hpp"
+
 namespace
 {
 
 using namespace gfx;
 using namespace gfx::assets;
+using gfx::tests::check_conformance;
 using gfx::tests::guid;
+using gfx::tests::write_png;
 using gfx::tests::ScratchDirectory;
 
 auto
@@ -40,97 +44,6 @@ bytes_of(std::string_view text) -> std::vector<std::byte>
 }
 
 // ================================================================================================= Image writers
-
-/// CRC-32 (PNG chunks).
-auto
-crc32(std::span<const std::byte> bytes) -> std::uint32_t
-{
-    std::uint32_t crc = 0xFFFFFFFFU;
-    for (const std::byte byte : bytes)
-    {
-        crc ^= std::to_integer<std::uint32_t>(byte);
-        for (int bit = 0; bit < 8; ++bit)
-        {
-            crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U)));
-        }
-    }
-    return ~crc;
-}
-
-void
-put_big_endian(std::vector<std::byte>& out,
-               std::uint32_t value)
-{
-    for (int shift = 24; shift >= 0; shift -= 8)
-    {
-        out.push_back(static_cast<std::byte>((value >> static_cast<unsigned>(shift)) & 0xFFU));
-    }
-}
-
-/// A PNG of @p width × @p height with @p channels (1 gray, 2 gray+alpha, 3 RGB, 4 RGBA) of @p bit_depth (8 or 16), from
-/// @p samples (big-endian for 16 bits, rows top first): zlib with stored (uncompressed) deflate blocks.
-auto
-write_png(std::uint32_t width,
-          std::uint32_t height,
-          std::uint32_t channels,
-          std::uint32_t bit_depth,
-          std::span<const std::byte> samples) -> std::vector<std::byte>
-{
-    const std::uint32_t row_bytes = width * channels * bit_depth / 8;
-    std::vector<std::byte> raw;
-    for (std::uint32_t row = 0; row < height; ++row)
-    {
-        raw.push_back(std::byte{0});
-        raw.insert(raw.end(), samples.begin() + static_cast<std::ptrdiff_t>(row * row_bytes), samples.begin() + static_cast<std::ptrdiff_t>((row + 1) * row_bytes));
-    }
-    std::vector<std::byte> zlib{std::byte{0x78}, std::byte{0x01}};
-    for (std::size_t first = 0; first < raw.size() || first == 0; first += 65535)
-    {
-        const std::size_t length = std::min<std::size_t>(65535, raw.size() - first);
-        const bool last = first + length >= raw.size();
-        zlib.push_back(std::byte{static_cast<unsigned char>(last ? 1 : 0)});
-        zlib.push_back(static_cast<std::byte>(length & 0xFFU));
-        zlib.push_back(static_cast<std::byte>(length >> 8U));
-        zlib.push_back(static_cast<std::byte>(~length & 0xFFU));
-        zlib.push_back(static_cast<std::byte>((~length >> 8U) & 0xFFU));
-        zlib.insert(zlib.end(), raw.begin() + static_cast<std::ptrdiff_t>(first), raw.begin() + static_cast<std::ptrdiff_t>(first + length));
-        if (last)
-        {
-            break;
-        }
-    }
-    std::uint32_t a = 1;
-    std::uint32_t b = 0;
-    for (const std::byte byte : raw)
-    {
-        a = (a + std::to_integer<std::uint32_t>(byte)) % 65521U;
-        b = (b + a) % 65521U;
-    }
-    put_big_endian(zlib, (b << 16U) | a);
-
-    std::vector<std::byte> png = bytes_of("\x89PNG\r\n\x1A\n");
-    const auto chunk = [&](std::string_view type, std::span<const std::byte> data)
-    {
-        put_big_endian(png, static_cast<std::uint32_t>(data.size()));
-        std::vector<std::byte> checked = bytes_of(type);
-        checked.insert(checked.end(), data.begin(), data.end());
-        png.insert(png.end(), checked.begin(), checked.end());
-        put_big_endian(png, crc32(checked));
-    };
-    std::vector<std::byte> header;
-    put_big_endian(header, width);
-    put_big_endian(header, height);
-    constexpr std::array<std::uint8_t, 5> COLOR_TYPES{0, 0, 4, 2, 6};
-    header.push_back(static_cast<std::byte>(bit_depth));
-    header.push_back(static_cast<std::byte>(COLOR_TYPES[channels]));
-    header.push_back(std::byte{0});
-    header.push_back(std::byte{0});
-    header.push_back(std::byte{0});
-    chunk("IHDR", header);
-    chunk("IDAT", zlib);
-    chunk("IEND", {});
-    return png;
-}
 
 /// A 32-bit TGA (uncompressed, top-left origin) of BGRA @p bgra.
 auto
@@ -214,108 +127,6 @@ pattern(std::size_t count,
         byte = static_cast<std::byte>((value >> 16U) & 0xFFU);
     }
     return bytes;
-}
-
-// ================================================================================================= Conformance
-
-/// The conformance harness every importer passes: each source of @p corpus imports, is probed as its importer's, imports
-/// the same twice and on eight threads at once, stops when cancelled, refuses a source one byte over the byte limit, and on
-/// 48 truncations and 300 single-byte mutations of each source returns a result or an error of the expected codes (never a
-/// crash, never an exception).
-template<class Imported, class Settings>
-void
-check_conformance(const Importer<Imported, Settings>& importer,
-                  std::span<const std::pair<std::string, std::vector<std::byte>>> corpus,
-                  const Settings& settings,
-                  const FileSource* files = nullptr)
-{
-    const ImporterInformation& information = importer.information();
-    SCOPED_TRACE(information.identifier);
-    EXPECT_FALSE(information.identifier.empty());
-    EXPECT_FALSE(information.license.empty());
-    EXPECT_FALSE(information.extensions.empty());
-    for (const auto& [path, bytes] : corpus)
-    {
-        SCOPED_TRACE(path);
-        const ByteSource source{.bytes = bytes, .path = path};
-        const ImportContext context{.files = files};
-        ASSERT_NE(importer.probe(bytes, path), ProbeResult::NOT_THIS_FORMAT);
-        const std::expected<Imported, ImportError> first = importer.import(source, settings, context);
-        ASSERT_TRUE(first) << first.error().message;
-        const std::expected<Imported, ImportError> second = importer.import(source, settings, context);
-        ASSERT_TRUE(second);
-        EXPECT_TRUE(*first == *second) << "not deterministic";
-
-        // Eight threads at once (thread-safe importers).
-        if (has_any(information.capabilities, ImporterCapability::THREAD_SAFE))
-        {
-            std::array<std::optional<Imported>, 8> results{};
-            {
-                std::vector<std::jthread> threads;
-                for (std::size_t thread = 0; thread < results.size(); ++thread)
-                {
-                    threads.emplace_back([&, thread]
-                                         {
-                                             std::expected<Imported, ImportError> imported = importer.import(source, settings, context);
-                                             if (imported)
-                                             {
-                                                 results[thread] = std::move(*imported);
-                                             }
-                                         });
-                }
-            }
-            for (const std::optional<Imported>& result : results)
-            {
-                ASSERT_TRUE(result.has_value());
-                EXPECT_TRUE(*result == *first);
-            }
-        }
-
-        // Cancelled; over the byte limit.
-        std::stop_source stop;
-        stop.request_stop();
-        const std::expected<Imported, ImportError> cancelled = importer.import(source, settings, ImportContext{.files = files, .cancel = stop.get_token()});
-        ASSERT_FALSE(cancelled);
-        EXPECT_EQ(cancelled.error().code, ImportErrorCode::CANCELLED);
-        const std::expected<Imported, ImportError> limited =
-            importer.import(source, settings, ImportContext{.files = files, .limits = {.maximum_bytes = bytes.size() - 1}});
-        ASSERT_FALSE(limited);
-        EXPECT_EQ(limited.error().code, ImportErrorCode::LIMIT_EXCEEDED);
-
-        // Truncated and mutated: a result or an error of the expected codes.
-        const auto acceptable = [](const std::expected<Imported, ImportError>& result)
-        {
-            if (result)
-            {
-                return true;
-            }
-            const ImportErrorCode code = result.error().code;
-            return code == ImportErrorCode::TRUNCATED || code == ImportErrorCode::CORRUPT || code == ImportErrorCode::NOT_THIS_FORMAT
-                   || code == ImportErrorCode::INVALID_CONTENT || code == ImportErrorCode::UNSUPPORTED || code == ImportErrorCode::LIMIT_EXCEEDED
-                   || code == ImportErrorCode::INPUT_OUTPUT;
-        };
-        for (std::size_t step = 0; step < 48; ++step)
-        {
-            const std::size_t length = bytes.size() * step / 48;
-            const ByteSource truncated{.bytes = std::span{bytes}.first(length), .path = path};
-            const std::expected<Imported, ImportError> result = importer.import(truncated, settings, context);
-            ASSERT_TRUE(acceptable(result)) << "truncated to " << length << ": " << to_string(result.error().code) << " " << result.error().message;
-        }
-        std::mt19937 random{42};
-        std::vector<std::byte> mutated = bytes;
-        for (std::size_t mutation = 0; mutation < 300 && !bytes.empty(); ++mutation)
-        {
-            mutated = bytes;
-            const std::size_t at = random() % mutated.size();
-            mutated[at] = static_cast<std::byte>(random() & 0xFFU);
-            if (mutation % 3 == 0)
-            {
-                mutated[random() % mutated.size()] = static_cast<std::byte>(random() & 0xFFU);
-            }
-            const std::expected<Imported, ImportError> result = importer.import(ByteSource{.bytes = mutated, .path = path}, settings, context);
-            ASSERT_TRUE(acceptable(result)) << "mutation " << mutation << ": " << to_string(result.error().code) << " " << result.error().message;
-        }
-    }
 }
 
 // ================================================================================================= Textures
@@ -630,7 +441,7 @@ TEST(AssetImportTest, JsonBlobsAreCanonical)
 TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
 {
     const ImporterRegistry registry = ImporterRegistry::with_builtins();
-    EXPECT_EQ(registry.importers().size(), 7U);
+    EXPECT_EQ(registry.importers().size(), 8U);
     Diagnostics diagnostics;
     const ImportContext context{.diagnostics = &diagnostics};
     const std::vector<std::byte> png = write_png(4, 4, 4, 8, pattern(64, 1));
@@ -646,6 +457,7 @@ TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
     EXPECT_EQ(registry.kind_of({.bytes = text, .path = "notes.txt"}), std::nullopt);
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("{}"), .path = "x.json"}), ImportKind::BLOB);
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("void main() {}"), .path = "x.frag"}), ImportKind::SHADER);
+    EXPECT_EQ(registry.kind_of({.bytes = bytes_of(R"({"asset": {"version": "2.0"}})"), .path = "x.gltf"}), ImportKind::SCENE) << "scenes before blobs";
 
     // Pinned: that importer only; an unknown pin: UNSUPPORTED.
     EXPECT_TRUE(registry.import_blob({.bytes = text, .path = "notes.txt"}, {}, context, "blob.binary"));

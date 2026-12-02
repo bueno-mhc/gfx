@@ -1204,3 +1204,64 @@ was named differently in the manifest and the notices: one name now.
    the system has none) are pinned by tag, not by hash.
 
 AM4 (cooker core, textures, shaders, blobs) is complete with this step.
+
+### AM5.1 as built (2026-12-02): meshes, materials and glTF scenes
+
+AM5 is split like AM4, each step committed: **AM5.1** meshes, materials and glTF scenes; AM5.2 audio (adapters and
+streaming); AM5.3 physics data (`gfx::assets_physics`) and the `.gfxanim` / `.uiatlas` asset types; AM5.4 hot reload (file
+watcher, recook, atomic swap).
+
+**Built.** Runtime (`gfx.assets.types :mesh`): **`MeshAsset`** — cooked as `GMSH` (docs/asset-formats.md "Cooked meshes"):
+interleaved vertices of the attributes it holds (`MeshAttribute`: positions float32, octahedral normals and tangents snorm16,
+two UV sets float16, colors unorm8, skins uint16 joints + unorm8 weights), 16- or 32-bit indices, submeshes with material
+slots, bounds; both streams encoded with meshoptimizer's codecs; the decoder checks the header before decoding and the mesh
+whole after; a GPU asset (vertex and index buffers, also storage buffers, copied in parts no larger than the frame's
+staging); its dependencies are its material slots. **`MaterialAsset`** — 128 bytes (`GMAT`): glTF's metallic-roughness
+factors, emissive strength, alpha mode and cutoff, double-sided and unlit flags, five texture slots naming its dependencies.
+`write_mesh()`, `write_material()`. **`AssetManager::handle_as<Type>()`** — a dependency handle (untyped) checked against a
+type (an empty handle when the asset is of another type): how a mesh reaches its materials and a material its textures.
+Enumerations `MeshAttribute`, `MaterialAlphaMode`, `MaterialTexture`, `MaterialFlag`; constants `MESH_HEADER_BYTES`,
+`MESH_SUBMESH_BYTES`, `MATERIAL_BYTES`, `MATERIAL_TEXTURE_SLOTS`, `NO_MATERIAL_TEXTURE`, `MAXIMUM_MESH_VERTICES`,
+`MAXIMUM_MESH_INDICES`.
+
+Import side: **`scene.cgltf`** (`SceneImporter` = `Importer<ImportedScene, SceneImportSettings>`, in the registry before the
+blob importers): GLB and `.gltf` through cgltf 1.15 with its file callbacks on the `FileSource` (external buffers and images
+found beside the document, refused outside the root), data URIs, sparse accessors and normalized integers
+(`cgltf_accessor_unpack_floats`), **KHR_draco_mesh_compression** (Draco 1.5.9's decoder, attributes by their unique ids),
+**EXT_meshopt_compression** (meshoptimizer's decoders and filters into storage the views then point at), materials (with
+KHR_materials_emissive_strength and KHR_materials_unlit), images (buffer views, data URIs or files), nodes (matrices
+decomposed into translation, rotation, scale); a `scale` setting. **`cook_scene()`** (`:cook`): textures once per image and
+use through the texture cooker (`COLOR` sRGB, `NORMAL` BC5, `DATA` linear), materials, meshes (attributes unioned,
+quantized, deduplicated, vertex cache + overdraw + fetch order per submesh), keyed `texture/…`, `material/…`, `mesh/…`;
+deterministic on any number of threads. **Cooker**: a scene's parts become `CookedAsset`s under GUIDs **derived** from the
+sidecar's (`derive_asset_guid()`, XXH3-128, version 8) with their **dependencies** (written to the pack's dependency
+sections), and a contents blob (schema `gfx.scene.contents`) under the sidecar's GUID; the derived-data cache stores the
+whole cooked scene. Sidecars gain `scene.scale`. Dependencies fetched and pinned: meshoptimizer 1.1.1 (static, runtime and
+cooker) and Draco 1.5.9 (cooker only: decoder and encoder library, no tools, transcoder, glTF or plug-ins).
+
+**Found while testing.** (1) cgltf frees each buffer view's `data` with its own allocator: the meshopt-decoded views
+pointed at the reader's storage — heap corruption when the document was freed (now cleared first). (2) meshoptimizer
+asserts its decoders' preconditions (`index_count % 3 == 0`, strides): a damaged mesh tripped them in Debug (and would
+read past its buffers with them off) — the codec wrappers check them first. (3) meshoptimizer's index codec rotates a
+triangle's corners: documented on `write_mesh()` and in the format; tests compare triangles.
+
+Tests: gfx_asset_import_tests + 9 (GLB scenes with materials, images and nodes; external buffers and images through the
+FileSource, refused without one or outside the root; sparse accessors and data URIs, line primitives skipped with a
+warning, unwhole triangles refused; Draco and meshopt boxes decoded; the scene importer through the conformance harness —
+moved into `tests/assets/import_conformance.hpp` — on GLB, `.gltf`, Draco and meshopt documents; MeshAsset and
+MaterialAsset round trips, truncations and 3 000 mutations; scenes cooked into parts, the same on eight threads; a cooked
+scene loaded through a pack and the AssetManager, the mesh's material and the material's normal texture reached through
+`handle_as`), test helpers in `tests/assets/scene_writers.cpp` (Draco's encoder, meshoptimizer's encoders);
+gfx_assets_graphics_tests + 4 (`CookedMeshesAreUploadedByteForByte` on both GPUs and queues through 4 KiB of staging a
+frame; mutation-checked: a wrong part offset fails it).
+
+**Deviations, for validation.**
+
+1. **The scene's node hierarchy is imported but not cooked**: the contents blob lists the parts, not the nodes and their
+   transforms (scene and world assets come with world streaming, AM8).
+2. **No scene adapters over assimp or ufbx yet**, so no cgltf ↔ assimp swap test: the animation importer's adapters stay
+   in `gfx::animation_import`; FBX/OBJ scenes come when they are generalized.
+3. **Triangle strips, fans, lines and points are skipped** (with a warning), **morph targets are not imported**, and only
+   the first set of joints and weights is read.
+4. **A scene's variants are skipped** (with a warning): scene variants (fewer levels of every texture) come later.
+5. **The contents blob has no dependencies**, so loading it loads no part; an application requests the parts it needs.

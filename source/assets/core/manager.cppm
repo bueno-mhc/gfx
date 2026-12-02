@@ -455,6 +455,14 @@ public:
     /// @brief The asset's state (UNLOADED for a null or stale handle). Any thread.
     [[nodiscard]] auto state(UntypedAssetHandle handle) const noexcept -> AssetState;
 
+    /// @brief @p handle as a handle of @p Type when it names an asset of that type, else null: the typed view of a
+    ///        dependency's handle (DecodeInput::dependencies, a material's textures). Any thread.
+    template<AssetType Type>
+    [[nodiscard]] auto handle_as(UntypedAssetHandle handle) const noexcept -> AssetHandle<Type>
+    {
+        return holds_type(handle, asset_type_id<Type>()) ? typed<Type>(handle) : AssetHandle<Type>{};
+    }
+
     /// @brief Same as state(untyped handle).
     template<class Type>
     [[nodiscard]] auto state(AssetHandle<Type> handle) const noexcept -> AssetState
@@ -634,6 +642,9 @@ private:
             }
         }
     }
+
+    [[nodiscard]] auto holds_type(UntypedAssetHandle handle,
+                                  AssetTypeId type) const noexcept -> bool;
 
     template<class Type>
     [[nodiscard]] static auto untyped(AssetHandle<Type> handle) noexcept -> UntypedAssetHandle

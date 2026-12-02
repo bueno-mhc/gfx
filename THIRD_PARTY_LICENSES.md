@@ -52,6 +52,7 @@ On this machine, MSYS2 provides Vulkan-Headers, Vulkan Memory Allocator, SPIRV-C
 | [LZ4](https://github.com/lz4/lz4) (the library, `lib/`) | 1.10.0 | BSD-2-Clause | 2011-2024 Yann Collet | Pack chunks (latency-critical data); the GPL-2.0 command-line program is not built |
 | [xxHash](https://github.com/Cyan4973/xxHash) (the library) | 0.8.3 | BSD-2-Clause | 2012-2024 Yann Collet | XXH3 checksums and path hashes; the GPL-2.0 command-line program is not built |
 | [libktx](https://github.com/KhronosGroup/KTX-Software) (KTX-Software, `lib/` and `external/dfdutils/` only) | 4.4.0 | Apache-2.0; `uthash.h`: BSD-1-Clause; its miniz (from Basis Universal): Apache-2.0 | 2010-2025 The Khronos Group Inc., Mark Callow; 2003-2010 Troy D. Hanson; 2019-2021 Binomial LLC | KTX2 textures: read by TextureAsset, written by the cooker; Basis Universal, astcenc and the tools are not built |
+| [meshoptimizer](https://github.com/zeux/meshoptimizer) (the library, `src/`) | 1.1.1 | MIT | 2016-2026 Arseny Kapoulkine | MeshAsset's vertex and index codecs; the cooker's vertex cache and overdraw optimization and EXT_meshopt_compression decoding |
 
 ### The platform library (`gfx::platform`)
 
@@ -136,8 +137,8 @@ formats below into `.gfxanim` files at build time. Programs contain the assets i
 | Clipper (in assimp) | 6.4 | BSL-1.0 | 2010-2017 Angus Johnson | Compiled with assimp, unused by the formats built |
 | Open3DGC (in assimp) | — | MIT | 2013 Khaled Mammou, Advanced Micro Devices, Inc. | Compiled with assimp (compressed glTF 1 meshes) |
 
-The asset cooker's library (`gfx::asset_import`, option `GFX_BUILD_ASSET_IMPORT`) imports images, shaders and data and cooks
-them into the runtime's formats. Programs contain what it cooks, not its code, unless they link it themselves.
+The asset cooker's library (`gfx::asset_import`, option `GFX_BUILD_ASSET_IMPORT`) imports images, shaders, data and scenes and
+cooks them into the runtime's formats. Programs contain what it cooks, not its code, unless they link it themselves.
 
 | Component | Version | License | Copyright | Notes |
 |---|---|---|---|---|
@@ -151,6 +152,9 @@ them into the runtime's formats. Programs contain what it cooks, not its code, u
 | glslang, SPIRV-Cross | as above | as above | as above | GLSL and HLSL to SPIR-V, reflection |
 | nlohmann/json | as above | as above | as above | Canonical JSON blobs |
 | libktx | as above | as above | as above | KTX2 writing |
+| cgltf | as above | as above | as above | glTF 2.0 scenes (.gltf, .glb): meshes, materials, images, nodes |
+| [Draco](https://github.com/google/draco) (the decoder and encoder library, `src/draco`) | 1.5.9 | Apache-2.0 | 2016 The Draco Authors | KHR_draco_mesh_compression decoding (built without its tools, transcoder, glTF support, JavaScript or Unity plug-ins) |
+| meshoptimizer | as above | as above | as above | Vertex cache and overdraw optimization, EXT_meshopt_compression |
 
 ## Tests
 

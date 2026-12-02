@@ -2631,6 +2631,15 @@ AssetManager::type_latency(AssetTypeId type) const noexcept -> LatencySummary
 }
 
 auto
+AssetManager::holds_type(UntypedAssetHandle handle,
+                         AssetTypeId type) const noexcept -> bool
+{
+    const std::uint8_t index = find_type(type);
+    const std::optional<std::uint64_t> hot = m_state->current_hot(handle);
+    return index != NO_ASSET_TYPE && hot && hot_type(*hot) == index;
+}
+
+auto
 AssetManager::state(UntypedAssetHandle handle) const noexcept -> AssetState
 {
     const std::optional<std::uint64_t> hot = m_state->current_hot(handle);

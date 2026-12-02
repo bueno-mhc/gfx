@@ -81,6 +81,116 @@ struct TextureCookSettings
     [[nodiscard]] auto operator==(const TextureCookSettings&) const -> bool = default;
 };
 
+/// @brief No index (a node without a parent or mesh, a primitive without a material, a slot without an image).
+inline constexpr std::uint32_t NO_IMPORTED_INDEX = 0xFFFFFFFFU;
+
+/// @brief An image a scene holds or references: its bytes (read from the scene, or from the file it names through the
+///        FileSource), for the texture importers.
+struct ImportedImage
+{
+    std::string name{};             ///< As the source names it, or the file it came from.
+    std::string mime_type{};        ///< "image/png", "image/jpeg", "image/ktx2" ... (may be empty).
+    std::vector<std::byte> bytes{}; ///< Its file's bytes.
+
+    [[nodiscard]] auto operator==(const ImportedImage&) const -> bool = default;
+};
+
+/// @brief A material's use of an image.
+struct ImportedMaterialTexture
+{
+    std::uint32_t image = NO_IMPORTED_INDEX; ///< The scene's image (or none).
+    std::uint32_t texcoord = 0;              ///< The texture coordinates it reads (0 or 1).
+
+    [[nodiscard]] auto operator==(const ImportedMaterialTexture&) const -> bool = default;
+};
+
+/// @brief A metallic-roughness PBR material (glTF's).
+struct ImportedMaterial
+{
+    std::string name{};                                       ///< As the source names it.
+    std::array<float, 4> base_color{1.0F, 1.0F, 1.0F, 1.0F}; ///< Linear RGBA factor.
+    std::array<float, 3> emissive{0.0F, 0.0F, 0.0F};          ///< Linear RGB factor.
+    float emissive_strength = 1.0F;                           ///< KHR_materials_emissive_strength.
+    float metallic = 1.0F;                                    ///< Factor.
+    float roughness = 1.0F;                                   ///< Factor.
+    float normal_scale = 1.0F;                                ///< The normal texture's scale.
+    float occlusion_strength = 1.0F;                          ///< The occlusion texture's strength.
+    float alpha_cutoff = 0.5F;                                ///< MASK's threshold.
+    MaterialAlphaMode alpha_mode = MaterialAlphaMode::SOLID;  ///< How alpha is used.
+    MaterialFlag flags = MaterialFlag::NONE;                  ///< Double-sided, unlit.
+    std::array<ImportedMaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{}; ///< By MaterialTexture.
+
+    [[nodiscard]] auto operator==(const ImportedMaterial&) const -> bool = default;
+};
+
+/// @brief Triangles drawn with one material: vertex attributes (each empty or one per vertex) and indices.
+struct ImportedPrimitive
+{
+    std::vector<std::array<float, 3>> positions{};          ///< Positions (always).
+    std::vector<std::array<float, 3>> normals{};            ///< Unit normals.
+    std::vector<std::array<float, 4>> tangents{};           ///< Unit tangents, w = handedness (±1).
+    std::vector<std::array<float, 2>> uv0{};                ///< First texture coordinates.
+    std::vector<std::array<float, 2>> uv1{};                ///< Second texture coordinates.
+    std::vector<std::array<float, 4>> colors{};             ///< Linear RGBA.
+    std::vector<std::array<std::uint16_t, 4>> joints{};     ///< Skin joints.
+    std::vector<std::array<float, 4>> weights{};            ///< Skin weights.
+    std::vector<std::uint32_t> indices{};                   ///< Triangles (a multiple of 3).
+    std::uint32_t material = NO_IMPORTED_INDEX;             ///< The scene's material (or none).
+
+    [[nodiscard]] auto operator==(const ImportedPrimitive&) const -> bool = default;
+};
+
+/// @brief A mesh: its primitives.
+struct ImportedMeshData
+{
+    std::string name{};                          ///< As the source names it.
+    std::vector<ImportedPrimitive> primitives{}; ///< At least one.
+
+    [[nodiscard]] auto operator==(const ImportedMeshData&) const -> bool = default;
+};
+
+/// @brief A node of a scene's hierarchy.
+struct ImportedSceneNode
+{
+    std::string name{};                                         ///< As the source names it.
+    std::uint32_t parent = NO_IMPORTED_INDEX;                   ///< Its parent node.
+    std::array<float, 3> translation{};                         ///< Relative to its parent.
+    std::array<float, 4> rotation{0.0F, 0.0F, 0.0F, 1.0F};      ///< Quaternion x, y, z, w.
+    std::array<float, 3> scale{1.0F, 1.0F, 1.0F};               ///< Relative to its parent.
+    std::uint32_t mesh = NO_IMPORTED_INDEX;                     ///< The mesh it carries.
+
+    [[nodiscard]] auto operator==(const ImportedSceneNode&) const -> bool = default;
+};
+
+/// @brief An imported scene: nodes, meshes, materials and images — right-handed, Y up, meters, counter-clockwise front faces.
+struct ImportedScene
+{
+    std::vector<ImportedSceneNode> nodes{};      ///< Its hierarchy.
+    std::vector<ImportedMeshData> meshes{};      ///< Its meshes.
+    std::vector<ImportedMaterial> materials{};   ///< Its materials.
+    std::vector<ImportedImage> images{};         ///< Its images.
+
+    [[nodiscard]] auto operator==(const ImportedScene&) const -> bool = default;
+};
+
+/// @brief How a scene is imported.
+struct SceneImportSettings
+{
+    float scale = 1.0F; ///< Multiplies positions and translations (the source's units to meters).
+
+    [[nodiscard]] auto operator==(const SceneImportSettings&) const -> bool = default;
+};
+
+/// @brief How a scene's meshes and textures are cooked.
+struct SceneCookSettings
+{
+    bool optimize = true;                                            ///< Vertex cache, overdraw and vertex fetch order.
+    float overdraw_threshold = 1.05F;                                ///< How much vertex cache efficiency overdraw may cost.
+    TextureCookSettings textures{};                                  ///< How its images are cooked (content set by their use).
+
+    [[nodiscard]] auto operator==(const SceneCookSettings&) const -> bool = default;
+};
+
 /// @brief An imported shader: the cooked shader (SPIR-V and interface) and the files its source included.
 struct ImportedShader
 {

@@ -196,6 +196,86 @@ specification's order (smallest first, each after the one before); then that eac
 `MAXIMUM_TEXTURE_LAYERS` (2 048) layers or `MAXIMUM_TEXTURE_BYTES` (4 GiB), more levels than the size allows, cubes that are
 not square, and 2 to 5 faces.
 
+## Cooked meshes (`MeshAsset`)
+
+A mesh is a 64-byte header, its submeshes, then two meshoptimizer streams (meshoptimizer 1.1: its vertex codec over the
+interleaved vertices, its index codec over 32-bit indices). Little-endian:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GMSH` |
+| 4 | u16 | version (1) |
+| 6 | u16 | attributes (`MeshAttribute` bits: what a vertex holds) |
+| 8 | u32 | vertices (at most `MAXIMUM_MESH_VERTICES`, 2²⁶) |
+| 12 | u32 | indices (a multiple of 3; at most `MAXIMUM_MESH_INDICES`, 2²⁸) |
+| 16 | u8 | bytes per index on the GPU (2 or 4; 2 only with at most 65 536 vertices) |
+| 17 | u8[3] | reserved (0) |
+| 20 | u32 | vertex stride (the attributes' sizes summed) |
+| 24 | u32 | submeshes |
+| 28 | u32 | material slots (one more than the largest submesh's slot) |
+| 32 | f32 × 3 | bounds: minimum position |
+| 44 | f32 × 3 | bounds: maximum position |
+| 56 | u32 | bytes of the encoded vertices |
+| 60 | u32 | bytes of the encoded indices |
+| 64 | 16 × submeshes | first index u32, index count u32 (a multiple of 3), material slot u32, reserved u32 — in index order, contiguous, covering every index |
+
+A vertex holds its attributes in bit order, each at the offset the smaller bits leave:
+
+| Attribute | Bytes | Encoding |
+|---|---|---|
+| `POSITION` (always) | 12 | float32 × 3 |
+| `NORMAL` | 4 | octahedral, snorm16 × 2 |
+| `TANGENT` | 8 | octahedral snorm16 × 2, then the bitangent's sign (±32 767) and 0 as snorm16 |
+| `UV0`, `UV1` | 4 each | float16 × 2 |
+| `COLOR` | 4 | unorm8 × 4, linear RGBA |
+| `SKIN` | 12 | joints uint16 × 4, then weights unorm8 × 4 summing to 255 |
+
+The reader checks the header and the sizes it names before decoding anything (meshoptimizer asserts its preconditions —
+a stride a multiple of 4 up to 256, an index count a multiple of 3 —: a damaged mesh never reaches them), then the decoded
+mesh whole: every index below the vertex count, the submeshes contiguous, the positions finite and within the bounds.
+**The index codec may rotate a triangle's corners** (its winding kept, its provoking vertex not): decoded, the triangles are
+the cooked ones, their first corners may differ. The asset's dependencies are its material slots, in order (a mesh decoded
+alone has none). On the GPU: a vertex buffer and an index buffer (both also storage buffers), copied in parts no larger than
+the frame's staging.
+
+## Cooked materials (`MaterialAsset`)
+
+A material is 128 bytes, little-endian; its dependencies are its textures (`TextureAsset`), each named once:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GMAT` |
+| 4 | u16 | version (1) |
+| 6 | u16 | flags (`MaterialFlag`: `DOUBLE_SIDED` 1, `UNLIT` 2) |
+| 8 | u8 | alpha mode (`MaterialAlphaMode`: `SOLID` 0, `MASK` 1, `BLEND` 2) |
+| 9 | u8[3] | reserved (0) |
+| 12 | f32 × 4 | base color factor (linear RGBA) |
+| 28 | f32 × 3 | emissive factor (linear RGB) |
+| 40 | f32 | emissive strength (KHR_materials_emissive_strength) |
+| 44 | f32 × 6 | metallic, roughness, normal scale, occlusion strength, alpha cutoff |
+| 64 | 8 × 5 | texture slots by `MaterialTexture` (base color, metallic-roughness, normal, occlusion, emissive): the dependency holding it u32 (`NO_MATERIAL_TEXTURE` 0xFFFFFFFF: none), the texture coordinates it reads u32 (0 or 1) |
+| 104 | | reserved (0) to 128 |
+
+Every factor must be finite; a slot must name an existing dependency.
+
+## Cooked scenes
+
+A scene source (glTF 2.0: `.gltf`, `.glb`) cooks into several assets, all from its one sidecar:
+
+- **Its parts**, each under a GUID derived from the sidecar's: `derive_asset_guid(guid, key)` = the XXH3-128 of
+  `"<guid>|<key>"` with the version bits set to 8 (RFC 9562's custom version) and the variant bits to RFC 4122's. Keys:
+  `texture/<image>/<COLOR|NORMAL|DATA>` (an image once per use: color textures sRGB, normal maps BC5, the rest linear),
+  `material/<index>`, `material/default` (for primitives without one), `mesh/<index>` (its primitives as submeshes). A
+  part's path in the pack is `<source path>/<key>`; its dependencies are written with it (a mesh's materials, a material's
+  textures; all hard).
+- **Its contents**, under the sidecar's GUID: a `BlobAsset` of schema `blob_schema("gfx.scene.contents")`, canonical JSON
+  `{"assets": [{"guid": "...", "key": "...", "name": "...", "type": "MeshAsset"}, ...]}` in cooking order. It has no
+  dependencies: loading it loads no part.
+
+Meshes are cooked from the primitives' triangles: attributes are the union of the primitives' (missing ones defaulted: normal +Z, tangent +X, UVs 0, color white, no joints), vertices
+deduplicated (`meshopt_generateVertexRemap` over the quantized vertices), each submesh's triangles reordered for the vertex
+cache and overdraw, vertices for fetch order; 16-bit indices when the vertices allow.
+
 ## Sidecars (`<source>.meta`)
 
 Each source the cooker reads has a sidecar beside it: JSON, written by hand or once by `gfx_asset_cooker --create-meta`,
@@ -212,6 +292,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
+| `scene` | `scale` (multiplies positions and translations; 1 by default); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
 | `variants` | an array of `{"variant": n (1 and up, distinct), "source": "other file beside this one", "drop_mip_levels": k}`: variant 0 is the source itself |
 
 ## Derived-data cache entries (`<cache>/<xx>/<32 hex digits>.gddc`)

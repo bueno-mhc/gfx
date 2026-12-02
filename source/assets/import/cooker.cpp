@@ -2,6 +2,7 @@
 module gfx.assets.import;
 
 import std;
+import gfx.core.binary;
 import gfx.core.jobs;
 import gfx.assets.enums;
 
@@ -62,6 +63,183 @@ drop_levels(TextureAsset& texture,
     texture.height = std::max(1U, texture.height >> dropped);
     texture.depth = std::max(1U, texture.depth >> dropped);
     texture.mip_levels -= dropped;
+}
+
+constexpr std::array<std::byte, 4> SCENE_MAGIC{std::byte{'G'}, std::byte{'S'}, std::byte{'C'}, std::byte{'N'}};
+
+/// Appends @p value little-endian to @p bytes.
+template<class Value>
+void
+append(std::vector<std::byte>& bytes,
+       Value value)
+{
+    std::array<std::byte, sizeof(Value)> stored{};
+    store_little_endian<Value>(stored, 0, value);
+    bytes.insert(bytes.end(), stored.begin(), stored.end());
+}
+
+/// Appends @p text, its length first.
+void
+append_text(std::vector<std::byte>& bytes,
+            std::string_view text)
+{
+    append<std::uint32_t>(bytes, static_cast<std::uint32_t>(text.size()));
+    const auto* begin = reinterpret_cast<const std::byte*>(text.data());
+    bytes.insert(bytes.end(), begin, begin + text.size());
+}
+
+/// A cooked scene as one derived-data entry's bytes.
+[[nodiscard]] auto
+serialize_scene(const CookedScene& scene) -> std::vector<std::byte>
+{
+    std::vector<std::byte> bytes{SCENE_MAGIC.begin(), SCENE_MAGIC.end()};
+    append<std::uint32_t>(bytes, static_cast<std::uint32_t>(scene.assets.size()));
+    for (const CookedSceneAsset& asset : scene.assets)
+    {
+        append_text(bytes, asset.key);
+        append_text(bytes, asset.name);
+        append<std::uint64_t>(bytes, asset.type.value());
+        append<std::uint32_t>(bytes, static_cast<std::uint32_t>(asset.dependencies.size()));
+        for (const std::uint32_t dependency : asset.dependencies)
+        {
+            append<std::uint32_t>(bytes, dependency);
+        }
+        append<std::uint64_t>(bytes, asset.bytes.size());
+        bytes.insert(bytes.end(), asset.bytes.begin(), asset.bytes.end());
+    }
+    return bytes;
+}
+
+/// The cooked scene in a derived-data entry's bytes (std::nullopt when damaged: cooked again).
+[[nodiscard]] auto
+deserialize_scene(std::span<const std::byte> bytes) -> std::optional<CookedScene>
+{
+    std::size_t offset = 4;
+    const auto take = [&](std::size_t count) -> std::optional<std::span<const std::byte>>
+    {
+        if (count > bytes.size() - offset)
+        {
+            return std::nullopt;
+        }
+        const std::span<const std::byte> taken = bytes.subspan(offset, count);
+        offset += count;
+        return taken;
+    };
+    const auto number = [&]<class Value>() -> std::optional<Value>
+    {
+        const std::optional<std::span<const std::byte>> taken = take(sizeof(Value));
+        return taken ? std::optional<Value>{load_little_endian<Value>(*taken, 0)} : std::nullopt;
+    };
+    const auto text = [&]() -> std::optional<std::string>
+    {
+        const std::optional<std::uint32_t> length = number.template operator()<std::uint32_t>();
+        const std::optional<std::span<const std::byte>> taken = length ? take(*length) : std::nullopt;
+        return taken ? std::optional<std::string>{std::string{reinterpret_cast<const char*>(taken->data()), taken->size()}} : std::nullopt;
+    };
+    if (bytes.size() < 8 || !std::ranges::equal(bytes.first(4), SCENE_MAGIC))
+    {
+        return std::nullopt;
+    }
+    const std::optional<std::uint32_t> count = number.template operator()<std::uint32_t>();
+    CookedScene scene;
+    for (std::uint32_t index = 0; count && index < *count; ++index)
+    {
+        CookedSceneAsset asset;
+        const std::optional<std::string> key = text();
+        const std::optional<std::string> name = text();
+        const std::optional<std::uint64_t> type = number.template operator()<std::uint64_t>();
+        const std::optional<std::uint32_t> dependencies = number.template operator()<std::uint32_t>();
+        if (!key || !name || !type || !dependencies || *dependencies > *count)
+        {
+            return std::nullopt;
+        }
+        asset.key = *key;
+        asset.name = *name;
+        asset.type = AssetTypeId{*type};
+        for (std::uint32_t at = 0; at < *dependencies; ++at)
+        {
+            const std::optional<std::uint32_t> dependency = number.template operator()<std::uint32_t>();
+            if (!dependency || *dependency >= *count)
+            {
+                return std::nullopt;
+            }
+            asset.dependencies.push_back(*dependency);
+        }
+        const std::optional<std::uint64_t> size = number.template operator()<std::uint64_t>();
+        const std::optional<std::span<const std::byte>> payload = size ? take(static_cast<std::size_t>(*size)) : std::nullopt;
+        if (!payload)
+        {
+            return std::nullopt;
+        }
+        asset.bytes.assign(payload->begin(), payload->end());
+        scene.assets.push_back(std::move(asset));
+    }
+    if (!count || offset != bytes.size())
+    {
+        return std::nullopt;
+    }
+    return scene;
+}
+
+/// The name of type @p type in a scene's contents.
+[[nodiscard]] auto
+type_name(AssetTypeId type) -> std::string_view
+{
+    return type == asset_type_id<MeshAsset>() ? MeshAsset::ASSET_TYPE_NAME : type == asset_type_id<MaterialAsset>() ? MaterialAsset::ASSET_TYPE_NAME : TextureAsset::ASSET_TYPE_NAME;
+}
+
+/// @p text as a JSON string.
+[[nodiscard]] auto
+json_text(std::string_view text) -> std::string
+{
+    std::string quoted = "\"";
+    for (const char character : text)
+    {
+        if (character == '"' || character == '\\')
+        {
+            quoted += '\\';
+            quoted += character;
+        }
+        else if (static_cast<unsigned char>(character) < 0x20)
+        {
+            quoted += std::format("\\u{:04x}", static_cast<unsigned>(static_cast<unsigned char>(character)));
+        }
+        else
+        {
+            quoted += character;
+        }
+    }
+    return quoted + "\"";
+}
+
+/// The scene @p scene of the source cooked as @p contents (its GUID, path and files filled): its contents blob in @p contents,
+/// its parts appended to @p cooked.
+void
+expand_scene(const CookedScene& scene,
+             CookedAsset& contents,
+             std::vector<CookedAsset>& cooked)
+{
+    std::vector<AssetGuid> guids;
+    for (const CookedSceneAsset& part : scene.assets)
+    {
+        guids.push_back(derive_asset_guid(contents.guid, part.key));
+    }
+    std::string json = "{\"assets\":[";
+    for (std::size_t index = 0; index < scene.assets.size(); ++index)
+    {
+        const CookedSceneAsset& part = scene.assets[index];
+        json += std::format("{}{{\"guid\":\"{}\",\"key\":{},\"name\":{},\"type\":\"{}\"}}", index == 0 ? "" : ",", guids[index], json_text(part.key),
+                            json_text(part.name), type_name(part.type));
+        CookedAsset asset{.guid = guids[index], .variant = 0, .type = part.type, .path = std::format("{}/{}", contents.path, part.key), .bytes = part.bytes,
+                          .files = contents.files, .cached = contents.cached};
+        for (const std::uint32_t dependency : part.dependencies)
+        {
+            asset.dependencies.push_back(AssetDependency{.guid = guids[dependency]});
+        }
+        cooked.push_back(std::move(asset));
+    }
+    json += "]}";
+    contents.bytes = write_blob(blob_schema("gfx.scene.contents"), std::as_bytes(std::span{json}));
 }
 
 /// The kind of importer named @p identifier in @p registry.
@@ -169,10 +347,16 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 asset.type = asset_type_id<ShaderAsset>();
                 break;
             case ImportKind::BLOB:
+            case ImportKind::SCENE:
                 asset.type = asset_type_id<BlobAsset>();
                 break;
             default:
                 return import_failure(ImportErrorCode::UNSUPPORTED, std::format("{} assets are not cooked yet", to_string(*kind)), path_text);
+        }
+        if (*kind == ImportKind::SCENE && variant.variant != 0)
+        {
+            m_diagnostics.warn(std::format("'{}': scenes have no variants yet (variant {} skipped)", path_text, variant.variant));
+            continue;
         }
 
         // The cache: a hit counts only while the files read when it was cooked are unchanged.
@@ -185,16 +369,26 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 const std::expected<std::vector<std::byte>, ImportError> contents = read_bytes(path_of(dependency.path));
                 return contents && xxh3_128(*contents) == dependency.hash;
             });
-            if (current)
+            const std::optional<CookedScene> scene = current && *kind == ImportKind::SCENE ? deserialize_scene(entry->bytes) : std::nullopt;
+            if (current && (*kind != ImportKind::SCENE || scene))
             {
-                asset.bytes = std::move(entry->bytes);
                 for (const DerivedDataDependency& dependency : entry->dependencies)
                 {
                     asset.files.push_back(dependency.path);
                 }
                 asset.cached = true;
                 ++m_statistics.cached;
+                std::vector<CookedAsset> parts;
+                if (scene)
+                {
+                    expand_scene(*scene, asset, parts);
+                }
+                else
+                {
+                    asset.bytes = std::move(entry->bytes);
+                }
                 cooked.push_back(std::move(asset));
+                std::ranges::move(parts, std::back_inserter(cooked));
                 continue;
             }
         }
@@ -242,6 +436,23 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 asset.bytes = cook_shader(*shader);
                 break;
             }
+            case ImportKind::SCENE:
+            {
+                const std::expected<ImportedScene, ImportError> scene = registry.import_scene(byte_source, meta.scene, context, pinned);
+                if (!scene)
+                {
+                    return std::unexpected(scene.error());
+                }
+                std::expected<CookedScene, ImportError> parts = cook_scene(*scene, SceneCookSettings{.textures = meta.cook}, registry, context, m_description.scheduler);
+                if (!parts)
+                {
+                    ImportError error = parts.error();
+                    error.path = path_text;
+                    return std::unexpected(std::move(error));
+                }
+                asset.bytes = serialize_scene(*parts);
+                break;
+            }
             default:
             {
                 const std::expected<ImportedBlob, ImportError> blob = registry.import_blob(byte_source, meta.blob, context, pinned);
@@ -268,7 +479,15 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
             m_description.cache->store(key, entry);
         }
         ++m_statistics.cooked;
+        std::vector<CookedAsset> parts;
+        if (*kind == ImportKind::SCENE)
+        {
+            // The cache holds the whole scene; the pack its parts and its contents.
+            const std::optional<CookedScene> scene = deserialize_scene(asset.bytes);
+            expand_scene(*scene, asset, parts);
+        }
         cooked.push_back(std::move(asset));
+        std::ranges::move(parts, std::back_inserter(cooked));
     }
     return cooked;
 }
@@ -308,7 +527,8 @@ write_asset_pack(std::span<const CookedAsset> assets,
                                             .path = asset->path,
                                             .compression = texture ? CompressionKind::NONE : CompressionKind::ZSTD,
                                             .level = texture ? 0 : 9,
-                                            .bytes = asset->bytes});
+                                            .bytes = asset->bytes,
+                                            .dependencies = asset->dependencies});
         }
         writer.finish();
         return {};

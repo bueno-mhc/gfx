@@ -359,6 +359,105 @@ pump_until(gfx::assets::AssetManager& manager,
     return pumped;
 }
 
+/// @brief The bytes of @p text.
+inline auto
+text_bytes(std::string_view text) -> std::vector<std::byte>
+{
+    const auto* first = reinterpret_cast<const std::byte*>(text.data());
+    return {first, first + text.size()};
+}
+
+/// CRC-32 (PNG chunks).
+inline auto
+crc32(std::span<const std::byte> bytes) -> std::uint32_t
+{
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (const std::byte byte : bytes)
+    {
+        crc ^= std::to_integer<std::uint32_t>(byte);
+        for (int bit = 0; bit < 8; ++bit)
+        {
+            crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+inline void
+put_big_endian(std::vector<std::byte>& out,
+               std::uint32_t value)
+{
+    for (int shift = 24; shift >= 0; shift -= 8)
+    {
+        out.push_back(static_cast<std::byte>((value >> static_cast<unsigned>(shift)) & 0xFFU));
+    }
+}
+
+/// A PNG of @p width × @p height with @p channels (1 gray, 2 gray+alpha, 3 RGB, 4 RGBA) of @p bit_depth (8 or 16), from
+/// @p samples (big-endian for 16 bits, rows top first): zlib with stored (uncompressed) deflate blocks.
+inline auto
+write_png(std::uint32_t width,
+          std::uint32_t height,
+          std::uint32_t channels,
+          std::uint32_t bit_depth,
+          std::span<const std::byte> samples) -> std::vector<std::byte>
+{
+    const std::uint32_t row_bytes = width * channels * bit_depth / 8;
+    std::vector<std::byte> raw;
+    for (std::uint32_t row = 0; row < height; ++row)
+    {
+        raw.push_back(std::byte{0});
+        raw.insert(raw.end(), samples.begin() + static_cast<std::ptrdiff_t>(row * row_bytes), samples.begin() + static_cast<std::ptrdiff_t>((row + 1) * row_bytes));
+    }
+    std::vector<std::byte> zlib{std::byte{0x78}, std::byte{0x01}};
+    for (std::size_t first = 0; first < raw.size() || first == 0; first += 65535)
+    {
+        const std::size_t length = std::min<std::size_t>(65535, raw.size() - first);
+        const bool last = first + length >= raw.size();
+        zlib.push_back(std::byte{static_cast<unsigned char>(last ? 1 : 0)});
+        zlib.push_back(static_cast<std::byte>(length & 0xFFU));
+        zlib.push_back(static_cast<std::byte>(length >> 8U));
+        zlib.push_back(static_cast<std::byte>(~length & 0xFFU));
+        zlib.push_back(static_cast<std::byte>((~length >> 8U) & 0xFFU));
+        zlib.insert(zlib.end(), raw.begin() + static_cast<std::ptrdiff_t>(first), raw.begin() + static_cast<std::ptrdiff_t>(first + length));
+        if (last)
+        {
+            break;
+        }
+    }
+    std::uint32_t a = 1;
+    std::uint32_t b = 0;
+    for (const std::byte byte : raw)
+    {
+        a = (a + std::to_integer<std::uint32_t>(byte)) % 65521U;
+        b = (b + a) % 65521U;
+    }
+    put_big_endian(zlib, (b << 16U) | a);
+
+    std::vector<std::byte> png = text_bytes("\x89PNG\r\n\x1A\n");
+    const auto chunk = [&](std::string_view type, std::span<const std::byte> data)
+    {
+        put_big_endian(png, static_cast<std::uint32_t>(data.size()));
+        std::vector<std::byte> checked = text_bytes(type);
+        checked.insert(checked.end(), data.begin(), data.end());
+        png.insert(png.end(), checked.begin(), checked.end());
+        put_big_endian(png, crc32(checked));
+    };
+    std::vector<std::byte> header;
+    put_big_endian(header, width);
+    put_big_endian(header, height);
+    constexpr std::array<std::uint8_t, 5> COLOR_TYPES{0, 0, 4, 2, 6};
+    header.push_back(static_cast<std::byte>(bit_depth));
+    header.push_back(static_cast<std::byte>(COLOR_TYPES[channels]));
+    header.push_back(std::byte{0});
+    header.push_back(std::byte{0});
+    header.push_back(std::byte{0});
+    chunk("IHDR", header);
+    chunk("IDAT", zlib);
+    chunk("IEND", {});
+    return png;
+}
+
 } // namespace gfx::tests
 
 // The test types' handles instantiated once (CLAUDE.md §6, defect 13).

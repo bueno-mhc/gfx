@@ -139,7 +139,7 @@ apply(AssetMeta& meta,
     const std::string_view head = parts[0];
     if (leaf.kind == GFX_JSON_EMPTY)
     {
-        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "variants")
+        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "variants")
                                                   : (parts.size() == 2 && head == "shader" && parts[1] == "definitions");
         return container ? std::expected<void, ImportError>{} : std::expected<void, ImportError>{wrong(leaf, "a value")};
     }
@@ -265,6 +265,17 @@ apply(AssetMeta& meta,
     else if (parts.size() == 2 && head == "blob" && parts[1] == "schema")
     {
         return set(meta.blob.schema, [&] { return read_string(leaf); });
+    }
+    else if (parts.size() == 2 && head == "scene" && parts[1] == "scale")
+    {
+        float scale = 0.0F;
+        const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), scale);
+        if ((leaf.kind != GFX_JSON_NUMBER && leaf.kind != GFX_JSON_INTEGER) || problem != std::errc{} || !std::isfinite(scale) || scale <= 0.0F)
+        {
+            return wrong(leaf, "a positive number");
+        }
+        meta.scene.scale = scale;
+        return {};
     }
     else if (parts.size() == 3 && head == "variants")
     {
@@ -453,6 +464,12 @@ format_meta(const AssetMeta& meta) -> std::string
         blob.push_back(std::format("\"schema\": {}", json_string(meta.blob.schema)));
     }
     object("blob", blob);
+    std::vector<std::string> scene;
+    if (meta.scene.scale != defaults.scene.scale)
+    {
+        scene.push_back(std::format("\"scale\": {}", meta.scene.scale));
+    }
+    object("scene", scene);
     if (!meta.variants.empty())
     {
         std::string list;
@@ -504,6 +521,18 @@ generate_asset_guid() -> AssetGuid
 }
 
 auto
+derive_asset_guid(AssetGuid parent,
+                  std::string_view key) -> AssetGuid
+{
+    // XXH3-128 of the parent's text and the key; version 8 (RFC 9562: application-defined) and the RFC variant bits set.
+    const std::string text = std::format("{}|{}", parent, key);
+    const Hash128 hash = xxh3_128(std::as_bytes(std::span{text}));
+    const std::uint64_t high = (hash.high & ~0xF000ULL) | 0x8000ULL;
+    const std::uint64_t low = (hash.low & ~(0xC0ULL << 56U)) | (0x80ULL << 56U);
+    return AssetGuid{high, low};
+}
+
+auto
 settings_text(const AssetMeta& meta,
               ImportKind kind) -> std::string
 {
@@ -532,6 +561,11 @@ settings_text(const AssetMeta& meta,
         }
         case ImportKind::BLOB:
             text += std::format("schema={};", meta.blob.schema);
+            break;
+        case ImportKind::SCENE:
+            text += std::format("scale={};encoding={};generate_mipmaps={};filter={};quality={};supercompression_level={};", meta.scene.scale,
+                                to_string(meta.cook.encoding), meta.cook.generate_mipmaps, to_string(meta.cook.filter), to_string(meta.cook.quality),
+                                meta.cook.supercompression_level);
             break;
         default:
             text += std::format("kind={};", to_string(kind));

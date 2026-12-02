@@ -754,6 +754,54 @@ function(gfx_require_openexr)
     message(STATUS "gfx: OpenEXR 3.4.19 (+ Imath 3.2.2) fetched and built as static libraries")
 endfunction()
 
+# gfx_require_meshoptimizer()
+#   Provides gfx::meshoptimizer: meshoptimizer 1.1.1 (MIT) — the cooker's vertex cache, overdraw and fetch optimization and
+#   vertex/index stream encoding, the runtime's decoders (MeshAsset), glTF's meshopt compression. Fetched and pinned; its
+#   sources compiled here as a static library.
+function(gfx_require_meshoptimizer)
+    if(TARGET gfx::meshoptimizer)
+        return()
+    endif()
+    FetchContent_Declare(gfx_meshoptimizer
+        URL https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.1.1.tar.gz
+        URL_HASH SHA256=30cd4d28fe71bf58c614c23c87fed385bac223acbb2dfaf343d20ffc3584a083
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_meshoptimizer)
+    file(GLOB _gfx_meshoptimizer_sources ${gfx_meshoptimizer_SOURCE_DIR}/src/*.cpp)
+    add_library(gfx_meshoptimizer STATIC ${_gfx_meshoptimizer_sources})
+    add_library(gfx::meshoptimizer ALIAS gfx_meshoptimizer)
+    target_include_directories(gfx_meshoptimizer SYSTEM PUBLIC ${gfx_meshoptimizer_SOURCE_DIR}/src)
+    set_target_properties(gfx_meshoptimizer PROPERTIES CXX_STANDARD 17 CXX_SCAN_FOR_MODULES OFF POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: meshoptimizer 1.1.1 fetched and built as a static library")
+endfunction()
+
+# gfx_require_draco()
+#   Provides gfx::draco: Draco 1.5.9 (Apache-2.0) — glTF's KHR_draco_mesh_compression decoded by the scene importer (its
+#   encoder is used by the tests to make compressed inputs). Fetched and pinned, built static with its own CMake project
+#   without executables, tests, installation, JavaScript, Maya, Unity or transcoder support.
+function(gfx_require_draco)
+    if(TARGET gfx::draco)
+        return()
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
+    foreach(_gfx_option IN ITEMS DRACO_TESTS DRACO_INSTALL DRACO_BUILD_EXECUTABLES DRACO_JS_GLUE DRACO_WASM DRACO_UNITY_PLUGIN DRACO_MAYA_PLUGIN
+                                 DRACO_TRANSCODER_SUPPORTED DRACO_DEBUG_COMPILER_WARNINGS)
+        set(${_gfx_option} OFF CACHE BOOL "Set by gfx_require_draco()" FORCE)
+    endforeach()
+    FetchContent_Declare(gfx_draco
+        URL https://github.com/google/draco/archive/refs/tags/1.5.9.tar.gz
+        URL_HASH SHA256=5b84e0e212ccc7b03ace681760a65a66fe2481a5f54df65154cfc8f0cbb87148
+        SYSTEM)
+    FetchContent_MakeAvailable(gfx_draco)
+    _gfx_require_targets("Draco" draco::draco)
+    _gfx_exclude_from_modules(draco draco_static)
+    add_library(gfx_draco INTERFACE)
+    add_library(gfx::draco ALIAS gfx_draco)
+    target_link_libraries(gfx_draco INTERFACE draco::draco)
+    target_include_directories(gfx_draco SYSTEM INTERFACE ${gfx_draco_SOURCE_DIR}/src ${gfx_draco_BINARY_DIR})
+    message(STATUS "gfx: Draco 1.5.9 fetched and built as a static library")
+endfunction()
+
 # gfx_require_xxhash()
 #   Provides gfx::xxhash: xxHash 0.8.3 (the library: BSD-2-Clause; the command-line program, GPL-2.0, is not built), XXH3
 #   checksums and hashes of asset packs at run time (core's constexpr xxhash64 stays for compile-time checks). Fetched and

@@ -80,4 +80,7 @@ using ShaderImporter = Importer<ImportedShader, ShaderImportSettings>;
 /// @brief Importers of blobs.
 using BlobImporter = Importer<ImportedBlob, BlobImportSettings>;
 
+/// @brief An importer of scenes (nodes, meshes, materials, images).
+using SceneImporter = Importer<ImportedScene, SceneImportSettings>;
+
 } // namespace gfx::assets

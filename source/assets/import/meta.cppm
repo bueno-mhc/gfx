@@ -12,6 +12,7 @@
 ///   "cook": {"encoding": "BC5", "content": "NORMAL_MAP", "filter": "CUBIC", "quality": "FAST", "supercompression_level": 19},
 ///   "shader": {"stage": "FRAGMENT", "language": "HLSL", "entry_point": "main", "definitions": {"QUALITY": "2"}, "debug_information": false},
 ///   "blob": {"schema": "level"},
+///   "scene": {"scale": 0.01},
 ///   "variants": [{"variant": 1, "drop_mip_levels": 1}, {"variant": 2, "source": "albedo_fr.png"}]
 /// }
 /// @endcode
@@ -47,6 +48,7 @@ struct AssetMeta
     TextureCookSettings cook{};                ///< How a texture is cooked.
     ShaderImportSettings shader{};             ///< How a shader is imported.
     BlobImportSettings blob{};                 ///< How a blob is imported.
+    SceneImportSettings scene{};               ///< How a scene is imported (its textures cook with `cook`).
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 
     [[nodiscard]] auto operator==(const AssetMeta&) const -> bool = default;
@@ -64,6 +66,11 @@ struct AssetMeta
 
 /// @brief A new random GUID (RFC 4122 version 4).
 [[nodiscard]] auto generate_asset_guid() -> AssetGuid;
+
+/// @brief The GUID of the part @p key ("mesh/0", "material/2", ...) of the asset @p parent: XXH3-128 of both, as an RFC 9562
+///        version 8 GUID — the same parent and key always give the same GUID (scenes' meshes, materials and textures).
+[[nodiscard]] auto derive_asset_guid(AssetGuid parent,
+                                     std::string_view key) -> AssetGuid;
 
 /// @brief The settings an import and cook of @p kind uses, as canonical text (part of the derived-data cache key): the pin
 ///        and the settings of that kind, defaults included.

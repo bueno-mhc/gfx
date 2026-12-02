@@ -45,6 +45,12 @@ public:
         m_blobs.push_back(std::move(importer));
     }
 
+    /// @brief Adds @p importer.
+    void add(std::unique_ptr<SceneImporter> importer)
+    {
+        m_scenes.push_back(std::move(importer));
+    }
+
     /// @brief Imports @p source as a texture (see the file's description); @p pinned names the only importer to use.
     [[nodiscard]] auto import_texture(const ByteSource& source,
                                       const TextureImportSettings& settings,
@@ -61,6 +67,15 @@ public:
                                      std::string_view pinned = {}) const -> std::expected<ImportedShader, ImportError>
     {
         return import_with(m_shaders, source, settings, context, pinned);
+    }
+
+    /// @brief Imports @p source as a scene.
+    [[nodiscard]] auto import_scene(const ByteSource& source,
+                                    const SceneImportSettings& settings,
+                                    const ImportContext& context,
+                                    std::string_view pinned = {}) const -> std::expected<ImportedScene, ImportError>
+    {
+        return import_with(m_scenes, source, settings, context, pinned);
     }
 
     /// @brief Imports @p source as a blob.
@@ -150,6 +165,7 @@ private:
     std::vector<std::unique_ptr<TextureImporter>> m_textures{};
     std::vector<std::unique_ptr<ShaderImporter>> m_shaders{};
     std::vector<std::unique_ptr<BlobImporter>> m_blobs{};
+    std::vector<std::unique_ptr<SceneImporter>> m_scenes{};
 };
 
 } // namespace gfx::assets

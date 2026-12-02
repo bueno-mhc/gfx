@@ -374,6 +374,46 @@ enum class ShaderSourceLanguage : std::uint8_t
     HLSL, ///< High-Level Shading Language (through glslang).
 };
 
+/// @brief The vertex attributes a cooked mesh holds, interleaved in this order. Bitmask; the values are stored in cooked
+///        meshes (docs/asset-formats.md): never renumbered.
+enum class MeshAttribute : std::uint16_t
+{
+    NONE = 0,          ///< Nothing.
+    POSITION = 1U << 0, ///< float32 × 3 (12 bytes; always present).
+    NORMAL = 1U << 1,  ///< Octahedral snorm16 × 2 (4 bytes).
+    TANGENT = 1U << 2, ///< Octahedral snorm16 × 2, then handedness and zero as snorm16 × 2 (8 bytes).
+    UV0 = 1U << 3,     ///< float16 × 2 (4 bytes).
+    UV1 = 1U << 4,     ///< float16 × 2 (4 bytes).
+    COLOR = 1U << 5,   ///< unorm8 × 4 (4 bytes; linear RGBA).
+    SKIN = 1U << 6,    ///< Joints uint16 × 4, then weights unorm8 × 4 summing to 255 (12 bytes).
+};
+
+/// @brief How a material's alpha is used. The values are stored in cooked materials: never renumbered.
+enum class MaterialAlphaMode : std::uint8_t
+{
+    SOLID = 0, ///< Alpha ignored (glTF's OPAQUE: a windows.h macro).
+    MASK = 1,  ///< Alpha tested against the cutoff.
+    BLEND = 2, ///< Alpha blended.
+};
+
+/// @brief A material's texture slots (metallic-roughness PBR, as glTF). The values are stored in cooked materials.
+enum class MaterialTexture : std::uint8_t
+{
+    BASE_COLOR = 0,         ///< sRGB color and alpha.
+    METALLIC_ROUGHNESS = 1, ///< Roughness in green, metallic in blue (linear).
+    NORMAL = 2,             ///< Tangent-space normals (linear).
+    OCCLUSION = 3,          ///< Ambient occlusion in red (linear).
+    EMISSIVE = 4,           ///< sRGB emitted color.
+};
+
+/// @brief What a material's flags say. Bitmask; stored in cooked materials.
+enum class MaterialFlag : std::uint16_t
+{
+    NONE = 0,              ///< Nothing.
+    DOUBLE_SIDED = 1U << 0, ///< Back faces drawn (and lit with the normal flipped).
+    UNLIT = 1U << 1,       ///< No lighting: the base color as it is (KHR_materials_unlit).
+};
+
 /// @brief What a texture holds: it decides AUTOMATIC encodings and how mip levels are filtered.
 enum class TextureContent : std::uint8_t
 {
@@ -594,6 +634,27 @@ inline constexpr std::string_view ASSET_META_FORMAT = "gfx.asset.meta";
 
 /// @brief The `version` of `.meta` sidecars this library writes (and the newest it reads).
 inline constexpr std::int64_t ASSET_META_VERSION = 1;
+
+/// @brief Bytes of a cooked mesh's header (docs/asset-formats.md "Cooked meshes").
+inline constexpr std::uint32_t MESH_HEADER_BYTES = 64;
+
+/// @brief Bytes of a cooked mesh's submesh record.
+inline constexpr std::uint32_t MESH_SUBMESH_BYTES = 16;
+
+/// @brief Bytes of a cooked material (docs/asset-formats.md "Cooked materials").
+inline constexpr std::uint32_t MATERIAL_BYTES = 128;
+
+/// @brief Texture slots of a material (MaterialTexture's enumerators).
+inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 5;
+
+/// @brief A material texture slot with no texture.
+inline constexpr std::uint32_t NO_MATERIAL_TEXTURE = 0xFFFFFFFFU;
+
+/// @brief The most vertices a cooked mesh holds.
+inline constexpr std::uint32_t MAXIMUM_MESH_VERTICES = 1U << 26U;
+
+/// @brief The most indices a cooked mesh holds.
+inline constexpr std::uint32_t MAXIMUM_MESH_INDICES = 1U << 28U;
 
 /// @brief The KTXwriter of cooked textures (libktx adds its own version).
 inline constexpr std::string_view TEXTURE_WRITER = "gfx asset cooker";
@@ -1032,6 +1093,55 @@ struct EnumerationTraits<assets::ShaderSourceLanguage>
 };
 
 template<>
+struct EnumerationTraits<assets::MeshAttribute>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MeshAttribute::POSITION, "POSITION"},
+        EnumeratorName{assets::MeshAttribute::NORMAL, "NORMAL"},
+        EnumeratorName{assets::MeshAttribute::TANGENT, "TANGENT"},
+        EnumeratorName{assets::MeshAttribute::UV0, "UV0"},
+        EnumeratorName{assets::MeshAttribute::UV1, "UV1"},
+        EnumeratorName{assets::MeshAttribute::COLOR, "COLOR"},
+        EnumeratorName{assets::MeshAttribute::SKIN, "SKIN"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MaterialAlphaMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MaterialAlphaMode::SOLID, "SOLID"},
+        EnumeratorName{assets::MaterialAlphaMode::MASK, "MASK"},
+        EnumeratorName{assets::MaterialAlphaMode::BLEND, "BLEND"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MaterialTexture>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MaterialTexture::BASE_COLOR, "BASE_COLOR"},
+        EnumeratorName{assets::MaterialTexture::METALLIC_ROUGHNESS, "METALLIC_ROUGHNESS"},
+        EnumeratorName{assets::MaterialTexture::NORMAL, "NORMAL"},
+        EnumeratorName{assets::MaterialTexture::OCCLUSION, "OCCLUSION"},
+        EnumeratorName{assets::MaterialTexture::EMISSIVE, "EMISSIVE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MaterialFlag>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MaterialFlag::DOUBLE_SIDED, "DOUBLE_SIDED"},
+        EnumeratorName{assets::MaterialFlag::UNLIT, "UNLIT"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::TextureContent>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1115,6 +1225,10 @@ static_assert(verify<assets::ShaderAssetStage>(), "EnumerationTraits<assets::Sha
 static_assert(verify<assets::ShaderBindingKind>(), "EnumerationTraits<assets::ShaderBindingKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::ShaderConstantKind>(), "EnumerationTraits<assets::ShaderConstantKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::ShaderSourceLanguage>(), "EnumerationTraits<assets::ShaderSourceLanguage>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MeshAttribute>(), "EnumerationTraits<assets::MeshAttribute>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MaterialAlphaMode>(), "EnumerationTraits<assets::MaterialAlphaMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MaterialTexture>(), "EnumerationTraits<assets::MaterialTexture>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MaterialFlag>(), "EnumerationTraits<assets::MaterialFlag>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::TextureContent>(), "EnumerationTraits<assets::TextureContent>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::TextureEncoding>(), "EnumerationTraits<assets::TextureEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MipmapFilter>(), "EnumerationTraits<assets::MipmapFilter>::NAMES is out of sync with the enumeration");

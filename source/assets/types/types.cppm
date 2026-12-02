@@ -6,6 +6,9 @@
 ///   schema's id (blob_schema(): FNV-1a of its name).
 /// - ShaderAsset: a shader compiled to SPIR-V with its interface — stage, entry point, descriptor bindings (with names),
 ///   specialization constants, push-constant bytes, workgroup size.
+/// - MeshAsset: interleaved, quantized vertices and indices compressed with meshoptimizer's codecs, submeshes naming material
+///   slots (its dependencies); a GPU asset (a vertex and an index buffer). MaterialAsset: metallic-roughness PBR parameters
+///   and texture slots naming its dependencies.
 /// - TextureAsset: a texture cooked as KTX2 (libktx), with its mip levels, layers, faces or slices, uncompressed or in BC
 ///   blocks; a GPU asset (uploaded through the GpuSink in bands of block rows).
 ///
@@ -16,3 +19,4 @@ export module gfx.assets.types;
 export import :blob;
 export import :shader;
 export import :texture;
+export import :mesh;
