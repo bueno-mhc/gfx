@@ -1369,3 +1369,59 @@ AnimationLibrary, a damaged one LOAD_FAILED/CORRUPT, a truncated one refused by 
    load.
 5. **The old file loaders stay** (`AnimationLibrary::add_asset_file()`, `FontAtlas::load_file()`): their migration is AM9's.
    The bridges have no options of their own (built with their libraries); gfx::assets_ui reaches graphics through gfx::ui.
+
+### AM5.4 as built (2026-12-05): hot reload
+
+**Built.** Runtime (`AssetManager`, all configurations): **`reload(handle)`** and **`reload(guid, variant)`** load the asset's
+current bytes into a hidden slot of its own (no entry word: requests keep finding the asset; the asset held by one more
+reference while the reload runs) through the normal pipeline — IO, decode, dependencies, GPU upload and fence; when that slot is
+READY, its payload, memory, GPU part, dependencies and location take the asset's place with one release store of the hot word,
+so readers on any thread see the old version or the new one, never a mix; the old version leaves with the hidden slot, retired
+and reclaimed after the reclamation frames (GPU parts released by the sink once their fences pass). A reload that fails keeps
+the old version (and its error is reported); a LOAD_FAILED asset can reload; a reload asked while the asset loads or reloads runs
+after. **`reloads()`** lists the reloads that ended during the last pump (`AssetReload` {handle, guid, variant, type, version,
+error}); `AssetInformation::version` / `reloading`; statistics `reloads_started`, `reloads`, `reload_failures`, `reloading`.
+
+Cook side (`gfx::asset_import`, partitions `:watcher` and `:hot_reload`): **`FileWatcher`** — `ReadDirectoryChangesW` on each
+watched directory and its subtree (plain translation unit `directory_watch.cpp` behind the std-free `directory_watch.hpp`:
+overlapped reads polled without waiting, lost notifications → a scan), or scans of the files' times and sizes every
+`scan_interval` (other platforms, or `native = false`); a directory made, renamed or removed is scanned; each changed path is
+reported once it settled (`settle`, default 100 ms), in path order; `watched_path()`. **`AssetHotReloader`** — watches the
+sources' directories (and the search directories, and more on request), keeps for each source the files its last cook read
+(the source, its sidecar, includes, a glTF's buffers and images) and recooks the sources a changed file concerns, a changed
+sidecar's source, and a new file with a sidecar in a source directory; on a thread of its own (or in `poll()`), through the
+derived-data cache, compared by the XXH3 of the cooked bytes with what each asset was: the assets that changed are written with
+every asset patched before into a new **patch pack** (`patch_NNNNNN.gfxpack` in `patch_directory`; earlier runs' removed at
+construction), mounted above the shipped packs (`patch_priority`, default 1 000 000; the previous patch pack unmounted), and
+reloaded in the manager. A source that fails to cook is reported (`HotReloadFailure`, a WARNING logged) and its assets stay as
+they were. `HotReloadReport` {changed, added, failures, reloads, sources_cooked} per poll; `HotReloadStatistics`.
+
+Tests: gfx_assets_tests + 6 (`AssetReloadTest`: a new version behind the same handle and reference; a failed reload keeps the
+old version and a failed asset reloads; reloads asked while loading or reloading run after; GPU parts replaced once the new
+copies' fences passed, the old buffer destroyed after; dependencies follow the version; three reader threads see one version or
+the other over 50 versions); gfx_asset_import_tests + 6 (`FileWatcherTest` native and scanning: changes, new files, removals,
+files in new directories, each reported once after it settled; directories that do not exist refused; `AssetHotReloaderTest` on
+the reloader's thread and in poll(): over a copy of the cooking corpus loaded from a shipped pack — a source changed (reloaded
+behind the same reference), rewritten with the same content (cooked, nothing reloaded), broken (reported, the asset kept) and
+fixed (reloaded), an include changed (only the shader reloaded), a new source with its sidecar (added; the reference that failed
+before reloaded); one patch pack mounted; what it cannot work with refused). Mutation-checked: a reloader that forgets the files
+a cook read fails the include case.
+
+**Deviations, for validation.**
+
+1. **Patches are packs**: each cook that changes something writes a pack of every asset patched so far and mounts it above the
+   shipped ones (one patch mount at a time); the reloader needs the VirtualFilesystem the manager's PackAssetSource reads.
+   Applications on another source (MemoryAssetSource, their own) call `AssetManager::reload()` themselves.
+2. **Native notifications on Windows only**: other platforms scan (inotify and FSEvents not built: no Linux or macOS build here).
+3. **A reference that failed before its source existed is not reloaded by the reloader** (its slot has no entry word to find):
+   the application reloads it (`reload(handle)`) or requests again; after such a reload the slot still has no entry word, so a
+   later request of the same key makes a second slot (development only).
+4. **Deleted sources change nothing**: their assets stay as last cooked (the patch pack keeps them); no redirects.
+5. **Sources cook one after another** on the reloader's thread (as gfx_asset_cooker does); the cooker's scheduler parallelizes
+   inside a source (texture bands).
+6. **The metadata per asset stays 253.5 bytes**: the reload's fields fit in the slot's padding, and a retired slot keeps
+   the frame it was retired in its ready frame (a retired slot is never READY again), so the slot did not grow.
+7. **`reload()` is in every configuration** (not only Debug): it costs nothing until called, and packs patched by a tool or a
+   download could use it; the cook side (`gfx::asset_import`) is linked by development builds only.
+
+AM5 (scenes, meshes, materials, audio, physics data, hot reload) is complete with this step.

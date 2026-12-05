@@ -48,6 +48,15 @@
 /// **Lifetime.** Zero-reference assets stay cached (READY or LOAD_FAILED) until evicted (evict_unreferenced(), budgets, a
 /// governor), unless pinned. A request dropped before its job started costs nothing (it is cancelled). References and
 /// handles must not outlive their manager; neither may its source, scheduler or GPU sink.
+///
+/// **Hot reload.** reload() loads an asset again from its source (which may now hold other bytes: a patch pack mounted
+/// above the shipped ones, a MemoryAssetSource entry replaced) into a second, hidden slot, through the same pipeline —
+/// fetch, decode, dependencies, upload, fence — and, once that version is READY, puts its payload in place of the old one
+/// behind the same handle (one atomic store of the slot's hot word): references, handles and bundles keep working, get()
+/// returns the new version from then on. The old version is destroyed reclamation_frames frames later (its GPU part
+/// released through the sink, its dependencies released then), like an evicted asset. A new version that fails leaves the
+/// old one in place (READY); a LOAD_FAILED asset that reloads becomes READY. reloads() lists the reloads that ended in the
+/// last pump, so that what derived data from an asset (a bindless index, a font library's atlas) can follow.
 export module gfx.assets.core:manager;
 
 import std;
@@ -147,6 +156,10 @@ struct AssetManagerStatistics
     std::uint32_t uploading = 0;           ///< Decoded assets waiting for their upload.
     std::uint32_t fenced = 0;              ///< Uploaded assets waiting for the GPU.
     std::uint32_t pinned = 0;              ///< Assets pinned.
+    std::uint64_t reloads_started = 0;     ///< Reloads started (reload(), and those asked for while loading or reloading).
+    std::uint64_t reloads = 0;             ///< Reloads whose new version replaced the old one.
+    std::uint64_t reload_failures = 0;     ///< Reloads whose new version failed (the old one stayed).
+    std::uint32_t reloading = 0;           ///< Reloads running (each holds a second slot, counted in live_assets).
 };
 
 /// @brief How far a bundle is.
@@ -183,6 +196,19 @@ struct AssetInformation
     std::uint32_t dependencies = 0;                     ///< Dependencies it holds.
     std::uint32_t depth = 0;                            ///< Its depth in the dependency graph (0: requested directly).
     bool pinned = false;                                ///< Whether it is pinned.
+    std::uint32_t version = 0;                          ///< Reloads that replaced it (0: the version first loaded).
+    bool reloading = false;                             ///< Whether a reload of it runs.
+};
+
+/// @brief A reload that ended (AssetManager::reloads()).
+struct AssetReload
+{
+    UntypedAssetHandle handle{}; ///< The asset (the same handle before and after).
+    AssetGuid guid{};            ///< Its GUID.
+    std::uint32_t variant = 0;   ///< Its variant.
+    AssetTypeId type{};          ///< Its type.
+    std::uint32_t version = 0;   ///< Its version now (unchanged when the reload failed).
+    AssetError error{};          ///< Why the new version was refused (code NONE: it replaced the old one).
 };
 
 class AssetManager;
@@ -553,6 +579,35 @@ public:
     {
         return unpin(untyped(handle));
     }
+
+    /// @brief Loads @p handle's asset again from its source and puts the new version in place of the old one once it is
+    ///        READY (see the file's description). An asset still loading, or already reloading, reloads after that.
+    ///        Owning thread.
+    /// @return False when the handle is null or stale or its asset is being evicted (nothing to reload).
+    auto reload(UntypedAssetHandle handle) -> bool;
+
+    /// @brief Reloads the asset of @p guid and @p variant the manager holds (redirects followed): false when it holds
+    ///        none. Owning thread.
+    auto reload(AssetGuid guid,
+                std::uint32_t variant = 0) -> bool;
+
+    /// @brief Same as reload(reference's handle).
+    template<class Type>
+    auto reload(const AssetReference<Type>& reference) -> bool
+    {
+        return reload(reference.untyped().handle());
+    }
+
+    /// @brief Same as reload(untyped handle).
+    template<class Type>
+    auto reload(AssetHandle<Type> handle) -> bool
+    {
+        return reload(untyped(handle));
+    }
+
+    /// @brief The reloads that ended during the last pump(), in the order they ended. Owning thread; valid until the
+    ///        next pump().
+    [[nodiscard]] auto reloads() const noexcept -> std::span<const AssetReload>;
 
     /// @brief Latencies of stage @p stage over every asset READY so far. Any thread.
     [[nodiscard]] auto latency(LatencyStage stage) const noexcept -> LatencySummary;

@@ -7,6 +7,7 @@ gfx_add_test(gfx_assets_tests
         storage_test.cpp
         pipeline_test.cpp
         residency_test.cpp
+        reload_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
 
@@ -44,6 +45,7 @@ if(TARGET gfx_asset_import)
                 cooker_test.cpp
                 scene_test.cpp
                 audio_test.cpp
+                hot_reload_test.cpp
                 exr_writer.cpp       # plain translation unit: OpenEXR's writer
                 scene_writers.cpp    # plain translation unit: Draco's encoder, meshoptimizer's codecs
                 audio_writers.cpp    # plain translation unit: libvorbis' encoder

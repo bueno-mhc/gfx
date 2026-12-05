@@ -151,14 +151,17 @@ struct SlotOwned
     std::uint8_t dependency_count = 0;
     bool depth_exceeded = false;
     bool uploaded = false;
+    bool reload_wanted = false;                  // a reload asked for while it loaded or reloaded: started after
+    bool shadow = false;                         // a reload's slot: loads the new version of reload_link's asset
     std::uint32_t pins = 0;
     std::uint32_t internal_references = 0;
     std::uint32_t dependencies = NO_ASSET_INDEX;
     std::uint32_t dispatched_time = 0;
+    std::uint32_t reload_link = NO_ASSET_INDEX;  // an asset: its reload's slot; a reload's slot: its asset
+    std::uint32_t version = 0;                   // reloads that replaced the asset
     std::uint64_t filed_deadline = NO_DEADLINE;
     std::uint64_t requested_frame = 0;
-    std::uint64_t ready_frame = 0;
-    std::uint64_t retired_frame = 0;
+    std::uint64_t ready_frame = 0;               // READY: the frame it became so; retired: the frame it was retired
     std::uint64_t cpu_bytes = 0;
     std::uint64_t gpu_bytes = 0;
     std::uint64_t upload_fence = 0;
@@ -477,6 +480,7 @@ struct AssetManager::State : private HandleIssuer
     std::vector<std::pair<std::uint64_t, std::unique_ptr<AssetRedirects>>> retired_redirects{};
     DependencyBlocks dependency_blocks{};
     std::array<AssetDependency, MAXIMUM_ASSET_DEPENDENCIES> declared{};
+    std::vector<AssetReload> reload_events{};    // the reloads that ended in the last pump
     std::uint64_t last_fence = 0;
     bool fence_contract_reported = false;
 
@@ -503,6 +507,10 @@ struct AssetManager::State : private HandleIssuer
     std::atomic<std::uint64_t> overcommits{0};
     std::atomic<std::uint64_t> budget_evictions{0};
     std::atomic<std::uint64_t> stalls{0};
+    std::atomic<std::uint64_t> reloads_started{0};
+    std::atomic<std::uint64_t> reloads_done{0};
+    std::atomic<std::uint64_t> reload_failures{0};
+    std::atomic<std::uint32_t> reloading{0};
     std::atomic<std::int64_t> longest_pump{0};
     std::atomic<std::uint64_t> cpu_bytes{0};
     std::atomic<std::uint64_t> gpu_bytes{0};
@@ -1120,7 +1128,7 @@ struct AssetManager::State : private HandleIssuer
         {
             const std::uint32_t index = lists[LIST_RETIRED].head;
             SlotOwned& slot = owned(index);
-            if (slot.retired_frame + configuration.reclamation_frames > now)
+            if (slot.ready_frame + configuration.reclamation_frames > now) // the frame it was retired
             {
                 break;
             }
@@ -1181,7 +1189,7 @@ struct AssetManager::State : private HandleIssuer
         account(index, MemoryTier::GPU, 0);
         release_dependencies(index);
         unlink(index);
-        owned(index).retired_frame = now;
+        owned(index).ready_frame = now; // a retired slot keeps the frame it was retired in its ready frame
         link_back(LIST_RETIRED, index);
     }
 
@@ -1354,6 +1362,11 @@ struct AssetManager::State : private HandleIssuer
         const std::uint64_t hot = chunk.hot[at].load(std::memory_order_acquire);
         TypeRecord& type = types[hot_type(hot)];
         SlotOwned& slot = chunk.owned[at];
+        if (slot.shadow)
+        {
+            finish_reload(index, now);
+            return;
+        }
         slot.ready_frame = now;
         if (chunk.error_code[at] == AssetErrorCode::NONE)
         {
@@ -1392,6 +1405,174 @@ struct AssetManager::State : private HandleIssuer
         {
             link_unreferenced(index);
         }
+
+        // A reload asked for while it loaded (its bytes may have changed meanwhile).
+        if (slot.reload_wanted)
+        {
+            slot.reload_wanted = false;
+            start_reload(index);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------- Reloads (owning thread)
+
+    /// Starts reloading @p index (READY or LOAD_FAILED): a slot of its own loads the new version, holding a reference on
+    /// @p index meanwhile; one already loading or reloading reloads after that. Whether there is something to reload.
+    auto start_reload(std::uint32_t index) noexcept -> bool
+    {
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
+        SlotOwned& slot = chunk.owned[at];
+        const AssetState asset = hot_state(hot);
+        if (slot.shadow || asset == AssetState::UNLOADED || asset == AssetState::EVICTING)
+        {
+            return false;
+        }
+        if (slot.reload_link != NO_ASSET_INDEX || (asset != AssetState::READY && asset != AssetState::LOAD_FAILED))
+        {
+            slot.reload_wanted = true;
+            return true;
+        }
+
+        // The asset kept while its reload runs (out of the cached lists: it is referenced).
+        if (!try_acquire(handle_value(index, hot_generation(hot))))
+        {
+            return false;
+        }
+        if (is_unreferenced_list(slot.list))
+        {
+            unlink(index);
+        }
+        ++slot.internal_references;
+
+        // Where its bytes are now; a slot for the new version, outside the entry's word (requests keep finding the asset).
+        const AssetKey key{.guid = chunk.guid[at], .variant = chunk.variant[at]};
+        const std::expected<SourceLocation, AssetError> located = source->locate(key);
+        AssetError refusal{};
+        if (!located)
+        {
+            refusal = located.error();
+            if (refusal.code == AssetErrorCode::NONE)
+            {
+                refusal.code = AssetErrorCode::NOT_FOUND;
+            }
+        }
+        else if (located->type != types[hot_type(hot)].operations.id)
+        {
+            refusal = AssetError{.code = AssetErrorCode::WRONG_TYPE, .message = "the source now holds an asset of another type"};
+        }
+        const auto priority = static_cast<RequestPriority>(chunk.priority[at].load(std::memory_order_relaxed));
+        const std::uint32_t value = create_slot(hot_type(hot), key, located ? *located : SourceLocation{}, refusal, priority, NO_DEADLINE);
+        if (value == 0)
+        {
+            capacity_failures.add();
+            --slot.internal_references;
+            release_index(index);
+            log_message(LogSeverity::WARNING, ORIGIN, "asset {} ({}) not reloaded: the table is full", GuidText{chunk.guid[at]}, types[hot_type(hot)].operations.name);
+            return false;
+        }
+        const std::uint32_t shadow = value_index(value);
+        chunk_of(shadow)->entry[shadow & CHUNK_MASK] = NO_ASSET_INDEX;
+        SlotOwned& shadow_slot = owned(shadow);
+        shadow_slot.shadow = true;
+        shadow_slot.reload_link = index;
+        shadow_slot.depth = slot.depth;
+        shadow_slot.internal_references = 1; // the reference create_slot() gave: the reload's own
+        slot.reload_link = shadow;
+        slot.reload_wanted = false;
+        reloads_started.fetch_add(1, std::memory_order_relaxed);
+        reloading.fetch_add(1, std::memory_order_relaxed);
+        PendingChain chain{};
+        append(chain, shadow);
+        push(chain);
+        return true;
+    }
+
+    /// A reload's slot @p shadow is published: READY → its payload, memory, GPU part, dependencies and location take the
+    /// asset's place (the old ones go with the reload's slot, retired); LOAD_FAILED → the asset keeps its version. Either
+    /// way the event is recorded and the asset let go (reloaded again when that was asked meanwhile).
+    void finish_reload(std::uint32_t shadow,
+                       std::uint64_t now) noexcept
+    {
+        SlotChunk& shadow_chunk = *chunk_of(shadow);
+        const std::uint32_t shadow_at = shadow & CHUNK_MASK;
+        SlotOwned& shadow_slot = shadow_chunk.owned[shadow_at];
+        const std::uint32_t index = shadow_slot.reload_link;
+        SlotChunk& chunk = *chunk_of(index);
+        const std::uint32_t at = index & CHUNK_MASK;
+        SlotOwned& slot = chunk.owned[at];
+        const std::uint64_t shadow_hot = shadow_chunk.hot[shadow_at].load(std::memory_order_relaxed);
+        const std::uint64_t hot = chunk.hot[at].load(std::memory_order_relaxed);
+        const TypeRecord& type = types[hot_type(hot)];
+        AssetReload event{.handle = handle_of(handle_value(index, hot_generation(hot))),
+                          .guid = chunk.guid[at],
+                          .variant = chunk.variant[at],
+                          .type = type.operations.id,
+                          .version = slot.version};
+        if (shadow_chunk.error_code[shadow_at] == AssetErrorCode::NONE)
+        {
+            // The new version in place with one store: get() returns it from now on; the old one stays readable until
+            // it is reclaimed with the reload's slot.
+            chunk.hot[at].store(make_hot(hot_generation(hot), AssetState::READY, hot_type(hot), hot_payload(shadow_hot)), std::memory_order_release);
+            shadow_chunk.hot[shadow_at].store(make_hot(hot_generation(shadow_hot), AssetState::EVICTING, hot_type(shadow_hot), hot_payload(hot)),
+                                              std::memory_order_release);
+            std::swap(chunk.constructed[at], shadow_chunk.constructed[shadow_at]);
+            std::swap(slot.uploaded, shadow_slot.uploaded);
+            std::swap(slot.cpu_bytes, shadow_slot.cpu_bytes);
+            std::swap(slot.gpu_bytes, shadow_slot.gpu_bytes);
+            std::swap(slot.dependencies, shadow_slot.dependencies);
+            std::swap(slot.dependency_count, shadow_slot.dependency_count);
+            std::swap(chunk.location[at], shadow_chunk.location[shadow_at]);
+            const std::uint64_t bytes = shadow_chunk.bytes[shadow_at].load(std::memory_order_relaxed);
+            shadow_chunk.bytes[shadow_at].store(chunk.bytes[at].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            chunk.bytes[at].store(bytes, std::memory_order_relaxed);
+            chunk.error_code[at] = AssetErrorCode::NONE;
+            chunk.error_message[at] = {};
+            slot.ready_frame = now;
+            event.version = ++slot.version;
+            reloads_done.fetch_add(1, std::memory_order_relaxed);
+            log_message(LogSeverity::INFORMATION, ORIGIN, "asset {} ({}) reloaded: version {}", GuidText{chunk.guid[at]}, type.operations.name, slot.version);
+        }
+        else
+        {
+            // The asset keeps its version; the reload's payload (never constructed, or destroyed when it failed) goes back.
+            event.error = AssetError{.code = shadow_chunk.error_code[shadow_at], .message = shadow_chunk.error_message[shadow_at], .guid = chunk.guid[at]};
+            if (hot_payload(shadow_hot) != NO_ASSET_PAYLOAD)
+            {
+                types[hot_type(shadow_hot)].free_payload(hot_payload(shadow_hot));
+            }
+            shadow_chunk.hot[shadow_at].store(make_hot(hot_generation(shadow_hot), AssetState::EVICTING, hot_type(shadow_hot), NO_ASSET_PAYLOAD),
+                                              std::memory_order_release);
+            reload_failures.fetch_add(1, std::memory_order_relaxed);
+            log_message(LogSeverity::WARNING, ORIGIN, "reload of asset {} ({}) failed: {}: {} (version {} stays)", GuidText{chunk.guid[at]}, type.operations.name,
+                        to_string(event.error.code), event.error.message, slot.version);
+        }
+
+        // The reload's slot retired with what the asset no longer uses (destroyed reclamation_frames later).
+        shadow_chunk.references[shadow_at].store(DEAD_REFERENCES, std::memory_order_release);
+        shadow_slot.internal_references = 0;
+        shadow_slot.reload_link = NO_ASSET_INDEX;
+        retire(shadow, now);
+        slot.reload_link = NO_ASSET_INDEX;
+        reloading.fetch_sub(1, std::memory_order_relaxed);
+        try
+        {
+            reload_events.push_back(event);
+        }
+        catch (...)
+        {
+            log_message(LogSeverity::WARNING, ORIGIN, "no memory to list the reload of asset {}", GuidText{chunk.guid[at]});
+        }
+
+        // Again when asked meanwhile; then the asset let go.
+        if (slot.reload_wanted)
+        {
+            slot.reload_wanted = false;
+            start_reload(index);
+        }
+        --slot.internal_references;
+        release_index(index);
     }
 
     /// Records the stages of @p index's load (now READY) in the histograms.
@@ -2709,6 +2890,7 @@ AssetManager::pump(std::uint64_t frame)
     {
         PROFILE_SCOPE("Assets: pump");
         state.frame.store(frame, std::memory_order_relaxed);
+        state.reload_events.clear();
         state.reclaim(frame);
         if (state.sink != nullptr)
         {
@@ -2842,6 +3024,45 @@ AssetManager::unpin(UntypedAssetHandle handle) -> bool
 }
 
 auto
+AssetManager::reload(UntypedAssetHandle handle) -> bool
+{
+    State& state = *m_state;
+    state.require_owner("AssetManager::reload");
+    if (!state.current_hot(handle))
+    {
+        return false;
+    }
+    return state.start_reload(handle.index(handle_key()));
+}
+
+auto
+AssetManager::reload(AssetGuid guid,
+                     std::uint32_t variant) -> bool
+{
+    // The slot in the entry's word, if any (the asset the manager holds for that key).
+    State& state = *m_state;
+    state.require_owner("AssetManager::reload");
+    const std::expected<SourceLocation, AssetError> located = state.source->locate(AssetKey{.guid = state.resolve_guid(guid), .variant = variant});
+    if (!located)
+    {
+        return false;
+    }
+    const std::atomic<std::uint32_t>* word = state.entry_word(located->entry);
+    const std::uint32_t value = word != nullptr ? word->load(std::memory_order_acquire) : 0;
+    if (value == 0)
+    {
+        return false;
+    }
+    return reload(state.handle_of(value));
+}
+
+auto
+AssetManager::reloads() const noexcept -> std::span<const AssetReload>
+{
+    return m_state->reload_events;
+}
+
+auto
 AssetManager::latency(LatencyStage stage) const noexcept -> LatencySummary
 {
     return m_state->stage_latency[std::to_underlying(stage)].summary();
@@ -2943,6 +3164,10 @@ AssetManager::statistics() const noexcept -> AssetManagerStatistics
         .uploading = state.uploading.load(std::memory_order_relaxed),
         .fenced = state.fenced.load(std::memory_order_relaxed),
         .pinned = state.pinned.load(std::memory_order_relaxed),
+        .reloads_started = state.reloads_started.load(std::memory_order_relaxed),
+        .reloads = state.reloads_done.load(std::memory_order_relaxed),
+        .reload_failures = state.reload_failures.load(std::memory_order_relaxed),
+        .reloading = state.reloading.load(std::memory_order_relaxed),
     };
 }
 
@@ -2978,6 +3203,8 @@ AssetManager::information(UntypedAssetHandle handle) const -> std::optional<Asse
         .dependencies = slot.dependency_count,
         .depth = slot.depth,
         .pinned = slot.pins > 0,
+        .version = slot.version,
+        .reloading = slot.reload_link != NO_ASSET_INDEX,
     };
 }
 

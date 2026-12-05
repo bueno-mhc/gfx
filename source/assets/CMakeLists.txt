@@ -127,6 +127,8 @@ if(GFX_BUILD_ASSET_IMPORT)
                 import/meta.cppm
                 import/cache.cppm
                 import/cooker.cppm
+                import/watcher.cppm
+                import/hot_reload.cppm
         PRIVATE
             import/import.cpp
             import/stb_image_importer.cpp
@@ -144,6 +146,8 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/meta.cpp
             import/cache.cpp
             import/cooker.cpp
+            import/watcher.cpp
+            import/hot_reload.cpp
             import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
             import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
             import/openexr_codec.cpp     # plain translation unit: OpenEXR
@@ -151,7 +155,8 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/dr_libs_codec.cpp     # plain translation unit: dr_wav, dr_flac, dr_mp3
             import/opus_encode.cpp       # plain translation unit: libopus, libogg
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
-            import/json_canonical.cpp)   # plain translation unit: nlohmann/json
+            import/json_canonical.cpp    # plain translation unit: nlohmann/json
+            import/directory_watch.cpp)  # plain translation unit: ReadDirectoryChangesW
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets
