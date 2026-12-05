@@ -493,6 +493,14 @@ enum class AudioStreamState : std::uint8_t
     DECODE_FAILED, ///< Its data could not be decoded: silence from then on (FAILED is a windows.h macro).
 };
 
+/// @brief What a virtual texture's borders hold at its edges (docs/asset-formats.md "Virtual textures"). The values are
+///        stored: never renumbered.
+enum class VirtualTextureAddress : std::uint8_t
+{
+    CLAMP = 0, ///< The edge texels repeated (sampled with clamping).
+    WRAP = 1,  ///< The opposite edge's texels (sampled with wrapping: a tiling texture).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -758,6 +766,61 @@ inline constexpr std::uint32_t OPUS_SAMPLE_RATE = 48000;
 
 /// @brief Samples (at 48 kHz) of each Opus packet the cooker writes: 20 ms.
 inline constexpr std::uint32_t OPUS_FRAME_SAMPLES = 960;
+
+/// @brief Magic of a virtual texture's head ("GVTX"; docs/asset-formats.md "Virtual textures").
+inline constexpr std::array<char, 4> VIRTUAL_TEXTURE_MAGIC{'G', 'V', 'T', 'X'};
+
+/// @brief Version of the virtual-texture format.
+inline constexpr std::uint16_t VIRTUAL_TEXTURE_FORMAT_VERSION = 1;
+
+/// @brief Bytes of a virtual texture's header.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_HEADER_BYTES = 64;
+
+/// @brief Bytes of a virtual texture's layer record.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_LAYER_BYTES = 16;
+
+/// @brief Bytes of a virtual texture's level record.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_LEVEL_BYTES = 16;
+
+/// @brief Bytes of a virtual texture's directory entry (one tile of one layer).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_TILE_ENTRY_BYTES = 16;
+
+/// @brief Texels across a tile's core by default (its border adds VIRTUAL_TEXTURE_BORDER on each side).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_TILE_SIZE = 128;
+
+/// @brief The smallest tile core a virtual texture may have.
+inline constexpr std::uint32_t MINIMUM_VIRTUAL_TEXTURE_TILE_SIZE = 64;
+
+/// @brief The largest tile core a virtual texture may have.
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_TILE_SIZE = 256;
+
+/// @brief Texels of border around each tile's core (from its neighbors: filtering and anisotropy never read past a tile).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_BORDER = 4;
+
+/// @brief The widest and tallest virtual texture (texels of level 0).
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_SIZE = 1U << 18U;
+
+/// @brief The most layers a virtual texture has (albedo, normal, roughness-metal-occlusion, ...: one page table).
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_LAYERS = 4;
+
+/// @brief The runtime type of a virtual texture's head (VirtualTextureAsset).
+inline constexpr std::string_view VIRTUAL_TEXTURE_ASSET_TYPE_NAME = "VirtualTexture";
+
+/// @brief The type of a virtual texture's tile data in a pack (read by ranges, never loaded whole as an asset).
+inline constexpr std::string_view VIRTUAL_TEXTURE_TILES_TYPE_NAME = "VirtualTextureTiles";
+
+/// @brief The key a virtual texture's tile data derives its GUID from (derive_asset_guid(head's GUID, this)).
+inline constexpr std::string_view VIRTUAL_TEXTURE_TILES_KEY = "virtual_texture/tiles";
+
+/// @brief Tiles across and down a group the cooker stores along a Hilbert curve (groups follow each other along each band of
+///        that many tile rows; a curve ends beside the next group's start, so neighbors stay near each other on disk).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_ORDER_GROUP = 8;
+
+/// @brief Rows the virtual-texture cooker reads from a source at a time.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_SOURCE_ROWS = 32;
+
+/// @brief The default compression level of virtual-texture tiles (zstd; LZ4 high compression takes 1 to 12).
+inline constexpr int VIRTUAL_TEXTURE_COMPRESSION_LEVEL = 9;
 
 /// @brief The Opus bit rate the cooker uses per channel by default.
 inline constexpr std::uint32_t DEFAULT_OPUS_BITRATE_PER_CHANNEL = 64000;
@@ -1363,6 +1426,16 @@ struct EnumerationTraits<assets::AudioStreamState>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::VirtualTextureAddress>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::VirtualTextureAddress::CLAMP, "CLAMP"},
+        EnumeratorName{assets::VirtualTextureAddress::WRAP, "WRAP"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -1411,4 +1484,5 @@ static_assert(verify<assets::PhysicsShapeKind>(), "EnumerationTraits<assets::Phy
 static_assert(verify<assets::AudioCodec>(), "EnumerationTraits<assets::AudioCodec>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::VirtualTextureAddress>(), "EnumerationTraits<assets::VirtualTextureAddress>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

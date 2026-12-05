@@ -13,12 +13,18 @@
 ///   "shader": {"stage": "FRAGMENT", "language": "HLSL", "entry_point": "main", "definitions": {"QUALITY": "2"}, "debug_information": false},
 ///   "blob": {"schema": "level"},
 ///   "scene": {"scale": 0.01},
+///   "virtual_texture": {"tile_size": 128, "address": "WRAP", "compression": "ZSTD", "compression_level": 9,
+///                       "layers": [{"source": "rock_normal.png", "encoding": "BC5", "content": "NORMAL_MAP", "quality": "FAST"}]},
 ///   "variants": [{"variant": 1, "drop_mip_levels": 1}, {"variant": 2, "source": "albedo_fr.png"}]
 /// }
 /// @endcode
 ///
 /// Every field but `format`, `version` and `guid` may be left out (its default); unknown fields are errors, named by their
 /// path. Enumerations are written by their enumerators' names. format_meta() writes only what differs from the defaults.
+///
+/// `virtual_texture` (even empty: `{}`) cooks a texture source as a virtual texture (docs/asset-formats.md "Virtual
+/// textures"): its first layer is the source cooked with `cook`, the others (`layers`, each needing its `source`) with their
+/// own encoding, content and quality; they are imported linear unless their content is COLOR.
 export module gfx.assets.import:meta;
 
 import std;
@@ -39,6 +45,24 @@ struct AssetVariantMeta
     [[nodiscard]] auto operator==(const AssetVariantMeta&) const -> bool = default;
 };
 
+/// @brief A virtual texture's layer beside its first (the asset's own source, cooked with the sidecar's `cook`).
+struct VirtualTextureLayerMeta
+{
+    std::string source{};       ///< Its source, relative to the asset's directory.
+    TextureCookSettings cook{}; ///< Its encoding, content and BC7 quality.
+
+    [[nodiscard]] auto operator==(const VirtualTextureLayerMeta&) const -> bool = default;
+};
+
+/// @brief A texture source cooked as a virtual texture (the sidecar's "virtual_texture").
+struct VirtualTextureMeta
+{
+    VirtualTextureCookSettings settings{};         ///< Its tiles, borders and compression.
+    std::vector<VirtualTextureLayerMeta> layers{}; ///< Its layers after the first (at most MAXIMUM_VIRTUAL_TEXTURE_LAYERS - 1).
+
+    [[nodiscard]] auto operator==(const VirtualTextureMeta&) const -> bool = default;
+};
+
 /// @brief What a sidecar says (see the file's description).
 struct AssetMeta
 {
@@ -53,6 +77,7 @@ struct AssetMeta
     AudioCookSettings audio_cook{};            ///< How a sound is cooked (the sidecar's "audio" object holds both).
     PhysicsImportSettings physics{};           ///< How physics data is imported.
     std::optional<PhysicsShapeKind> scene_collision{}; ///< A scene's collision shapes ("scene": {"collision": ...}).
+    std::optional<VirtualTextureMeta> virtual_texture{}; ///< A texture cooked as a virtual texture.
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 
     [[nodiscard]] auto operator==(const AssetMeta&) const -> bool = default;

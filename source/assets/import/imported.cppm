@@ -81,6 +81,18 @@ struct TextureCookSettings
     [[nodiscard]] auto operator==(const TextureCookSettings&) const -> bool = default;
 };
 
+/// @brief How a virtual texture is cut and stored (docs/asset-formats.md "Virtual textures"); each layer's encoding, content
+///        and quality come from its own TextureCookSettings.
+struct VirtualTextureCookSettings
+{
+    std::uint32_t tile_size = VIRTUAL_TEXTURE_TILE_SIZE;           ///< Core texels of a tile (a power of two, 64 to 256).
+    VirtualTextureAddress address = VirtualTextureAddress::CLAMP;  ///< What the borders hold at the edges.
+    CompressionKind compression = CompressionKind::ZSTD;           ///< How each tile is compressed (stored when it does not shrink).
+    int compression_level = VIRTUAL_TEXTURE_COMPRESSION_LEVEL;     ///< zstd 1–22; LZ4 0 fast or 1–12 high compression.
+
+    [[nodiscard]] auto operator==(const VirtualTextureCookSettings&) const -> bool = default;
+};
+
 /// @brief No index (a node without a parent or mesh, a primitive without a material, a slot without an image).
 inline constexpr std::uint32_t NO_IMPORTED_INDEX = 0xFFFFFFFFU;
 

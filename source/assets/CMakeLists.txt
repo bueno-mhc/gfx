@@ -62,6 +62,7 @@ target_sources(gfx_assets
             types/audio.cppm
             types/audio_stream.cppm
             types/physics_data.cppm
+            types/virtual_texture.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -81,6 +82,7 @@ target_sources(gfx_assets
         types/audio.cpp
         types/audio_stream.cpp
         types/physics_data.cpp
+        types/virtual_texture.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
         types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis
@@ -129,6 +131,7 @@ if(GFX_BUILD_ASSET_IMPORT)
                 import/cooker.cppm
                 import/watcher.cppm
                 import/hot_reload.cppm
+                import/virtual_texture.cppm
         PRIVATE
             import/import.cpp
             import/stb_image_importer.cpp
@@ -148,6 +151,7 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/cooker.cpp
             import/watcher.cpp
             import/hot_reload.cpp
+            import/virtual_texture_cook.cpp
             import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
             import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
             import/openexr_codec.cpp     # plain translation unit: OpenEXR

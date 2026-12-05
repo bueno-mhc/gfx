@@ -7,6 +7,10 @@
 /// (derive_asset_guid() of their keys) and their dependencies (a mesh needs its materials, a material its textures), and a
 /// BlobAsset under the sidecar's GUID (schema "gfx.scene.contents"): canonical JSON listing each part's key, name, type and GUID.
 ///
+/// A texture whose sidecar has "virtual_texture" cooks into two: its head (a VirtualTextureAsset, under the sidecar's GUID) and
+/// its tile data (type VIRTUAL_TEXTURE_TILES_TYPE_NAME, under derive_asset_guid(GUID, VIRTUAL_TEXTURE_TILES_KEY), which the
+/// head names; no dependency: the tile data is read by ranges, never loaded whole). Packs store tile data as it is.
+///
 /// The bytes depend only on the inputs: the same sources and sidecars cook the same pack on any number of threads.
 export module gfx.assets.import:cooker;
 

@@ -196,6 +196,75 @@ specification's order (smallest first, each after the one before); then that eac
 `MAXIMUM_TEXTURE_LAYERS` (2 048) layers or `MAXIMUM_TEXTURE_BYTES` (4 GiB), more levels than the size allows, cubes that are
 not square, and 2 to 5 faces.
 
+## Virtual textures (`VirtualTextureAsset` and its tile data)
+
+A virtual texture is two pack entries: its **head** (type `VirtualTexture`, under the sidecar's GUID: small, loaded whole as a
+`VirtualTextureAsset` and kept resident while the texture is used) and its **tile data** (type `VirtualTextureTiles`, under
+`derive_asset_guid(GUID, "virtual_texture/tiles")`: stored as it is and read by ranges, tile by tile, never loaded whole). The
+head names its tile data; the pack lists no dependency between them.
+
+**Tiles.** Every level is cut into square tiles of `tile size` core texels (a power of two from 64 to 256; 128 by default)
+plus `VIRTUAL_TEXTURE_BORDER` (4) texels of border on each side — 136 × 136 texels stored by default — holding the
+neighbors' texels, so a tile is filtered on its own. At the texture's edges, the border (and a partial tile's core past the
+edge) holds the edge texels repeated (`CLAMP`) or the opposite edge's texels (`WRAP`, a tiling texture). Levels are halved
+(rounded down, at least one texel) down to the first level that fits in a single tile: the **tail**, which providers keep
+resident. A level is made from the level above by a 2 × 2 box (rows and columns clamped at odd edges; sRGB layers averaged in
+linear light; normal maps of three or four channels renormalized).
+
+**Layers.** One to `MAXIMUM_VIRTUAL_TEXTURE_LAYERS` (4) layers — albedo, normal, roughness-metal-occlusion, ... — share the
+tiles (one page-table entry, one read). A tile holds each layer in its own `TextureFormat` (raw GPU blocks of 1 × 1 or
+4 × 4 texels: the border is whole blocks, BC tiles need no transcoding), each compressed alone with the head's compression
+(zstd, LZ4) — or stored as it is when compression does not shrink it —, the layers of a tile one after the other.
+
+**Order on disk.** Within a level, tiles are written in groups of `VIRTUAL_TEXTURE_ORDER_GROUP` × 8 along a Hilbert curve
+(from the group's first tile to the last tile of its first row, so it ends beside the next group's start), group after group
+along each band of 8 tile rows; the directory is indexed by level, row and column, so the order is free.
+
+The head, little-endian. A 64-byte header:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GVTX` |
+| 4 | u16 | version (1) |
+| 6 | u8 | address (`VirtualTextureAddress`: `CLAMP` 0, `WRAP` 1) |
+| 7 | u8 | compression (`CompressionKind`: `NONE` 0, `ZSTD` 1, `LZ4` 2) |
+| 8 | u32 | width (level 0; at most `MAXIMUM_VIRTUAL_TEXTURE_SIZE`, 262 144) |
+| 12 | u32 | height (level 0) |
+| 16 | u16 | tile size (core texels) |
+| 18 | u16 | border (4) |
+| 20 | u8 | layers (1 to 4) |
+| 21 | u8 | levels (the tail last) |
+| 22 | u16 | reserved (0) |
+| 24 | u32 | tiles (every level's) |
+| 28 | u32 | reserved (0) |
+| 32 | u64 × 2 | the tile data's GUID (high, low) |
+| 48 | u32 | the tile data's variant |
+| 52 | u32 | reserved (0) |
+| 56 | u64 | bytes of tile data |
+
+then a 16-byte record per layer — format (u32, a `TextureFormat`), bytes of one tile of it decompressed (u32), reserved (u64,
+0) —, a 16-byte record per level — width (u32), height (u32), tiles across (u16), tiles down (u16), the directory index of its
+tile (0, 0) (u32) —, then the directory: for each tile (level after level, row after row, column after column), for each
+layer, 16 bytes — offset in the tile data (u64), bytes stored (u32: the layer's tile bytes when stored as they are, fewer when
+compressed), checksum (u32: the low 32 bits of the XXH3-64 of the stored bytes).
+
+`VirtualTextureView::parse()` checks a head whole once: magic, version (0 is damage, a newer one is refused as such), the
+address and compression, the size (at most 262 144 a side), the border, reserved fields, the layer count, the levels and
+tiles against those the size and tile size make, a tile data named, the head's exact size, each layer's format and tile bytes,
+and every directory entry within the tile data (a tile's layers one after the other); lookups need no checks after that.
+`read_virtual_tile()` checks one tile's stored bytes (size, checksum) before decompressing them. `validate_virtual_texture()`
+reads every tile and compares every seam — a tile's border against its neighbors' cores, block by block (BC blocks are encoded
+alone: the same texels give the same blocks), across the edges too under `WRAP` when the level is whole tiles —, and the tail.
+`export_virtual_texture()` rebuilds a layer's levels from the tiles' cores, as a `TextureAsset` written as KTX2 by
+`write_texture()`.
+
+**Cooking** (`cook_virtual_texture()`, gfx::asset_import): the sources are read in bands of whole rows
+(`TiledImageSource`, `VIRTUAL_TEXTURE_SOURCE_ROWS` at a time) and each level keeps only the rows its next tile row and the
+level below still need, so memory depends on the width, not the height; each tile is quantized to the source's format,
+encoded to the layer's cooked format (as `cooked_texture_format()` chooses: BC7, BC5, BC4, BC6H, or kept) and compressed on
+the application's jobs, each tile on its own: the same bytes on any number of threads. Packs store the tile data uncompressed
+(its tiles are compressed one by one) and the head with zstd.
+
 ## Cooked meshes (`MeshAsset`)
 
 A mesh is a 64-byte header, its submeshes, then two meshoptimizer streams (meshoptimizer 1.1: its vertex codec over the
@@ -358,6 +427,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
 | `physics` | `scale` (multiplies a TetGen mesh's positions; 1 by default) |
 | `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
+| `virtual_texture` | a texture source cooked as a virtual texture (even `{}`): `tile_size` (64, 128 or 256; 128), `address` (`CLAMP`, `WRAP`), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (0–22; 9), `layers` (up to three `{"source": "file beside this one", "encoding", "content", "quality"}` after the source's own layer, which `cook` describes; imported linear unless their `content` is `COLOR`). Virtual textures have no variants yet (skipped with a warning) |
 | `variants` | an array of `{"variant": n (1 and up, distinct), "source": "other file beside this one", "drop_mip_levels": k}`: variant 0 is the source itself |
 
 ## Derived-data cache entries (`<cache>/<xx>/<32 hex digits>.gddc`)
@@ -376,5 +446,6 @@ its kind (every setting, defaults included) and the variant (number, levels drop
 | 24 | u64 × 2 | XXH3-128 of the payload (high, low) |
 | 40 | | the payload: each dependency (path length u32, UTF-8 path, its contents' XXH3-128 as high u64 then low u64), then the cooked bytes |
 
-Entries are written to a temporary file in the same directory and renamed into place; a damaged entry is a miss and is
-removed. A hit is used only while every dependency's contents still hash the same.
+A scene's cooked bytes are all its parts (magic `GSCN`); a virtual texture's are its head and tile data: magic `GVTC`, the
+head's bytes (u64), the head, the tile data. Entries are written to a temporary file in the same directory and renamed into
+place; a damaged entry is a miss and is removed. A hit is used only while every dependency's contents still hash the same.

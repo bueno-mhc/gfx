@@ -137,7 +137,24 @@ apply(AssetMeta& meta,
 {
     // Containers left empty ({} or []) are allowed where a container belongs.
     const std::string_view head = parts[0];
-    if (leaf.kind == GFX_JSON_EMPTY)
+    if (leaf.kind == GFX_JSON_EMPTY && head == "virtual_texture")
+    {
+        // {} makes the texture a virtual texture with the defaults; [] no layers beside the first; {} a layer (its source is
+        // then missing, reported once everything is read).
+        if (parts.size() == 1 || (parts.size() == 2 && parts[1] == "layers"))
+        {
+            if (!meta.virtual_texture)
+            {
+                meta.virtual_texture.emplace();
+            }
+            return {};
+        }
+        if (parts.size() != 3 || parts[1] != "layers")
+        {
+            return wrong(leaf, "a value");
+        }
+    }
+    else if (leaf.kind == GFX_JSON_EMPTY)
     {
         const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "audio" || head == "physics" || head == "variants")
                                                   : (parts.size() == 2 && head == "shader" && parts[1] == "definitions");
@@ -339,6 +356,76 @@ apply(AssetMeta& meta,
             return {};
         }
     }
+    else if (head == "virtual_texture" && (parts.size() == 2 || (parts.size() == 4 && parts[1] == "layers") || (parts.size() == 3 && parts[1] == "layers")))
+    {
+        if (!meta.virtual_texture)
+        {
+            meta.virtual_texture.emplace();
+        }
+        VirtualTextureMeta& virtual_texture = *meta.virtual_texture;
+        if (parts.size() == 2)
+        {
+            if (parts[1] == "tile_size")
+            {
+                const std::expected<std::int64_t, ImportError> size = read_integer(leaf, MINIMUM_VIRTUAL_TEXTURE_TILE_SIZE, MAXIMUM_VIRTUAL_TEXTURE_TILE_SIZE);
+                if (!size || !std::has_single_bit(static_cast<std::uint64_t>(*size)))
+                {
+                    return wrong(leaf, std::format("a power of two from {} to {}", MINIMUM_VIRTUAL_TEXTURE_TILE_SIZE, MAXIMUM_VIRTUAL_TEXTURE_TILE_SIZE));
+                }
+                virtual_texture.settings.tile_size = static_cast<std::uint32_t>(*size);
+                return {};
+            }
+            if (parts[1] == "address")
+            {
+                return set(virtual_texture.settings.address, [&] { return read_enumerator<VirtualTextureAddress>(leaf); });
+            }
+            if (parts[1] == "compression")
+            {
+                return set(virtual_texture.settings.compression, [&] { return read_enumerator<CompressionKind>(leaf); });
+            }
+            if (parts[1] == "compression_level")
+            {
+                return set(virtual_texture.settings.compression_level, [&] -> std::expected<int, ImportError> {
+                    const std::expected<std::int64_t, ImportError> level = read_integer(leaf, 0, 22);
+                    return level ? std::expected<int, ImportError>{static_cast<int>(*level)} : std::unexpected(level.error());
+                });
+            }
+        }
+        else
+        {
+            std::size_t index = 0;
+            const auto [end, problem] = std::from_chars(parts[2].data(), parts[2].data() + parts[2].size(), index);
+            if (problem != std::errc{} || end != parts[2].data() + parts[2].size() || index >= MAXIMUM_VIRTUAL_TEXTURE_LAYERS)
+            {
+                return wrong(leaf, "a layer index");
+            }
+            if (virtual_texture.layers.size() <= index)
+            {
+                virtual_texture.layers.resize(index + 1);
+            }
+            VirtualTextureLayerMeta& layer = virtual_texture.layers[index];
+            if (parts.size() == 3)
+            {
+                return leaf.kind == GFX_JSON_EMPTY ? std::expected<void, ImportError>{} : std::expected<void, ImportError>{wrong(leaf, "a layer object")};
+            }
+            if (parts[3] == "source")
+            {
+                return set(layer.source, [&] { return read_string(leaf); });
+            }
+            if (parts[3] == "encoding")
+            {
+                return set(layer.cook.encoding, [&] { return read_enumerator<TextureEncoding>(leaf); });
+            }
+            if (parts[3] == "content")
+            {
+                return set(layer.cook.content, [&] { return read_enumerator<TextureContent>(leaf); });
+            }
+            if (parts[3] == "quality")
+            {
+                return set(layer.cook.quality, [&] { return read_enumerator<BlockCompressionQuality>(leaf); });
+            }
+        }
+    }
     else if (parts.size() == 3 && head == "variants")
     {
         std::size_t index = 0;
@@ -426,6 +513,21 @@ parse_meta(std::string_view text) -> std::expected<AssetMeta, ImportError>
         if (meta.variants[index].variant == 0 || !numbers.insert(meta.variants[index].variant).second)
         {
             return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("'variants/{}': a distinct 'variant' from 1 up is needed", index));
+        }
+    }
+    if (meta.virtual_texture)
+    {
+        if (meta.virtual_texture->layers.size() + 1 > MAXIMUM_VIRTUAL_TEXTURE_LAYERS)
+        {
+            return import_failure(ImportErrorCode::INVALID_CONTENT,
+                                  std::format("'virtual_texture/layers': at most {} layers beside the source's", MAXIMUM_VIRTUAL_TEXTURE_LAYERS - 1));
+        }
+        for (std::size_t index = 0; index < meta.virtual_texture->layers.size(); ++index)
+        {
+            if (meta.virtual_texture->layers[index].source.empty())
+            {
+                return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("'virtual_texture/layers/{}/source': a source is needed", index));
+            }
         }
     }
     std::ranges::sort(meta.shader.definitions, {}, &ShaderDefinition::name);
@@ -564,6 +666,58 @@ format_meta(const AssetMeta& meta) -> std::string
         audio.push_back(std::format("\"streaming_seconds\": {}", meta.audio_cook.streaming_seconds));
     }
     object("audio", audio);
+    if (meta.virtual_texture)
+    {
+        // Written even with nothing but defaults: it is what makes the texture virtual.
+        const VirtualTextureMeta& virtual_texture = *meta.virtual_texture;
+        const VirtualTextureCookSettings settings_defaults{};
+        const TextureCookSettings layer_defaults{};
+        std::vector<std::string> fields;
+        if (virtual_texture.settings.tile_size != settings_defaults.tile_size)
+        {
+            fields.push_back(std::format("\"tile_size\": {}", virtual_texture.settings.tile_size));
+        }
+        if (virtual_texture.settings.address != settings_defaults.address)
+        {
+            fields.push_back(std::format("\"address\": \"{}\"", to_string(virtual_texture.settings.address)));
+        }
+        if (virtual_texture.settings.compression != settings_defaults.compression)
+        {
+            fields.push_back(std::format("\"compression\": \"{}\"", to_string(virtual_texture.settings.compression)));
+        }
+        if (virtual_texture.settings.compression_level != settings_defaults.compression_level)
+        {
+            fields.push_back(std::format("\"compression_level\": {}", virtual_texture.settings.compression_level));
+        }
+        if (!virtual_texture.layers.empty())
+        {
+            std::string list;
+            for (const VirtualTextureLayerMeta& layer : virtual_texture.layers)
+            {
+                std::string layer_fields = std::format("\"source\": {}", json_string(layer.source));
+                if (layer.cook.encoding != layer_defaults.encoding)
+                {
+                    layer_fields += std::format(", \"encoding\": \"{}\"", to_string(layer.cook.encoding));
+                }
+                if (layer.cook.content != layer_defaults.content)
+                {
+                    layer_fields += std::format(", \"content\": \"{}\"", to_string(layer.cook.content));
+                }
+                if (layer.cook.quality != layer_defaults.quality)
+                {
+                    layer_fields += std::format(", \"quality\": \"{}\"", to_string(layer.cook.quality));
+                }
+                list += std::format("{}{{{}}}", list.empty() ? "" : ", ", layer_fields);
+            }
+            fields.push_back(std::format("\"layers\": [{}]", list));
+        }
+        std::string joined;
+        for (const std::string& field : fields)
+        {
+            joined += joined.empty() ? field : ", " + field;
+        }
+        sections.push_back(std::format("  \"virtual_texture\": {{{}}}", joined));
+    }
     if (!meta.variants.empty())
     {
         std::string list;
@@ -639,6 +793,17 @@ settings_text(const AssetMeta& meta,
                                 meta.texture.color_space ? std::string{to_string(*meta.texture.color_space)} : std::string{"DEFAULT"},
                                 meta.texture.keep_channels, to_string(meta.cook.encoding), to_string(meta.cook.content), meta.cook.generate_mipmaps,
                                 to_string(meta.cook.filter), to_string(meta.cook.quality), meta.cook.supercompression_level);
+            if (meta.virtual_texture)
+            {
+                const VirtualTextureCookSettings& settings = meta.virtual_texture->settings;
+                text += std::format("virtual_texture=tile_size:{},address:{},compression:{},compression_level:{};", settings.tile_size, to_string(settings.address),
+                                    to_string(settings.compression), settings.compression_level);
+                for (const VirtualTextureLayerMeta& layer : meta.virtual_texture->layers)
+                {
+                    text += std::format("layer=source:{},encoding:{},content:{},quality:{};", layer.source, to_string(layer.cook.encoding),
+                                        to_string(layer.cook.content), to_string(layer.cook.quality));
+                }
+            }
             break;
         case ImportKind::SHADER:
         {

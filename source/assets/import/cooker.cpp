@@ -66,6 +66,7 @@ drop_levels(TextureAsset& texture,
 }
 
 constexpr std::array<std::byte, 4> SCENE_MAGIC{std::byte{'G'}, std::byte{'S'}, std::byte{'C'}, std::byte{'N'}};
+constexpr std::array<std::byte, 4> VIRTUAL_TEXTURE_ENTRY_MAGIC{std::byte{'G'}, std::byte{'V'}, std::byte{'T'}, std::byte{'C'}};
 
 /// Appends @p value little-endian to @p bytes.
 template<class Value>
@@ -181,6 +182,51 @@ deserialize_scene(std::span<const std::byte> bytes) -> std::optional<CookedScene
     return scene;
 }
 
+/// A cooked virtual texture (head and tile data) as one derived-data entry's bytes.
+[[nodiscard]] auto
+serialize_virtual_texture(std::span<const std::byte> head,
+                          std::span<const std::byte> data) -> std::vector<std::byte>
+{
+    std::vector<std::byte> bytes{VIRTUAL_TEXTURE_ENTRY_MAGIC.begin(), VIRTUAL_TEXTURE_ENTRY_MAGIC.end()};
+    append<std::uint64_t>(bytes, head.size());
+    bytes.insert(bytes.end(), head.begin(), head.end());
+    bytes.insert(bytes.end(), data.begin(), data.end());
+    return bytes;
+}
+
+/// The head and tile data in a derived-data entry's bytes (std::nullopt when damaged: cooked again).
+[[nodiscard]] auto
+deserialize_virtual_texture(std::span<const std::byte> bytes) -> std::optional<std::pair<std::vector<std::byte>, std::vector<std::byte>>>
+{
+    if (bytes.size() < 12 || !std::ranges::equal(bytes.first(4), VIRTUAL_TEXTURE_ENTRY_MAGIC))
+    {
+        return std::nullopt;
+    }
+    const std::uint64_t head = load_little_endian<std::uint64_t>(bytes, 4);
+    if (head > bytes.size() - 12)
+    {
+        return std::nullopt;
+    }
+    const std::span<const std::byte> rest = bytes.subspan(12);
+    const auto head_bytes = static_cast<std::size_t>(head);
+    return std::pair{std::vector<std::byte>{rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(head_bytes)},
+                     std::vector<std::byte>{rest.begin() + static_cast<std::ptrdiff_t>(head_bytes), rest.end()}};
+}
+
+/// The tile data of the virtual texture cooked as @p head (its GUID, path and files filled), holding @p data.
+[[nodiscard]] auto
+tile_data_asset(const CookedAsset& head,
+                std::vector<std::byte> data) -> CookedAsset
+{
+    return CookedAsset{.guid = derive_asset_guid(head.guid, VIRTUAL_TEXTURE_TILES_KEY),
+                       .variant = 0,
+                       .type = AssetTypeId::from_name(VIRTUAL_TEXTURE_TILES_TYPE_NAME),
+                       .path = std::format("{}/{}", head.path, VIRTUAL_TEXTURE_TILES_KEY),
+                       .bytes = std::move(data),
+                       .files = head.files,
+                       .cached = head.cached};
+}
+
 /// The name of type @p type in a scene's contents.
 [[nodiscard]] auto
 type_name(AssetTypeId type) -> std::string_view
@@ -243,6 +289,72 @@ expand_scene(const CookedScene& scene,
     }
     json += "]}";
     contents.bytes = write_blob(blob_schema("gfx.scene.contents"), std::as_bytes(std::span{json}));
+}
+
+/// The virtual texture @p meta describes, from its first layer @p source (imported with the sidecar's texture settings) and the
+/// layers its sidecar lists (read through @p files, imported linear unless their content is COLOR): its head and tile data.
+[[nodiscard]] auto
+cook_virtual_texture_source(const ImporterRegistry& registry,
+                            const ByteSource& source,
+                            const AssetMeta& meta,
+                            const ImportContext& context,
+                            const FileSource& files,
+                            AssetGuid guid,
+                            JobScheduler* scheduler) -> std::expected<std::pair<std::vector<std::byte>, std::vector<std::byte>>, ImportError>
+{
+    std::vector<ImportedTextureSource> images;
+    std::vector<TextureCookSettings> cooks;
+    const std::expected<ImportedTexture, ImportError> first = registry.import_texture(source, meta.texture, context, meta.importer);
+    if (!first)
+    {
+        return std::unexpected(first.error());
+    }
+    std::expected<ImportedTextureSource, ImportError> first_image = ImportedTextureSource::make(*first);
+    if (!first_image)
+    {
+        return std::unexpected(first_image.error());
+    }
+    images.push_back(std::move(*first_image));
+    cooks.push_back(meta.cook);
+    for (const VirtualTextureLayerMeta& layer : meta.virtual_texture->layers)
+    {
+        std::expected<std::pair<std::string, std::vector<std::byte>>, ImportError> read = files.read(layer.source, source.path, context.limits);
+        if (!read)
+        {
+            return std::unexpected(read.error());
+        }
+        const ByteSource layer_source{.bytes = read->second, .path = read->first};
+        const TextureImportSettings settings{.color_space = layer.cook.content == TextureContent::COLOR ? std::nullopt : std::optional{TextureColorSpace::LINEAR}};
+        const std::expected<ImportedTexture, ImportError> texture = registry.import_texture(layer_source, settings, context, {});
+        if (!texture)
+        {
+            ImportError error = texture.error();
+            error.path = read->first;
+            return std::unexpected(std::move(error));
+        }
+        std::expected<ImportedTextureSource, ImportError> image = ImportedTextureSource::make(*texture);
+        if (!image)
+        {
+            ImportError error = image.error();
+            error.path = read->first;
+            return std::unexpected(std::move(error));
+        }
+        images.push_back(std::move(*image));
+        cooks.push_back(layer.cook);
+    }
+    std::vector<VirtualTextureLayerSource> layers;
+    for (std::size_t index = 0; index < images.size(); ++index)
+    {
+        layers.push_back(VirtualTextureLayerSource{.source = &images[index], .cook = cooks[index]});
+    }
+    MemoryTileWriter data;
+    std::expected<std::vector<std::byte>, ImportError> head =
+        cook_virtual_texture(layers, meta.virtual_texture->settings, AssetKey{.guid = derive_asset_guid(guid, VIRTUAL_TEXTURE_TILES_KEY)}, data, scheduler);
+    if (!head)
+    {
+        return std::unexpected(head.error());
+    }
+    return std::pair{std::move(*head), data.take()};
 }
 
 /// The kind of importer named @p identifier in @p registry.
@@ -344,7 +456,7 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
         switch (*kind)
         {
             case ImportKind::TEXTURE:
-                asset.type = asset_type_id<TextureAsset>();
+                asset.type = meta.virtual_texture ? asset_type_id<VirtualTextureAsset>() : asset_type_id<TextureAsset>();
                 break;
             case ImportKind::SHADER:
                 asset.type = asset_type_id<ShaderAsset>();
@@ -378,6 +490,12 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
             m_diagnostics.warn(std::format("'{}': scenes have no variants yet (variant {} skipped)", path_text, variant.variant));
             continue;
         }
+        const bool virtual_texture = *kind == ImportKind::TEXTURE && meta.virtual_texture.has_value();
+        if (virtual_texture && variant.variant != 0)
+        {
+            m_diagnostics.warn(std::format("'{}': virtual textures have no variants yet (variant {} skipped)", path_text, variant.variant));
+            continue;
+        }
 
         // The cache: a hit counts only while the files read when it was cooked are unchanged.
         const Hash128 key = derived_data_key(*bytes, registry.fingerprint(*kind), settings_text(meta, *kind),
@@ -390,7 +508,9 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 return contents && xxh3_128(*contents) == dependency.hash;
             });
             const std::optional<CookedScene> scene = current && *kind == ImportKind::SCENE ? deserialize_scene(entry->bytes) : std::nullopt;
-            if (current && (*kind != ImportKind::SCENE || scene))
+            std::optional<std::pair<std::vector<std::byte>, std::vector<std::byte>>> tiled =
+                current && virtual_texture ? deserialize_virtual_texture(entry->bytes) : std::nullopt;
+            if (current && (*kind != ImportKind::SCENE || scene) && (!virtual_texture || tiled))
             {
                 for (const DerivedDataDependency& dependency : entry->dependencies)
                 {
@@ -402,6 +522,11 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 if (scene)
                 {
                     expand_scene(*scene, asset, parts);
+                }
+                else if (tiled)
+                {
+                    asset.bytes = std::move(tiled->first);
+                    parts.push_back(tile_data_asset(asset, std::move(tiled->second)));
                 }
                 else
                 {
@@ -421,10 +546,28 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
         }
         const ImportContext context{.files = &files, .diagnostics = &m_diagnostics, .limits = m_description.limits};
         const std::string_view pinned = meta.importer;
+        std::vector<std::byte> tile_data;
         switch (*kind)
         {
             case ImportKind::TEXTURE:
             {
+                if (virtual_texture)
+                {
+                    std::expected<std::pair<std::vector<std::byte>, std::vector<std::byte>>, ImportError> made =
+                        cook_virtual_texture_source(registry, byte_source, meta, context, files, asset.guid, m_description.scheduler);
+                    if (!made)
+                    {
+                        ImportError error = made.error();
+                        if (error.path.empty())
+                        {
+                            error.path = path_text;
+                        }
+                        return std::unexpected(std::move(error));
+                    }
+                    asset.bytes = std::move(made->first);
+                    tile_data = std::move(made->second);
+                    break;
+                }
                 const std::expected<ImportedTexture, ImportError> texture = registry.import_texture(byte_source, meta.texture, context, pinned);
                 if (!texture)
                 {
@@ -532,7 +675,7 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 break;
             }
         }
-        DerivedData entry{.bytes = asset.bytes};
+        DerivedData entry{.bytes = virtual_texture ? serialize_virtual_texture(asset.bytes, tile_data) : asset.bytes};
         for (const std::string& read : files.files_read())
         {
             const std::expected<std::vector<std::byte>, ImportError> contents = read_bytes(path_of(read));
@@ -553,6 +696,10 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
             // The cache holds the whole scene; the pack its parts and its contents.
             const std::optional<CookedScene> scene = deserialize_scene(asset.bytes);
             expand_scene(*scene, asset, parts);
+        }
+        if (virtual_texture)
+        {
+            parts.push_back(tile_data_asset(asset, std::move(tile_data)));
         }
         cooked.push_back(std::move(asset));
         std::ranges::move(parts, std::back_inserter(cooked));
@@ -587,10 +734,12 @@ write_asset_pack(std::span<const CookedAsset> assets,
         PackWriter writer{path_of(path)};
         for (const CookedAsset* asset : sorted)
         {
-            // Textures (supercompressed already) and Opus or Vorbis sounds are stored as they are; the rest with zstd.
+            // Textures (supercompressed already), Opus or Vorbis sounds and virtual textures' tile data (read by ranges, its tiles
+            // compressed one by one) are stored as they are; the rest with zstd.
             const bool texture = asset->type == asset_type_id<TextureAsset>();
             const bool encoded_sound = asset->type == asset_type_id<AudioAsset>() && asset->bytes.size() > 6 && asset->bytes[6] != std::byte{0};
-            const bool stored = texture || encoded_sound;
+            const bool tile_data = asset->type == AssetTypeId::from_name(VIRTUAL_TEXTURE_TILES_TYPE_NAME);
+            const bool stored = texture || encoded_sound || tile_data;
             writer.add(PackEntryDescription{.guid = asset->guid,
                                             .variant = asset->variant,
                                             .type = asset->type,

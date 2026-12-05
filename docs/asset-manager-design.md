@@ -1425,3 +1425,80 @@ a cook read fails the include case.
    download could use it; the cook side (`gfx::asset_import`) is linked by development builds only.
 
 AM5 (scenes, meshes, materials, audio, physics data, hot reload) is complete with this step.
+
+### AM6.1 as built (2026-12-05): the virtual-texture format, tiled cooking, the validator and the KTX2 export
+
+AM6 is split in three committed steps: **6.1** format, cooking, validator, export (this step); **6.2** the provider (page
+table, tile pool, LRU cache, feedback, scoring, mip bias, fallback chain, metrics, residency); **6.3** the GLSL include, the
+feedback readback and GPU sampling on both GPUs (and the sparse pool measured).
+
+**Built.** Runtime (`gfx.assets.types :virtual_texture`; format in docs/asset-formats.md "Virtual textures"): a virtual
+texture is two pack entries — its **head** (`VirtualTextureAsset`: header, layers, levels and the tile directory; small,
+loaded whole, kept resident) and its **tile data** (type `VirtualTextureTiles`, under `derive_asset_guid(GUID,
+"virtual_texture/tiles")`, stored as it is and read by ranges). Tiles of 64 to 256 core texels (128 by default) plus 4 texels
+of border from the neighbors (or the edge repeated: `CLAMP`, or the opposite edge: `WRAP`); levels down to the first that fits
+in one tile (the tail); one to four layers per tile, each in its own `TextureFormat` (raw GPU blocks of 1 × 1 or 4 × 4 texels),
+each compressed alone (zstd, LZ4, stored when that does not shrink it), a tile's layers one after the other.
+`VirtualTextureView::parse()` checks a head whole once (lookups need no checks after it); `read_virtual_tile()` checks a tile's
+stored bytes (size, low 32 bits of the XXH3) and decompresses them without allocating; `validate_virtual_texture()` reads every
+tile and compares every seam block by block (across the edges under `WRAP` when the level is whole tiles) and the tail;
+`export_virtual_texture()` rebuilds a layer's levels from the tiles' cores as a `TextureAsset` (KTX2 through `write_texture()`);
+`virtual_texture_levels()`, `hilbert_index()` (constexpr), `write_virtual_texture_head()`; `VirtualTileReader` /
+`MemoryTileReader`. Enumeration `VirtualTextureAddress`; constants `VIRTUAL_TEXTURE_*` (magic `GVTX`, version, record sizes,
+tile sizes, border, `MAXIMUM_VIRTUAL_TEXTURE_SIZE` 2^18, `MAXIMUM_VIRTUAL_TEXTURE_LAYERS` 4, `VIRTUAL_TEXTURE_ORDER_GROUP` 8,
+`VIRTUAL_TEXTURE_SOURCE_ROWS` 32, `VIRTUAL_TEXTURE_COMPRESSION_LEVEL` 9, the type names and the tile data's key).
+
+Cook side (`gfx.assets.import :virtual_texture`, `virtual_texture_cook.cpp`): **`TiledImageSource`** (width, height, format —
+R8, R8G8, R8G8B8A8 UNORM or sRGB, 16-bit UNORM, 16- or 32-bit float of 1, 2 or 4 channels — and `read_rows()`),
+**`ImportedTextureSource`** (an imported texture's first image, BC blocks decoded), **`VirtualTileWriter`** /
+**`MemoryTileWriter`** (keeps or only counts), **`cook_virtual_texture(layers, settings, data key, writer, scheduler,
+statistics)`** → the head: level 0's rows read `VIRTUAL_TEXTURE_SOURCE_ROWS` at a time; each lower level's rows made as soon as
+the two rows above exist (a 2 × 2 box, odd edges clamped; sRGB layers averaged in linear light — 8-bit codes through a table,
+back through thresholds, so level 0 round-trips exactly —; normal maps of three or four channels renormalized); a level keeps
+only the rows its next tile row and the level below still need (under `WRAP` also its first tile size + border rows, the first
+tile row cut last), so memory depends on the width, not the height; each tile row cut into tiles quantized to the source's
+format, encoded to `cooked_texture_format()` of the layer's settings through `process_texture()` (or kept), compressed alone,
+each tile a job on the application's `JobScheduler` (the same bytes on any number of threads); tiles held until their band of 8
+tile rows is cut, then written group by group (8 × 8 along a Hilbert curve) with the directory filled; the head last.
+`VirtualTextureCookStatistics` (texels read, peak row bytes, peak bytes of tiles waiting, tiles, tile layers stored as they are,
+data bytes). Sidecars: **`virtual_texture`** (`VirtualTextureMeta`: `tile_size`, `address`, `compression`, `compression_level`,
+`layers` — up to three more sources with their encoding, content and quality, imported linear unless their content is COLOR);
+in the settings text (the cache key). The **cooker** cooks such a texture into the head and the tile data (no dependency between
+them: the tile data is read by ranges, never loaded whole), the extra layers read through the FileSource (dependencies of the
+cache entry, files of the hot reloader), one derived-data entry for both (`GVTC`); **`write_asset_pack()` stores tile data as
+it is** (`CompressionKind::NONE`), so `VirtualFilesystem::stored_range()` gives the tiles' bytes at their offsets.
+
+Tests (gfx_asset_import_tests + 8, `VirtualTextureTest`): Hilbert curves are permutations whose consecutive cells touch; a
+1000 × 700 RGBA8 source kept as it is — every texel of every tile of every level equals a reference made with the same
+operations (cores, borders, clamped edges), the validator finds nothing, each band's tiles follow their groups' curves on disk,
+the export's level 0 is the source and its KTX2 reads back the same; a color layer (BC7 sRGB) and a normal map (BC5) in tiles of
+64 — the same head and data on one thread and eight, the validator finds nothing, a tile's layers one read; wrapped textures
+(whole tiles: seams across the edges validated; partial tiles) against the reference; damage found (16 damaged heads refused,
+a newer version refused as such, a changed tile byte refused and named by the validator, two directory entries swapped found by
+the seams, 1000 random head mutations refused or walked safely); a 1024 × 8192 source kept within 2 × (tile + 2 border + 4)
+rows of float RGBA and its peak barely above a 1024 × 2048 one's; settings and layers refused (none, five, sizes that differ,
+tile sizes 100 and 512, ASTC, too wide, a failing source, no source; imported textures' first image, ASTC and short texels);
+sidecars — round trips, `{}` written for defaults, wrong fields named —, the cooker (head and tile data, the variant skipped
+with a warning, both from the cache the second time, cooked again when the normal map changes), a pack mounted mapped, the head
+loaded by the AssetManager, its tile data stored uncompressed and validated from the pack's mapped range. Mutation-checked: rows
+mapped with CLAMP under WRAP fails the wrap test (texels and seams); a pack writer that compresses tile data fails the pack test.
+
+**Deviations, for validation.**
+
+1. **Sources read whole rows** (`TiledImageSource::read_rows()`), not tiles (`read_tile(TileCoordinate)`): levels are made
+   from rows; a source holding tiles serves rows from them. Memory is bounded by the width (about tile + 2 border rows of float
+   RGBA per level and layer, ≈ 2 × 140 × width × 16 bytes, plus the tiles of a band waiting), not by the texture.
+2. **No separate `.gfxvt` file**: a virtual texture is two entries of the ordinary `.gfxpack` — the head, an asset kept resident
+   (the directory is in it, not mapped), and the tile data, stored as it is and read by ranges through
+   `VirtualFilesystem::stored_range()` (mapped or read by the IO backend).
+3. **Hilbert order in groups of 8 × 8** along bands of 8 tile rows, not one curve over a level: the cooker streams rows, and a
+   band is written once its rows are cut; each group's curve ends beside the next group's start.
+4. **The mip tail is the first level of a single tile** (with its border), not a page packing several small levels: levels
+   below it are not stored (6.2/6.3 sample the tail tile's own level, or make its small mips when it is uploaded).
+5. **Not built**: UDIM/atlas virtual textures, an ASTC variant, textures turned virtual by size (the sidecar's
+   `virtual_texture` decides), variants of virtual textures (skipped with a warning), a row-reading image importer — the
+   importers read a source whole (`ImportedTextureSource`), so sources must fit in memory for now; `cook_virtual_texture()`
+   itself takes any `TiledImageSource`.
+6. **The cooker keeps the tile data in memory** (the pack writer and the derived-data cache take bytes); `cook_virtual_texture()`
+   streams to any `VirtualTileWriter`.
+7. **Tile size per texture** (64, 128 or 256 from the sidecar) instead of a build option.

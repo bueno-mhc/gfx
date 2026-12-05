@@ -14,6 +14,9 @@
 ///   audio thread reads without locks, delivering them to an AudioStreamConsumer.
 /// - PhysicsShapeData: cooked physics data (collision shapes, tetrahedral meshes) as plain values; gfx::assets_physics turns it
 ///   into gfx::physics shapes (PhysicsAsset).
+/// - VirtualTextureAsset: a virtual texture's head (header, layers, levels, tile directory), kept resident; its tiles are
+///   read by ranges from a tile-data entry (VirtualTextureView, read_virtual_tile(), validate_virtual_texture(),
+///   export_virtual_texture()).
 /// - TextureAsset: a texture cooked as KTX2 (libktx), with its mip levels, layers, faces or slices, uncompressed or in BC
 ///   blocks; a GPU asset (uploaded through the GpuSink in bands of block rows).
 ///
@@ -28,3 +31,4 @@ export import :mesh;
 export import :audio;
 export import :audio_stream;
 export import :physics_data;
+export import :virtual_texture;
