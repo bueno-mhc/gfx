@@ -86,4 +86,10 @@ using SceneImporter = Importer<ImportedScene, SceneImportSettings>;
 /// @brief Imports sounds.
 using AudioImporter = Importer<ImportedAudio, AudioImportSettings>;
 
+/// @brief Imports physics data.
+using PhysicsImporter = Importer<ImportedPhysics, PhysicsImportSettings>;
+
+/// @brief Imports files already in a runtime format.
+using PrecookedImporter = Importer<ImportedPrecooked, PrecookedImportSettings>;
+
 } // namespace gfx::assets

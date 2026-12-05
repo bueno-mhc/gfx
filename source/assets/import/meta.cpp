@@ -139,7 +139,7 @@ apply(AssetMeta& meta,
     const std::string_view head = parts[0];
     if (leaf.kind == GFX_JSON_EMPTY)
     {
-        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "audio" || head == "variants")
+        const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "audio" || head == "physics" || head == "variants")
                                                   : (parts.size() == 2 && head == "shader" && parts[1] == "definitions");
         return container ? std::expected<void, ImportError>{} : std::expected<void, ImportError>{wrong(leaf, "a value")};
     }
@@ -275,6 +275,32 @@ apply(AssetMeta& meta,
             return wrong(leaf, "a positive number");
         }
         meta.scene.scale = scale;
+        return {};
+    }
+    else if (parts.size() == 2 && head == "scene" && parts[1] == "collision")
+    {
+        return set(meta.scene_collision, [&] -> std::expected<std::optional<PhysicsShapeKind>, ImportError> {
+            const std::expected<PhysicsShapeKind, ImportError> kind = read_enumerator<PhysicsShapeKind>(leaf);
+            if (!kind)
+            {
+                return std::unexpected(kind.error());
+            }
+            if (*kind != PhysicsShapeKind::TRIANGLE_MESH && *kind != PhysicsShapeKind::CONVEX_HULL)
+            {
+                return std::unexpected(wrong(leaf, "TRIANGLE_MESH or CONVEX_HULL").error());
+            }
+            return std::optional{*kind};
+        });
+    }
+    else if (parts.size() == 2 && head == "physics" && parts[1] == "scale")
+    {
+        float scale = 0.0F;
+        const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), scale);
+        if ((leaf.kind != GFX_JSON_NUMBER && leaf.kind != GFX_JSON_INTEGER) || problem != std::errc{} || !std::isfinite(scale) || scale <= 0.0F)
+        {
+            return wrong(leaf, "a positive number");
+        }
+        meta.physics.scale = scale;
         return {};
     }
     else if (parts.size() == 2 && head == "audio")
@@ -505,7 +531,17 @@ format_meta(const AssetMeta& meta) -> std::string
     {
         scene.push_back(std::format("\"scale\": {}", meta.scene.scale));
     }
+    if (meta.scene_collision)
+    {
+        scene.push_back(std::format("\"collision\": \"{}\"", to_string(*meta.scene_collision)));
+    }
     object("scene", scene);
+    std::vector<std::string> physics;
+    if (meta.physics.scale != defaults.physics.scale)
+    {
+        physics.push_back(std::format("\"scale\": {}", meta.physics.scale));
+    }
+    object("physics", physics);
     std::vector<std::string> audio;
     if (meta.audio.downmix != defaults.audio.downmix)
     {
@@ -624,6 +660,12 @@ settings_text(const AssetMeta& meta,
             text += std::format("scale={};encoding={};generate_mipmaps={};filter={};quality={};supercompression_level={};", meta.scene.scale,
                                 to_string(meta.cook.encoding), meta.cook.generate_mipmaps, to_string(meta.cook.filter), to_string(meta.cook.quality),
                                 meta.cook.supercompression_level);
+            text += std::format("collision={};", meta.scene_collision ? to_string(*meta.scene_collision) : std::string_view{"NONE"});
+            break;
+        case ImportKind::PHYSICS:
+            text += std::format("scale={};", meta.physics.scale);
+            break;
+        case ImportKind::PRECOOKED:
             break;
         case ImportKind::AUDIO:
             text += std::format("downmix={};encoding={};bitrate={};complexity={};streaming_seconds={};", meta.audio.downmix,

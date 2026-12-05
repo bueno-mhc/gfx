@@ -174,6 +174,8 @@ ImporterRegistry::with_builtins() -> ImporterRegistry
     registry.add(make_dr_libs_audio_importer());
     registry.add(make_vorbis_audio_importer());
     registry.add(make_opus_audio_importer());
+    registry.add(make_tetgen_importer());
+    registry.add(make_precooked_importer());
     registry.add(make_glslang_importer());
     registry.add(make_json_blob_importer());
     registry.add(make_binary_blob_importer());
@@ -215,6 +217,14 @@ ImporterRegistry::importers() const -> std::vector<const ImporterInformation*>
     {
         all.push_back(&importer->information());
     }
+    for (const auto& importer : m_physics)
+    {
+        all.push_back(&importer->information());
+    }
+    for (const auto& importer : m_precooked)
+    {
+        all.push_back(&importer->information());
+    }
     for (const auto& importer : m_blobs)
     {
         all.push_back(&importer->information());
@@ -225,7 +235,7 @@ ImporterRegistry::importers() const -> std::vector<const ImporterInformation*>
 auto
 ImporterRegistry::kind_of(const ByteSource& source) const noexcept -> std::optional<ImportKind>
 {
-    // The most certain probe of any kind; among equals, textures, then shaders, then scenes, then sounds, then blobs.
+    // The most certain probe of any kind; among equals, textures, then shaders, then scenes, then sounds, physics, precooked files, then blobs.
     std::optional<ImportKind> found{};
     ProbeResult best = ProbeResult::NOT_THIS_FORMAT;
     const auto consider = [&](const auto& importers)
@@ -244,6 +254,8 @@ ImporterRegistry::kind_of(const ByteSource& source) const noexcept -> std::optio
     consider(m_shaders);
     consider(m_scenes);
     consider(m_audio);
+    consider(m_physics);
+    consider(m_precooked);
     consider(m_blobs);
     return found;
 }

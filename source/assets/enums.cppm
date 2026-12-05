@@ -247,6 +247,7 @@ enum class ImportKind : std::uint8_t
     PHYSICS,     ///< Collision shapes and soft-body descriptions (ImportedPhysics).
     WORLD,       ///< Cells, instances and layers (ImportedWorld).
     BLOB,        ///< Bytes of a schema the application knows (ImportedBlob).
+    PRECOOKED,   ///< A file another tool already wrote in a runtime format (.gfxanim, .uiatlas): stored as it is under its type.
 };
 
 /// @brief Why an import failed.
@@ -468,6 +469,22 @@ enum class AudioEncoding : std::uint8_t
     KEEP,      ///< An Opus or Vorbis source's stream as it is (other sources are refused).
 };
 
+/// @brief The geometry of cooked physics data (docs/asset-formats.md "Cooked physics data"). The values are stored: never
+///        renumbered. The first nine follow gfx::physics::ShapeKind (checked by gfx::assets_physics).
+enum class PhysicsShapeKind : std::uint8_t
+{
+    SPHERE,           ///< parameters[0]: radius.
+    CAPSULE,          ///< parameters[0]: half height (of the segment), [1]: radius.
+    CYLINDER,         ///< parameters[0]: half height, [1]: radius.
+    CONE,             ///< parameters[0]: half height, [1]: radius of the base.
+    BOX,              ///< parameters[0..2]: half extents, [3]: rounding.
+    CONVEX_HULL,      ///< The hull of its points (built at load), parameters[0]: rounding.
+    TRIANGLE_MESH,    ///< Its points and triangles (counter-clockwise around the front); flag TWO_SIDED.
+    HEIGHT_FIELD,     ///< rows × columns heights, parameters[0..2]: column spacing, height factor, row spacing.
+    COMPOUND,         ///< Children, each a shape at a pose (position, rotation).
+    TETRAHEDRAL_MESH, ///< Its points and tetrahedra: a soft-body volume (a root only, never a child).
+};
+
 /// @brief What an audio stream is doing.
 enum class AudioStreamState : std::uint8_t
 {
@@ -684,6 +701,39 @@ inline constexpr std::uint32_t MAXIMUM_MESH_INDICES = 1U << 28U;
 
 /// @brief The KTXwriter of cooked textures (libktx adds its own version).
 inline constexpr std::string_view TEXTURE_WRITER = "gfx asset cooker";
+
+/// @brief Magic of cooked physics data ("GPHY").
+inline constexpr std::array<char, 4> PHYSICS_MAGIC{'G', 'P', 'H', 'Y'};
+
+/// @brief Version of the cooked physics format.
+inline constexpr std::uint16_t PHYSICS_FORMAT_VERSION = 1;
+
+/// @brief Bytes of cooked physics data's header.
+inline constexpr std::uint32_t PHYSICS_HEADER_BYTES = 16;
+
+/// @brief Bytes of a node (a shape) of cooked physics data, before its arrays.
+inline constexpr std::uint32_t PHYSICS_NODE_BYTES = 48;
+
+/// @brief Bytes of a compound child's pose (position, rotation) before its node.
+inline constexpr std::uint32_t PHYSICS_POSE_BYTES = 28;
+
+/// @brief The deepest nesting of compounds in cooked physics data.
+inline constexpr std::uint32_t MAXIMUM_PHYSICS_COMPOUND_DEPTH = 8;
+
+/// @brief The runtime type of cooked physics data (gfx::assets_physics' PhysicsAsset).
+inline constexpr std::string_view PHYSICS_ASSET_TYPE_NAME = "PhysicsAsset";
+
+/// @brief The runtime type of `.gfxanim` files (gfx::assets_animation's AnimationAsset).
+inline constexpr std::string_view ANIMATION_ASSET_TYPE_NAME = "AnimationAsset";
+
+/// @brief The runtime type of `.uiatlas` files (gfx::assets_ui's UiAtlasAsset).
+inline constexpr std::string_view UI_ATLAS_ASSET_TYPE_NAME = "UiAtlasAsset";
+
+/// @brief The first bytes of a `.gfxanim` file (gfx::animation's ANIMATION_ASSET_MAGIC: the bridge checks they agree).
+inline constexpr std::string_view ANIMATION_FILE_MAGIC = "GFXANIMA";
+
+/// @brief The first bytes of a `.uiatlas` file (gfx::ui's UI_ATLAS_MAGIC: the bridge checks they agree).
+inline constexpr std::string_view UI_ATLAS_FILE_MAGIC = "GFXUIATL";
 
 /// @brief Magic of a cooked sound ("GAUD").
 inline constexpr std::array<char, 4> AUDIO_MAGIC{'G', 'A', 'U', 'D'};
@@ -1008,6 +1058,7 @@ struct EnumerationTraits<assets::ImportKind>
         EnumeratorName{assets::ImportKind::PHYSICS, "PHYSICS"},
         EnumeratorName{assets::ImportKind::WORLD, "WORLD"},
         EnumeratorName{assets::ImportKind::BLOB, "BLOB"},
+        EnumeratorName{assets::ImportKind::PRECOOKED, "PRECOOKED"},
     };
 };
 
@@ -1261,6 +1312,24 @@ struct EnumerationTraits<assets::BlockCompressionQuality>
 };
 
 template<>
+struct EnumerationTraits<assets::PhysicsShapeKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::PhysicsShapeKind::SPHERE, "SPHERE"},
+        EnumeratorName{assets::PhysicsShapeKind::CAPSULE, "CAPSULE"},
+        EnumeratorName{assets::PhysicsShapeKind::CYLINDER, "CYLINDER"},
+        EnumeratorName{assets::PhysicsShapeKind::CONE, "CONE"},
+        EnumeratorName{assets::PhysicsShapeKind::BOX, "BOX"},
+        EnumeratorName{assets::PhysicsShapeKind::CONVEX_HULL, "CONVEX_HULL"},
+        EnumeratorName{assets::PhysicsShapeKind::TRIANGLE_MESH, "TRIANGLE_MESH"},
+        EnumeratorName{assets::PhysicsShapeKind::HEIGHT_FIELD, "HEIGHT_FIELD"},
+        EnumeratorName{assets::PhysicsShapeKind::COMPOUND, "COMPOUND"},
+        EnumeratorName{assets::PhysicsShapeKind::TETRAHEDRAL_MESH, "TETRAHEDRAL_MESH"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::AudioCodec>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1338,6 +1407,7 @@ static_assert(verify<assets::TextureContent>(), "EnumerationTraits<assets::Textu
 static_assert(verify<assets::TextureEncoding>(), "EnumerationTraits<assets::TextureEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MipmapFilter>(), "EnumerationTraits<assets::MipmapFilter>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::BlockCompressionQuality>(), "EnumerationTraits<assets::BlockCompressionQuality>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::PhysicsShapeKind>(), "EnumerationTraits<assets::PhysicsShapeKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioCodec>(), "EnumerationTraits<assets::AudioCodec>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");

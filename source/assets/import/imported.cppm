@@ -187,6 +187,7 @@ struct SceneCookSettings
     bool optimize = true;                                            ///< Vertex cache, overdraw and vertex fetch order.
     float overdraw_threshold = 1.05F;                                ///< How much vertex cache efficiency overdraw may cost.
     TextureCookSettings textures{};                                  ///< How its images are cooked (content set by their use).
+    std::optional<PhysicsShapeKind> collision{};                     ///< TRIANGLE_MESH or CONVEX_HULL: a collision shape per mesh too.
 
     [[nodiscard]] auto operator==(const SceneCookSettings&) const -> bool = default;
 };
@@ -230,6 +231,37 @@ struct AudioCookSettings
     double streaming_seconds = DEFAULT_AUDIO_STREAMING_SECONDS;   ///< AUTOMATIC: sounds at least this long are streamed.
 
     [[nodiscard]] auto operator==(const AudioCookSettings&) const -> bool = default;
+};
+
+/// @brief Imported physics data: the geometry to cook (gfx::assets_physics builds it into the physics library's shapes).
+struct ImportedPhysics
+{
+    PhysicsShapeData shape{}; ///< What is cooked.
+
+    [[nodiscard]] auto operator==(const ImportedPhysics&) const -> bool = default;
+};
+
+/// @brief How physics data is imported.
+struct PhysicsImportSettings
+{
+    float scale = 1.0F; ///< Multiplies positions (the source's units to meters).
+
+    [[nodiscard]] auto operator==(const PhysicsImportSettings&) const -> bool = default;
+};
+
+/// @brief A file another tool already wrote in a runtime format, stored as it is under its type.
+struct ImportedPrecooked
+{
+    std::string type_name{};        ///< Its runtime type (ANIMATION_ASSET_TYPE_NAME, UI_ATLAS_ASSET_TYPE_NAME).
+    std::vector<std::byte> bytes{}; ///< The file.
+
+    [[nodiscard]] auto operator==(const ImportedPrecooked&) const -> bool = default;
+};
+
+/// @brief How a precooked file is imported (nothing to choose).
+struct PrecookedImportSettings
+{
+    [[nodiscard]] auto operator==(const PrecookedImportSettings&) const -> bool = default;
 };
 
 /// @brief An imported shader: the cooked shader (SPIR-V and interface) and the files its source included.

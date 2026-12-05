@@ -57,6 +57,18 @@ public:
         m_audio.push_back(std::move(importer));
     }
 
+    /// @brief Adds @p importer.
+    void add(std::unique_ptr<PhysicsImporter> importer)
+    {
+        m_physics.push_back(std::move(importer));
+    }
+
+    /// @brief Adds @p importer.
+    void add(std::unique_ptr<PrecookedImporter> importer)
+    {
+        m_precooked.push_back(std::move(importer));
+    }
+
     /// @brief Imports @p source as a texture (see the file's description); @p pinned names the only importer to use.
     [[nodiscard]] auto import_texture(const ByteSource& source,
                                       const TextureImportSettings& settings,
@@ -91,6 +103,24 @@ public:
                                     std::string_view pinned = {}) const -> std::expected<ImportedAudio, ImportError>
     {
         return import_with(m_audio, source, settings, context, pinned);
+    }
+
+    /// @brief Imports @p source as physics data.
+    [[nodiscard]] auto import_physics(const ByteSource& source,
+                                      const PhysicsImportSettings& settings,
+                                      const ImportContext& context,
+                                      std::string_view pinned = {}) const -> std::expected<ImportedPhysics, ImportError>
+    {
+        return import_with(m_physics, source, settings, context, pinned);
+    }
+
+    /// @brief Imports @p source as a file already in a runtime format.
+    [[nodiscard]] auto import_precooked(const ByteSource& source,
+                                        const PrecookedImportSettings& settings,
+                                        const ImportContext& context,
+                                        std::string_view pinned = {}) const -> std::expected<ImportedPrecooked, ImportError>
+    {
+        return import_with(m_precooked, source, settings, context, pinned);
     }
 
     /// @brief Imports @p source as a blob.
@@ -182,6 +212,8 @@ private:
     std::vector<std::unique_ptr<BlobImporter>> m_blobs{};
     std::vector<std::unique_ptr<SceneImporter>> m_scenes{};
     std::vector<std::unique_ptr<AudioImporter>> m_audio{};
+    std::vector<std::unique_ptr<PhysicsImporter>> m_physics{};
+    std::vector<std::unique_ptr<PrecookedImporter>> m_precooked{};
 };
 
 } // namespace gfx::assets

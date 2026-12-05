@@ -26,7 +26,7 @@ gfx_add_test(gfx_assets_allocation_tests
 # The runtime's sources import only core, the profiler and the asset modules (the link check is gfx_require_decoupled in
 # source/assets/CMakeLists.txt).
 add_test(NAME AssetsDecoupling.RuntimeImportsOnlyCoreAndAssets
-         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/assets "-DALLOWED=gfx.core;gfx.profiler;gfx.assets" "-DEXCLUDE=graphics"
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/assets "-DALLOWED=gfx.core;gfx.profiler;gfx.assets" "-DEXCLUDE=graphics;physics;animation;ui"
                  -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 
 # The graphics bridge imports the asset runtime and the graphics library's modules only.
@@ -62,6 +62,40 @@ if(TARGET gfx_asset_import)
              COMMAND ${CMAKE_COMMAND} -DCOOKER=$<TARGET_FILE:gfx_asset_cooker> -DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/cook_corpus
                      -DDIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/asset_cooker_check
                      -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckAssetCooker.cmake)
+endif()
+
+# The bridges to the other libraries (AM5.3): physics data, .gfxanim and .uiatlas files cooked and loaded, each test file
+# built when its bridge is.
+if(TARGET gfx_asset_import AND (TARGET gfx_assets_physics OR TARGET gfx_assets_animation OR TARGET gfx_assets_ui))
+    set(_gfx_bridge_sources)
+    set(_gfx_bridge_libraries gfx::asset_import)
+    if(TARGET gfx_assets_physics)
+        list(APPEND _gfx_bridge_sources physics_bridge_test.cpp)
+        list(APPEND _gfx_bridge_libraries gfx::assets_physics)
+    endif()
+    if(TARGET gfx_assets_animation)
+        list(APPEND _gfx_bridge_sources animation_bridge_test.cpp)
+        list(APPEND _gfx_bridge_libraries gfx::assets_animation)
+    endif()
+    if(TARGET gfx_assets_ui AND TARGET gfx_ui_atlas_builder)
+        list(APPEND _gfx_bridge_sources ui_bridge_test.cpp)
+        list(APPEND _gfx_bridge_libraries gfx::assets_ui)
+    endif()
+    gfx_add_test(gfx_assets_bridge_tests
+        SOURCES ${_gfx_bridge_sources}
+        MODULES assets_test_support.cppm
+        LIBRARIES ${_gfx_bridge_libraries})
+    if(TARGET gfx_assets_ui AND TARGET gfx_ui_atlas_builder)
+        include(GfxUiAtlas)
+        gfx_require_ui_test_fonts()
+        gfx_add_ui_atlas(gfx_assets_bridge_tests
+            NAME bridge_latin
+            FONT ${GFX_UI_TEST_FONT_DIRECTORY}/NotoSans.ttf
+            CHARACTERS BASIC_LATIN
+            KIND MTSDF SIZE 24 RANGE 4
+            OUTPUT_VARIABLE _gfx_bridge_atlas)
+        target_compile_definitions(gfx_assets_bridge_tests PRIVATE GFX_TEST_UI_ATLAS="${_gfx_bridge_atlas}")
+    endif()
 endif()
 
 # GraphicsGpuSink on every GPU of the machine with the Vulkan validation layers (found by tests/graphics/vulkan; its

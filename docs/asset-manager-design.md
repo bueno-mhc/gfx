@@ -1322,3 +1322,50 @@ streams closed while decoding, sounds cooked into a pack and played after the As
    refused.
 6. **Looping Opus and Vorbis sounds repeat their region within the codec's quantization** (36.5 dB measured for Opus), not bit for
    bit: each pass decodes again from a pre-roll.
+
+### AM5.3 as built (2026-12-02): physics data, `.gfxanim` and `.uiatlas`
+
+**Built.** Runtime (`gfx.assets.types :physics_data`): **`PhysicsShapeData`** — the geometry of a collision shape (sphere,
+capsule, cylinder, cone, box, convex hull points, triangle mesh, height field, compound of shapes at poses) or a tetrahedral mesh,
+as plain values; `write_physics_shape()`, `read_physics_shape()` (counts checked against what remains before allocating),
+`physics_shape_problem()` (static text naming what is wrong); cooked as `GPHY` (docs/asset-formats.md "Cooked physics data").
+The runtime and the cooker stay free of the physics library. Bridges, each built when its library is: **`gfx::assets_physics`**
+(`gfx.assets.physics`): **`PhysicsAsset`** {shape, volume} — decoding builds the physics library's `Shape` (hulls by quickhull,
+meshes' and compounds' hierarchies) or a `TetrahedralMesh` for `volume_preset()` on the manager's workers; DECODE_FAILED when the
+physics library refuses the geometry (coplanar hull points, a flat tetrahedron); `make_physics_shape()`, `make_tetrahedral_mesh()`;
+the stored kinds checked against `physics::ShapeKind` at compile time. **`gfx::assets_animation`** (`gfx.assets.animation`):
+**`AnimationAsset`** — a `.gfxanim` file validated with every checksum by gfx::animation's reader, `view()`, `add_to(library)`.
+**`gfx::assets_ui`** (`gfx.assets.ui`): **`UiAtlasAsset`** — a `.uiatlas` file validated, then loaded as a `FontAtlas` (pages and
+shaping font decompressed) ready for `FontLibrary::add_atlas()`. Both bridges check at compile time that the runtime's copies
+of the files' magics agree with their libraries'.
+
+Import side: **physics.tetgen** (`PhysicsImporter`; TetGen's .node, its .ele read through the FileSource; indices from 0 or 1;
+attributes and markers ignored; every tetrahedron oriented positively; a scale; errors name the file and line); **precooked.gfx**
+(`PrecookedImporter`, new `ImportKind::PRECOOKED`: `.gfxanim` and `.uiatlas` recognized by their magic, stored as they are under
+`AnimationAsset` or `UiAtlasAsset`; `precooked_type_name()`); **scene collision**: `SceneCookSettings::collision`
+(`TRIANGLE_MESH` or `CONVEX_HULL`) adds a `collision/<mesh>` part per mesh (all its primitives' triangles, or the hull of their
+positions) under a derived GUID; sidecar fields `physics.scale` and `scene.collision`. Enumeration `PhysicsShapeKind`; constants
+for the format, `PHYSICS_ASSET_TYPE_NAME`, `ANIMATION_ASSET_TYPE_NAME`, `UI_ATLAS_ASSET_TYPE_NAME`, `ANIMATION_FILE_MAGIC`,
+`UI_ATLAS_FILE_MAGIC`. The runtime's import scan now leaves the three bridges' directories to their own decoupling checks.
+
+Tests: **gfx_assets_bridge_tests** (9) — every kind round-tripped, its truncations refused, 500 mutations each built or refused;
+invalid geometry refused with its reason; cooked data built into the physics library's shapes (sizes, hull vertices, mesh
+triangles, height-field shape, compound poses, a volume made into a soft body); TetGen through the conformance harness, its
+refusals (no .ele, an index out of range named by line), sidecars round-tripped, cooked with a scale into a pack, loaded by the
+AssetManager and checked against the physics library's own reader (`read_tetgen_mesh()`) — mutation-checked: without the
+orientation fix the test fails; scenes cooked with hull and mesh collision shapes; a `.gfxanim` cooked, loaded and added to an
+AnimationLibrary, a damaged one LOAD_FAILED/CORRUPT, a truncated one refused by the importer; a `.uiatlas` built at build time by
+`gfx_add_ui_atlas()`, cooked, loaded and added to a FontLibrary, damaged ones refused.
+
+**Deviations, for validation.**
+
+1. **No cell activation into a physics world yet**: the physics activator of world streaming (§9) comes with AM8; PhysicsAsset
+   gives the shapes an application makes colliders of.
+2. **Hulls are stored as points and built at load** (quickhull), meshes' and compounds' hierarchies too: not read in place.
+3. **Physics data has two importers** (TetGen meshes, a scene's meshes as collision shapes): primitives and compounds are written
+   by code (`write_physics_shape()`), no authoring format reads them yet; a scene's collision is one shape per mesh (no convex
+   decomposition, no `UCX_`-style collision nodes).
+4. **Precooked files are checked by their magic (and a `.gfxanim`'s size) when cooked**; their readers check the rest when they
+   load.
+5. **The old file loaders stay** (`AnimationLibrary::add_asset_file()`, `FontAtlas::load_file()`): their migration is AM9's.
+   The bridges have no options of their own (built with their libraries); gfx::assets_ui reaches graphics through gfx::ui.

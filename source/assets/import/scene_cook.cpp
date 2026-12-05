@@ -282,6 +282,10 @@ cook_scene(const ImportedScene& scene,
            const ImportContext& context,
            JobScheduler* scheduler) -> std::expected<CookedScene, ImportError>
 {
+    if (settings.collision && *settings.collision != PhysicsShapeKind::TRIANGLE_MESH && *settings.collision != PhysicsShapeKind::CONVEX_HULL)
+    {
+        return import_failure(ImportErrorCode::INVALID_CONTENT, "a scene's collision shapes are TRIANGLE_MESH or CONVEX_HULL");
+    }
     // Textures: each image cooked once per class of use (color, normal map, data), in image then class order.
     CookedScene cooked;
     std::map<std::pair<std::uint32_t, TextureUse>, std::uint32_t> textures;
@@ -415,6 +419,29 @@ cook_scene(const ImportedScene& scene,
                                                  .type = asset_type_id<MeshAsset>(),
                                                  .bytes = std::move(*bytes),
                                                  .dependencies = std::move(dependencies)});
+        if (settings.collision)
+        {
+            // Its collision shape: every primitive's triangles as one mesh, or the hull of every position.
+            PhysicsShapeData shape{.kind = *settings.collision};
+            for (const ImportedPrimitive& primitive : scene.meshes[index].primitives)
+            {
+                const auto first = static_cast<std::uint32_t>(shape.points.size());
+                shape.points.insert(shape.points.end(), primitive.positions.begin(), primitive.positions.end());
+                for (std::size_t at = 0; shape.kind == PhysicsShapeKind::TRIANGLE_MESH && at + 2 < primitive.indices.size(); at += 3)
+                {
+                    shape.triangles.push_back({first + primitive.indices[at], first + primitive.indices[at + 1], first + primitive.indices[at + 2]});
+                }
+            }
+            std::expected<std::vector<std::byte>, AssetError> collision = write_physics_shape(shape);
+            if (!collision)
+            {
+                return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("mesh '{}' as a collision shape: {}", scene.meshes[index].name, collision.error().message));
+            }
+            cooked.assets.push_back(CookedSceneAsset{.key = std::format("collision/{}", index),
+                                                     .name = scene.meshes[index].name,
+                                                     .type = AssetTypeId::from_name(PHYSICS_ASSET_TYPE_NAME),
+                                                     .bytes = std::move(*collision)});
+        }
     }
     return cooked;
 }

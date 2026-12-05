@@ -302,6 +302,43 @@ last page's granule position trims the padding, so the stream decodes to exactly
 fixed and the encoder runs without run-time CPU dispatch: the same input gives the same bytes on any x86-64 machine. Packs
 store Opus and Vorbis sounds as they are, PCM16 sounds with zstd.
 
+## Cooked physics data (`PhysicsAsset`)
+
+The geometry of a collision shape or a soft-body volume, plain values the asset runtime reads without the physics library
+(gfx::assets_physics builds the physics library's shapes from them at load). Little-endian. A 16-byte header:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GPHY` |
+| 4 | u16 | version (1) |
+| 6 | u16 | reserved (0) |
+| 8 | u32 | nodes (every shape, compound children included) |
+| 12 | u32 | reserved (0) |
+
+then the root node. A node (48 bytes, then its arrays):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | kind (`PhysicsShapeKind`: `SPHERE` 0, `CAPSULE` 1, `CYLINDER` 2, `CONE` 3, `BOX` 4, `CONVEX_HULL` 5, `TRIANGLE_MESH` 6, `HEIGHT_FIELD` 7, `COMPOUND` 8, `TETRAHEDRAL_MESH` 9; the first nine follow gfx::physics::ShapeKind) |
+| 1 | u8 | flags (bit 0: a two-sided triangle mesh) |
+| 2 | u16 | reserved (0) |
+| 4 | f32 × 4 | parameters: sphere radius; capsule, cylinder and cone half height then radius; box half extents then rounding; hull rounding; height field column spacing, height factor, row spacing |
+| 20 | u32 × 6 | points, triangles, tetrahedra, rows, columns, children |
+| 44 | u32 | reserved (0) |
+| 48 | | the points (f32 × 3), the triangles (u32 × 3, counter-clockwise around the front), the tetrahedra (u32 × 4), the heights (rows × columns f32, row after row); then each child: its position (f32 × 3), its rotation (a unit quaternion x, y, z, w) and its node |
+
+The reader checks every count against what remains before allocating, then the geometry: finite values, positive sizes, a hull
+of at least four points, indices in range, a height field of at least 2 × 2 heights, compounds with children nested at most
+`MAXIMUM_PHYSICS_COMPOUND_DEPTH` (8) deep, unit rotations, a tetrahedral mesh only at the root. Hulls are stored as their
+points and built (quickhull) when the asset loads; meshes' and compounds' hierarchies are built then too.
+
+## Precooked files
+
+Files another gfx tool already writes in a runtime format are stored in packs as they are, under their runtime type:
+`.gfxanim` (gfx_animation_importer; docs/animation-format.md) as `AnimationAsset` (gfx::assets_animation), `.uiatlas`
+(gfx_ui_atlas_builder; docs/ui-atlas-format.md) as `UiAtlasAsset` (gfx::assets_ui). The cooker recognizes them by their magic
+(and a `.gfxanim` by the size its header states); their own readers check everything, checksums included, when they load.
+
 ## Sidecars (`<source>.meta`)
 
 Each source the cooker reads has a sidecar beside it: JSON, written by hand or once by `gfx_asset_cooker --create-meta`,
@@ -318,7 +355,8 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
-| `scene` | `scale` (multiplies positions and translations; 1 by default); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `physics` | `scale` (multiplies a TetGen mesh's positions; 1 by default) |
 | `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
 | `variants` | an array of `{"variant": n (1 and up, distinct), "source": "other file beside this one", "drop_mip_levels": k}`: variant 0 is the source itself |
 

@@ -51,6 +51,8 @@ struct AssetMeta
     SceneImportSettings scene{};               ///< How a scene is imported (its textures cook with `cook`).
     AudioImportSettings audio{};               ///< How a sound is imported.
     AudioCookSettings audio_cook{};            ///< How a sound is cooked (the sidecar's "audio" object holds both).
+    PhysicsImportSettings physics{};           ///< How physics data is imported.
+    std::optional<PhysicsShapeKind> scene_collision{}; ///< A scene's collision shapes ("scene": {"collision": ...}).
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 
     [[nodiscard]] auto operator==(const AssetMeta&) const -> bool = default;

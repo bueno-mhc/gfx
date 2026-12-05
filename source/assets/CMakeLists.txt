@@ -61,6 +61,7 @@ target_sources(gfx_assets
             types/mesh.cppm
             types/audio.cppm
             types/audio_stream.cppm
+            types/physics_data.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -79,6 +80,7 @@ target_sources(gfx_assets
         types/mesh.cpp
         types/audio.cpp
         types/audio_stream.cpp
+        types/physics_data.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
         types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis
@@ -136,6 +138,7 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/scene_cook.cpp
             import/audio_importers.cpp
             import/audio_cook.cpp
+            import/data_importers.cpp
             import/ktx_importer.cpp
             import/texture_cook.cpp
             import/meta.cpp
@@ -189,5 +192,44 @@ if(GFX_BUILD_ASSETS_GRAPHICS)
         PRIVATE gfx::project_options)
     gfx_require_decoupled(gfx_assets_graphics FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
                           gfx_physics_common gfx_physics_components gfx_physics gfx_camera
+                          gfx_animation gfx_animation_import gfx_animation_gpu gfx_animation_physics)
+endif()
+
+# ------------------------------------------------------------------------------
+# AM5.3: bridges to the other libraries, each built when its library is — physics data (gfx::assets_physics: PhysicsAsset,
+# cooked physics data built into gfx::physics shapes), `.gfxanim` files (gfx::assets_animation: AnimationAsset) and `.uiatlas`
+# files (gfx::assets_ui: UiAtlasAsset). The runtime above stays free of all of them.
+# ------------------------------------------------------------------------------
+if(TARGET gfx_physics_components)
+    add_library(gfx_assets_physics)
+    add_library(gfx::assets_physics ALIAS gfx_assets_physics)
+    target_sources(gfx_assets_physics
+        PUBLIC FILE_SET public_modules TYPE CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} FILES physics/physics.cppm
+        PRIVATE physics/physics.cpp)
+    target_compile_features(gfx_assets_physics PUBLIC cxx_std_23)
+    target_link_libraries(gfx_assets_physics PUBLIC gfx::assets gfx::physics_components PRIVATE gfx::project_options)
+    gfx_require_decoupled(gfx_assets_physics FORBIDDEN gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
+                          gfx_animation gfx_animation_import gfx_animation_gpu gfx_animation_physics)
+endif()
+if(TARGET gfx_animation)
+    add_library(gfx_assets_animation)
+    add_library(gfx::assets_animation ALIAS gfx_assets_animation)
+    target_sources(gfx_assets_animation
+        PUBLIC FILE_SET public_modules TYPE CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} FILES animation/animation.cppm
+        PRIVATE animation/animation.cpp)
+    target_compile_features(gfx_assets_animation PUBLIC cxx_std_23)
+    target_link_libraries(gfx_assets_animation PUBLIC gfx::assets gfx::animation PRIVATE gfx::project_options)
+    gfx_require_decoupled(gfx_assets_animation FORBIDDEN gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools
+                          gfx_physics_common gfx_physics_components gfx_physics gfx_camera)
+endif()
+if(TARGET gfx_ui)
+    add_library(gfx_assets_ui)
+    add_library(gfx::assets_ui ALIAS gfx_assets_ui)
+    target_sources(gfx_assets_ui
+        PUBLIC FILE_SET public_modules TYPE CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} FILES ui/ui.cppm
+        PRIVATE ui/ui.cpp)
+    target_compile_features(gfx_assets_ui PUBLIC cxx_std_23)
+    target_link_libraries(gfx_assets_ui PUBLIC gfx::assets gfx::ui PRIVATE gfx::project_options)
+    gfx_require_decoupled(gfx_assets_ui FORBIDDEN gfx_physics_common gfx_physics_components gfx_physics gfx_camera
                           gfx_animation gfx_animation_import gfx_animation_gpu gfx_animation_physics)
 endif()

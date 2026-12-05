@@ -185,7 +185,10 @@ deserialize_scene(std::span<const std::byte> bytes) -> std::optional<CookedScene
 [[nodiscard]] auto
 type_name(AssetTypeId type) -> std::string_view
 {
-    return type == asset_type_id<MeshAsset>() ? MeshAsset::ASSET_TYPE_NAME : type == asset_type_id<MaterialAsset>() ? MaterialAsset::ASSET_TYPE_NAME : TextureAsset::ASSET_TYPE_NAME;
+    return type == asset_type_id<MeshAsset>()                       ? MeshAsset::ASSET_TYPE_NAME
+           : type == asset_type_id<MaterialAsset>()                 ? MaterialAsset::ASSET_TYPE_NAME
+           : type == AssetTypeId::from_name(PHYSICS_ASSET_TYPE_NAME) ? PHYSICS_ASSET_TYPE_NAME
+                                                                    : TextureAsset::ASSET_TYPE_NAME;
 }
 
 /// @p text as a JSON string.
@@ -353,6 +356,20 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
             case ImportKind::AUDIO:
                 asset.type = asset_type_id<AudioAsset>();
                 break;
+            case ImportKind::PHYSICS:
+                asset.type = AssetTypeId::from_name(PHYSICS_ASSET_TYPE_NAME);
+                break;
+            case ImportKind::PRECOOKED:
+            {
+                // The file is the cooked asset: its type by its magic.
+                const std::optional<std::string_view> precooked = precooked_type_name(*bytes);
+                if (!precooked)
+                {
+                    return import_failure(ImportErrorCode::NOT_THIS_FORMAT, "neither a .gfxanim nor a .uiatlas file", path_text);
+                }
+                asset.type = AssetTypeId::from_name(*precooked);
+                break;
+            }
             default:
                 return import_failure(ImportErrorCode::UNSUPPORTED, std::format("{} assets are not cooked yet", to_string(*kind)), path_text);
         }
@@ -446,7 +463,8 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 {
                     return std::unexpected(scene.error());
                 }
-                std::expected<CookedScene, ImportError> parts = cook_scene(*scene, SceneCookSettings{.textures = meta.cook}, registry, context, m_description.scheduler);
+                std::expected<CookedScene, ImportError> parts =
+                    cook_scene(*scene, SceneCookSettings{.textures = meta.cook, .collision = meta.scene_collision}, registry, context, m_description.scheduler);
                 if (!parts)
                 {
                     ImportError error = parts.error();
@@ -454,6 +472,31 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                     return std::unexpected(std::move(error));
                 }
                 asset.bytes = serialize_scene(*parts);
+                break;
+            }
+            case ImportKind::PHYSICS:
+            {
+                const std::expected<ImportedPhysics, ImportError> physics = registry.import_physics(byte_source, meta.physics, context, pinned);
+                if (!physics)
+                {
+                    return std::unexpected(physics.error());
+                }
+                std::expected<std::vector<std::byte>, AssetError> written = write_physics_shape(physics->shape);
+                if (!written)
+                {
+                    return import_failure(ImportErrorCode::INVALID_CONTENT, std::string{written.error().message}, path_text);
+                }
+                asset.bytes = std::move(*written);
+                break;
+            }
+            case ImportKind::PRECOOKED:
+            {
+                std::expected<ImportedPrecooked, ImportError> precooked = registry.import_precooked(byte_source, {}, context, pinned);
+                if (!precooked)
+                {
+                    return std::unexpected(precooked.error());
+                }
+                asset.bytes = std::move(precooked->bytes);
                 break;
             }
             case ImportKind::AUDIO:

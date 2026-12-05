@@ -441,7 +441,7 @@ TEST(AssetImportTest, JsonBlobsAreCanonical)
 TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
 {
     const ImporterRegistry registry = ImporterRegistry::with_builtins();
-    EXPECT_EQ(registry.importers().size(), 11U);
+    EXPECT_EQ(registry.importers().size(), 13U);
     Diagnostics diagnostics;
     const ImportContext context{.diagnostics = &diagnostics};
     const std::vector<std::byte> png = write_png(4, 4, 4, 8, pattern(64, 1));
@@ -459,6 +459,7 @@ TEST(AssetImportTest, TheRegistryChoosesByProbeAndPin)
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("void main() {}"), .path = "x.frag"}), ImportKind::SHADER);
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of(R"({"asset": {"version": "2.0"}})"), .path = "x.gltf"}), ImportKind::SCENE) << "scenes before blobs";
     EXPECT_EQ(registry.kind_of({.bytes = bytes_of("RIFF0000WAVEfmt "), .path = "x.bin"}), ImportKind::AUDIO) << "a WAV by its signature";
+    EXPECT_EQ(registry.kind_of({.bytes = bytes_of("4 3 0 0\n"), .path = "x.node"}), ImportKind::PHYSICS) << "a TetGen node file";
 
     // Pinned: that importer only; an unknown pin: UNSUPPORTED.
     EXPECT_TRUE(registry.import_blob({.bytes = text, .path = "notes.txt"}, {}, context, "blob.binary"));
