@@ -501,6 +501,14 @@ enum class VirtualTextureAddress : std::uint8_t
     WRAP = 1,  ///< The opposite edge's texels (sampled with wrapping: a tiling texture).
 };
 
+/// @brief Where a virtual texture added to a VirtualTextureProvider stands.
+enum class VirtualTextureState : std::uint8_t
+{
+    LOADING,     ///< Its tail tile is not resident yet, or not yet in every copy of the page table: do not sample it.
+    READY,       ///< Every page-table entry maps a resident tile (its own or an ancestor's): sample it.
+    TAIL_FAILED, ///< Its tail tile could not be read (VIRTUAL_TEXTURE_MAXIMUM_FAILURES times): it stays unusable.
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -821,6 +829,62 @@ inline constexpr std::uint32_t VIRTUAL_TEXTURE_SOURCE_ROWS = 32;
 
 /// @brief The default compression level of virtual-texture tiles (zstd; LZ4 high compression takes 1 to 12).
 inline constexpr int VIRTUAL_TEXTURE_COMPRESSION_LEVEL = 9;
+
+/// @brief Virtual textures a VirtualTextureProvider serves at most (a feedback entry holds the texture in 16 bits).
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURES = 1U << 16U;
+
+/// @brief Levels a virtual texture's page-table record has room for (2^18 texels in tiles of 64: 13 levels).
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_LEVELS = 16;
+
+/// @brief Tile pools a VirtualTextureProvider has at most (one per tile size and set of layer formats).
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_POOLS = 8;
+
+/// @brief Words of the page-table buffer's header (docs/asset-formats.md "Virtual-texture page tables").
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_TABLE_HEADER_WORDS = 16;
+
+/// @brief Words of a pool's record in the page-table buffer.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_POOL_RECORD_WORDS = 8;
+
+/// @brief Words of a virtual texture's record in the page-table buffer.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_RECORD_WORDS = 32;
+
+/// @brief Word of a texture record where its levels' first entries begin (one word per level).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_RECORD_LEVELS_WORD = 8;
+
+/// @brief Bit of a page-table entry set when it maps a tile.
+inline constexpr std::uint32_t VIRTUAL_PAGE_VALID = 1U << 31U;
+
+/// @brief Shift of a page-table entry's level (5 bits): the level of the tile it maps (its own, or an ancestor's).
+inline constexpr std::uint32_t VIRTUAL_PAGE_LEVEL_SHIFT = 24;
+
+/// @brief Mask of a page-table entry's pool slot.
+inline constexpr std::uint32_t VIRTUAL_PAGE_SLOT_MASK = (1U << 24U) - 1U;
+
+/// @brief The highest mip bias a VirtualTextureProvider raises under memory pressure.
+inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_MIP_BIAS = 4;
+
+/// @brief Updates a virtual-texture request stays without feedback asking for it again.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_REQUEST_FRAMES = 60;
+
+/// @brief Updates since its last use during which a resident tile is not evicted (feedback often reports a visible tile only
+///        every few frames).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_PROTECTED_FRAMES = 4;
+
+/// @brief Updates without memory pressure after which a VirtualTextureProvider lowers its mip bias by one and lets its pools
+///        grow back by an eighth.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_RELAX_FRAMES = 120;
+
+/// @brief Updates before a tile that failed to load is requested again.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_RETRY_FRAMES = 30;
+
+/// @brief Failures after which a tile is not requested again (a tail tile: the texture is TAIL_FAILED).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_MAXIMUM_FAILURES = 3;
+
+/// @brief The largest read alignment (unbuffered packs: the sector size) a VirtualTextureProvider reads tiles with.
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_MAXIMUM_READ_ALIGNMENT = 4096;
+
+/// @brief Buckets of a VirtualTextureProvider's frames-to-resolve histogram (the last counts that many frames and more).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_RESOLVE_BUCKETS = 64;
 
 /// @brief The Opus bit rate the cooker uses per channel by default.
 inline constexpr std::uint32_t DEFAULT_OPUS_BITRATE_PER_CHANNEL = 64000;
@@ -1436,6 +1500,17 @@ struct EnumerationTraits<assets::VirtualTextureAddress>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::VirtualTextureState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::VirtualTextureState::LOADING, "LOADING"},
+        EnumeratorName{assets::VirtualTextureState::READY, "READY"},
+        EnumeratorName{assets::VirtualTextureState::TAIL_FAILED, "TAIL_FAILED"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -1485,4 +1560,5 @@ static_assert(verify<assets::AudioCodec>(), "EnumerationTraits<assets::AudioCode
 static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::VirtualTextureAddress>(), "EnumerationTraits<assets::VirtualTextureAddress>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::VirtualTextureState>(), "EnumerationTraits<assets::VirtualTextureState>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

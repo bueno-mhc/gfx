@@ -2,7 +2,8 @@
 // the job scheduler's workers and the IO thread too) while frames request new and cached assets, resolve, release, pump,
 // evict and reclaim — once the warm-up has grown every pool to its working size. A second test runs the whole pipeline:
 // asynchronous fetches through the IO thread, dependencies, GPU uploads through a simulated sink with fence latency. A third
-// plays looping audio streams: the decode thread and the consumer's pulls allocate nothing once the streams are open.
+// plays looping audio streams: the decode thread and the consumer's pulls allocate nothing once the streams are open. A fourth
+// streams virtual-texture tiles through a small pool: a period of feedback, loads, uploads and evictions after a warm one.
 #include <gtest/gtest.h>
 
 import std;
@@ -293,6 +294,79 @@ TEST(AssetAllocationTest, PlayingStreamsAllocateNothing)
         EXPECT_EQ(stream->statistics().underruns, 0U);
     }
     EXPECT_NE(consumer.sum(), 0.0);
+}
+
+TEST(AssetAllocationTest, VirtualTextureUpdatesAllocateNothingOnceWarm)
+{
+    // Two virtual textures in a pool of 16 slots, their feedback sweeping across tiles (tiles requested, read, uploaded,
+    // evicted, slots quarantined and reused, page-table runs merged and flushed): after one period of the sweep, the next
+    // allocates nothing — tiles read on the caller's thread from a mapped pack, and on jobs from an unbuffered one.
+    for (const bool jobs : {false, true})
+    {
+        SCOPED_TRACE(jobs ? "on jobs" : "inline");
+        const std::vector<TextureFormat> formats{TextureFormat::R8G8B8A8_UNORM, TextureFormat::BC1_RGBA_UNORM_BLOCK};
+        const std::array textures{gfx::tests::make_test_virtual_texture(3, 257, 300, 64, formats), gfx::tests::make_test_virtual_texture(4, 300, 200, 64, formats)};
+        gfx::tests::ScratchDirectory scratch{std::format("AssetAllocationTest_VirtualTextures_{}", jobs)};
+        gfx::tests::write_virtual_texture_pack(scratch.path() / "textures.gfxpack", textures);
+        ThreadPoolIoBackend io{2};
+        VirtualFilesystem filesystem{io};
+        const std::u8string pack_path = (scratch.path() / "textures.gfxpack").generic_u8string();
+        ASSERT_TRUE(filesystem.mount({.path = std::string{pack_path.begin(), pack_path.end()}, .access = jobs ? MountAccess::READ : MountAccess::MAPPED}));
+        SimulatedGpuSink sink;
+        ThreadJobScheduler scheduler{3};
+        VirtualTextureProvider provider{{.filesystem = &filesystem,
+                                         .sink = &sink,
+                                         .scheduler = jobs ? &scheduler : nullptr,
+                                         .pools = {VirtualTexturePoolDescription{.tile_size = 64, .formats = formats, .slots_across = 4, .slots_down = 2, .array_layers = 2}},
+                                         .maximum_textures = 4,
+                                         .page_table_entries = 4096,
+                                         .loads_per_frame = 4}};
+        std::array<std::uint32_t, 2> indices{};
+        for (std::size_t index = 0; index < textures.size(); ++index)
+        {
+            const std::expected<VirtualTextureHandle, AssetError> handle = provider.add_texture(*VirtualTextureView::parse(textures[index].head));
+            ASSERT_TRUE(handle);
+            indices[index] = provider.information(*handle)->index;
+        }
+        // 20 windows of 12 updates: a level-0 tile pair of the first texture, one tile of the second.
+        constexpr std::uint64_t PERIOD = 20 * 12;
+        std::vector<VirtualTextureFeedback> feedback;
+        feedback.reserve(3);
+        std::uint64_t frame = 0;
+        const auto sweep = [&](std::uint64_t updates)
+        {
+            for (std::uint64_t update = 0; update < updates; ++update)
+            {
+                const std::uint32_t window = static_cast<std::uint32_t>((frame / 12) % 20);
+                const std::uint32_t x = window * 3 % 5;
+                const std::uint32_t y = window * 2 % 5;
+                feedback.clear();
+                feedback.push_back(make_virtual_texture_feedback({.texture = indices[0], .level = 0, .x = x, .y = y}));
+                feedback.push_back(make_virtual_texture_feedback({.texture = indices[0], .level = 0, .x = (x + 1) % 5, .y = y}));
+                feedback.push_back(make_virtual_texture_feedback({.texture = indices[1], .level = 0, .x = window % 5, .y = window % 4}));
+                provider.submit_feedback(feedback);
+                provider.update(++frame);
+                if (jobs)
+                {
+                    // Reads take real time: let them land (a spin — sleeps round up to the timer's 15.6 ms here).
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{300};
+                    while (std::chrono::steady_clock::now() < until)
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+        };
+        sweep(PERIOD);
+        const std::uint64_t evicted = provider.statistics().total_evicted;
+        g_allocations = 0;
+        g_counting = true;
+        sweep(PERIOD);
+        g_counting = false;
+        EXPECT_EQ(g_allocations.load(), 0U);
+        EXPECT_GT(provider.statistics().total_evicted, evicted) << "the counted period evicted and reloaded tiles";
+        EXPECT_EQ(provider.statistics().total_failures, 0U);
+    }
 }
 
 } // namespace

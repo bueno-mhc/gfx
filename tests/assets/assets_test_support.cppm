@@ -8,6 +8,7 @@
 ///   frame's staging runs out); a first byte 0xEE fails the upload. Keeps the dependency handles its decoder got.
 ///   Allocates nothing.
 /// - Guids: GUIDs made from small numbers (number(7) → 00000000-0000-0007-...).
+/// - TestVirtualTexture: a virtual texture made without the cooker (its tiles' bytes name them), written into packs.
 export module gfx.tests.assets_support;
 
 import std;
@@ -456,6 +457,110 @@ write_png(std::uint32_t width,
     chunk("IDAT", zlib);
     chunk("IEND", {});
     return png;
+}
+
+/// @brief A virtual texture made without the cooker (the provider's tests): its head, its tile data and their GUIDs.
+struct TestVirtualTexture
+{
+    std::vector<std::byte> head{};       ///< The head (VirtualTextureView::parse() reads it).
+    std::vector<std::byte> data{};       ///< The tile data.
+    gfx::assets::AssetGuid guid{};       ///< The head's GUID.
+    gfx::assets::AssetGuid data_guid{};  ///< The tile data's GUID.
+};
+
+/// @brief Byte @p at of layer @p layer of tile @p tile of test virtual texture @p seed: runs of 64 equal bytes (zstd shrinks
+///        them), different for each tile and layer.
+[[nodiscard]] constexpr auto
+virtual_tile_byte(std::uint32_t seed,
+                  std::uint32_t tile,
+                  std::uint32_t layer,
+                  std::uint32_t at) noexcept -> std::byte
+{
+    std::uint32_t hash = (seed * 0x9E3779B1U) ^ ((tile + 1U) * 0x85EBCA77U) ^ ((layer + 7U) * 0xC2B2AE3DU) ^ ((at / 64U) * 0x27D4EB2FU);
+    hash ^= hash >> 15U;
+    hash *= 0x2C1B3C6DU;
+    hash ^= hash >> 13U;
+    return static_cast<std::byte>(hash >> 24U);
+}
+
+/// @brief A @p width × @p height virtual texture in tiles of @p tile_size with layers of @p formats, every tile's bytes given by
+///        virtual_tile_byte(@p seed, ...), each compressed with @p compression where that shrinks it.
+inline auto
+make_test_virtual_texture(std::uint32_t seed,
+                          std::uint32_t width,
+                          std::uint32_t height,
+                          std::uint32_t tile_size,
+                          const std::vector<gfx::assets::TextureFormat>& formats,
+                          gfx::assets::CompressionKind compression = gfx::assets::CompressionKind::ZSTD) -> TestVirtualTexture
+{
+    using namespace gfx::assets;
+    TestVirtualTexture texture{.guid = guid(2 * seed, 0x7E), .data_guid = guid(2 * seed + 1, 0x7E)};
+    const std::vector<VirtualTextureLevel> levels = *virtual_texture_levels(width, height, tile_size);
+    const std::uint32_t tiles = levels.back().first_tile + levels.back().tiles_x * levels.back().tiles_y;
+    const std::uint32_t stored_size = tile_size + 2 * VIRTUAL_TEXTURE_BORDER;
+    VirtualTextureHeadDescription description{.width = width,
+                                              .height = height,
+                                              .tile_size = tile_size,
+                                              .compression = compression,
+                                              .layers = formats,
+                                              .data = AssetKey{.guid = texture.data_guid}};
+    std::vector<std::byte> raw;
+    std::vector<std::byte> packed;
+    for (std::uint32_t tile = 0; tile < tiles; ++tile)
+    {
+        for (std::uint32_t layer = 0; layer < formats.size(); ++layer)
+        {
+            raw.resize(static_cast<std::size_t>(texture_level_bytes(formats[layer], stored_size, stored_size)));
+            for (std::uint32_t at = 0; at < raw.size(); ++at)
+            {
+                raw[at] = virtual_tile_byte(seed, tile, layer, at);
+            }
+            std::size_t packed_size = 0;
+            if (compression != CompressionKind::NONE)
+            {
+                packed.resize(compress_bound(compression, raw.size()));
+                packed_size = compress(compression, 3, raw, packed);
+            }
+            const std::span<const std::byte> stored = packed_size != 0 && packed_size < raw.size() ? std::span<const std::byte>{packed}.first(packed_size)
+                                                                                                    : std::span<const std::byte>{raw};
+            description.tiles.push_back(VirtualTextureTile{.offset = texture.data.size(),
+                                                           .stored = static_cast<std::uint32_t>(stored.size()),
+                                                           .checksum = static_cast<std::uint32_t>(xxh3_64(stored))});
+            texture.data.insert(texture.data.end(), stored.begin(), stored.end());
+        }
+    }
+    description.data_bytes = texture.data.size();
+    texture.head = *write_virtual_texture_head(description);
+    return texture;
+}
+
+/// @brief Writes @p textures into a pack at @p path: heads with zstd, tile data with @p data_compression (NONE: as the cooker
+///        writes it, read by ranges); @p without_data: the heads alone.
+inline void
+write_virtual_texture_pack(const std::filesystem::path& path,
+                           std::span<const TestVirtualTexture> textures,
+                           gfx::assets::CompressionKind data_compression = gfx::assets::CompressionKind::NONE,
+                           bool without_data = false)
+{
+    using namespace gfx::assets;
+    PackWriter writer{path};
+    for (const TestVirtualTexture& texture : textures)
+    {
+        writer.add(PackEntryDescription{.guid = texture.guid,
+                                        .type = AssetTypeId::from_name(VIRTUAL_TEXTURE_ASSET_TYPE_NAME),
+                                        .version = VIRTUAL_TEXTURE_FORMAT_VERSION,
+                                        .compression = CompressionKind::ZSTD,
+                                        .bytes = texture.head});
+        if (!without_data)
+        {
+            writer.add(PackEntryDescription{.guid = texture.data_guid,
+                                            .type = AssetTypeId::from_name(VIRTUAL_TEXTURE_TILES_TYPE_NAME),
+                                            .version = VIRTUAL_TEXTURE_FORMAT_VERSION,
+                                            .compression = data_compression,
+                                            .bytes = texture.data});
+        }
+    }
+    static_cast<void>(writer.finish());
 }
 
 } // namespace gfx::tests

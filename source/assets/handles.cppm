@@ -77,6 +77,15 @@ struct GpuTextureTag
 /// @brief Names a GPU texture a GpuSink made for an asset.
 using GpuTextureHandle = Handle<GpuTextureTag>;
 
+/// @brief Tag of VirtualTextureHandle.
+struct VirtualTextureTag
+{
+    static constexpr std::string_view NAME = "VirtualTexture";
+};
+
+/// @brief Names a virtual texture added to a VirtualTextureProvider.
+using VirtualTextureHandle = Handle<VirtualTextureTag>;
+
 // ================================================================================================= GUIDs
 
 /// @brief The stable identity of an asset: 128 bits, the nil GUID (all zero) naming nothing.
@@ -232,3 +241,4 @@ template class gfx::Handle<gfx::assets::IoFileTag>;
 template class gfx::Handle<gfx::assets::MountTag>;
 template class gfx::Handle<gfx::assets::GpuBufferTag>;
 template class gfx::Handle<gfx::assets::GpuTextureTag>;
+template class gfx::Handle<gfx::assets::VirtualTextureTag>;

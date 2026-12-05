@@ -82,6 +82,7 @@ public:
                          const GpuTextureRegion& region) noexcept override;
     [[nodiscard]] auto submit() noexcept -> GpuFence override;
     [[nodiscard]] auto completed() const noexcept -> GpuFence override;
+    [[nodiscard]] auto submitted() const noexcept -> GpuFence override;
     [[nodiscard]] auto statistics() const noexcept -> GpuSinkStatistics override;
 
     /// @brief The gfx buffer @p buffer names (nullptr when it does not exist).

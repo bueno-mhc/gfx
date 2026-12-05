@@ -265,6 +265,34 @@ encoded to the layer's cooked format (as `cooked_texture_format()` chooses: BC7,
 the application's jobs, each tile on its own: the same bytes on any number of threads. Packs store the tile data uncompressed
 (its tiles are compressed one by one) and the head with zstd.
 
+## Virtual-texture page tables (GPU memory, `VirtualTextureProvider`)
+
+Not stored in files: the layout a `VirtualTextureProvider` writes into its page-table storage buffers and its pools, which
+the shaders read (the GLSL include of AM6.3 follows it). The provider keeps one copy of the buffer per frame in flight;
+update number *n* writes copy *n* mod copies, read by that frame. All words are 32-bit, little-endian.
+
+| Words | Content |
+|---|---|
+| 0–15 | header: [0] maximum textures, [1] pools, [2] first pool record word (16), [3] first texture record word, [4] first entry word, [5] mip bias, [6] copies, the rest 0 |
+| 16 – 16 + 8 × 8 − 1 | `MAXIMUM_VIRTUAL_TEXTURE_POOLS` (8) pool records of 8 words: slots across, slots down, array layers, stored tile size (core + 2 × border), core tile size, layers, atlas width, atlas height (0 for pools that do not exist) |
+| then | maximum textures × 32 words of texture records (all 0 while no texture holds the index): width, height, tile size, levels, pool, address, layers, its first entry word, then from word 8 one word per level: the entry word of the level's tile (0, 0) |
+| then | the entries: one word per tile per level of each texture, in the head's directory order (level, row, column), at the words its record names |
+
+**Entries.** `VIRTUAL_PAGE_VALID` (bit 31) set when the entry maps a tile; bits 24–28 the level of the tile it maps; bits
+0–23 the pool slot. An entry maps its own tile when resident, else its finest resident ancestor — for tile (x, y) of level
+*l*, the tile (`virtual_tile_ancestor(x, l, m, width, tile)`, the same for y) of level *m*: x >> (m − l), clamped to the
+tiles of level *m* (levels are halved rounded down, so a level's last tiles may lie past the next level's). Every entry of a
+READY texture is valid: its tail is always resident.
+
+**Slots.** Slot *s* of a pool is at array layer *s* / (across × down), row (*s* mod (across × down)) / across, column *s* mod
+across: its stored tile (core plus border) occupies texels [column × stored, (column + 1) × stored) × [row × stored, (row + 1)
+× stored) of that array layer of each of the pool's textures (one texture array per layer, in the pool's formats). A tile's
+core texel (u, v) at its level is texel (border + u, border + v) of the slot.
+
+**Feedback** (written by the shaders, read back by the application, given to `submit_feedback()`): two words per entry — the
+texture's index (bits 0–15) and the level wanted (bits 16–23); the tile's column (bits 0–15) and row (bits 16–31) at that
+level.
+
 ## Cooked meshes (`MeshAsset`)
 
 A mesh is a 64-byte header, its submeshes, then two meshoptimizer streams (meshoptimizer 1.1: its vertex codec over the

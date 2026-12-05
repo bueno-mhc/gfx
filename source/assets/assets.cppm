@@ -14,3 +14,4 @@ export import gfx.assets.foundation;
 export import gfx.assets.core;
 export import gfx.assets.storage;
 export import gfx.assets.types;
+export import gfx.assets.virtual_texture;

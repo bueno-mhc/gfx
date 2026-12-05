@@ -1502,3 +1502,91 @@ mapped with CLAMP under WRAP fails the wrap test (texels and seams); a pack writ
 6. **The cooker keeps the tile data in memory** (the pack writer and the derived-data cache take bytes); `cook_virtual_texture()`
    streams to any `VirtualTileWriter`.
 7. **Tile size per texture** (64, 128 or 256 from the sidecar) instead of a build option.
+
+### AM6.2 as built (2026-12-05): the virtual-texture provider
+
+**Built.** Module `gfx.assets.virtual_texture` (source/assets/virtual_texture/provider.cppm/.cpp, in gfx::assets; layout in
+docs/asset-formats.md "Virtual-texture page tables"). **`VirtualTextureProvider`** (a `ResidencyProvider`):
+`VirtualTextureProviderDescription` {filesystem, sink, scheduler, pools, maximum_textures 64, page_table_entries 2^20,
+frames_in_flight (0: the sink's), loads_in_flight 32, loads_per_frame 16, upload_bytes_per_frame (0: the staging),
+page_table_bytes_per_frame 256 KiB, feedback_capacity 2^16, request_capacity 2^14, demand_decay 0.9, prefetch, name};
+**pools** (`VirtualTexturePoolDescription` {tile_size, formats, slots_across × slots_down × array_layers}: one GPU texture
+array per layer, slots of core + 2 × border texels; a texture goes to the pool of its tile size and layer formats);
+`add_texture(VirtualTextureView)` (the head stays the caller's; refused: WRONG_TYPE no pool fits, NOT_FOUND tile data not in a
+mounted pack, CORRUPT an invalid view or tile data compressed in its pack, LIMIT_EXCEEDED textures, entries, levels or read
+alignment) / `remove_texture()` / `information()` / `state()` (`VirtualTextureState` LOADING, READY, TAIL_FAILED);
+`submit_feedback(span<VirtualTextureFeedback>)` (two words per entry as the shaders write them; entries naming nothing are
+dropped and counted); **`update(frame)`** once a frame; `current_page_table()`, `page_table(copy)`, `copies()`,
+`page_table_words()` (the CPU mirror), `page()`, `pool_texture(pool, layer)`, `mip_bias()`, `statistics()`
+(`VirtualTextureStatistics`: the last update's feedback, hits, misses, loads, prefetches, uploads, evictions, failures, bytes;
+totals, a histogram of fallback levels and of updates to resolve, `hit_rate()`, `resolve_percentile()`; what is resident now).
+constexpr helpers `make_virtual_texture_feedback()`, `virtual_texture_feedback_tile()`, `make_virtual_page()`,
+`virtual_page_valid/slot/level()`, `virtual_level_tiles()`, **`virtual_tile_ancestor()`** (the fallback formula the shaders
+share).
+
+An update: the GPU sink's frame begun; retired slots, texture indices and entry ranges released once every copy holds the change;
+feedback deduplicated (open addressing, `feedback_capacity` distinct tiles) into touches of the resident tiles and their
+ancestors and demand for the missing tile and its missing ancestors (`demand_decay` per update unseen; requests unseen for
+`VIRTUAL_TEXTURE_REQUEST_FRAMES` 60 dropped); loads started — every texture's tail first, then the requests scoring highest
+(demand × (1 + 0.5 × level) × (1 + 0.05 × age ≤ 60)), at most `loads_per_frame`, coarse levels first — and, when every request
+found a load, prefetches of the neighbors and children of tiles just made resident on demand into free slots beyond the
+reserve; loads run on the scheduler's jobs (or inline): a positional read of the tile's layers (mapped packs: a copy from the
+mapping; unbuffered: aligned to the pack's alignment) and each layer checked and decompressed by `read_virtual_tile()`; a
+two-arrival handoff hands finished loads back; failures retried after `VIRTUAL_TEXTURE_RETRY_FRAMES` (30), given up after
+`VIRTUAL_TEXTURE_MAXIMUM_FAILURES` (3) — a texture whose tail is given up becomes TAIL_FAILED, its requests dropped and its
+feedback ignored; uploads coarse first (a tile waits for its parent), within the upload budget and the sink's staging, into a
+slot acquired from the free list or by evicting the least recently used **leaf** (a resident tile with no resident child) unused
+for `VIRTUAL_TEXTURE_PROTECTED_FRAMES` (4); the entries mapping the tile's ancestor in its subtree remapped to it; a reserve of
+free slots kept (an update's loads, at most an eighth of the pool); the copy of this update written (`update mod copies`):
+**required runs** (records, initial fill, tails, eviction remaps, the bias) always, new tiles' runs within
+`page_table_bytes_per_frame`, runs closer than 16 words merged, values from the CPU mirror at write time, staged in chunks of
+256 KiB; states refreshed (READY once the tail is in every copy); the sink submitted. **Residency**: `usage(GPU)` = resident
+tiles' bytes; `shrink()` evicts least recently used leaves past their protection, keeps each pool at what it then holds
+(`limit`) and raises the mip bias once per update (≤ `MAXIMUM_VIRTUAL_TEXTURE_MIP_BIAS` 4); after `VIRTUAL_TEXTURE_RELAX_FRAMES`
+(120) updates without pressure the bias goes one step down and the pools grow by an eighth. Steady-state updates allocate
+nothing (every table sized at construction). Enumeration `VirtualTextureState`; handle `VirtualTextureHandle`; constants
+`MAXIMUM_VIRTUAL_TEXTURES` 2^16, `MAXIMUM_VIRTUAL_TEXTURE_LEVELS` 16, `MAXIMUM_VIRTUAL_TEXTURE_POOLS` 8, the page table's
+`VIRTUAL_TEXTURE_TABLE_HEADER_WORDS` 16 / `POOL_RECORD_WORDS` 8 / `RECORD_WORDS` 32 / `RECORD_LEVELS_WORD` 8, `VIRTUAL_PAGE_*`,
+`VIRTUAL_TEXTURE_MAXIMUM_READ_ALIGNMENT` 4096, `VIRTUAL_TEXTURE_RESOLVE_BUCKETS` 64.
+
+**GPU sinks shared** (the provider and the AssetManager on one sink): `GpuSink::submitted()` (the last fence a submission
+returned); `begin_frame()` with the frame it began last does nothing (Null, Simulated and Graphics sinks); the AssetManager
+expects `submitted() + 1` from its own submission instead of its last fence + 1 (which another user's submission broke).
+`SimulatedGpuSinkDescription::keep_texture_contents` + `SimulatedGpuSink::contents(GpuTextureHandle)` (2D textures of one
+level: blocks copied in, layer after layer) for the tests.
+
+Tests (gfx_assets_tests + 9, `VirtualTextureProviderTest`; gfx_assets_allocation_tests + 1): the formulas (feedback and entry
+fields, level tiles, ancestors within a texel of the tile's texels on four sizes); a texture READY only once its tail is in every
+one of three copies, the header, pool and texture records, every entry mapping the tail, usage; every level-0 tile of a texture
+whose ancestors clamp (257 texels across) streamed coarse to fine on four job threads from an unbuffered pack until all 34 tiles
+are resident — every copy checked after every update; two textures sweeping across a pool of 16 slots (inline from a mapped
+pack, on jobs from an unbuffered one: windows of 12 updates, on jobs until resolved within 5 s), every copy's every entry
+checked against the slot's bytes after every update, more than 20 evictions; damaged tiles retried and given up (a level-0
+tile: its parent mapped all along; a tail: TAIL_FAILED, its requests dropped); a removed texture's tiles evicted, its record
+cleared, its index and entries reused only after every copy; a governor's budget: protected tiles kept, then evicted, the pool
+kept at its size, the bias 1 then 2 in every copy, back to 0 after two relax periods; descriptions and textures refused (a sink
+without memory for the pool or the page tables leaves nothing alive); a sink shared with an AssetManager uploading meshes:
+both finish, no critical log; steady-state updates allocate nothing inline and on jobs. Mutation-checked: freed slots reused
+without the quarantine → "copy 0: slot 8 does not hold tile 0".
+
+Found by the tests (fixed): a prefetched tile that was requested meanwhile was installed as unused and evicted at once by the
+reserve (35 uploads for 34 tiles; now it counts as demanded); prefetches could take the reserve's slots (now they stop above
+it); requests of a texture whose tail was given up stayed for 60 updates (dropped at once now).
+
+**Deviations, for validation.**
+
+1. **The page table is a storage buffer of 32-bit words** (header, pool records, texture records, entries: one buffer for every
+   texture), one copy per frame in flight, written by copies of merged runs from staging — not an indirection image with a
+   texel per page per level and a buffer-to-image copy: shaders index it through the bindless storage-buffer array, no image
+   format limits the slot count (24 bits), and per-frame copies avoid reading what a copy writes without barriers.
+2. **Atlas pools only**: each pool's texture arrays are made whole at construction; shrinking gives back slots (`usage()`
+   counts resident tiles) but no device memory. The sparse pool is measured in AM6.3.
+3. **Feedback is the application's**: `submit_feedback()` takes entries the application read back; the feedback buffer, its
+   readback and the GLSL include are AM6.3's.
+4. **Scoring without distance**: demand is how many feedback entries named a tile (coverage), decayed, weighted by level and age;
+   the provider knows no camera.
+5. **Tiles do not go through the AssetManager's pipeline** as HIGH requests: tiles are not assets — the provider reads them with
+   positional reads on its own jobs and uploads them through the sink, within its own budgets (loads, bytes, page-table bytes).
+6. **The tail is one tile** (the tail level's), sampled at that level; blending between levels is the shaders' (AM6.3).
+7. **The quarantine is one update longer than the minimum**: a slot is reused once every copy was written after the eviction
+   (reusing it when every copy but the one being written has is also safe, as a mutation showed: the tests cannot tell).

@@ -172,6 +172,7 @@ struct GraphicsGpuSink::State
     CommandBuffer* recording = nullptr;
     std::vector<std::uint32_t> touched{};
     std::uint32_t region = 0;
+    std::optional<std::uint64_t> frame{};
     std::uint64_t region_used = 0;
     bool region_usable = true;
     std::uint64_t submitted = 0;
@@ -381,8 +382,14 @@ GraphicsGpuSink::capabilities() const noexcept -> GpuSinkCapabilities
 void
 GraphicsGpuSink::begin_frame(std::uint64_t frame) noexcept
 {
-    // A recording left open goes first; then this frame's region, reused only when its last copies completed.
+    // A recording left open goes first; then this frame's region, reused only when its last copies completed. The frame
+    // begun last again: nothing (several users of the sink each begin the frame).
     State& state = *m_state;
+    if (state.frame == frame)
+    {
+        return;
+    }
+    state.frame = frame;
     if (state.recorder)
     {
         static_cast<void>(submit());
@@ -666,6 +673,12 @@ auto
 GraphicsGpuSink::completed() const noexcept -> GpuFence
 {
     return GpuFence{m_state->refresh_completed()};
+}
+
+auto
+GraphicsGpuSink::submitted() const noexcept -> GpuFence
+{
+    return GpuFence{m_state->submitted};
 }
 
 auto

@@ -57,8 +57,13 @@ NullGpuSink::capabilities() const noexcept -> GpuSinkCapabilities
 }
 
 void
-NullGpuSink::begin_frame([[maybe_unused]] std::uint64_t frame) noexcept
+NullGpuSink::begin_frame(std::uint64_t frame) noexcept
 {
+    if (m_frame == frame)
+    {
+        return;
+    }
+    m_frame = frame;
     m_staging_used = 0;
 }
 
@@ -179,6 +184,12 @@ NullGpuSink::completed() const noexcept -> GpuFence
 }
 
 auto
+NullGpuSink::submitted() const noexcept -> GpuFence
+{
+    return GpuFence{m_fence};
+}
+
+auto
 NullGpuSink::statistics() const noexcept -> GpuSinkStatistics
 {
     return m_statistics;
@@ -197,6 +208,7 @@ struct SimulatedGpuSink::State
         bool texture = false;
         std::uint64_t bytes = 0;
         std::vector<std::byte> contents{};
+        GpuTextureDescription texture_description{}; // name dropped: only sizes and the format
     };
 
     /// A destruction waiting for @p fence.
@@ -222,6 +234,7 @@ struct SimulatedGpuSink::State
     std::vector<std::byte> staging{};
     std::vector<std::uint64_t> region_fences{};
     std::uint64_t frame = 0;
+    bool frame_begun = false;
     std::uint32_t region = 0;
     std::uint64_t region_used = 0;
     bool region_usable = true;
@@ -246,7 +259,8 @@ struct SimulatedGpuSink::State
 
     /// A free object slot, or why there is none.
     [[nodiscard]] auto make(std::uint64_t bytes,
-                            bool texture) noexcept -> std::expected<std::pair<std::uint32_t, std::uint32_t>, AssetError>
+                            bool texture,
+                            const GpuTextureDescription& texture_description = {}) noexcept -> std::expected<std::pair<std::uint32_t, std::uint32_t>, AssetError>
     {
         ++creations;
         if (description.fail_every_creation != 0 && creations % description.fail_every_creation == 0)
@@ -280,7 +294,11 @@ struct SimulatedGpuSink::State
         object.destroying = false;
         object.texture = texture;
         object.bytes = bytes;
-        if (description.keep_buffer_contents && !texture)
+        object.texture_description = texture_description;
+        object.texture_description.name = {};
+        const bool kept_texture = description.keep_texture_contents && texture && texture_description.depth == 1 && texture_description.mip_levels == 1 &&
+                                  texture_format_block(texture_description.format).bytes != 0;
+        if ((description.keep_buffer_contents && !texture) || kept_texture)
         {
             try
             {
@@ -375,6 +393,11 @@ SimulatedGpuSink::begin_frame(std::uint64_t frame) noexcept
     // Submissions due by this frame complete; destructions they allowed run; this frame's staging region is reused only
     // when the copies of its last frame completed (otherwise the frame has no staging: the GPU is behind).
     State& state = *m_state;
+    if (state.frame_begun && state.frame == frame)
+    {
+        return;
+    }
+    state.frame_begun = true;
     state.frame = frame;
     std::erase_if(state.submissions,
                   [&](const State::Submission& submission)
@@ -416,7 +439,7 @@ SimulatedGpuSink::create_texture(const GpuTextureDescription& description) noexc
         ++m_state->statistics.creation_failures;
         return std::unexpected(AssetError{.code = AssetErrorCode::UPLOAD_FAILED, .message = "a texture of 0 texels"});
     }
-    const auto made = m_state->make(texture_bytes(description), true);
+    const auto made = m_state->make(texture_bytes(description), true, description);
     if (!made)
     {
         return std::unexpected(made.error());
@@ -476,7 +499,7 @@ SimulatedGpuSink::copy_to_buffer(const StagingAllocation& source,
 void
 SimulatedGpuSink::copy_to_texture(const StagingAllocation& source,
                                   GpuTextureHandle destination,
-                                  [[maybe_unused]] const GpuTextureRegion& region) noexcept
+                                  const GpuTextureRegion& region) noexcept
 {
     State& state = *m_state;
     State::Object* object = state.find(destination.index(handle_key()), destination.generation(handle_key()), true);
@@ -484,6 +507,31 @@ SimulatedGpuSink::copy_to_texture(const StagingAllocation& source,
     {
         ++state.statistics.misuses;
         return;
+    }
+    if (!object->contents.empty())
+    {
+        // Rows of whole blocks into the layer's rows of blocks; a region outside the texture, not on block boundaries, or
+        // larger than the staging is a misuse (nothing copied).
+        const GpuTextureDescription& texture = object->texture_description;
+        const TextureFormatBlock block = texture_format_block(texture.format);
+        const std::uint64_t blocks_across = (std::uint64_t{texture.width} + block.width - 1) / block.width;
+        const std::uint64_t layer_bytes = texture_level_bytes(texture.format, texture.width, texture.height);
+        const std::uint64_t rows = (std::uint64_t{region.height} + block.height - 1) / block.height;
+        const std::uint64_t row_bytes = (std::uint64_t{region.width} + block.width - 1) / block.width * block.bytes;
+        const bool inside = region.mip_level == 0 && region.z == 0 && region.depth == 1 && region.layer < texture.layers &&
+                            std::uint64_t{region.x} + region.width <= texture.width && std::uint64_t{region.y} + region.height <= texture.height &&
+                            region.x % block.width == 0 && region.y % block.height == 0 && rows * row_bytes <= source.bytes.size();
+        if (!inside)
+        {
+            ++state.statistics.misuses;
+            return;
+        }
+        for (std::uint64_t row = 0; row < rows; ++row)
+        {
+            const std::uint64_t at = region.layer * layer_bytes + ((region.y / block.height + row) * blocks_across + region.x / block.width) * block.bytes;
+            std::ranges::copy(source.bytes.subspan(static_cast<std::size_t>(row * row_bytes), static_cast<std::size_t>(row_bytes)),
+                              object->contents.begin() + static_cast<std::ptrdiff_t>(at));
+        }
     }
     ++state.statistics.copies;
     state.statistics.bytes_copied += source.bytes.size();
@@ -522,6 +570,12 @@ SimulatedGpuSink::completed() const noexcept -> GpuFence
 }
 
 auto
+SimulatedGpuSink::submitted() const noexcept -> GpuFence
+{
+    return GpuFence{m_state->fence};
+}
+
+auto
 SimulatedGpuSink::statistics() const noexcept -> GpuSinkStatistics
 {
     return m_state->statistics;
@@ -531,6 +585,13 @@ auto
 SimulatedGpuSink::contents(GpuBufferHandle buffer) const noexcept -> std::span<const std::byte>
 {
     State::Object* object = m_state->find(buffer.index(handle_key()), buffer.generation(handle_key()), false);
+    return object != nullptr ? std::span<const std::byte>{object->contents} : std::span<const std::byte>{};
+}
+
+auto
+SimulatedGpuSink::contents(GpuTextureHandle texture) const noexcept -> std::span<const std::byte>
+{
+    State::Object* object = m_state->find(texture.index(handle_key()), texture.generation(handle_key()), true);
     return object != nullptr ? std::span<const std::byte>{object->contents} : std::span<const std::byte>{};
 }
 

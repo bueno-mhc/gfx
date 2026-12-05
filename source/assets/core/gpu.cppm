@@ -10,6 +10,10 @@
 /// types' upload() and release_gpu(), submit() and completed()). Handles it gives are valid until destroyed; destroy()
 /// takes effect once every submission made before it has completed on the GPU.
 ///
+/// **Several users.** The asset manager and a VirtualTextureProvider may share a sink: each calls begin_frame() with the
+/// frame (the second call of a frame does nothing) and submits its own copies (submit() follows submitted(), whoever
+/// submitted last).
+///
 /// An uploadable asset type:
 /// @code
 /// struct Mesh
@@ -189,6 +193,7 @@ public:
     [[nodiscard]] virtual auto capabilities() const noexcept -> GpuSinkCapabilities = 0;
 
     /// @brief A new frame: the staging of frames whose copies completed is reused, destructions the GPU is done with run.
+    ///        Calling it again with the frame it began last does nothing (several users of one sink each begin the frame).
     virtual void begin_frame(std::uint64_t frame) noexcept = 0;
 
     /// @brief Makes a buffer, or says why it cannot (OUT_OF_MEMORY, LIMIT_EXCEEDED, UPLOAD_FAILED).
@@ -224,6 +229,9 @@ public:
 
     /// @brief The last fence passed.
     [[nodiscard]] virtual auto completed() const noexcept -> GpuFence = 0;
+
+    /// @brief The last fence submit() returned (0 before the first submission): the next submission's fence is one more.
+    [[nodiscard]] virtual auto submitted() const noexcept -> GpuFence = 0;
 
     /// @brief What it did.
     [[nodiscard]] virtual auto statistics() const noexcept -> GpuSinkStatistics = 0;
@@ -394,11 +402,13 @@ public:
                          const GpuTextureRegion& region) noexcept override;
     [[nodiscard]] auto submit() noexcept -> GpuFence override;
     [[nodiscard]] auto completed() const noexcept -> GpuFence override;
+    [[nodiscard]] auto submitted() const noexcept -> GpuFence override;
     [[nodiscard]] auto statistics() const noexcept -> GpuSinkStatistics override;
 
 private:
     std::vector<std::byte> m_staging{};
     std::uint64_t m_staging_used = 0;
+    std::optional<std::uint64_t> m_frame{};
     std::uint32_t m_next_object = 0;
     std::uint64_t m_fence = 0;
     bool m_recorded = false;
@@ -415,6 +425,7 @@ struct SimulatedGpuSinkDescription
     std::uint64_t memory_bytes = 0;                                    ///< GPU memory (0: no limit); more: OUT_OF_MEMORY.
     std::uint32_t fail_every_creation = 0;                             ///< Every Nth creation fails with UPLOAD_FAILED (0: none).
     bool keep_buffer_contents = false;                                 ///< Buffers keep the bytes copied into them (tests read them back).
+    bool keep_texture_contents = false;                                ///< 2D textures of one level keep the blocks copied into them.
 };
 
 /// @brief A sink without a GPU that behaves like one in time and limits (see the file's description). Records misuse
@@ -441,10 +452,16 @@ public:
                          const GpuTextureRegion& region) noexcept override;
     [[nodiscard]] auto submit() noexcept -> GpuFence override;
     [[nodiscard]] auto completed() const noexcept -> GpuFence override;
+    [[nodiscard]] auto submitted() const noexcept -> GpuFence override;
     [[nodiscard]] auto statistics() const noexcept -> GpuSinkStatistics override;
 
     /// @brief The bytes copied into @p buffer so far (keep_buffer_contents only; empty otherwise or when it does not exist).
     [[nodiscard]] auto contents(GpuBufferHandle buffer) const noexcept -> std::span<const std::byte>;
+
+    /// @brief The blocks copied into @p texture so far (keep_texture_contents, textures of depth 1 and one mip level only;
+    ///        empty otherwise): layer after layer, each its rows of blocks (texture_level_bytes() of a layer) — the bytes a
+    ///        copy into the whole of every layer would read.
+    [[nodiscard]] auto contents(GpuTextureHandle texture) const noexcept -> std::span<const std::byte>;
 
     /// @brief Whether @p buffer exists (made and not yet destroyed by the GPU's progress).
     [[nodiscard]] auto exists(GpuBufferHandle buffer) const noexcept -> bool;

@@ -1717,7 +1717,8 @@ struct AssetManager::State : private HandleIssuer
         }
         PROFILE_SCOPE("Assets: upload");
         GpuUploadContext context{*sink, now, configuration.budgets.upload_bytes_per_frame};
-        const std::uint64_t expected_fence = last_fence + 1;
+        // Another user of the sink (a VirtualTextureProvider) may have submitted since: the next fence follows the sink's.
+        const std::uint64_t expected_fence = sink->submitted().value + 1;
         bool recorded = false;
         std::uint32_t calls = 0;
         std::uint32_t index = lists[LIST_UPLOAD].head;

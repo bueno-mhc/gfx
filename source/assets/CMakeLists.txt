@@ -63,6 +63,7 @@ target_sources(gfx_assets
             types/audio_stream.cppm
             types/physics_data.cppm
             types/virtual_texture.cppm
+            virtual_texture/provider.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -83,6 +84,7 @@ target_sources(gfx_assets
         types/audio_stream.cpp
         types/physics_data.cpp
         types/virtual_texture.cpp
+        virtual_texture/provider.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
         types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis

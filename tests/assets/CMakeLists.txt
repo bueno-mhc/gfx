@@ -8,6 +8,7 @@ gfx_add_test(gfx_assets_tests
         pipeline_test.cpp
         residency_test.cpp
         reload_test.cpp
+        virtual_texture_provider_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
 
