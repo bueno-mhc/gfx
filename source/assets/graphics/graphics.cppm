@@ -1,7 +1,8 @@
 /// @file graphics.cppm
 /// @brief `import gfx.assets.graphics;` — the asset libraries' bridge to the graphics library: GraphicsGpuSink, the GpuSink
 ///        of gfx::assets over a gfx Device. Asset types upload through it as through any sink; the renderer then finds
-///        their gfx objects (buffer(), image(), view() and their bindless indices) from the handles the types keep.
+///        their gfx objects (buffer(), image(), view() and their bindless indices) from the handles the types keep. And
+///        VirtualTextureFeedbackReadback, the buffers virtual-texture feedback is written to and read back from (AM6.3).
 ///
 /// @code
 /// GraphicsGpuSink sink{{.device = &device, .queue_type = QueueType::TRANSFER}};
@@ -85,6 +86,9 @@ public:
     [[nodiscard]] auto submitted() const noexcept -> GpuFence override;
     [[nodiscard]] auto statistics() const noexcept -> GpuSinkStatistics override;
 
+    /// @brief The bindless sampled-image index of @p texture's view (0 when it does not exist).
+    [[nodiscard]] auto shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t override;
+
     /// @brief The gfx buffer @p buffer names (nullptr when it does not exist).
     [[nodiscard]] auto buffer(GpuBufferHandle buffer) const noexcept -> Buffer*;
 
@@ -100,6 +104,107 @@ public:
 
     /// @brief The queue copies run on.
     [[nodiscard]] auto queue() const noexcept -> Queue&;
+
+private:
+    struct State;
+
+private:
+    std::unique_ptr<State> m_state;
+};
+
+/// @brief How a VirtualTextureFeedbackReadback is made.
+struct VirtualTextureFeedbackDescription
+{
+    Device* device = nullptr;                                     ///< Where its buffers are made (required; outlives it).
+    std::uint32_t capacity = 1U << 14U;                           ///< Entries a frame's shaders write at most (more are counted, not written).
+    std::uint32_t frames_in_flight = 2;                           ///< Buffer pairs: frame n uses pair n % frames_in_flight.
+    std::string_view debug_name = "virtual texture feedback";     ///< Prefix of its buffers' debug names.
+};
+
+/// @brief The feedback buffers shaders append to (gfx_virtual_texture_feedback() of gfx/assets/virtual_texture.glsl) and their
+///        readback, one pair per frame in flight: a device-local storage buffer (four header words — the entries appended,
+///        also past the capacity, the capacity, two reserved — then two words per entry: docs/asset-formats.md
+///        "Virtual-texture feedback buffers") and a host-readable copy.
+///
+/// @code
+/// VirtualTextureFeedbackReadback feedback{{.device = &device, .capacity = 16384, .frames_in_flight = 2}};
+/// // frame n, after waiting for frame n − 2 (FrameTimeline):
+/// provider.submit_feedback(feedback.entries(n - 2));     // what frame n − 2's shaders asked for
+/// provider.update(n);
+/// feedback.record_reset(recorder, n);                     // before the frame's shaders
+/// ...                                                     // shaders: gfx_virtual_texture_feedback(feedback.shader_index(n), tile)
+/// feedback.record_readback(recorder, n);                  // after them
+/// @endcode
+///
+/// The pair of frame n is reused by frame n + frames_in_flight: record_reset() of a frame only once the frame that used its pair
+/// before completed, and read entries() of a frame after its commands completed and before its pair is reset. The readback
+/// copies the whole buffer (header + capacity × 8 bytes). Threading: one thread at a time.
+class VirtualTextureFeedbackReadback
+{
+public:
+    /// @throws AssetManagerError (VIRTUAL_TEXTURE) when the description cannot work; graphics errors propagate.
+    explicit VirtualTextureFeedbackReadback(VirtualTextureFeedbackDescription description);
+    ~VirtualTextureFeedbackReadback();
+
+    VirtualTextureFeedbackReadback(const VirtualTextureFeedbackReadback&) = delete;
+    auto operator=(const VirtualTextureFeedbackReadback&) -> VirtualTextureFeedbackReadback& = delete;
+
+    /// @brief The bindless storage-buffer index frame @p frame's shaders append to.
+    [[nodiscard]] auto shader_index(std::uint64_t frame) const noexcept -> std::uint32_t;
+
+    /// @brief The device buffer frame @p frame's shaders append to.
+    [[nodiscard]] auto buffer(std::uint64_t frame) const noexcept -> BufferHandle;
+
+    /// @brief The host-readable buffer frame @p frame's feedback is copied into.
+    [[nodiscard]] auto readback_buffer(std::uint64_t frame) const noexcept -> BufferHandle;
+
+    /// @brief Entries a frame's shaders write at most.
+    [[nodiscard]] auto capacity() const noexcept -> std::uint32_t;
+
+    /// @brief Buffer pairs.
+    [[nodiscard]] auto frames_in_flight() const noexcept -> std::uint32_t;
+
+    /// @brief Bytes of each buffer (header and entries).
+    [[nodiscard]] auto buffer_bytes() const noexcept -> std::uint64_t;
+
+    /// @brief Records, before frame @p frame's shaders: its buffer's header written (no entries, the capacity), then made
+    ///        visible to shaders of any stage.
+    template<QueueType Type>
+        requires (has_any(Recorder<Type>::CAPABILITIES, QueueCapability::TRANSFER))
+    void record_reset(Recorder<Type>& recorder,
+                      std::uint64_t frame)
+    {
+        const BufferHandle device = buffer(frame);
+        recorder.fill_buffer(device, 0, sizeof(std::uint32_t), 0);
+        recorder.fill_buffer(device, sizeof(std::uint32_t), sizeof(std::uint32_t), capacity());
+        const std::array barriers{buffer_barrier(device, ResourceState::TRANSFER_DESTINATION, ResourceState::SHADER_STORAGE_READ_WRITE)};
+        recorder.barrier(BarrierBatch{.buffer_barriers = barriers});
+    }
+
+    /// @brief Records, after frame @p frame's shaders: its buffer copied into its host-readable buffer, then made visible to
+    ///        the CPU.
+    template<QueueType Type>
+        requires (has_any(Recorder<Type>::CAPABILITIES, QueueCapability::TRANSFER))
+    void record_readback(Recorder<Type>& recorder,
+                         std::uint64_t frame)
+    {
+        const BufferHandle device = buffer(frame);
+        const BufferHandle host = readback_buffer(frame);
+        const std::array before{buffer_barrier(device, ResourceState::SHADER_STORAGE_READ_WRITE, ResourceState::TRANSFER_SOURCE)};
+        recorder.barrier(BarrierBatch{.buffer_barriers = before});
+        const std::array regions{BufferCopyRegion{.size = buffer_bytes()}};
+        recorder.copy_buffer(device, host, regions);
+        const std::array after{buffer_barrier(host, ResourceState::TRANSFER_DESTINATION, ResourceState::HOST_READ)};
+        recorder.barrier(BarrierBatch{.buffer_barriers = after});
+    }
+
+    /// @brief The entries frame @p frame's shaders wrote (at most capacity()), once its commands completed: valid until the
+    ///        frame's pair is reset.
+    [[nodiscard]] auto entries(std::uint64_t frame) -> std::span<const VirtualTextureFeedback>;
+
+    /// @brief The entries frame @p frame's shaders appended, also those past the capacity (dropped), once its commands
+    ///        completed.
+    [[nodiscard]] auto appended(std::uint64_t frame) -> std::uint32_t;
 
 private:
     struct State;

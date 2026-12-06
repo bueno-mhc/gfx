@@ -1,0 +1,121 @@
+#version 460
+// Test shader of gfx/assets/virtual_texture.glsl (tests/assets/virtual_texture_gpu_test.cpp). Modes:
+//   0  exact reads: probe i = (texture, level, texel x, texel y); results 8 words: valid | mapped level << 8 | array layer
+//      << 16, slot corner x | y << 16, local x | y << 16, layer 0's texel (packUnorm4x8), layer 1's texel, wanted tile x | y
+//      << 16, wanted level, 0.
+//   1  bilinear samples: probe i = (texture, level, u bits, v bits); results 8 words: layer 0's color (4 floats), valid,
+//      mapped level, local x bits, local y bits.
+//   2  a pixel grid: pixel (x, y) of width × height samples uv = ((x, y) + 0.5) / (width, height) × scale + offset at the
+//      level of detail gfx_virtual_texture_lod() gives for its footprint (bias included) plus `lod`, writes feedback on its
+//      turn (period × period squares); result 1 word: valid | mapped level << 8 | level << 16.
+//   3  trilinear samples: probe i = (texture, lod bits, u bits, v bits); results 8 words: layer 0's color, valid, mapped
+//      level of the finer level, level wanted, 0.
+#extension GL_GOOGLE_include_directive : require
+
+#include "gfx/assets/virtual_texture.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 3, std430) readonly buffer Probes
+{
+    uvec4 probes[];
+} probe_buffers[];
+
+layout(set = 0, binding = 3, std430) buffer Results
+{
+    uint words[];
+} result_buffers[];
+
+layout(push_constant) uniform Push
+{
+    uint table;
+    uint probes;
+    uint results;
+    uint feedback;
+    uint sampler_index;
+    uint mode;
+    uint count;
+    uint frame;
+    uint period;
+    uint texture;
+    uint width;
+    uint height;
+    float lod;
+    float scale;
+    vec2 offset;
+} push;
+
+void write_word(uint index, uint value)
+{
+    result_buffers[push.results].words[index] = value;
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= push.count)
+    {
+        return;
+    }
+    if (push.mode == 0u)
+    {
+        uvec4 probe = probe_buffers[push.probes].probes[index];
+        GfxVirtualTile tile = gfx_virtual_texture_locate_texel(push.table, probe.x, uvec2(probe.z, probe.w), int(probe.y));
+        uint base = index * 8u;
+        write_word(base + 0u, (tile.valid ? 1u : 0u) | (tile.mapped_level << 8u) | (tile.layer << 16u));
+        write_word(base + 1u, tile.corner.x | (tile.corner.y << 16u));
+        write_word(base + 2u, uint(tile.local.x) | (uint(tile.local.y) << 16u));
+        write_word(base + 3u, packUnorm4x8(gfx_virtual_texture_fetch(push.table, tile, 0u, push.sampler_index)));
+        write_word(base + 4u, packUnorm4x8(gfx_virtual_texture_fetch(push.table, tile, 1u, push.sampler_index)));
+        write_word(base + 5u, tile.tile.x | (tile.tile.y << 16u));
+        write_word(base + 6u, tile.level);
+        write_word(base + 7u, 0u);
+    }
+    else if (push.mode == 1u)
+    {
+        uvec4 probe = probe_buffers[push.probes].probes[index];
+        GfxVirtualTile tile = gfx_virtual_texture_locate(push.table, probe.x, vec2(uintBitsToFloat(probe.z), uintBitsToFloat(probe.w)), int(probe.y));
+        vec4 color = gfx_virtual_texture_sample_tile(push.table, tile, 0u, push.sampler_index);
+        uint base = index * 8u;
+        write_word(base + 0u, floatBitsToUint(color.r));
+        write_word(base + 1u, floatBitsToUint(color.g));
+        write_word(base + 2u, floatBitsToUint(color.b));
+        write_word(base + 3u, floatBitsToUint(color.a));
+        write_word(base + 4u, tile.valid ? 1u : 0u);
+        write_word(base + 5u, tile.mapped_level);
+        write_word(base + 6u, floatBitsToUint(tile.local.x));
+        write_word(base + 7u, floatBitsToUint(tile.local.y));
+    }
+    else if (push.mode == 2u)
+    {
+        uvec2 pixel = uvec2(index % push.width, index / push.width);
+        vec2 delta = push.scale / vec2(float(push.width), float(push.height));
+        vec2 uv = (vec2(pixel) + 0.5) * delta + push.offset;
+        // The level of detail as a fragment shader's derivatives would give it (uv changes by `delta` a pixel), bias included.
+        float lod = gfx_virtual_texture_lod(push.table, push.texture, vec2(delta.x, 0.0), vec2(0.0, delta.y)) + push.lod;
+        GfxVirtualTile wanted;
+        vec4 color = gfx_virtual_texture_sample(push.table, push.texture, 0u, push.sampler_index, uv, lod, wanted);
+        if (gfx_virtual_texture_feedback_turn(pixel, push.frame, push.period))
+        {
+            gfx_virtual_texture_feedback(push.feedback, wanted);
+        }
+        // The color keeps the sample from being optimized away (alpha of the test textures is never 2).
+        write_word(index, (wanted.valid ? 1u : 0u) | (wanted.mapped_level << 8u) | (wanted.level << 16u) | (color.a == 2.0 ? 0x80000000u : 0u));
+    }
+    else
+    {
+        uvec4 probe = probe_buffers[push.probes].probes[index];
+        GfxVirtualTile wanted;
+        vec4 color = gfx_virtual_texture_sample(push.table, probe.x, 0u, push.sampler_index, vec2(uintBitsToFloat(probe.z), uintBitsToFloat(probe.w)),
+                                                uintBitsToFloat(probe.y), wanted);
+        uint base = index * 8u;
+        write_word(base + 0u, floatBitsToUint(color.r));
+        write_word(base + 1u, floatBitsToUint(color.g));
+        write_word(base + 2u, floatBitsToUint(color.b));
+        write_word(base + 3u, floatBitsToUint(color.a));
+        write_word(base + 4u, wanted.valid ? 1u : 0u);
+        write_word(base + 5u, wanted.mapped_level);
+        write_word(base + 6u, wanted.level);
+        write_word(base + 7u, 0u);
+    }
+}

@@ -1718,6 +1718,7 @@ VirtualTextureProvider::VirtualTextureProvider(VirtualTextureProviderDescription
                                                                            .height = pool.description.slots_down * pool.stored,
                                                                            .layers = pool.description.array_layers,
                                                                            .format = pool.description.formats[layer],
+                                                                           .flags = GpuTextureFlag::ARRAY,
                                                                            .name = name});
             if (!texture)
             {
@@ -1725,6 +1726,8 @@ VirtualTextureProvider::VirtualTextureProvider(VirtualTextureProviderDescription
                 throw problem(OPERATION, std::format("pool {} layer {}: {}", index, layer, texture.error().message), "make the pool smaller, or give the sink more memory");
             }
             pool.textures[layer] = *texture;
+            const std::uint32_t record = VIRTUAL_TEXTURE_TABLE_HEADER_WORDS + static_cast<std::uint32_t>(index) * VIRTUAL_TEXTURE_POOL_RECORD_WORDS;
+            state.mirror[record + VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD + layer] = sink.shader_index(*texture);
         }
     }
     for (std::uint32_t copy = 0; copy < state.copies; ++copy)

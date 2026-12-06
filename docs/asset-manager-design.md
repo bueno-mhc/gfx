@@ -1590,3 +1590,85 @@ it); requests of a texture whose tail was given up stayed for 60 updates (droppe
 6. **The tail is one tile** (the tail level's), sampled at that level; blending between levels is the shaders' (AM6.3).
 7. **The quarantine is one update longer than the minimum**: a slot is reused once every copy was written after the eviction
    (reusing it when every copy but the one being written has is also safe, as a mutation showed: the tests cannot tell).
+
+### AM6.3 as built (2026-12-05): sampling on the GPU, feedback readback, the sparse pool measured
+
+**Built.** The GLSL include **`gfx/assets/virtual_texture.glsl`** (source/assets/virtual_texture/shaders/include; cache variable
+`GFX_ASSETS_SHADER_INCLUDE_DIRECTORY` for `gfx_add_shaders()`; functions in docs/asset-formats.md "The GLSL include"): aliases of
+the graphics library's bindless bindings (pools as `texture2DArray`, samplers, the page table read-only, the feedback buffers);
+the page table's constants spelled as `#define`s; `gfx_virtual_texture_record()`, `gfx_virtual_level_size/tiles()`,
+`gfx_virtual_tile_ancestor()` (the C++ formula); **`gfx_virtual_texture_locate()`** (uv wrapped or clamped by the texture's
+address mode, level clamped, the wanted tile's entry followed to the slot of the tile it maps, the position read in the mapped
+tile at that level's scale) and `gfx_virtual_texture_locate_texel()` (an integer texel; an ancestor's texel = the texel halved
+per level, clamped); `gfx_virtual_texture_sample_tile()` (bilinear: `textureLod` of the pool's array, level 0) and
+`gfx_virtual_texture_fetch()`; `gfx_virtual_texture_lod()` (footprint in level 0's texels from `dFdx`/`dFdy`, plus the mip
+bias); **`gfx_virtual_texture_sample()`** (trilinear between the levels below and above the lod; `out` the finer level's tile for
+feedback); `gfx_virtual_texture_feedback()` (atomic append, counted always, written below the capacity) and
+`gfx_virtual_texture_feedback_turn()` (one pixel of each period × period square a frame, in turn). The sampler: linear,
+CLAMP_TO_EDGE, no mip levels — a slot's border holds what filtering reads past the core, so samples are seamless.
+
+**`VirtualTextureFeedbackReadback`** (gfx.assets.graphics, graphics/virtual_texture_feedback.cpp): per frame in flight a
+device-local storage buffer (header: appended, capacity, two reserved; then the entries — docs/asset-formats.md
+"Virtual-texture feedback buffers") and a host-readable copy; `shader_index(frame)`, `buffer()`, `readback_buffer()`;
+templates `record_reset(Recorder<Q>&, frame)` (count 0, capacity, barrier to shader read/write) and `record_readback()`
+(barrier, whole-buffer copy, barrier to host read); `entries(frame)` (at most the capacity, in place in the mapped memory) and
+`appended(frame)`. **The page table's pool records grew to 16 words**: words 8–11 hold each layer's texture array as shaders
+reach it, from the new **`GpuSink::shader_index(GpuTextureHandle)`** (virtual, 0 by default; GraphicsGpuSink: the view's
+bindless sampled-image index; SimulatedGpuSink: the slot + 1) — so one call samples any layer from (table, texture). New
+**`GpuTextureFlag::ARRAY`**: the graphics sink views a texture of one layer as an array (the provider's pools set it: the
+include samples every pool as `texture2DArray`). Constants `VIRTUAL_TEXTURE_POOL_RECORD_WORDS` 16 (was 8),
+`VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD` 8, `VIRTUAL_TEXTURE_FEEDBACK_HEADER_WORDS` 4.
+
+Tests (new executable **gfx_virtual_texture_gpu_tests**: gfx::assets_graphics + gfx::asset_import, test shader
+virtual_texture_probe.comp, every GPU, validation layers; + 1 check in VirtualTextureProviderTest of the shader indices):
+**exact reads** — a 300 × 200 texture of two layers (RGBA8, RG8) in a pool of two array layers, 280 probes (every tile's corners,
+random texels, texels past each level's edge) read after every update while level 2, 1 then 0 stream in: each read's slot, array
+layer, corner, position, tile and both layers' texels equal the CPU's computation from the provider's entry (its tile or the
+ancestor holding it) and the tile's bytes; **filtered samples** — two textures cooked by `cook_virtual_texture()` from noise
+(neighboring texels unrelated: a texel read from the wrong place shows), 300 × 200 CLAMP and 512 × 256 WRAP, bilinear samples at
+random places and around every tile seam of every level against the CPU's bilinear filtering of the levels
+`export_virtual_texture()` rebuilds: with the tails alone (every sample falls back to the last level) and with every tile
+resident; trilinear samples against the CPU's mix of both levels — largest error 0.47/255 (Intel) and 0.94/255 (RTX 5060), the
+sampler's fixed-point weights; **feedback** — a 512 × 384 grid of pixels at one texel a pixel, one pixel of each 8 × 8 square
+appending feedback a frame (3072 entries, read back and given to the provider the next frame), until every pixel samples level 0
+(4 updates; the 48 level-0 tiles all fed back); memory pressure raises the bias and every pixel then asks for level 1; a readback
+of 100 entries counts 3072 and holds 100; the single-layer pool's views are arrays; the include's `#define`s against the
+library's constants. Mutation-checked: the slot corner without its border, the fallback texel not halved, WRAP clamped, the bias
+not added, the ARRAY flag ignored — each fails a test; the feedback capacity check does not (writes past the buffer's end are
+dropped by robust buffer access: nothing for a test to see).
+
+**The sparse pool, measured** (`Gpu/VirtualTextureSparseMeasurementTest.SparsePoolsAgainstAtlasPools`: texture arrays the size
+of a 16 × 16 pool of tiles of 128, four layers):
+
+| GPU | Format | Sparse tile | Pages a 136-texel slot touches | Bytes bound per slot / slot's bytes | Binding a page |
+|---|---|---|---|---|---|
+| Intel RaptorLake-S | RGBA8 | 128 × 128 (64 KiB) | 4.00 | 3.5× | 16 µs |
+| Intel RaptorLake-S | BC7 | 256 × 256 (reported 64 × 64: blocks) | 2.25 | 8.0× | 18 µs |
+| RTX 5060 Laptop | RGBA8 | 128 × 128 (64 KiB) | 4.00 | 3.5× | 115 µs |
+| RTX 5060 Laptop | BC7 | 256 × 256 | 2.25 | 8.0× | 120 µs |
+
+Stored tiles of 136 texels do not line up with 64 KiB pages: a slot committed alone binds 2.25–4 pages, 3.5–8 times its bytes,
+and neighboring slots share pages, so a page is freed only when every slot on it is; tiles that match pages would need cores of
+120 texels (not a power of two: the cooker's tiles and the levels' halving) or borders kept apart. Binding takes 16–120 µs a page
+on the sparse queue. **Decision: atlas pools stay** (AM6.2's); a pool shrinks by giving back slots, not memory.
+
+Found: the Intel driver reports a compressed format's sparse granularity in blocks (64 × 64 BC7 blocks for a 64 KiB page),
+NVIDIA in texels (256 × 256): `SparseImageRequirements::tile_extent` passes the driver's value through, documented as texels
+(the measurement tells them apart by the page's bytes) — a follow-up for the graphics backend. A texture of one layer viewed as
+a 2D image and sampled as a `texture2DArray` through the bindless table works on both GPUs and draws no validation message (the
+layers check descriptors indexed at run time only with GPU-assisted validation): the sink's view type is checked directly.
+`buffer` is a GLSL keyword (a parameter name broke the shader build again).
+
+**Deviations, for validation.**
+
+1. **The pool records grew from 8 to 16 words** (AM6.2's layout) to hold each layer's shader index, with
+   `GpuSink::shader_index()` added: shaders sample any layer from (page table, texture), no per-pool binding table of the
+   application's.
+2. **The readback copies the whole feedback buffer** (16 + 8 × capacity bytes) every frame, not as many entries as were appended
+   (an indirect copy the graphics library does not have); 128 KiB a frame at the default capacity.
+3. **Trilinear filtering is two lookups** (two entries, two bilinear samples, mixed in the shader); no anisotropic filtering.
+4. **No sparse pools** (decision above); `GpuTextureFlag::SPARSE` stays refused by the graphics sink.
+5. **Sampled in compute shaders only in the tests**: fragment shaders use the same functions with their own derivatives
+   (`gfx_virtual_texture_lod(dFdx(uv), dFdy(uv))`); no windowed sample shows a virtual texture yet.
+6. **The feedback buffer of a frame is reused by frame + frames_in_flight** and read with `entries()` after the frame completed:
+   the application keeps that order (as with every per-frame resource); nothing checks it.

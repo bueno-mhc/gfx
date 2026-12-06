@@ -481,6 +481,7 @@ GraphicsGpuSink::create_texture(const GpuTextureDescription& description) noexce
     const Format format = *mapped;
     const bool cube = has_any(description.flags, GpuTextureFlag::CUBE);
     const bool volume = has_any(description.flags, GpuTextureFlag::VOLUME);
+    const bool array = has_any(description.flags, GpuTextureFlag::ARRAY);
     const std::uint32_t layers = std::max(1U, description.layers) * (cube ? 6U : 1U);
     State::Object& object = state.objects[index];
     try
@@ -498,7 +499,7 @@ GraphicsGpuSink::create_texture(const GpuTextureDescription& description) noexce
         const ImageViewType type = volume                    ? ImageViewType::THREE_DIMENSIONAL
                                    : cube && layers > 6      ? ImageViewType::CUBE_ARRAY
                                    : cube                    ? ImageViewType::CUBE
-                                   : layers > 1              ? ImageViewType::TWO_DIMENSIONAL_ARRAY
+                                   : layers > 1 || array     ? ImageViewType::TWO_DIMENSIONAL_ARRAY
                                                              : ImageViewType::TWO_DIMENSIONAL;
         object.view = state.device->create_image_view({.image = object.image->handle(), .type = type, .debug_name = name});
     }
@@ -706,6 +707,13 @@ GraphicsGpuSink::view(GpuTextureHandle texture) const noexcept -> ImageView*
 {
     const State::Object* object = m_state->find(texture.index(handle_key()), texture.generation(handle_key()), true);
     return object != nullptr ? object->view.get() : nullptr;
+}
+
+auto
+GraphicsGpuSink::shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t
+{
+    const ImageView* found = view(texture);
+    return found != nullptr ? found->sampled_index().value() : 0;
 }
 
 auto

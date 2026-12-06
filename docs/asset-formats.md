@@ -268,13 +268,14 @@ the application's jobs, each tile on its own: the same bytes on any number of th
 ## Virtual-texture page tables (GPU memory, `VirtualTextureProvider`)
 
 Not stored in files: the layout a `VirtualTextureProvider` writes into its page-table storage buffers and its pools, which
-the shaders read (the GLSL include of AM6.3 follows it). The provider keeps one copy of the buffer per frame in flight;
-update number *n* writes copy *n* mod copies, read by that frame. All words are 32-bit, little-endian.
+the shaders read through `gfx/assets/virtual_texture.glsl` (the include's constants are checked against the library's by a
+test). The provider keeps one copy of the buffer per frame in flight; update number *n* writes copy *n* mod copies, read by
+that frame. All words are 32-bit, little-endian.
 
 | Words | Content |
 |---|---|
 | 0–15 | header: [0] maximum textures, [1] pools, [2] first pool record word (16), [3] first texture record word, [4] first entry word, [5] mip bias, [6] copies, the rest 0 |
-| 16 – 16 + 8 × 8 − 1 | `MAXIMUM_VIRTUAL_TEXTURE_POOLS` (8) pool records of 8 words: slots across, slots down, array layers, stored tile size (core + 2 × border), core tile size, layers, atlas width, atlas height (0 for pools that do not exist) |
+| 16 – 16 + 8 × 16 − 1 | `MAXIMUM_VIRTUAL_TEXTURE_POOLS` (8) pool records of 16 words: slots across, slots down, array layers, stored tile size (core + 2 × border), core tile size, layers, atlas width, atlas height, then from word 8 (`VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD`) each layer's texture array as shaders reach it (`GpuSink::shader_index()`: the graphics sink's bindless sampled-image index), the rest 0 (0 for pools that do not exist) |
 | then | maximum textures × 32 words of texture records (all 0 while no texture holds the index): width, height, tile size, levels, pool, address, layers, its first entry word, then from word 8 one word per level: the entry word of the level's tile (0, 0) |
 | then | the entries: one word per tile per level of each texture, in the head's directory order (level, row, column), at the words its record names |
 
@@ -292,6 +293,38 @@ core texel (u, v) at its level is texel (border + u, border + v) of the slot.
 **Feedback** (written by the shaders, read back by the application, given to `submit_feedback()`): two words per entry — the
 texture's index (bits 0–15) and the level wanted (bits 16–23); the tile's column (bits 0–15) and row (bits 16–31) at that
 level.
+
+## Virtual-texture feedback buffers (GPU memory, `VirtualTextureFeedbackReadback`)
+
+The storage buffer `gfx_virtual_texture_feedback()` appends to, one per frame in flight, copied whole into a host-readable
+buffer after the frame's shaders: 32-bit words.
+
+| Words | Content |
+|---|---|
+| 0 | entries appended this frame (an atomic counter: also those past the capacity, which are not written) |
+| 1 | the capacity (entries the buffer holds; written by `record_reset()` with the count's 0) |
+| 2–3 | reserved (0) |
+| 4 + 2 *i*, 5 + 2 *i* | entry *i* (below the capacity): as **Feedback** above |
+
+## The GLSL include (`gfx/assets/virtual_texture.glsl`)
+
+Shaders add `GFX_ASSETS_SHADER_INCLUDE_DIRECTORY` to their include directories and `#include "gfx/assets/virtual_texture.glsl"`
+(`GL_GOOGLE_include_directive`); it declares aliases of the graphics library's bindless bindings (set 0: binding 0 as
+`texture2DArray`, 2 samplers, 3 the page table read-only and the feedback buffers) and enables `GL_EXT_nonuniform_qualifier`.
+
+| Function | What it does |
+|---|---|
+| `gfx_virtual_texture_locate(table, texture, uv, level)` | The tile wanted (level clamped to the texture's levels, uv wrapped or clamped by its address mode), its entry followed to the slot of the tile it maps (its own or the finest resident ancestor, `gfx_virtual_tile_ancestor()` = `virtual_tile_ancestor()`), the position read in it |
+| `gfx_virtual_texture_locate_texel(table, texture, texel, level)` | The same for an integer texel (clamped to the level; an ancestor's texel = the texel halved per level, clamped) |
+| `gfx_virtual_texture_sample_tile(table, tile, layer, sampler)` | Bilinear sample of a layer at a located tile (`textureLod` of the pool's array at level 0); 0 when nothing is mapped |
+| `gfx_virtual_texture_fetch(table, tile, layer, sampler)` | `texelFetch` at a located texel |
+| `gfx_virtual_texture_lod(table, texture, dFdx(uv), dFdy(uv))` | log2 of the larger footprint in level 0's texels, plus the provider's mip bias (header word 5) |
+| `gfx_virtual_texture_sample(table, texture, layer, sampler, uv, lod, out wanted)` | Trilinear between the levels below and above `lod` (bilinear on a whole level); `wanted` = the finer level's tile |
+| `gfx_virtual_texture_feedback(buffer, tile)` | Appends the tile wanted (counted always, written below the capacity) |
+| `gfx_virtual_texture_feedback_turn(pixel, frame, period)` | One pixel of each period × period square per frame, each in turn |
+
+The sampler filters linearly with CLAMP_TO_EDGE addressing and no mip levels: filtering never leaves a slot (the border holds
+what it reads past the core). No anisotropic filtering.
 
 ## Cooked meshes (`MeshAsset`)
 

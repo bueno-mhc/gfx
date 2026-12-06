@@ -116,4 +116,23 @@ if(TARGET gfx_assets_graphics)
     endif()
     target_compile_definitions(gfx_assets_graphics_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_assets_layer_directory}")
     target_include_directories(gfx_assets_graphics_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+
+    # Virtual textures on the GPU (AM6.3): textures cooked by gfx::asset_import, streamed by the provider into a
+    # GraphicsGpuSink, sampled through gfx/assets/virtual_texture.glsl by a test shader; the include's constants checked.
+    if(TARGET gfx_asset_import)
+        gfx_add_test(gfx_virtual_texture_gpu_tests
+            SOURCES virtual_texture_gpu_test.cpp
+            MODULES assets_test_support.cppm
+            LIBRARIES gfx::assets_graphics gfx::asset_import
+            GPU_TESTS ^Gpu/)
+        target_compile_definitions(gfx_virtual_texture_gpu_tests PRIVATE
+            GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_assets_layer_directory}"
+            GFX_TEST_VIRTUAL_TEXTURE_GLSL="${GFX_ASSETS_SHADER_INCLUDE_DIRECTORY}/gfx/assets/virtual_texture.glsl")
+        target_include_directories(gfx_virtual_texture_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+        gfx_add_shaders(gfx_virtual_texture_gpu_tests
+            MODULE gfx.tests.virtual_texture_shaders
+            NAMESPACE gfx::tests::virtual_texture_shaders
+            INCLUDE_DIRECTORIES ${GFX_ASSETS_SHADER_INCLUDE_DIRECTORY}
+            SHADERS shaders/virtual_texture_probe.comp)
+    endif()
 endif()

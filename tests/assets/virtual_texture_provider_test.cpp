@@ -361,6 +361,14 @@ TEST(VirtualTextureProviderTest, TexturesAreReadyOnceTheirTailIsInEveryCopy)
         const std::uint32_t pool_record = VIRTUAL_TEXTURE_TABLE_HEADER_WORDS;
         EXPECT_EQ((std::array{words[pool_record], words[pool_record + 1], words[pool_record + 2], words[pool_record + 3], words[pool_record + 4], words[pool_record + 5]}),
                   (std::array{4U, 4U, 1U, 72U, 64U, 2U}));
+        for (std::uint32_t layer = 0; layer < 2; ++layer)
+        {
+            // Each layer's texture array, as the sink names it to shaders.
+            const std::uint32_t image = words[pool_record + VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD + layer];
+            EXPECT_NE(image, 0U) << layer;
+            EXPECT_EQ(image, sink.shader_index(provider.pool_texture(0, layer))) << layer;
+        }
+        EXPECT_EQ(words[pool_record + VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD + 2], 0U);
         EXPECT_EQ((std::array{words[records], words[records + 1], words[records + 2], words[records + 3], words[records + 4], words[records + 6]}),
                   (std::array{300U, 200U, 64U, 4U, 0U, 2U}));
         EXPECT_EQ(words[records + VIRTUAL_TEXTURE_RECORD_LEVELS_WORD + 1], information->first_entry + 20);

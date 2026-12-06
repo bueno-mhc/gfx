@@ -98,6 +98,11 @@ target_link_libraries(gfx_assets
     PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx gfx::meshoptimizer gfx::opusfile gfx::stb_vorbis)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 
+# The GLSL include of virtual textures (AM6.3: gfx/assets/virtual_texture.glsl): shaders sampling them add this directory to
+# their gfx_add_shaders() include directories.
+set(GFX_ASSETS_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/virtual_texture/shaders/include
+    CACHE INTERNAL "Include directory of the asset libraries' GLSL headers")
+
 # ------------------------------------------------------------------------------
 # gfx::asset_import (AM4, tools only): the importer interface, intermediate representations, the registry, adapters over
 # permissively licensed libraries (stb_image; DirectXTex; OpenEXR; glslang + SPIRV-Cross; nlohmann/json; libktx through the runtime's
@@ -196,7 +201,8 @@ if(GFX_BUILD_ASSETS_GRAPHICS)
             FILE_SET public_modules TYPE CXX_MODULES
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
             FILES graphics/graphics.cppm
-        PRIVATE graphics/graphics_gpu_sink.cpp)
+        PRIVATE graphics/graphics_gpu_sink.cpp
+                graphics/virtual_texture_feedback.cpp)
     target_compile_features(gfx_assets_graphics PUBLIC cxx_std_23)
     target_link_libraries(gfx_assets_graphics
         PUBLIC gfx::assets gfx::graphics

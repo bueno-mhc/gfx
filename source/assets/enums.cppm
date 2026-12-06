@@ -208,6 +208,7 @@ enum class GpuTextureFlag : std::uint32_t
     CUBE = 1U << 0,   ///< Six faces per layer.
     VOLUME = 1U << 1, ///< A 3D texture.
     SPARSE = 1U << 2, ///< Its pages are committed and decommitted one by one (virtual-texture pools).
+    ARRAY = 1U << 3,  ///< Sampled as an array even with one layer (virtual-texture pools: shaders read every pool alike).
 };
 
 /// @brief How short a memory pool is: the residency governor's view.
@@ -843,7 +844,10 @@ inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_POOLS = 8;
 inline constexpr std::uint32_t VIRTUAL_TEXTURE_TABLE_HEADER_WORDS = 16;
 
 /// @brief Words of a pool's record in the page-table buffer.
-inline constexpr std::uint32_t VIRTUAL_TEXTURE_POOL_RECORD_WORDS = 8;
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_POOL_RECORD_WORDS = 16;
+
+/// @brief Word of a pool record where its layers' shader indices begin (GpuSink::shader_index() of each layer's texture array).
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_POOL_RECORD_IMAGES_WORD = 8;
 
 /// @brief Words of a virtual texture's record in the page-table buffer.
 inline constexpr std::uint32_t VIRTUAL_TEXTURE_RECORD_WORDS = 32;
@@ -862,6 +866,10 @@ inline constexpr std::uint32_t VIRTUAL_PAGE_SLOT_MASK = (1U << 24U) - 1U;
 
 /// @brief The highest mip bias a VirtualTextureProvider raises under memory pressure.
 inline constexpr std::uint32_t MAXIMUM_VIRTUAL_TEXTURE_MIP_BIAS = 4;
+
+/// @brief Words before the entries of a virtual-texture feedback buffer: the entries appended (also those past the
+///        capacity), the capacity, two reserved (docs/asset-formats.md "Virtual-texture feedback buffers").
+inline constexpr std::uint32_t VIRTUAL_TEXTURE_FEEDBACK_HEADER_WORDS = 4;
 
 /// @brief Updates a virtual-texture request stays without feedback asking for it again.
 inline constexpr std::uint32_t VIRTUAL_TEXTURE_REQUEST_FRAMES = 60;
@@ -1134,6 +1142,7 @@ struct EnumerationTraits<assets::GpuTextureFlag>
         EnumeratorName{assets::GpuTextureFlag::CUBE, "CUBE"},
         EnumeratorName{assets::GpuTextureFlag::VOLUME, "VOLUME"},
         EnumeratorName{assets::GpuTextureFlag::SPARSE, "SPARSE"},
+        EnumeratorName{assets::GpuTextureFlag::ARRAY, "ARRAY"},
     };
 };
 

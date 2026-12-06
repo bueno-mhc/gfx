@@ -56,7 +56,7 @@ struct GpuTextureDescription
     std::uint32_t layers = 1;                  ///< Array layers (cube textures: 6 per cube).
     std::uint32_t mip_levels = 1;              ///< Mip levels.
     TextureFormat format = TextureFormat::UNDEFINED; ///< The texel format (a Vulkan format: the graphics bridge maps it).
-    GpuTextureFlag flags = GpuTextureFlag::NONE; ///< Cube, volume, sparse.
+    GpuTextureFlag flags = GpuTextureFlag::NONE; ///< Cube, volume, sparse, sampled as an array.
     std::string_view name{};                   ///< For debuggers (may be empty).
 };
 
@@ -235,6 +235,13 @@ public:
 
     /// @brief What it did.
     [[nodiscard]] virtual auto statistics() const noexcept -> GpuSinkStatistics = 0;
+
+    /// @brief The index shaders reach @p texture by — a graphics sink: its view's bindless sampled-image index —, written
+    ///        into tables the GPU reads (virtual-texture page tables); 0 when the sink has none or @p texture does not exist.
+    [[nodiscard]] virtual auto shader_index(GpuTextureHandle /*texture*/) const noexcept -> std::uint32_t
+    {
+        return 0;
+    }
 
 protected:
     GpuSink() = default;
@@ -454,6 +461,10 @@ public:
     [[nodiscard]] auto completed() const noexcept -> GpuFence override;
     [[nodiscard]] auto submitted() const noexcept -> GpuFence override;
     [[nodiscard]] auto statistics() const noexcept -> GpuSinkStatistics override;
+
+    /// @brief A number per live texture: its slot plus one (0 when @p texture does not exist), so tests see which texture a
+    ///        table names.
+    [[nodiscard]] auto shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t override;
 
     /// @brief The bytes copied into @p buffer so far (keep_buffer_contents only; empty otherwise or when it does not exist).
     [[nodiscard]] auto contents(GpuBufferHandle buffer) const noexcept -> std::span<const std::byte>;

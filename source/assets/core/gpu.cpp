@@ -607,4 +607,10 @@ SimulatedGpuSink::exists(GpuTextureHandle texture) const noexcept -> bool
     return m_state->find(texture.index(handle_key()), texture.generation(handle_key()), true) != nullptr;
 }
 
+auto
+SimulatedGpuSink::shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t
+{
+    return exists(texture) ? texture.index(handle_key()) + 1 : 0;
+}
+
 } // namespace gfx::assets
