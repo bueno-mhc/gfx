@@ -491,6 +491,24 @@
       ]
     },
     {
+      "name": "DGF SDK",
+      "version": "1.2.0",
+      "license": "MIT",
+      "copyright": "2025 Advanced Micro Devices, Inc.",
+      "kind": "library",
+      "used_by": [
+        "gfx::assets",
+        "gfx::asset_import"
+      ],
+      "downloads": [
+        {
+          "fetch": "gfx_dgf",
+          "download": "https://github.com/GPUOpen-LibrariesAndSDKs/DGF-SDK/archive/refs/tags/v1.2.0.tar.gz",
+          "sha256": "d7a1edd8896c002c44f73f3774a3869a06c32a2a2a0bb664cce7418b50dbe1a5"
+        }
+      ]
+    },
+    {
       "name": "Draco",
       "version": "1.5.9",
       "license": "Apache-2.0",

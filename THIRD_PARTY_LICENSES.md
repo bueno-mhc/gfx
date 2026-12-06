@@ -53,6 +53,7 @@ On this machine, MSYS2 provides Vulkan-Headers, Vulkan Memory Allocator, SPIRV-C
 | [xxHash](https://github.com/Cyan4973/xxHash) (the library) | 0.8.3 | BSD-2-Clause | 2012-2024 Yann Collet | XXH3 checksums and path hashes; the GPL-2.0 command-line program is not built |
 | [libktx](https://github.com/KhronosGroup/KTX-Software) (KTX-Software, `lib/` and `external/dfdutils/` only) | 4.4.0 | Apache-2.0; `uthash.h`: BSD-1-Clause; its miniz (from Basis Universal): Apache-2.0 | 2010-2025 The Khronos Group Inc., Mark Callow; 2003-2010 Troy D. Hanson; 2019-2021 Binomial LLC | KTX2 textures: read by TextureAsset, written by the cooker; Basis Universal, astcenc and the tools are not built |
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) (the library, `src/`) | 1.1.1 | MIT | 2016-2026 Arseny Kapoulkine | MeshAsset's vertex and index codecs; the cooker's vertex cache and overdraw optimization and EXT_meshopt_compression decoding |
+| [DGF SDK](https://github.com/GPUOpen-LibrariesAndSDKs/DGF-SDK) (AMD's Dense Geometry Format: `DGFLib` only) | 1.2.0 | MIT | 2025 Advanced Micro Devices, Inc. | Decoding virtualized-geometry pages cooked with the DGF codec; the SDK's samples, tester and bundled third-party code are not built |
 | [libogg](https://xiph.org/ogg/) | 1.3.6 | BSD-3-Clause | 2002 Xiph.org Foundation | The Ogg container of cooked Opus and Vorbis sounds |
 | [Opus](https://opus-codec.org) (libopus) | 1.6.1 | BSD-3-Clause | 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | Opus decoding (and the cooker's encoding); built without programs, tests, DRED or OSCE |
 | [opusfile](https://opus-codec.org) | 0.12 | BSD-3-Clause | 1994-2013 Xiph.Org Foundation and contributors | Ogg Opus decoding and seeking from memory; built without its HTTP stream |
@@ -159,6 +160,7 @@ sounds and cooks them into the runtime's formats. Programs contain what it cooks
 | cgltf | as above | as above | as above | glTF 2.0 scenes (.gltf, .glb): meshes, materials, images, nodes |
 | [Draco](https://github.com/google/draco) (the decoder and encoder library, `src/draco`) | 1.5.9 | Apache-2.0 | 2016 The Draco Authors | KHR_draco_mesh_compression decoding (built without its tools, transcoder, glTF support, JavaScript or Unity plug-ins) |
 | meshoptimizer | as above | as above | as above | Vertex cache and overdraw optimization, EXT_meshopt_compression |
+| DGF SDK (`DGFLib` and `DGFBaker`) | as above | as above | as above | Packing virtualized geometry's clusters into DGF blocks (`GeometryCodec::DGF`) |
 | [dr_libs](https://github.com/mackron/dr_libs) (dr_wav, dr_flac, dr_mp3) | dr_wav 0.14.6, dr_flac 0.13.4, dr_mp3 0.7.4 | Unlicense OR MIT-0 (public domain or MIT No Attribution) | 2023 David Reid | WAV, FLAC and MP3 decoding |
 | libogg, Opus, opusfile, stb_vorbis | as above | as above | as above | Ogg Opus encoding (libopus' encoder, Ogg pages by libogg); Ogg Opus and Vorbis importing |
 

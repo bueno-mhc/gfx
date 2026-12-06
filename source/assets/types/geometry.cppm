@@ -216,6 +216,7 @@ public:
     [[nodiscard]] auto attributes() const noexcept -> GeometryAttribute { return m_attributes; }       ///< Vertex attributes.
     [[nodiscard]] auto vertex_stride() const noexcept -> std::uint32_t { return geometry_vertex_stride(m_attributes); } ///< Bytes of a vertex.
     [[nodiscard]] auto compression() const noexcept -> CompressionKind { return m_compression; }       ///< How pages are compressed.
+    [[nodiscard]] auto codec() const noexcept -> GeometryCodec { return m_codec; }                     ///< How pages encode their clusters.
     [[nodiscard]] auto hierarchy_width() const noexcept -> std::uint32_t { return m_width; }           ///< Children of a node.
     [[nodiscard]] auto node_bytes() const noexcept -> std::uint32_t { return GEOMETRY_NODE_ENTRY_BYTES * (1U + m_width); } ///< Bytes of a node.
     [[nodiscard]] auto mesh_count() const noexcept -> std::uint32_t { return m_mesh_count; }           ///< Meshes.
@@ -255,6 +256,7 @@ private:
     std::span<const std::byte> m_head{};
     GeometryAttribute m_attributes = GeometryAttribute::NONE;
     CompressionKind m_compression = CompressionKind::NONE;
+    GeometryCodec m_codec = GeometryCodec::MESHOPTIMIZER;
     std::uint32_t m_width = 0;
     std::uint32_t m_mesh_count = 0;
     std::uint32_t m_node_count = 0;
@@ -281,6 +283,7 @@ struct GeometryHeadDescription
 {
     GeometryAttribute attributes = GeometryAttribute::NONE;     ///< Vertex attributes.
     CompressionKind compression = CompressionKind::ZSTD;        ///< How pages are compressed (stored when it does not shrink).
+    GeometryCodec codec = GeometryCodec::MESHOPTIMIZER;         ///< How pages encode their clusters before compression.
     std::uint32_t hierarchy_width = GEOMETRY_HIERARCHY_WIDTH;   ///< Children of a node.
     std::uint32_t hierarchy_depth = 0;                          ///< The deepest hierarchy's levels.
     std::array<float, 3> origin{};                              ///< The position grid's origin.

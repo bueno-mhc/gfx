@@ -3,7 +3,9 @@
 // only pages whose dependencies are, that are watertight (every directed edge matched by its reverse) and cover the surface
 // once; whole levels as cuts; open meshes keeping their borders; monotonic spheres and errors, a violation found by the
 // validator; the same bytes on one thread and eight; damaged heads, pages and footers found or walked safely; cuts exported
-// as binary glTF and read back by the glTF importer; settings and sources refused.
+// as binary glTF and read back by the glTF importer; settings and sources refused. The DGF codec (AM7.4): pages that decode
+// to what meshoptimizer's pages decode to, clusters too wide for DGF's offsets through the fallback streams, damaged DGF
+// pages found or decoded safely.
 #include <gtest/gtest.h>
 
 import std;
@@ -824,6 +826,219 @@ TEST(GeometryCookTest, SettingsAndSourcesTheCookerCannotUseAreRefused)
     const TestMesh large = torus(96, 48);
     EXPECT_EQ(refused(std::array{large.source()}, GeometryCookSettings{.cluster_triangles = 256, .page_bytes = MINIMUM_GEOMETRY_PAGE_BYTES}),
               ImportErrorCode::NONE);
+}
+
+// ================================================================================================= The DGF codec
+
+/// The triangles of cluster @p local of a decoded page, each rotated so that its smallest index comes first (winding kept),
+/// sorted: DGF reorders a cluster's triangles and rotates their corners.
+auto
+canonical_triangles(const GeometryView& view,
+                    std::span<const std::byte> decoded,
+                    std::uint32_t clusters,
+                    std::uint32_t local) -> std::vector<std::array<std::uint32_t, 3>>
+{
+    const GeometryPageLayout layout = geometry_page_layout(clusters, load_little_endian<std::uint32_t>(decoded, 4), load_little_endian<std::uint32_t>(decoded, 8),
+                                                           view.vertex_stride());
+    const std::size_t table = layout.clusters + std::size_t{local} * GEOMETRY_DECODED_CLUSTER_BYTES;
+    const auto first = load_little_endian<std::uint32_t>(decoded, table + 8);
+    const auto count = load_little_endian<std::uint32_t>(decoded, table + 12);
+    std::vector<std::array<std::uint32_t, 3>> triangles;
+    for (std::uint32_t triangle = first; triangle < first + count; ++triangle)
+    {
+        const auto word = load_little_endian<std::uint32_t>(decoded, layout.triangles + std::size_t{triangle} * 4U);
+        std::array<std::uint32_t, 3> corners{word & 0xFFU, (word >> 8U) & 0xFFU, (word >> 16U) & 0xFFU};
+        std::ranges::rotate(corners, std::ranges::min_element(corners));
+        triangles.push_back(corners);
+    }
+    std::ranges::sort(triangles);
+    return triangles;
+}
+
+/// Checks that @p dgf (cooked with GeometryCodec::DGF) decodes, page after page, to what @p reference (the same sources with
+/// meshoptimizer's codecs) decodes to: the same headers, cluster records and vertex bytes, and each cluster's triangles the
+/// same up to order and rotation.
+void
+expect_same_decoded_pages(const Cooked& reference,
+                          const Cooked& dgf)
+{
+    ASSERT_EQ(dgf.view.page_count(), reference.view.page_count());
+    ASSERT_EQ(dgf.view.cluster_count(), reference.view.cluster_count());
+    const std::vector<std::vector<std::byte>> expected = decode_pages(reference.view, reference.geometry.pages);
+    const std::vector<std::vector<std::byte>> found = decode_pages(dgf.view, dgf.geometry.pages);
+    for (std::uint32_t page = 0; page < dgf.view.page_count(); ++page)
+    {
+        const GeometryPage record = dgf.view.page(page);
+        ASSERT_EQ(found[page].size(), expected[page].size()) << "page " << page;
+        const auto vertices = load_little_endian<std::uint32_t>(expected[page], 4);
+        const auto triangles = load_little_endian<std::uint32_t>(expected[page], 8);
+        const GeometryPageLayout layout = geometry_page_layout(record.cluster_count, vertices, triangles, dgf.view.vertex_stride());
+        const auto bytes = [&](const std::vector<std::byte>& decoded, std::size_t first, std::size_t end) { return std::span{decoded}.subspan(first, end - first); };
+        EXPECT_TRUE(std::ranges::equal(bytes(found[page], 0, layout.vertices + std::size_t{vertices} * dgf.view.vertex_stride()),
+                                       bytes(expected[page], 0, layout.vertices + std::size_t{vertices} * dgf.view.vertex_stride())))
+            << "page " << page << ": header, cluster records and vertices";
+        for (std::uint32_t local = 0; local < record.cluster_count; ++local)
+        {
+            EXPECT_EQ(canonical_triangles(dgf.view, found[page], record.cluster_count, local),
+                      canonical_triangles(reference.view, expected[page], record.cluster_count, local))
+                << "page " << page << ", cluster " << local;
+        }
+    }
+}
+
+TEST(GeometryCodecTest, DgfPagesDecodeToWhatMeshoptimizerPagesDecodeTo)
+{
+    const TestMesh first = torus(64, 32);
+    const TestMesh second = sphere(24, 48, 0.8F, {3.0F, 0.5F, -1.0F});
+    const TestMesh third = terrain(40);
+    const std::array sources{first.source(0), second.source(1), third.source(0)};
+    const Cooked reference = cook(sources, SMALL);
+    GeometryCookSettings settings = SMALL;
+    settings.codec = GeometryCodec::DGF;
+    const Cooked dgf = cook(sources, settings);
+    ASSERT_TRUE(reference.view.valid());
+    ASSERT_TRUE(dgf.view.valid());
+    EXPECT_EQ(reference.view.codec(), GeometryCodec::MESHOPTIMIZER);
+    EXPECT_EQ(dgf.view.codec(), GeometryCodec::DGF);
+    MemoryGeometryPageReader reader{dgf.geometry.pages};
+    EXPECT_EQ(validate_geometry(dgf.view, reader), std::vector<std::string>{});
+
+    // The same graph, every cluster in DGF blocks or the fallback streams, most in blocks.
+    EXPECT_EQ(reference.statistics.dgf_clusters + reference.statistics.dgf_fallback_clusters, 0U);
+    EXPECT_EQ(dgf.statistics.dgf_clusters + dgf.statistics.dgf_fallback_clusters, dgf.view.cluster_count());
+    EXPECT_GT(dgf.statistics.dgf_clusters, dgf.view.cluster_count() * 3 / 4);
+    EXPECT_GE(dgf.statistics.dgf_blocks, dgf.statistics.dgf_clusters * 2) << "64 triangles a cluster take a few blocks of DGF's budget";
+    expect_same_decoded_pages(reference, dgf);
+
+    // Whole levels are watertight cuts read from DGF pages too.
+    const std::vector<std::vector<std::byte>> pages = decode_pages(dgf.view, dgf.geometry.pages);
+    for (std::uint32_t mesh = 0; mesh < 2; ++mesh)
+    {
+        std::vector<std::uint32_t> clusters;
+        select_geometry_level(dgf.view, mesh, 1, clusters);
+        EXPECT_TRUE(unmatched_edges(triangles_of(dgf.view, pages, clusters)).empty()) << "mesh " << mesh;
+    }
+
+    // The same bytes on one thread and eight; LZ4 and stored pages decode the same.
+    ThreadJobScheduler scheduler{8};
+    const Cooked shared = cook(sources, settings, &scheduler);
+    EXPECT_EQ(shared.geometry.head, dgf.geometry.head);
+    EXPECT_EQ(shared.geometry.pages, dgf.geometry.pages);
+    for (const CompressionKind compression : {CompressionKind::LZ4, CompressionKind::NONE})
+    {
+        GeometryCookSettings other_settings = settings;
+        other_settings.compression = compression;
+        other_settings.compression_level = 0;
+        const Cooked other = cook(sources, other_settings);
+        ASSERT_TRUE(other.view.valid());
+        EXPECT_EQ(decode_pages(other.view, other.geometry.pages), pages) << to_string(compression);
+    }
+
+    // Sidecars name the codec; the settings text tells the codecs apart.
+    AssetMeta meta{.guid = generate_asset_guid(), .scene_geometry = SceneGeometrySettings{.cook = {.codec = GeometryCodec::DGF}}};
+    const std::string sidecar = format_meta(meta);
+    EXPECT_TRUE(sidecar.contains(R"("geometry": {"codec": "DGF"})")) << sidecar;
+    EXPECT_EQ(parse_meta(sidecar), meta);
+    AssetMeta plain = meta;
+    plain.scene_geometry->cook.codec = GeometryCodec::MESHOPTIMIZER;
+    EXPECT_NE(settings_text(meta, ImportKind::SCENE), settings_text(plain, ImportKind::SCENE));
+    EXPECT_FALSE(parse_meta(std::format(R"({{"format": "gfx.asset.meta", "version": 1, "guid": "{}", "scene": {{"geometry": {{"codec": "DRACO"}}}}}})", meta.guid)));
+}
+
+TEST(GeometryCodecTest, ClustersTooWideForDgfOffsetsGoThroughTheFallbackStreams)
+{
+    // On a grid of 2^12 steps every cluster fits DGF's 16-bit offsets; on the default 2^18 a small torus's coarser clusters span
+    // 2^16 steps or more and go through meshoptimizer's codecs within the same pages, the finer ones still in blocks.
+    const TestMesh mesh = torus(64, 32);
+    const std::array sources{mesh.source()};
+    for (const std::uint32_t bits : {12U, GEOMETRY_POSITION_BITS})
+    {
+        GeometryCookSettings settings = SMALL;
+        settings.position_bits = bits;
+        const Cooked reference = cook(sources, settings);
+        settings.codec = GeometryCodec::DGF;
+        const Cooked dgf = cook(sources, settings);
+        ASSERT_TRUE(dgf.view.valid()) << bits;
+        EXPECT_GT(dgf.statistics.dgf_clusters, 0U) << bits;
+        if (bits == 12U)
+        {
+            EXPECT_EQ(dgf.statistics.dgf_fallback_clusters, 0U);
+        }
+        else
+        {
+            EXPECT_GT(dgf.statistics.dgf_fallback_clusters, 0U);
+        }
+        MemoryGeometryPageReader reader{dgf.geometry.pages};
+        EXPECT_EQ(validate_geometry(dgf.view, reader), std::vector<std::string>{}) << bits;
+        expect_same_decoded_pages(reference, dgf);
+    }
+}
+
+TEST(GeometryCodecTest, DamagedDgfPagesAreFoundOrDecodedSafely)
+{
+    // A root page stored as it is (in the head), damaged and its checksum resealed so that the decoder itself sees the damage:
+    // every outcome is CORRUPT or a page, never a read or write out of bounds.
+    const TestMesh mesh = torus(40, 20);
+    const std::array sources{mesh.source()};
+    GeometryCookSettings settings = SMALL;
+    settings.codec = GeometryCodec::DGF;
+    settings.compression = CompressionKind::NONE;
+    settings.position_bits = 12; // every cluster in blocks
+    const Cooked cooked = cook(sources, settings);
+    ASSERT_TRUE(cooked.view.valid());
+    const GeometryPage record = cooked.view.page(0);
+    ASSERT_EQ(record.stored, record.encoded);
+    const std::size_t page_at = cooked.view.section(GeometrySection::ROOT_PAGES).first + static_cast<std::size_t>(record.offset);
+    const std::size_t checksum_at = cooked.view.section(GeometrySection::PAGES).first + GEOMETRY_PAGE_RECORD.field("checksum").byte_offset();
+    const auto decode = [&](std::vector<std::byte>& head) {
+        const auto bytes = std::span{head}.subspan(page_at, record.stored);
+        store_little_endian(std::span{head}, checksum_at, static_cast<std::uint32_t>(xxh3_64(bytes)));
+        const std::expected<GeometryView, AssetError> view = GeometryView::parse(head);
+        if (!view)
+        {
+            ADD_FAILURE() << view.error().message;
+            return AssetErrorCode::DECODE_FAILED;
+        }
+        std::vector<std::byte> decoded(record.decoded);
+        std::vector<std::byte> scratch(view->scratch_bytes());
+        return read_geometry_page(*view, 0, bytes, decoded, scratch);
+    };
+    std::vector<std::byte> intact = cooked.geometry.head;
+    ASSERT_EQ(decode(intact), AssetErrorCode::NONE);
+
+    // Named places: a block count, a vertex-table entry past the cluster's vertices, a cluster's block count.
+    const auto blocks = load_little_endian<std::uint32_t>(std::span{intact}, page_at + 12);
+    ASSERT_GT(blocks, 0U);
+    const auto clusters = load_little_endian<std::uint32_t>(std::span{intact}, page_at);
+    const std::size_t tables_at = page_at + 32U + 8U * clusters + 128U * std::size_t{blocks};
+    for (const auto& [at, value] : std::array{std::pair{page_at + 12, std::byte{0xFF}}, std::pair{tables_at, std::byte{0xFF}}, std::pair{page_at + 32 + 4, std::byte{0x7F}}})
+    {
+        std::vector<std::byte> head = intact;
+        head[at] = value;
+        EXPECT_EQ(decode(head), AssetErrorCode::CORRUPT) << at - page_at;
+    }
+
+    // Random damage anywhere in the page, then in its blocks only.
+    std::mt19937 random{20261206};
+    std::uniform_int_distribution<int> bits{1, 255};
+    std::uint32_t corrupt = 0;
+    for (std::uint32_t round = 0; round < 3000; ++round)
+    {
+        std::vector<std::byte> head = intact;
+        const std::size_t first = round < 1500 ? 0 : 32U + 8U * clusters;
+        const std::size_t end = round < 1500 ? record.stored : 32U + 8U * clusters + 128U * std::size_t{blocks};
+        std::uniform_int_distribution<std::size_t> position{first, end - 1};
+        for (std::uint32_t flip = 0; flip < 1 + round % 3; ++flip)
+        {
+            head[page_at + position(random)] ^= static_cast<std::byte>(bits(random));
+        }
+        const AssetErrorCode result = decode(head);
+        ASSERT_TRUE(result == AssetErrorCode::NONE || result == AssetErrorCode::CORRUPT) << round;
+        corrupt += result == AssetErrorCode::CORRUPT ? 1U : 0U;
+    }
+    // Damage to positions within a block's offsets or to attribute words decodes to other values (the page checksum is what
+    // finds accidental damage); counts, tables, headers and topology are checked.
+    EXPECT_GT(corrupt, 500U);
 }
 
 } // namespace

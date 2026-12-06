@@ -1,6 +1,7 @@
-# Performance of the physics backends
+# Performance of the physics backends (and of virtualized geometry)
 
-This document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
+[§9](#9-virtualized-geometry-asset-manager-am74-2026-12-06) records the asset manager's virtualized geometry: its formats,
+codecs, loading and traversals. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
 steps worlds against Box3D, where a step's time goes, and the optimizations that changed it. The decisions and each phase's
 full record are in [profiler-performance-design.md](profiler-performance-design.md) (phases PF0–PF6); the profiler that
 measured everything is described in the [README](../README.md#profiler) and in [architecture.md](architecture.md#10-the-profiler-and-the-physics-benchmark).
@@ -528,3 +529,96 @@ The benchmark takes about 9 minutes per pass (7 scenes × 2 backends × 1 100 st
 `--check-baseline <directory>` keep a baseline per machine and fail on a median 5 % slower (measured again before failing);
 `benchmarks/physics/pareto.py` runs the solver-settings grid. CTest runs a smoke run (`PhysicsBenchmark.Smoke`) and the whole
 benchmark only with `GFX_RUN_BENCHMARKS=1` in the environment (`PhysicsBenchmark.Suite`).
+
+## 9. Virtualized geometry (asset manager AM7.4, 2026-12-06)
+
+What [asset-manager-design.md](asset-manager-design.md) §8 asked AM7 to measure, on the virtualized-geometry format of
+[asset-formats.md](asset-formats.md#virtualized-geometry-geometryasset-and-its-page-data). The CPU side is
+`gfx_geometry_benchmark` (`benchmarks/assets/geometry_benchmark.cpp`), Release build, the machine of §1 (one NVMe SSD, Micron
+477 GB); the mesh is a closed torus of 1 000 000 triangles (501 501 vertices, normals and texture coordinates) whose tube is
+displaced by waves of several frequencies, cooked with the default settings (clusters of 128 triangles, pages of 128 KiB,
+positions on an 18-bit grid) on 32 threads. Medians of 9 runs; two passes of the program agreed within 5 % except where noted.
+The GPU traversal is `GeometryGpuTest.TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured` (`gfx_geometry_gpu_tests`, Release,
+validation off).
+
+**Sizes.** 16 320 clusters in 1 000 groups and 309 pages (one root page: the coarsest cut is one group). Cooking takes 1.6–1.7 s.
+
+| | 4-wide | 8-wide | 2-wide |
+|---|---:|---:|---:|
+| hierarchy depth, nodes | 7, 340 | 5, 151 | 12, 999 |
+| graph (head without root pages), bytes per cluster | 36.9 | 36.5 | 38.2 |
+| of which: nodes / groups / clusters / pages and dependencies | 1.7 / 2.0 / 32.0 / 1.2 | 1.3 / 2.0 / 32.0 / 1.2 | 2.9 / 2.0 / 32.0 / 1.2 |
+| head (graph + root pages), per source triangle | 0.60 B | 0.60 B | 0.62 B |
+| graph's share of the file (head + page data, zstd pages) | 4.3 % | 4.2 % | 4.4 % |
+
+The cluster records (32 bytes) are seven eighths of the graph; the hierarchy is under 5 % of it at any width.
+
+**Page codecs.** Every page decoded on one thread by `read_geometry_page()` (checksum, decompression, decoding into the GPU
+layout: 33.4 MiB decoded):
+
+| codec, compression | page data, bytes per triangle | decoded GiB/s | M triangles/s (every level) |
+|---|---:|---:|---:|
+| meshoptimizer, zstd (the default) | 12.9 | 0.82–0.83 | 50–51 |
+| meshoptimizer, LZ4 | 13.9 | 1.09–1.10 | 67–68 |
+| meshoptimizer, stored | 14.5 | 1.14–1.16 | 70–71 |
+| DGF, zstd | 18.8 | 0.51–0.52 | 31–32 |
+| DGF, stored | 23.9 | 0.69–0.78 | 42–48 |
+
+DGF (AMD's Dense Geometry Format, encoded losslessly on the same grid) holds 16 198 of the 16 320 clusters in blocks — 122
+coarse clusters span 2^16 grid steps or more and go through meshoptimizer's codecs — but stores 1.46 times the bytes with zstd
+(1.65 stored: DGF's blocks are fixed-size and leave less for zstd to find) and decodes 37 % slower on the CPU. Its value is for
+hardware that reads DGF blocks directly (ray tracing acceleration structures built from them), not for decoding into vertex
+buffers: **meshoptimizer stays the default**, DGF a sidecar choice (`"codec": "DGF"`). A page (110 KiB decoded on average) takes
+about 0.13 ms with the default codec: a loading thread decodes about 7 800 pages a second.
+
+**The graph: verification, hashing, copy, against its size.**
+
+| source triangles | head | `GeometryView::parse()` | parse GiB/s | XXH3 GiB/s | copy GiB/s |
+|---:|---:|---:|---:|---:|---:|
+| 15 500 | 12 KiB | 0.003 ms | 3.4 | 32 | (cache) |
+| 62 500 | 39 KiB | 0.013 ms | 2.9 | 32 | 62 |
+| 250 000 | 150 KiB | 0.051 ms | 2.8 | 32 | 60–65 |
+| 1 000 000 | 589 KiB | 0.21 ms | 2.7 | 32 | 63–66 |
+
+`parse()` checks every record once (ranges, the hierarchy, dependencies, decoded sizes): 2.7 GiB/s, linear in the head's size
+— 0.21 ms a million source triangles. **One graph per geometry stays** (no chunked graph): a geometry of 10 million triangles
+has a 6 MB head read in about 6 ms and checked in about 2 ms on a loading thread; chunks pay off only for single geometries far
+larger (tens of millions of triangles a geometry), which scenes avoid by cutting meshes (a follow-up if one is needed).
+
+**Request → first coarse mesh** (a pack on disk mounted for unbuffered reads: every read reaches the SSD):
+
+| head read (589 KiB, one read through the virtual filesystem) | `parse()` | `add_geometry()` + first `update()` (root page decoded and uploaded to a simulated GPU, page-table copy written) | total |
+|---:|---:|---:|---:|
+| 0.52–0.57 ms (1.0–1.1 GiB/s) | 0.21–0.23 ms | 0.45–0.55 ms | 1.1–1.4 ms |
+
+**Graph first against interleaved.** The head holds the root pages, so one read gives a drawable coarse mesh; an interleaved
+layout (the graph, then the root pages read from the page data) needs two dependent reads: 0.25–0.28 ms against 0.28–0.33 ms
+(+14–19 %) for a 1 KiB root page, and the gap grows with the root pages' size and the device's latency. **Graph first stays.**
+
+**Traversals, 2-, 4- and 8-wide.** The CPU (`select_geometry_clusters()`, one thread, every page resident, 256 views from 0.5 to
+40 units, 1 pixel on 1 080 lines; 1 867 clusters drawn a view on average):
+
+| | nodes visited a view | µs a view | ms per million clusters drawn |
+|---|---:|---:|---:|
+| 2-wide | 293 | 46–49 | 24.8–26.1 |
+| 4-wide | 106 | 44–45 | 23.6–23.9 |
+| 8-wide | 52 | 42.5–44 | 22.8–23.6 |
+
+The GPU (the test shader: a pass per hierarchy level with indirect dispatches, then groups, then clusters, a barrier between
+passes; a torus of 102 400 triangles in clusters of 64, every page resident, 48 views, timestamps around the passes):
+
+| | depth, passes | RTX 5060 median | Intel UHD (RaptorLake) median |
+|---|---:|---:|---:|
+| 2-wide | 11, 27 | 222–228 µs | 610–615 µs |
+| 4-wide | 6, 17 | 181 µs | 529–531 µs |
+| 8-wide | 5, 15 | 179–183 µs | 530–532 µs |
+
+The traversal's time is the passes' latency (about 10 µs a pass on the RTX 5060, 30 µs on the Intel GPU) more than the nodes'
+work: 8-wide saves two passes over 4-wide and nothing measurable; on the CPU it is 1–4 % faster. **4-wide stays the default**
+(8-wide as `hierarchy_width`): the difference is within the run-to-run noise on both, and 4-wide nodes cull at a finer grain
+for traversals that do more per node (frustum and occlusion culling weigh nodes more — measure them there). 2-wide is slower
+everywhere (15–25 % on the GPU).
+
+Reproducing: `build/release/benchmarks/assets/gfx_geometry_benchmark.exe --triangles 1000000` (about a minute; `--repetitions`,
+`--threads`, `--directory` for the pack's place), and `GFX_TEST_VALIDATION=0 build/release/tests/assets/gfx_geometry_gpu_tests.exe
+--gtest_filter=*Measured*`. CTest runs `AssetBenchmark.GeometrySmoke` (20 000 triangles).

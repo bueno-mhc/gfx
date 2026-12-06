@@ -2025,6 +2025,29 @@ Original hard requirements (from the user's initial specification):
   + ERRORS/CHILDREN decode modes). Mutation-checked (scratchpad am73/mutate.py): sqrt decision, no marks, exp2 decode, triangle
   alignment. Gotchas: `FP_SUBNORMAL` (a <cmath> macro) is not visible under `import std` (use isnormal); PackWriter compresses
   by default (geometry page data must be CompressionKind::NONE).
+- **Asset manager AM7.4 as built (2026-12-06)** — docs/asset-manager-design.md "AM7.4 as built" (5 deviations), docs/asset-formats.md
+  "Virtualized geometry" (codec byte, DGF pages), PERFORMANCE.md **§9**. **AMD DGF SDK 1.2.0** (MIT; `gfx_require_dgf()`: archive v1.2.0
+  SHA-256 d7a1edd8…e1a5, not its CMake project): `gfx::dgf` (DGFLib, C++17, runtime) + `gfx::dgf_baker` (DGFBaker, C++20, cooker), `-w`,
+  **`SIGTRAP=5` on Windows** (MinGW has none; DGF_ASSERT raises it). `GeometryCodec` {MESHOPTIMIZER 0, DGF 1} at head byte 84 (version
+  stays 1); constants GEOMETRY_DGF_BLOCK_BYTES 128, _BLOCK_TRIANGLES 64, _OFFSET_BITS 16, _POSITION_BIAS 2^23. **Lossless**: grid
+  coordinates − bias as DGF integers at explicit exponent 0 (raised over shared trailing zeros) → both codecs decode to the same bytes;
+  clusters spanning ≥ 2^16 grid steps (or refused by the packer) go through meshopt **fallback streams** in the same page. DGF page: 32-B
+  header (clusters, vertices, triangles, blocks, table/attribute/fallback-vertex/fallback-index bytes), 8 B per cluster {vertices,
+  triangles, blocks (0 = fallback), 0}, blocks, vertex tables (u8), meshopt attribute stream (stride − 12, every vertex), fallback
+  streams. Plain TUs types/dgf_codec.cpp/.hpp (block copied into 512 zeroed bytes, header checked, assertions counted by a delegate) and
+  import/dgf_encode.cpp/.hpp (one cluster through DGFBaker: EXPLICIT_EXPONENT 0, exponent adjust, vertex table, SAH packer, no welding/
+  threads; **assertions throw while encoding** `gfx_dgf_throw_assertions()` — **found: DGF's SAH packer asserts and then spins forever
+  on a block it cannot pack** (a mutation without the cooker's extent check ran 10 min at full CPU); every encoded cluster decoded again
+  and compared). Settings `GeometryCookSettings::codec`, sidecar `scene.geometry.codec`, settings text names it (caches recook geometry
+  scenes once); statistics dgf_clusters/_blocks/_fallback_clusters. **`gfx_geometry_benchmark`** (benchmarks/assets; links
+  gfx::asset_import; CTest AssetBenchmark.GeometrySmoke). Measured (1M-triangle bumpy torus, Release): graph 36.9 B/cluster (cluster
+  records 32), 4.3 % of the file, 0.60 B/source triangle; DGF 99.3 % of clusters in blocks but 1.46× bytes (zstd) and 37 % slower CPU
+  decode → **meshopt stays default**; parse() 2.7 GiB/s → **one graph per geometry** (no chunks); request → first coarse mesh 1.1–1.4 ms;
+  one read vs two dependent 0.25 vs 0.30 ms → **graph first kept**; CPU traversal 44 µs/view any width; GPU traversal
+  (TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured, timestamps in the fixture's traverse()) 181 µs RTX / 530 µs Intel 4- = 8-wide,
+  2-wide 15–25 % slower (~10/30 µs a pass) → **4-wide kept**. Found: page-table copies lag RESIDENT when updates outrun the GPU (Release
+  loops: writes wait for staging) — wait until every copy holds the pages. Gotchas: GNU sed and the Write tool leave LF (convert to
+  CRLF); measurements' feedback marks need a frame per traversal.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2617,11 +2640,15 @@ sidecars; cache key now names the GUID) committed**; **AM7.2 (GeometryPageProvid
 flight each closed under dependencies whatever staging allowed, leaf LRU, root pages pinned, retries/quarantine/BLOCKED, lod bias under
 governor pressure; GpuSink::shader_index(buffer)) committed**; **AM7.3 (records described once in C++ with their GLSL generated at build time,
 gfx/assets/geometry.glsl, CPU decisions made bit-identical on the GPU, GPU traversals against the CPU on both GPUs) committed**;
-AM7.4 (DGF codec, geometry benchmarks in PERFORMANCE.md) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+**AM7.4 (the DGF codec, lossless with meshoptimizer fallback streams; gfx_geometry_benchmark and the GPU traversal
+measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-wide kept by measurement) committed** — AM7 complete;
+AM8 (world streaming) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2068**, 2026-12-06 (asset manager AM7.3: + 5 gfx_assets_tests, + 8 gfx_geometry_gpu_tests;
+Test count at last report: **2074**, 2026-12-06 (asset manager AM7.4: + 3 GeometryCodecTest, + 2 GPU traversal measurements,
++ 1 AssetBenchmark.GeometrySmoke; Debug 2074/2074 (716 s), Release 2074/2074 (715 s)).
+Before: **2068**, 2026-12-06 (asset manager AM7.3: + 5 gfx_assets_tests, + 8 gfx_geometry_gpu_tests;
 Debug 2068/2068 (714 s), Release 2068/2068 (683 s)).
 Before: **2055**, 2026-12-06 (asset manager AM7.2: + 8 GeometryProviderTest, + 1 gfx_geometry_allocation_tests;
 Debug 2055/2055 (712 s), Release 2055/2055 (640 s)).

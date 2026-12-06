@@ -370,6 +370,10 @@ apply(AssetMeta& meta,
         {
             return set(geometry.cook.compression, [&] { return read_enumerator<CompressionKind>(leaf); });
         }
+        if (parts[2] == "codec")
+        {
+            return set(geometry.cook.codec, [&] { return read_enumerator<GeometryCodec>(leaf); });
+        }
         if (parts[2] == "compression_level")
         {
             return set(geometry.cook.compression_level, [&] -> std::expected<int, ImportError> {
@@ -747,6 +751,10 @@ format_meta(const AssetMeta& meta) -> std::string
         {
             fields.push_back(std::format("\"compression_level\": {}", geometry.cook.compression_level));
         }
+        if (geometry.cook.codec != geometry_defaults.cook.codec)
+        {
+            fields.push_back(std::format("\"codec\": \"{}\"", to_string(geometry.cook.codec)));
+        }
         if (geometry.cook.normal_weight != geometry_defaults.cook.normal_weight)
         {
             fields.push_back(std::format("\"normal_weight\": {}", geometry.cook.normal_weight));
@@ -957,10 +965,10 @@ settings_text(const AssetMeta& meta,
                 // The GUID too: each virtualized geometry names its page data by a GUID derived from it.
                 const SceneGeometrySettings& geometry = *meta.scene_geometry;
                 text += std::format("geometry=minimum_triangles:{},cluster_triangles:{},position_bits:{},page_bytes:{},hierarchy_width:{},compression:{},"
-                                    "compression_level:{},normal_weight:{},uv_weight:{};guid={};",
+                                    "compression_level:{},codec:{},normal_weight:{},uv_weight:{};guid={};",
                                     geometry.minimum_triangles, geometry.cook.cluster_triangles, geometry.cook.position_bits, geometry.cook.page_bytes,
                                     geometry.cook.hierarchy_width, to_string(geometry.cook.compression), geometry.cook.compression_level,
-                                    geometry.cook.normal_weight, geometry.cook.uv_weight, meta.guid);
+                                    to_string(geometry.cook.codec), geometry.cook.normal_weight, geometry.cook.uv_weight, meta.guid);
             }
             break;
         case ImportKind::PHYSICS:

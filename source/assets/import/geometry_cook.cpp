@@ -5,6 +5,8 @@
 module;
 
 #include "cluster_lod.hpp"
+#include "dgf_encode.hpp"
+#include "../types/dgf_codec.hpp"
 #include "../types/mesh_codec.hpp"
 
 module gfx.assets.import;
@@ -26,6 +28,11 @@ constexpr std::uint32_t HILBERT_BITS = 16;
 
 /// Bytes of an encoded page's header {clusters, vertices, triangles, encoded vertex bytes}.
 constexpr std::size_t ENCODED_HEADER_BYTES = 16;
+
+/// Bytes of a DGF page's header {clusters, vertices, triangles, blocks, vertex-table bytes, attribute, fallback vertex and
+/// fallback index stream bytes} and of its cluster records {vertices u16, triangles u16, blocks u16, 0 u16}.
+constexpr std::size_t DGF_HEADER_BYTES = 32;
+constexpr std::size_t DGF_CLUSTER_BYTES = 8;
 
 /// The largest value a 16-bit quantized child coordinate takes.
 constexpr std::uint32_t CHILD_MAXIMUM = 0xFFFFU;
@@ -472,9 +479,249 @@ struct EncodedPage
     std::uint32_t encoded = 0;
     std::uint32_t decoded = 0;
     std::uint32_t checksum = 0;
+    std::uint32_t dgf_clusters = 0;
+    std::uint32_t dgf_blocks = 0;
+    std::uint32_t dgf_fallback_clusters = 0;
     bool kept = false;  // stored as encoded
     bool failed = false;
 };
+
+/// A cluster of a page being encoded: its vertices (the page's, from first_vertex) and its triangles as 8-bit indices into them.
+struct PageCluster
+{
+    std::uint32_t first_vertex = 0;
+    std::uint32_t vertex_count = 0;
+    std::span<const std::uint8_t> triangles{};
+};
+
+/// A triangle's corners rotated so the smallest comes first (winding kept): DGF reorders triangles and rotates their corners.
+[[nodiscard]] auto
+canonical_triangle(std::uint32_t first,
+                   std::uint32_t second,
+                   std::uint32_t third) noexcept -> std::array<std::uint32_t, 3>
+{
+    if (second < first && second <= third)
+    {
+        return {second, third, first};
+    }
+    if (third < first && third < second)
+    {
+        return {third, first, second};
+    }
+    return {first, second, third};
+}
+
+/// Packs one cluster into DGF blocks and checks them by decoding (every block vertex at its cluster vertex's grid coordinates,
+/// every cluster vertex in a block, the same triangles with the same winding): the blocks and vertex table, or nothing when the
+/// cluster spans 2^16 grid steps or more on an axis or DGF cannot pack it losslessly.
+[[nodiscard]] auto
+encode_dgf_cluster(std::span<const std::byte> vertices,
+                   std::uint32_t stride,
+                   const PageCluster& cluster,
+                   std::vector<std::byte>& blocks,
+                   std::vector<std::byte>& tables) -> std::optional<std::uint32_t>
+{
+    // Grid coordinates minus the bias (DGF's anchors are signed 24-bit), and the cluster's extent.
+    std::vector<int> positions(3U * std::size_t{cluster.vertex_count});
+    std::array<std::int64_t, 3> low{std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::max()};
+    std::array<std::int64_t, 3> high{std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::min()};
+    for (std::uint32_t vertex = 0; vertex < cluster.vertex_count; ++vertex)
+    {
+        for (std::size_t axis = 0; axis < 3; ++axis)
+        {
+            const auto quantized = load_little_endian<std::uint32_t>(vertices, (std::size_t{cluster.first_vertex} + vertex) * stride + axis * 4U);
+            const std::int64_t biased = std::int64_t{quantized} - GEOMETRY_DGF_POSITION_BIAS;
+            positions[3U * vertex + axis] = static_cast<int>(biased);
+            low[axis] = std::min(low[axis], biased);
+            high[axis] = std::max(high[axis], biased);
+        }
+    }
+    // A cluster spanning 2^16 steps or more on an axis cannot be a DGF block (16-bit offsets): to the fallback streams without
+    // asking the packer (which asserts on it: gfx_dgf_encode_cluster() turns that into a refusal, at the cost of trying).
+    for (std::size_t axis = 0; axis < 3; ++axis)
+    {
+        if (high[axis] - low[axis] >= (std::int64_t{1} << GEOMETRY_DGF_OFFSET_BITS))
+        {
+            return std::nullopt;
+        }
+    }
+
+    // Packed by DGF's baker.
+    const std::uint32_t triangles = static_cast<std::uint32_t>(cluster.triangles.size() / 3);
+    std::vector<unsigned char> packed(std::size_t{triangles} * GEOMETRY_DGF_BLOCK_BYTES);
+    std::vector<unsigned char> table(3U * std::size_t{triangles});
+    unsigned block_count = 0;
+    unsigned table_count = 0;
+    if (gfx_dgf_encode_cluster(positions.data(), cluster.vertex_count, cluster.triangles.data(), triangles, packed.data(), triangles, &block_count,
+                               table.data(), static_cast<unsigned>(table.size()), &table_count)
+        != 0)
+    {
+        return std::nullopt;
+    }
+
+    // Decoded again: what read_geometry_page() will make of it must be the cluster.
+    std::vector<std::array<std::uint32_t, 3>> expected;
+    expected.reserve(triangles);
+    for (std::uint32_t triangle = 0; triangle < triangles; ++triangle)
+    {
+        expected.push_back(canonical_triangle(cluster.triangles[3U * triangle], cluster.triangles[3U * triangle + 1], cluster.triangles[3U * triangle + 2]));
+    }
+    std::vector<std::array<std::uint32_t, 3>> found;
+    found.reserve(triangles);
+    std::vector<bool> covered(cluster.vertex_count, false);
+    std::uint32_t cursor = 0;
+    for (unsigned block = 0; block < block_count; ++block)
+    {
+        std::array<int, 3 * GEOMETRY_DGF_BLOCK_TRIANGLES> decoded{};
+        std::array<unsigned char, 3 * GEOMETRY_DGF_BLOCK_TRIANGLES> local{};
+        unsigned block_vertices = 0;
+        unsigned block_triangles = 0;
+        if (gfx_dgf_decode_block(packed.data() + std::size_t{block} * GEOMETRY_DGF_BLOCK_BYTES, decoded.data(), local.data(), &block_vertices, &block_triangles) != 0
+            || cursor + block_vertices > table_count)
+        {
+            return std::nullopt;
+        }
+        for (unsigned vertex = 0; vertex < block_vertices; ++vertex)
+        {
+            const std::uint32_t target = table[cursor + vertex];
+            if (target >= cluster.vertex_count)
+            {
+                return std::nullopt;
+            }
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                if (decoded[3U * vertex + axis] != positions[3U * target + axis])
+                {
+                    return std::nullopt;
+                }
+            }
+            covered[target] = true;
+        }
+        for (unsigned triangle = 0; triangle < block_triangles; ++triangle)
+        {
+            found.push_back(canonical_triangle(table[cursor + local[3U * triangle]], table[cursor + local[3U * triangle + 1]], table[cursor + local[3U * triangle + 2]]));
+        }
+        cursor += block_vertices;
+    }
+    std::ranges::sort(expected);
+    std::ranges::sort(found);
+    if (cursor != table_count || expected != found || std::ranges::find(covered, false) != covered.end())
+    {
+        return std::nullopt;
+    }
+    const auto* packed_bytes = reinterpret_cast<const std::byte*>(packed.data());
+    blocks.insert(blocks.end(), packed_bytes, packed_bytes + std::size_t{block_count} * GEOMETRY_DGF_BLOCK_BYTES);
+    const auto* table_bytes = reinterpret_cast<const std::byte*>(table.data());
+    tables.insert(tables.end(), table_bytes, table_bytes + table_count);
+    return static_cast<std::uint32_t>(block_count);
+}
+
+/// A DGF page (docs/asset-formats.md "Virtualized geometry"): each cluster in DGF blocks when it can be, else through the
+/// fallback streams; every vertex's attribute words in the attribute stream. @p vertices holds the page's vertices as the
+/// meshoptimizer codec takes them (grid coordinates, then attribute words). Empty when a stream cannot be encoded.
+[[nodiscard]] auto
+encode_dgf_page(std::span<const std::byte> vertices,
+                std::uint32_t vertex_count,
+                std::uint32_t stride,
+                std::span<const PageCluster> clusters,
+                EncodedPage& page) -> std::vector<std::byte>
+{
+    const std::uint32_t attribute_stride = stride - 12U;
+    std::vector<std::byte> table(DGF_CLUSTER_BYTES * clusters.size());
+    std::vector<std::byte> blocks;
+    std::vector<std::byte> tables;
+    std::vector<std::byte> fallback_positions;
+    std::vector<std::uint32_t> fallback_indices;
+    std::uint32_t fallback_vertex = 0;
+    std::uint32_t triangle_total = 0;
+    for (std::size_t index = 0; index < clusters.size(); ++index)
+    {
+        const PageCluster& cluster = clusters[index];
+        const auto triangles = static_cast<std::uint32_t>(cluster.triangles.size() / 3);
+        triangle_total += triangles;
+        const std::optional<std::uint32_t> encoded = encode_dgf_cluster(vertices, stride, cluster, blocks, tables);
+        if (encoded)
+        {
+            ++page.dgf_clusters;
+            page.dgf_blocks += *encoded;
+        }
+        else
+        {
+            ++page.dgf_fallback_clusters;
+            for (std::uint32_t vertex = 0; vertex < cluster.vertex_count; ++vertex)
+            {
+                const auto position = vertices.subspan((std::size_t{cluster.first_vertex} + vertex) * stride, 12);
+                fallback_positions.insert(fallback_positions.end(), position.begin(), position.end());
+            }
+            for (const std::uint8_t local : cluster.triangles)
+            {
+                fallback_indices.push_back(fallback_vertex + local);
+            }
+            fallback_vertex += cluster.vertex_count;
+        }
+        store_little_endian(std::span{table}, DGF_CLUSTER_BYTES * index, static_cast<std::uint16_t>(cluster.vertex_count));
+        store_little_endian(std::span{table}, DGF_CLUSTER_BYTES * index + 2U, static_cast<std::uint16_t>(triangles));
+        store_little_endian(std::span{table}, DGF_CLUSTER_BYTES * index + 4U, static_cast<std::uint16_t>(encoded.value_or(0)));
+    }
+
+    // The streams: every vertex's attribute words, the fallback clusters' grid coordinates and indices.
+    const auto encode_vertices = [](std::span<const std::byte> words, std::uint32_t count, std::uint32_t size) -> std::optional<std::vector<std::byte>>
+    {
+        if (count == 0 || size == 0)
+        {
+            return std::vector<std::byte>{};
+        }
+        std::vector<std::byte> stream(gfx_mesh_vertex_bound(count, size));
+        const unsigned long long bytes = gfx_mesh_encode_vertices(reinterpret_cast<unsigned char*>(stream.data()), stream.size(), words.data(), count, size);
+        if (bytes == 0)
+        {
+            return std::nullopt;
+        }
+        stream.resize(static_cast<std::size_t>(bytes));
+        return stream;
+    };
+    std::vector<std::byte> attribute_words(std::size_t{attribute_stride} * vertex_count);
+    for (std::uint32_t vertex = 0; vertex < vertex_count && attribute_stride != 0; ++vertex)
+    {
+        const auto words = vertices.subspan(std::size_t{vertex} * stride + 12U, attribute_stride);
+        std::ranges::copy(words, attribute_words.begin() + std::size_t{vertex} * attribute_stride);
+    }
+    const auto attribute_stream = encode_vertices(attribute_words, vertex_count, attribute_stride);
+    const auto fallback_vertex_stream = encode_vertices(fallback_positions, fallback_vertex, 12);
+    std::vector<std::byte> fallback_index_stream;
+    if (!fallback_indices.empty())
+    {
+        fallback_index_stream.resize(gfx_mesh_index_bound(fallback_indices.size(), fallback_vertex));
+        const unsigned long long bytes = gfx_mesh_encode_indices(reinterpret_cast<unsigned char*>(fallback_index_stream.data()), fallback_index_stream.size(),
+                                                                 fallback_indices.data(), fallback_indices.size());
+        if (bytes == 0)
+        {
+            return {};
+        }
+        fallback_index_stream.resize(static_cast<std::size_t>(bytes));
+    }
+    if (!attribute_stream || !fallback_vertex_stream)
+    {
+        return {};
+    }
+
+    // Header, cluster records, blocks, vertex tables, streams.
+    std::vector<std::byte> bytes(DGF_HEADER_BYTES);
+    store_little_endian(std::span{bytes}, 0, static_cast<std::uint32_t>(clusters.size()));
+    store_little_endian(std::span{bytes}, 4, vertex_count);
+    store_little_endian(std::span{bytes}, 8, triangle_total);
+    store_little_endian(std::span{bytes}, 12, static_cast<std::uint32_t>(blocks.size() / GEOMETRY_DGF_BLOCK_BYTES));
+    store_little_endian(std::span{bytes}, 16, static_cast<std::uint32_t>(tables.size()));
+    store_little_endian(std::span{bytes}, 20, static_cast<std::uint32_t>(attribute_stream->size()));
+    store_little_endian(std::span{bytes}, 24, static_cast<std::uint32_t>(fallback_vertex_stream->size()));
+    store_little_endian(std::span{bytes}, 28, static_cast<std::uint32_t>(fallback_index_stream.size()));
+    const std::array<const std::vector<std::byte>*, 6> parts{&table, &blocks, &tables, &*attribute_stream, &*fallback_vertex_stream, &fallback_index_stream};
+    for (const std::vector<std::byte>* part : parts)
+    {
+        bytes.insert(bytes.end(), part->begin(), part->end());
+    }
+    return bytes;
+}
 
 /// A hierarchy child before quantization (spheres in double).
 struct HierarchyItem
@@ -668,6 +915,7 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
         || settings.position_bits < MINIMUM_GEOMETRY_POSITION_BITS || settings.position_bits > MAXIMUM_GEOMETRY_POSITION_BITS
         || settings.page_bytes < MINIMUM_GEOMETRY_PAGE_BYTES || settings.page_bytes > MAXIMUM_GEOMETRY_PAGE_BYTES || settings.hierarchy_width < 2
         || settings.hierarchy_width > MAXIMUM_GEOMETRY_HIERARCHY_WIDTH || std::to_underlying(settings.compression) > std::to_underlying(CompressionKind::LZ4)
+        || std::to_underlying(settings.codec) > std::to_underlying(GeometryCodec::DGF)
         || !std::isfinite(settings.normal_weight) || settings.normal_weight < 0.0F || !std::isfinite(settings.uv_weight) || settings.uv_weight < 0.0F)
     {
         return import_failure(ImportErrorCode::INVALID_CONTENT, "virtualized geometry settings out of range");
@@ -834,6 +1082,7 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
     GeometryHeadDescription head{};
     head.attributes = geometry_attributes;
     head.compression = settings.compression;
+    head.codec = settings.codec;
     head.hierarchy_width = settings.hierarchy_width;
     head.origin = grid.origin;
     head.step = grid.step;
@@ -900,6 +1149,8 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
             std::vector<std::uint32_t> indices;
             indices.reserve(std::size_t{plan.triangles} * 3U);
             std::vector<std::byte> table(4U * std::size_t{plan.cluster_count});
+            std::vector<PageCluster> page_clusters;
+            page_clusters.reserve(plan.cluster_count);
             std::uint32_t first_vertex = 0;
             for (std::uint32_t cluster = 0; cluster < plan.cluster_count; ++cluster)
             {
@@ -929,31 +1180,47 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
                 {
                     indices.push_back(first_vertex + local);
                 }
+                page_clusters.push_back(PageCluster{.first_vertex = first_vertex,
+                                                    .vertex_count = static_cast<std::uint32_t>(built_cluster.vertices.size()),
+                                                    .triangles = built_cluster.triangles});
                 store_little_endian(std::span{table}, 4U * std::size_t{cluster}, static_cast<std::uint16_t>(built_cluster.vertices.size()));
                 store_little_endian(std::span{table}, 4U * std::size_t{cluster} + 2U, static_cast<std::uint16_t>(built_cluster.triangles.size() / 3));
                 first_vertex += static_cast<std::uint32_t>(built_cluster.vertices.size());
             }
 
-            // Header, cluster table, vertex stream, index stream.
-            std::vector<std::byte> bytes(ENCODED_HEADER_BYTES + table.size() + gfx_mesh_vertex_bound(plan.vertices, stride)
-                                         + gfx_mesh_index_bound(indices.size(), plan.vertices));
-            const std::size_t vertex_at = ENCODED_HEADER_BYTES + table.size();
-            const unsigned long long vertex_bytes =
-                gfx_mesh_encode_vertices(reinterpret_cast<unsigned char*>(bytes.data() + vertex_at), bytes.size() - vertex_at, vertices.data(), plan.vertices, stride);
-            const std::size_t index_at = vertex_at + static_cast<std::size_t>(vertex_bytes);
-            const unsigned long long index_bytes =
-                vertex_bytes == 0 ? 0 : gfx_mesh_encode_indices(reinterpret_cast<unsigned char*>(bytes.data() + index_at), bytes.size() - index_at, indices.data(), indices.size());
-            if (vertex_bytes == 0 || index_bytes == 0)
+            std::vector<std::byte> bytes;
+            if (settings.codec == GeometryCodec::DGF)
             {
-                page.failed = true;
-                continue;
+                // Clusters in DGF blocks (or the fallback streams), attributes in their own stream.
+                bytes = encode_dgf_page(vertices, plan.vertices, stride, page_clusters, page);
+                if (bytes.empty())
+                {
+                    page.failed = true;
+                    continue;
+                }
             }
-            bytes.resize(index_at + static_cast<std::size_t>(index_bytes));
-            store_little_endian(std::span{bytes}, 0, plan.cluster_count);
-            store_little_endian(std::span{bytes}, 4, plan.vertices);
-            store_little_endian(std::span{bytes}, 8, plan.triangles);
-            store_little_endian(std::span{bytes}, 12, static_cast<std::uint32_t>(vertex_bytes));
-            std::ranges::copy(table, bytes.begin() + ENCODED_HEADER_BYTES);
+            else
+            {
+                // Header, cluster table, vertex stream, index stream.
+                bytes.resize(ENCODED_HEADER_BYTES + table.size() + gfx_mesh_vertex_bound(plan.vertices, stride) + gfx_mesh_index_bound(indices.size(), plan.vertices));
+                const std::size_t vertex_at = ENCODED_HEADER_BYTES + table.size();
+                const unsigned long long vertex_bytes =
+                    gfx_mesh_encode_vertices(reinterpret_cast<unsigned char*>(bytes.data() + vertex_at), bytes.size() - vertex_at, vertices.data(), plan.vertices, stride);
+                const std::size_t index_at = vertex_at + static_cast<std::size_t>(vertex_bytes);
+                const unsigned long long index_bytes =
+                    vertex_bytes == 0 ? 0 : gfx_mesh_encode_indices(reinterpret_cast<unsigned char*>(bytes.data() + index_at), bytes.size() - index_at, indices.data(), indices.size());
+                if (vertex_bytes == 0 || index_bytes == 0)
+                {
+                    page.failed = true;
+                    continue;
+                }
+                bytes.resize(index_at + static_cast<std::size_t>(index_bytes));
+                store_little_endian(std::span{bytes}, 0, plan.cluster_count);
+                store_little_endian(std::span{bytes}, 4, plan.vertices);
+                store_little_endian(std::span{bytes}, 8, plan.triangles);
+                store_little_endian(std::span{bytes}, 12, static_cast<std::uint32_t>(vertex_bytes));
+                std::ranges::copy(table, bytes.begin() + ENCODED_HEADER_BYTES);
+            }
             page.encoded = static_cast<std::uint32_t>(bytes.size());
             page.decoded = geometry_page_layout(plan.cluster_count, plan.vertices, plan.triangles, stride).bytes;
 
@@ -1169,6 +1436,9 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
             counted.decoded_bytes += page.decoded;
             counted.encoded_bytes += page.encoded;
             counted.stored_bytes += page.stored.size();
+            counted.dgf_clusters += page.dgf_clusters;
+            counted.dgf_blocks += page.dgf_blocks;
+            counted.dgf_fallback_clusters += page.dgf_fallback_clusters;
         }
         counted.nodes = static_cast<std::uint32_t>(head.nodes.size() / node_bytes);
         counted.hierarchy_depth = hierarchy_depth;

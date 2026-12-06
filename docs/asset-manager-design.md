@@ -1955,3 +1955,70 @@ test) — each caught.
 5. **Feedback through `VirtualTextureFeedbackReadback`** (`geometry_entries()`), not a readback class of its own: a buffer serves
    virtual textures or geometry, not both at once; the marks buffer (a page reported once a frame) is the application's.
 6. **No cross-fade hook** and no instancing helpers in the include (§8): the application draws a cluster where it wants.
+
+### AM7.4 as built (2026-12-06): the DGF codec and the measurements of virtualized geometry
+
+**Built.** **AMD's DGF SDK 1.2.0** (MIT; `gfx_require_dgf()`: release archive v1.2.0, SHA-256 d7a1edd8…e1a5, not its CMake
+project): target `gfx::dgf` (DGFLib, C++17, in the runtime `gfx::assets`) and `gfx::dgf_baker` (DGFBaker's cluster builder,
+packers, quantization and strips, C++20, in the cooker `gfx::asset_import`), both without warnings (`-w`), `SIGTRAP` defined as 5
+on Windows (DGF_ASSERT raises it; MinGW's <signal.h> has none). In the manifest and THIRD_PARTY_LICENSES.md. **`GeometryCodec`**
+{`MESHOPTIMIZER` 0, `DGF` 1} at byte 84 of the head (was reserved: the version stays 1, a zero byte is the old format);
+`GeometryView::codec()`; constants `GEOMETRY_DGF_BLOCK_BYTES` 128, `_BLOCK_TRIANGLES` 64, `_OFFSET_BITS` 16,
+`GEOMETRY_DGF_POSITION_BIAS` 2^23. **DGF pages** (docs/asset-formats.md "Virtualized geometry"): a header, a record per cluster,
+the blocks, the vertex tables, meshoptimizer's vertex codec over every vertex's attribute words, and meshoptimizer's codecs over
+the **fallback** clusters (spanning 2^16 grid steps or more on an axis, or refused by DGF's packer). Positions are the
+geometry's grid coordinates minus the bias, encoded exactly (an explicit exponent of 0, raised over trailing zero bits), so
+`read_geometry_page()` decodes both codecs to the same bytes and everything after it (pools, traversals, the validator, the
+export) is unchanged. Runtime decoder (types/dgf_codec.cpp, a plain TU behind std-free dgf_codec.hpp): a block copied into a
+zeroed 512-byte buffer, its header checked (no opacity micromaps or user data, constant geometry identifier, counts, offset
+widths, exponent 127–151, front buffer within the block) before DGFLib decodes it; indices, vertex tables, each cluster vertex in
+a block and every triangle once checked by read_geometry_page(); DGFLib's assertions counted (a delegate that returns: no
+SIGTRAP), a counted assertion makes the page CORRUPT. Encoder (import/dgf_encode.cpp, plain TU): one cluster at a time through
+DGFBaker (explicit exponent 0, exponent adjustment, vertex table, no welding, no internal threads, the SAH packer); while it
+encodes, DGFLib's assertions **throw** (`gfx_dgf_throw_assertions()`), so a packer that asserts gives up instead of looping on;
+every encoded cluster is decoded again and compared (positions, each vertex covered, the triangles as sets with their winding)
+before it is kept. `GeometryCookSettings::codec`, `GeometryCookStatistics::dgf_clusters/_blocks/_fallback_clusters`, sidecar key
+`scene.geometry.codec`, the settings text names the codec. **`gfx_geometry_benchmark`** (benchmarks/assets/geometry_benchmark.cpp):
+cooked sizes per codec, compression and hierarchy width; page decoding; the graph's verification, hashing and copy against its
+size; request → first coarse mesh from a pack on disk; graph first against interleaved reads; the CPU traversal 2-, 4- and
+8-wide. CTest `AssetBenchmark.GeometrySmoke`.
+
+**Measured** (docs/PERFORMANCE.md §9; 1 000 000 triangles, Release): graph 36.9 bytes a cluster (cluster records 32 of them),
+4.3 % of the file, 0.60 bytes a source triangle; DGF holds 99.3 % of the clusters in blocks but stores 1.46× the bytes (zstd)
+and decodes 37 % slower on the CPU (0.52 against 0.83 GiB/s decoded); `parse()` 2.7 GiB/s (0.21 ms a million triangles);
+request → first coarse mesh 1.1–1.4 ms (head read 0.5 ms, parse 0.2 ms, add + first update 0.5 ms); one read of the head
+against two dependent reads 0.25–0.28 against 0.28–0.33 ms; CPU traversal 44 µs a view whatever the width (8-wide 1–4 %
+faster, 2-wide 5–9 % slower); GPU traversal (102 400 triangles, every page resident) 181 µs RTX 5060 / 530 µs Intel 4- or 8-wide,
+222–228 / 610–615 µs 2-wide (about 10 / 30 µs a pass). **Decided from them** (as recommended): meshoptimizer stays the default
+codec, one graph per geometry (no chunks), graph first (root pages in the head), 4-wide hierarchies by default.
+
+**Tests.** gfx_asset_import_tests + 3: `GeometryCodecTest.DgfPagesDecodeToWhatMeshoptimizerPagesDecodeTo` (the same torus cooked
+with both codecs: every page decodes to the same bytes, the validator finds nothing, whole levels are watertight, the same
+bytes on 1 and 8 threads, with LZ4 and stored pages; a sidecar's `"codec": "DGF"` round trip, its settings text different, an
+unknown codec refused), `ClustersTooWideForDgfOffsetsGoThroughTheFallbackStreams` (on a 12-bit grid every cluster in blocks, on
+an 18-bit grid some through the fallback streams; both pass the validator and decode as meshoptimizer's pages), `DamagedDgfPagesAreFoundOrDecodedSafely`
+(a root page damaged and resealed: a block count, a vertex-table entry and a cluster's block count found; 3 000 random damages,
+anywhere and in the blocks only, each CORRUPT or decoded without fault). gfx_geometry_gpu_tests + 2:
+`TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured` (every GPU: the measurement above; every eighth traversal checked against
+the CPU, each traversal's cluster count against the CPU's with every page resident). CTest + 1: `AssetBenchmark.GeometrySmoke`.
+Mutation-checked: without the cooker's extent check DGF's packer asserted and spun on (a test ran 10 minutes at full CPU) —
+the assertions now throw while encoding, and with that the codec tests pass without the extent check (each guard alone
+suffices; the extent check saves the packer's time).
+
+**Found.** The provider's page-table copies lag the pages' RESIDENT state when updates outrun the GPU (an optimized build's
+loop: page-table writes wait for staging the GPU gave back): the measurement waits until every copy holds every page — by design
+(the copies stay closed under dependencies), noted for applications that test residency through `page_state()`.
+
+**Deviations, for validation.**
+
+1. **DGF decoded on the CPU into the pages' GPU layout** — both codecs give the pool the same bytes; no GPU decoder, no DGF
+   blocks handed to ray tracing acceleration structures (no ray tracing path reads geometry pages yet: that is where DGF pays,
+   on hardware that reads its blocks).
+2. **A codec per geometry, a fallback per cluster**: clusters DGF cannot hold go through meshoptimizer's codecs inside the
+   same page, rather than the cooker refusing DGF or splitting clusters.
+3. **The format did not change otherwise**: the measurements kept one graph per geometry, graph first and 4-wide hierarchies
+   (no chunk tables, no plan-ahead tables); chunks remain a follow-up for single geometries of tens of millions of triangles.
+4. **Measured on a synthetic mesh** (a bumpy torus: no large production mesh in the repository); the GPU traversal measured by a
+   test of gfx_geometry_gpu_tests (it prints), not a benchmark program; the graph's upload measured as the provider's add and
+   first update on a simulated GPU (the CPU side; the GPU copy of a 589 KiB head is not timed).
+5. **The cache key names the codec**: a derived-data cache cooks scenes with geometry once more (their settings text changed).

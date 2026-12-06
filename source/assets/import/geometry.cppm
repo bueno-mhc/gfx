@@ -57,6 +57,10 @@ struct GeometryCookStatistics
     std::uint64_t stored_bytes = 0;      ///< Bytes of every page stored.
     std::uint64_t head_bytes = 0;        ///< Bytes of the head.
     std::uint64_t page_data_bytes = 0;   ///< Bytes of the page data (footer and trailer included).
+    std::uint32_t dgf_clusters = 0;      ///< Clusters encoded in DGF blocks (GeometryCodec::DGF).
+    std::uint32_t dgf_blocks = 0;        ///< DGF blocks.
+    std::uint32_t dgf_fallback_clusters = 0; ///< Clusters of DGF pages encoded through meshoptimizer's codecs (spanning 2^16 grid steps
+                                             ///< or more on an axis, or refused by DGF's packer).
 };
 
 /// @brief A cooked virtualized geometry: its head (a GeometryAsset) and its page data (the pack entry its head names).

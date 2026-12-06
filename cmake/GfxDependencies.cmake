@@ -776,6 +776,39 @@ function(gfx_require_meshoptimizer)
     message(STATUS "gfx: meshoptimizer 1.1.1 fetched and built as a static library")
 endfunction()
 
+# gfx_require_dgf()
+#   Provides gfx::dgf and gfx::dgf_baker: AMD's DGF SDK 1.2.0 (MIT) — DGFLib (the Dense Geometry Format's 128-byte block
+#   encoder and decoder: virtualized geometry pages cooked with GeometryCodec::DGF are decoded by gfx::assets) and DGFBaker
+#   (packs a cluster's triangles into blocks: the asset cooker). Fetched and pinned; their sources compiled here without the
+#   SDK's samples, tester and bundled third-party code. MinGW's <signal.h> has no SIGTRAP (DGF_ASSERT raises it): defined as
+#   5 for both, and gfx installs an assertion delegate that never raises. The baker's own test unit is left out.
+function(gfx_require_dgf)
+    if(TARGET gfx::dgf)
+        return()
+    endif()
+    FetchContent_Declare(gfx_dgf
+        URL https://github.com/GPUOpen-LibrariesAndSDKs/DGF-SDK/archive/refs/tags/v1.2.0.tar.gz
+        URL_HASH SHA256=d7a1edd8896c002c44f73f3774a3869a06c32a2a2a0bb664cce7418b50dbe1a5
+        SOURCE_SUBDIR gfx_no_cmake_project)
+    FetchContent_MakeAvailable(gfx_dgf)
+    add_library(gfx_dgf STATIC ${gfx_dgf_SOURCE_DIR}/DGFLib/DGF.cpp)
+    add_library(gfx::dgf ALIAS gfx_dgf)
+    target_include_directories(gfx_dgf SYSTEM PUBLIC ${gfx_dgf_SOURCE_DIR}/DGFLib)
+    target_compile_definitions(gfx_dgf PUBLIC $<$<PLATFORM_ID:Windows>:SIGTRAP=5>)
+    target_compile_options(gfx_dgf PRIVATE -w)
+    set_target_properties(gfx_dgf PROPERTIES CXX_STANDARD 17 CXX_SCAN_FOR_MODULES OFF POSITION_INDEPENDENT_CODE ON)
+    set(_gfx_dgf_baker_sources ClusterBuilder.cpp DGFBaker.cpp DGFS.cpp DebugOutput.cpp HPG24BlockPacker.cpp Quantization.cpp
+                               SAHBlockPacker.cpp StripGeneration.cpp)
+    list(TRANSFORM _gfx_dgf_baker_sources PREPEND ${gfx_dgf_SOURCE_DIR}/DGFBaker/source/)
+    add_library(gfx_dgf_baker STATIC ${_gfx_dgf_baker_sources})
+    add_library(gfx::dgf_baker ALIAS gfx_dgf_baker)
+    target_include_directories(gfx_dgf_baker SYSTEM PUBLIC ${gfx_dgf_SOURCE_DIR}/DGFBaker/include)
+    target_link_libraries(gfx_dgf_baker PUBLIC gfx_dgf)
+    target_compile_options(gfx_dgf_baker PRIVATE -w)
+    set_target_properties(gfx_dgf_baker PROPERTIES CXX_STANDARD 20 CXX_SCAN_FOR_MODULES OFF POSITION_INDEPENDENT_CODE ON)
+    message(STATUS "gfx: AMD DGF SDK 1.2.0 (DGFLib, DGFBaker) fetched and built as static libraries")
+endfunction()
+
 # gfx_require_draco()
 #   Provides gfx::draco: Draco 1.5.9 (Apache-2.0) — glTF's KHR_draco_mesh_compression decoded by the scene importer (its
 #   encoder is used by the tests to make compressed inputs). Fetched and pinned, built static with its own CMake project

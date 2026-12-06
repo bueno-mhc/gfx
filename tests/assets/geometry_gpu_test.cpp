@@ -5,7 +5,8 @@
 // from views placed on groups' decision boundaries; the triangles it reads from the pool are the CPU's decoded positions and
 // close every edge (watertight); the pages it reports, once each, are the CPU's (select_geometry_groups()), and given back to
 // the provider they stream the view's pages in until the cut is the one every page resident gives; the provider's bias,
-// raised under pressure, is followed.
+// raised under pressure, is followed. A measurement (AM7.4, docs/PERFORMANCE.md): the traversal of the same torus cooked with
+// 2-, 4- and 8-wide hierarchies, timed by GPU timestamps.
 #include "vulkan_test.hpp"
 
 import std;
@@ -103,14 +104,15 @@ struct Streamed
     std::uint32_t index = 0;
 };
 
-/// @p mesh cooked as geometry number @p number (its page data's GUID from it).
+/// @p mesh cooked with @p settings as geometry number @p number (its page data's GUID from it).
 auto
 cook(std::uint32_t number,
-     const SourceMesh& mesh) -> std::unique_ptr<Streamed>
+     const SourceMesh& mesh,
+     const GeometryCookSettings& settings = SMALL) -> std::unique_ptr<Streamed>
 {
     auto streamed = std::make_unique<Streamed>();
     const std::array sources{GeometryMeshSource{.positions = mesh.positions, .normals = mesh.normals, .uvs = mesh.uvs, .indices = mesh.indices}};
-    std::expected<CookedGeometry, ImportError> cooked = cook_geometry(sources, SMALL, AssetKey{.guid = guid(2 * number + 1, 0x6E3), .variant = 0});
+    std::expected<CookedGeometry, ImportError> cooked = cook_geometry(sources, settings, AssetKey{.guid = guid(2 * number + 1, 0x6E3), .variant = 0});
     if (!cooked)
     {
         ADD_FAILURE() << cooked.error().message;
@@ -336,6 +338,7 @@ struct Traversal
     std::uint32_t appended = 0;                      ///< Feedback entries appended.
     std::array<std::uint32_t, 4> counts{};           ///< The lists' counts.
     std::uint32_t unfinished_nodes = 0;              ///< Nodes left in the list after the last level (none).
+    double gpu_microseconds = 0.0;                   ///< GPU time from the first pass to the last (timestamps).
 };
 
 /// A device on one GPU, a GraphicsGpuSink copying on its transfer queue, a GeometryPageProvider over it, a feedback readback,
@@ -354,6 +357,7 @@ protected:
         m_provider.reset();
         m_feedback.reset();
         m_marks.reset();
+        m_timestamps.reset();
         m_pipeline.reset();
         m_module.reset();
         m_sink.reset();
@@ -380,6 +384,7 @@ protected:
         m_marks = m_device->create_buffer({.size = m_provider->page_table_bytes(),
                                            .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
                                            .debug_name = "geometry feedback marks"});
+        m_timestamps = m_device->create_query_pool({.type = QueryType::TIMESTAMP, .count = 2, .debug_name = "traversal timestamps"});
         run([&](GraphicsRecorder& recorder)
         {
             recorder.fill_buffer(m_marks->handle(), 0, m_marks->size(), 0);
@@ -495,9 +500,12 @@ protected:
                 }
                 barrier(BETWEEN);
             };
+            recorder.reset_query_pool(m_timestamps->handle(), 0, 2);
             m_feedback->record_reset(recorder, m_frame);
             recorder.fill_buffer(scratch->handle(), 0, LISTS * 4, 0);
             barrier(BEFORE);
+            // Timestamps once every earlier command completed: before the first pass, after the last.
+            recorder.write_timestamp(m_timestamps->handle(), PipelineStage::ALL_COMMANDS, 0);
             pass(0, 0, 0, false, (push.request_count + 63) / 64);
             std::uint32_t source = COUNT_NODES_0;
             std::uint32_t destination = COUNT_NODES_1;
@@ -512,6 +520,7 @@ protected:
             pass(3, 0, 0, true, 0);
             pass(1, COUNT_CLUSTERS, COUNT_CLUSTERS, false, 1);
             pass(4, 0, 0, true, 0);
+            recorder.write_timestamp(m_timestamps->handle(), PipelineStage::ALL_COMMANDS, 1);
             m_feedback->record_readback(recorder, m_frame);
         }
         std::unique_ptr<Fence> fence = m_device->create_fence({.debug_name = "traversal fence"});
@@ -522,6 +531,11 @@ protected:
         EXPECT_EQ(fence->wait(tests::GPU_WORK_TIMEOUT), WaitStatus::SIGNALED);
 
         Traversal traversal;
+        std::array<std::uint64_t, 2> ticks{};
+        EXPECT_TRUE(m_timestamps->results(0, ticks));
+        const std::uint32_t valid_bits = physical_device().queue_families()[m_device->queue(QueueType::GRAPHICS).family_index()].timestamp_valid_bits;
+        const std::uint64_t mask = valid_bits >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << valid_bits) - 1;
+        traversal.gpu_microseconds = static_cast<double>((ticks[1] - ticks[0]) & mask) * physical_device().properties().limits.timestamp_period_nanoseconds / 1000.0;
         const std::vector<std::uint32_t> words = read_buffer<std::uint32_t>(*scratch, scratch_words, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
         std::ranges::copy(std::span{words}.first(4), traversal.counts.begin());
         traversal.unfinished_nodes = words[last_nodes];
@@ -633,6 +647,7 @@ protected:
     std::unique_ptr<GeometryPageProvider> m_provider;
     std::unique_ptr<VirtualTextureFeedbackReadback> m_feedback;
     std::unique_ptr<Buffer> m_marks;
+    std::unique_ptr<QueryPool> m_timestamps;
     std::uint64_t m_frame = 0;
 };
 
@@ -902,6 +917,139 @@ TEST_P(GeometryGpuTest, DecisionsMatchTheCpuBitForBitEvenOnDecisionBoundaries)
         }
     }
     EXPECT_EQ(boundaries, 32U);
+    EXPECT_EQ(m_sink->statistics().misuses, 0U);
+}
+
+TEST_P(GeometryGpuTest, TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured)
+{
+    // A measurement (AM7.4, docs/PERFORMANCE.md "Virtualized geometry"): the same torus cooked with 2-, 4- and 8-wide
+    // hierarchies, every page resident, traversed by the test shader (a pass per hierarchy level, then groups, then clusters,
+    // each pass behind a barrier) from 48 views near to far; the GPU time between the first pass and the last (timestamps),
+    // the nodes visited and clusters drawn (the CPU's counts: the same decisions). Every eighth traversal is checked against
+    // the CPU (clusters, triangles, closed cuts).
+    ScratchDirectory scratch{test_name()};
+    std::vector<std::unique_ptr<Streamed>> cooked;
+    for (const std::uint32_t width : {2U, 4U, 8U})
+    {
+        GeometryCookSettings settings = SMALL;
+        settings.hierarchy_width = width;
+        cooked.push_back(cook(10 + width, torus(320, 160), settings));
+    }
+    std::vector<const Streamed*> geometries;
+    std::uint32_t pages = 0;
+    for (const std::unique_ptr<Streamed>& streamed : cooked)
+    {
+        geometries.push_back(streamed.get());
+        pages += streamed->view.page_count();
+    }
+    ThreadPoolIoBackend io{2};
+    VirtualFilesystem filesystem{io};
+    pack(scratch.path() / "geometry.gfxpack", geometries, filesystem);
+    make(filesystem, pages + 8);
+    for (const std::unique_ptr<Streamed>& streamed : cooked)
+    {
+        add(*streamed);
+    }
+
+    // Every page asked for until every one is resident, then until every page is valid in the copies of as many updates in a
+    // row as there are copies (page-table writes wait for staging the GPU gave back: an optimized build's updates outrun it).
+    std::vector<GeometryFeedback> every;
+    for (const Streamed* streamed : geometries)
+    {
+        for (std::uint32_t page = 0; page < streamed->view.page_count(); ++page)
+        {
+            every.push_back({.geometry = streamed->index, .page = page});
+        }
+    }
+    const auto all_resident = [&]
+    {
+        for (const Streamed* streamed : geometries)
+        {
+            for (std::uint32_t page = 0; page < streamed->view.page_count(); ++page)
+            {
+                if (m_provider->page_state(streamed->handle, page) != GeometryPageState::RESIDENT)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    std::uint32_t updates = 0;
+    while (!all_resident() && updates < 4000)
+    {
+        update(every);
+        ++updates;
+    }
+    ASSERT_TRUE(all_resident()) << "after " << updates << " updates";
+    const auto copy_complete = [&]
+    {
+        for (const Streamed* streamed : geometries)
+        {
+            std::vector<std::uint64_t> resident((streamed->view.page_count() + 63) / 64);
+            std::uint32_t valid = 0;
+            if (geometry_page_residency(copy_words(), streamed->index, resident))
+            {
+                for (const std::uint64_t word : resident)
+                {
+                    valid += static_cast<std::uint32_t>(std::popcount(word));
+                }
+            }
+            if (valid != streamed->view.page_count())
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    std::uint32_t complete = 0;
+    for (std::uint32_t extra = 0; extra < 4000 && complete < m_provider->copies(); ++extra)
+    {
+        update(every);
+        complete = copy_complete() ? complete + 1 : 0;
+    }
+    ASSERT_EQ(complete, m_provider->copies()) << "every page valid in every copy";
+
+    const std::string device_name{physical_device().properties().name};
+    for (const Streamed* streamed : geometries)
+    {
+        SCOPED_TRACE(std::format("{}-wide", streamed->view.hierarchy_width()));
+        std::vector<double> times;
+        double nodes = 0.0;
+        double clusters = 0.0;
+        std::vector<std::uint32_t> selected;
+        for (std::uint32_t index = 0; index < 48; ++index)
+        {
+            // Distances 0.4 to 30, log-spaced, around the torus.
+            const float distance = 0.4F * std::pow(75.0F, static_cast<float>(index) / 47.0F);
+            const float angle = static_cast<float>(index) * 0.7F;
+            const GeometryLodView lod = view_at({distance * std::cos(angle), 0.3F * distance, distance * std::sin(angle)});
+            const std::array<const Streamed*, 1> one{streamed};
+            ++m_frame; // a frame of its own for the feedback marks
+            const Traversal traversal = traverse(one, lod);
+            if (index % 8 == 0)
+            {
+                check(one, traversal, lod);
+            }
+            times.push_back(traversal.gpu_microseconds);
+            GeometryTraversalStatistics counted{};
+            selected.clear();
+            select_geometry_clusters(streamed->view, 0, lod, {}, selected, &counted);
+            nodes += counted.nodes;
+            clusters += counted.clusters;
+            EXPECT_EQ(traversal.clusters.size(), counted.clusters);
+        }
+        std::ranges::sort(times);
+        const double mean = std::accumulate(times.begin(), times.end(), 0.0) / static_cast<double>(times.size());
+        std::cout << std::format("{} | {}-wide | depth {} | {} nodes | {} passes | GPU traversal median {:.1f} µs, mean {:.1f} µs, fastest {:.1f} µs | "
+                                 "{:.0f} nodes visited, {:.0f} clusters drawn per view\n",
+                                 device_name, streamed->view.hierarchy_width(), streamed->view.hierarchy_depth(), streamed->view.node_count(),
+                                 2 * streamed->view.hierarchy_depth() + 5, times[times.size() / 2], mean, times.front(), nodes / 48.0, clusters / 48.0);
+        if (HasFailure())
+        {
+            break;
+        }
+    }
     EXPECT_EQ(m_sink->statistics().misuses, 0U);
 }
 

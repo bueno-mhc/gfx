@@ -14,6 +14,15 @@ add_executable(gfx_asset_io_benchmark io_benchmark.cpp)
 target_link_libraries(gfx_asset_io_benchmark PRIVATE gfx::assets gfx::project_options)
 gfx_deploy_runtime_dependencies(gfx_asset_io_benchmark)
 
+# Virtualized geometry (AM7.4): cooked sizes per codec and hierarchy width, page decoding, the graph's verification, request
+# → first coarse mesh from a pack on disk, graph-first against interleaved reads, the CPU traversal 4- against 8-wide:
+# gfx_geometry_benchmark [--triangles <n>] [--repetitions <n>] [--threads <n>] [--directory <dir>] (results in PERFORMANCE.md).
+if(TARGET gfx_asset_import)
+    add_executable(gfx_geometry_benchmark geometry_benchmark.cpp)
+    target_link_libraries(gfx_geometry_benchmark PRIVATE gfx::asset_import gfx::project_options)
+    gfx_deploy_runtime_dependencies(gfx_geometry_benchmark)
+endif()
+
 if(GFX_BUILD_TESTS)
     # Every benchmark, briefly: the harnesses run (any build; no timing is judged).
     add_test(NAME AssetBenchmark.Smoke
@@ -21,4 +30,10 @@ if(GFX_BUILD_TESTS)
     add_test(NAME AssetBenchmark.IoSmoke
              COMMAND gfx_asset_io_benchmark --size 64 --depths 8)
     set_tests_properties(AssetBenchmark.Smoke AssetBenchmark.IoSmoke PROPERTIES LABELS example)
+    if(TARGET gfx_geometry_benchmark)
+        add_test(NAME AssetBenchmark.GeometrySmoke
+                 COMMAND gfx_geometry_benchmark --triangles 20000 --repetitions 2 --threads 4
+                         --directory ${CMAKE_CURRENT_BINARY_DIR}/geometry_benchmark_data)
+        set_tests_properties(AssetBenchmark.GeometrySmoke PROPERTIES LABELS example)
+    endif()
 endif()

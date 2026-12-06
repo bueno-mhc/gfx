@@ -103,6 +103,7 @@ struct GeometryCookSettings
     std::uint32_t hierarchy_width = GEOMETRY_HIERARCHY_WIDTH;     ///< Children of a hierarchy node (2 to 8).
     CompressionKind compression = CompressionKind::ZSTD;          ///< How each page is compressed (stored when it does not shrink).
     int compression_level = GEOMETRY_COMPRESSION_LEVEL;           ///< zstd 1–22; LZ4 0 fast or 1–12 high compression.
+    GeometryCodec codec = GeometryCodec::MESHOPTIMIZER;           ///< How pages encode their clusters before compression (both lossless).
     float normal_weight = 0.5F;                                   ///< How much normals count against positions when simplifying.
     float uv_weight = 0.5F;                                       ///< How much texture coordinates count (their seams are kept).
 

@@ -3,6 +3,7 @@
 module;
 
 #include "mesh_codec.hpp"
+#include "dgf_codec.hpp"
 
 module gfx.assets.types;
 
@@ -65,7 +66,8 @@ static_assert(packed_as(GEOMETRY_HEADER_RECORD, "version", 0, 16) && packed_as(G
 constexpr std::size_t PAGES_GUID_HIGH = 64;
 constexpr std::size_t PAGES_GUID_LOW = 72;
 constexpr std::size_t PAGES_VARIANT = 80;
-constexpr std::size_t HEADER_RESERVED_0 = 84;
+constexpr std::size_t CODEC = 84;
+constexpr std::size_t HEADER_RESERVED_0 = 85;
 constexpr std::size_t PAGES_BYTES = 88;
 constexpr std::size_t FOOTER_OFFSET = 96;
 constexpr std::size_t HEADER_RESERVED_1 = 104;
@@ -149,9 +151,41 @@ constexpr std::size_t DECODED_CLUSTER_VERTICES = offset_of(GEOMETRY_DECODED_CLUS
 constexpr std::size_t DECODED_FIRST_TRIANGLE = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "first_triangle");
 constexpr std::size_t DECODED_CLUSTER_TRIANGLES = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "triangles");
 
-// Encoded page fields: clusters u32, vertices u32, triangles u32, encoded vertex bytes u32, then a {vertices u16, triangles u16}
-// per cluster, the encoded vertices, the encoded indices (page-wide, three per triangle).
+// Encoded page fields (GeometryCodec::MESHOPTIMIZER): clusters u32, vertices u32, triangles u32, encoded vertex bytes u32, then
+// a {vertices u16, triangles u16} per cluster, the encoded vertices, the encoded indices (page-wide, three per triangle).
 constexpr std::size_t ENCODED_HEADER_BYTES = 16;
+constexpr std::size_t ENCODED_CLUSTER_BYTES = 4;
+
+// Encoded page fields (GeometryCodec::DGF): clusters, vertices, triangles, blocks, vertex-table bytes, attribute stream bytes,
+// fallback vertex stream bytes, fallback index stream bytes (u32 each), then a {vertices u16, triangles u16, blocks u16 (0: in
+// the fallback streams), 0 u16} per cluster, the blocks, the vertex tables (a cluster vertex per block vertex), the attribute
+// stream (every vertex's attribute words), the fallback vertex stream (u32 grid coordinates) and index stream (indices into it).
+constexpr std::size_t DGF_HEADER_BYTES = 32;
+constexpr std::size_t DGF_CLUSTER_BYTES = 8;
+
+/// The smallest encoded page of @p clusters clusters a codec makes (its header and cluster table).
+[[nodiscard]] constexpr auto
+encoded_minimum(GeometryCodec codec,
+                std::uint64_t clusters) noexcept -> std::uint64_t
+{
+    return codec == GeometryCodec::DGF ? DGF_HEADER_BYTES + DGF_CLUSTER_BYTES * clusters : ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * clusters;
+}
+
+/// The scratch read_geometry_page() uses for a page: its encoded bytes (decompressed), then the page-wide indices (a
+/// meshoptimizer page), or the attribute words, the fallback clusters' grid coordinates and indices (a DGF page).
+[[nodiscard]] constexpr auto
+page_scratch_bytes(GeometryCodec codec,
+                   std::uint64_t encoded,
+                   std::uint64_t vertices,
+                   std::uint64_t triangles,
+                   std::uint32_t stride) noexcept -> std::uint64_t
+{
+    if (codec == GeometryCodec::DGF)
+    {
+        return align_up(encoded, 16) + align_up(std::uint64_t{stride - 12U} * vertices, 16) + align_up(12U * vertices, 16) + 12U * triangles;
+    }
+    return align_up(encoded, 16) + 12U * triangles;
+}
 
 // Trailer fields.
 constexpr std::size_t TRAILER_FOOTER_OFFSET = 0;
@@ -369,6 +403,10 @@ write_geometry_head(const GeometryHeadDescription& description) -> std::expected
     {
         return refused("a virtualized geometry's hierarchy width is out of range");
     }
+    if (std::to_underlying(description.codec) > std::to_underlying(GeometryCodec::DGF))
+    {
+        return refused("a virtualized geometry's codec is unknown");
+    }
     const std::uint32_t node_bytes = GEOMETRY_NODE_ENTRY_BYTES * (1U + description.hierarchy_width);
     if (description.nodes.size() % node_bytes != 0 || description.meshes.empty() || description.groups.empty() || description.clusters.empty()
         || description.pages_records.empty() || description.root_page_count == 0 || description.root_page_count > description.pages_records.size())
@@ -421,6 +459,7 @@ write_geometry_head(const GeometryHeadDescription& description) -> std::expected
     store_little_endian(out, PAGES_GUID_HIGH, description.pages.guid.high());
     store_little_endian(out, PAGES_GUID_LOW, description.pages.guid.low());
     store_little_endian(out, PAGES_VARIANT, description.pages.variant);
+    store_little_endian(out, CODEC, std::to_underlying(description.codec));
     store_little_endian(out, PAGES_BYTES, description.pages_bytes);
     store_little_endian(out, FOOTER_OFFSET, description.footer_offset);
 
@@ -591,7 +630,13 @@ GeometryView::parse(std::span<const std::byte> head) noexcept -> std::expected<G
     {
         return corrupt("a virtualized geometry's cluster size, page size or position grid is out of range");
     }
-    if (load<std::uint32_t>(head, HEADER_RESERVED_0) != 0
+    const auto codec = load<std::uint8_t>(head, CODEC);
+    if (codec > std::to_underlying(GeometryCodec::DGF))
+    {
+        return corrupt("a virtualized geometry's codec is unknown");
+    }
+    view.m_codec = static_cast<GeometryCodec>(codec);
+    if (std::ranges::any_of(head.subspan(HEADER_RESERVED_0, PAGES_BYTES - HEADER_RESERVED_0), [](std::byte value) { return value != std::byte{0}; })
         || std::ranges::any_of(head.subspan(HEADER_RESERVED_1, GEOMETRY_HEADER_BYTES - HEADER_RESERVED_1), [](std::byte value) { return value != std::byte{0}; }))
     {
         return corrupt("a virtualized geometry's reserved fields are not zero");
@@ -794,7 +839,7 @@ GeometryView::parse(std::span<const std::byte> head) noexcept -> std::expected<G
         const GeometryPageLayout layout =
             geometry_page_layout(page.cluster_count, static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>(triangles), stride);
         if (page.decoded != layout.bytes || page.decoded > view.m_page_bytes || page.stored == 0 || page.stored > page.encoded
-            || page.encoded < ENCODED_HEADER_BYTES + 4U * std::uint64_t{page.cluster_count} || (view.m_compression == CompressionKind::NONE && page.stored != page.encoded))
+            || page.encoded < encoded_minimum(view.m_codec, page.cluster_count) || (view.m_compression == CompressionKind::NONE && page.stored != page.encoded))
         {
             return corrupt("a virtualized geometry's page sizes are inconsistent");
         }
@@ -824,7 +869,7 @@ GeometryView::parse(std::span<const std::byte> head) noexcept -> std::expected<G
             }
             previous = dependency;
         }
-        scratch = std::max(scratch, align_up(page.encoded, 16) + 12U * triangles);
+        scratch = std::max(scratch, page_scratch_bytes(view.m_codec, page.encoded, vertices, triangles, stride));
     }
     if (next_group != view.m_group_count || root_end != view.m_sizes[6])
     {
@@ -934,44 +979,57 @@ GeometryView::root_page(std::uint32_t page) const noexcept -> std::span<const st
 // Pages
 // =================================================================================================
 
-auto
-read_geometry_page(const GeometryView& view,
-                   std::uint32_t page,
-                   std::span<const std::byte> stored,
-                   std::span<std::byte> decoded,
-                   std::span<std::byte> scratch) noexcept -> AssetErrorCode
+namespace
 {
-    const GeometryPage record = view.page(page);
-    if (stored.size() != record.stored || decoded.size() != record.decoded || scratch.size() < view.scratch_bytes()
-        || static_cast<std::uint32_t>(xxh3_64(stored)) != record.checksum)
-    {
-        return AssetErrorCode::CORRUPT;
-    }
 
-    // The encoded clusters: as stored, or decompressed into the scratch.
-    std::span<const std::byte> encoded;
-    if (record.stored == record.encoded)
-    {
-        encoded = stored;
-    }
-    else
-    {
-        const std::span<std::byte> target = scratch.first(record.encoded);
-        if (!decompress(view.compression(), stored, target))
-        {
-            return AssetErrorCode::CORRUPT;
-        }
-        encoded = target;
-    }
+/// Writes a decoded page's header and cluster record @p index (first vertex, vertices, first triangle, triangles).
+void
+store_decoded_cluster(std::span<std::byte> decoded,
+                      const GeometryPageLayout& layout,
+                      std::uint32_t index,
+                      std::uint32_t first_vertex,
+                      std::uint32_t vertices,
+                      std::uint32_t first_triangle,
+                      std::uint32_t triangles) noexcept
+{
+    const std::size_t table = layout.clusters + std::size_t{index} * GEOMETRY_DECODED_CLUSTER_BYTES;
+    store_little_endian(decoded, table + DECODED_FIRST_VERTEX, first_vertex);
+    store_little_endian(decoded, table + DECODED_CLUSTER_VERTICES, vertices);
+    store_little_endian(decoded, table + DECODED_FIRST_TRIANGLE, first_triangle);
+    store_little_endian(decoded, table + DECODED_CLUSTER_TRIANGLES, triangles);
+}
+
+/// Writes a decoded page's header.
+void
+store_decoded_header(std::span<std::byte> decoded,
+                     std::uint32_t clusters,
+                     std::uint32_t vertices,
+                     std::uint32_t triangles,
+                     std::uint32_t stride) noexcept
+{
+    store_little_endian(decoded, DECODED_CLUSTERS, clusters);
+    store_little_endian(decoded, DECODED_VERTICES, vertices);
+    store_little_endian(decoded, DECODED_TRIANGLES, triangles);
+    store_little_endian(decoded, DECODED_STRIDE, stride);
+}
+
+/// A meshoptimizer page (GeometryCodec::MESHOPTIMIZER) decoded.
+[[nodiscard]] auto
+decode_meshoptimizer_page(const GeometryView& view,
+                          const GeometryPage& record,
+                          std::span<const std::byte> encoded,
+                          std::span<std::byte> decoded,
+                          std::span<std::byte> scratch) noexcept -> AssetErrorCode
+{
     const auto clusters = load<std::uint32_t>(encoded, 0);
     const auto vertices = load<std::uint32_t>(encoded, 4);
     const auto triangles = load<std::uint32_t>(encoded, 8);
     const auto vertex_bytes = load<std::uint32_t>(encoded, 12);
     const std::uint32_t stride = view.vertex_stride();
     const GeometryPageLayout layout = geometry_page_layout(clusters, vertices, triangles, stride);
-    const std::uint64_t table_end = ENCODED_HEADER_BYTES + 4U * std::uint64_t{clusters};
+    const std::uint64_t table_end = ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * std::uint64_t{clusters};
     if (clusters != record.cluster_count || layout.bytes != record.decoded || table_end + vertex_bytes > encoded.size()
-        || align_up(record.encoded, 16) + 12U * std::uint64_t{triangles} > scratch.size())
+        || page_scratch_bytes(GeometryCodec::MESHOPTIMIZER, record.encoded, vertices, triangles, stride) > scratch.size())
     {
         return AssetErrorCode::CORRUPT;
     }
@@ -982,8 +1040,8 @@ read_geometry_page(const GeometryView& view,
     for (std::uint32_t index = 0; index < clusters; ++index)
     {
         const GeometryCluster cluster = view.cluster(record.first_cluster + index);
-        if (load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index) != cluster.vertices
-            || load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index + 2) != cluster.triangles)
+        if (load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * index) != cluster.vertices
+            || load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * index + 2) != cluster.triangles)
         {
             return AssetErrorCode::CORRUPT;
         }
@@ -1025,13 +1083,9 @@ read_geometry_page(const GeometryView& view,
     std::uint32_t first_triangle = 0;
     for (std::uint32_t index = 0; index < clusters; ++index)
     {
-        const auto cluster_vertices = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index);
-        const auto cluster_triangles = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index + 2);
-        const std::size_t table = layout.clusters + std::size_t{index} * GEOMETRY_DECODED_CLUSTER_BYTES;
-        store_little_endian(decoded, table + DECODED_FIRST_VERTEX, first_vertex);
-        store_little_endian(decoded, table + DECODED_CLUSTER_VERTICES, std::uint32_t{cluster_vertices});
-        store_little_endian(decoded, table + DECODED_FIRST_TRIANGLE, first_triangle);
-        store_little_endian(decoded, table + DECODED_CLUSTER_TRIANGLES, std::uint32_t{cluster_triangles});
+        const auto cluster_vertices = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * index);
+        const auto cluster_triangles = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + ENCODED_CLUSTER_BYTES * index + 2);
+        store_decoded_cluster(decoded, layout, index, first_vertex, cluster_vertices, first_triangle, cluster_triangles);
         for (std::uint32_t triangle = first_triangle; triangle < first_triangle + cluster_triangles; ++triangle)
         {
             std::uint32_t word = 0;
@@ -1049,11 +1103,259 @@ read_geometry_page(const GeometryView& view,
         first_vertex += cluster_vertices;
         first_triangle += cluster_triangles;
     }
-    store_little_endian(decoded, DECODED_CLUSTERS, clusters);
-    store_little_endian(decoded, DECODED_VERTICES, vertices);
-    store_little_endian(decoded, DECODED_TRIANGLES, triangles);
-    store_little_endian(decoded, DECODED_STRIDE, stride);
+    store_decoded_header(decoded, clusters, vertices, triangles, stride);
     return AssetErrorCode::NONE;
+}
+
+/// A DGF page (GeometryCodec::DGF) decoded: clusters in blocks through their vertex tables, the others through the fallback
+/// streams, every vertex's attributes from the attribute stream.
+[[nodiscard]] auto
+decode_dgf_page(const GeometryView& view,
+                const GeometryPage& record,
+                std::span<const std::byte> encoded,
+                std::span<std::byte> decoded,
+                std::span<std::byte> scratch) noexcept -> AssetErrorCode
+{
+    if (encoded.size() < DGF_HEADER_BYTES)
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+    const auto clusters = load<std::uint32_t>(encoded, 0);
+    const auto vertices = load<std::uint32_t>(encoded, 4);
+    const auto triangles = load<std::uint32_t>(encoded, 8);
+    const auto blocks = load<std::uint32_t>(encoded, 12);
+    const auto table_bytes = load<std::uint32_t>(encoded, 16);
+    const auto attribute_bytes = load<std::uint32_t>(encoded, 20);
+    const auto fallback_vertex_bytes = load<std::uint32_t>(encoded, 24);
+    const auto fallback_index_bytes = load<std::uint32_t>(encoded, 28);
+    const std::uint32_t stride = view.vertex_stride();
+    const std::uint32_t attribute_stride = stride - 12U;
+    const GeometryPageLayout layout = geometry_page_layout(clusters, vertices, triangles, stride);
+    const std::uint64_t blocks_at = DGF_HEADER_BYTES + DGF_CLUSTER_BYTES * std::uint64_t{clusters};
+    const std::uint64_t tables_at = blocks_at + std::uint64_t{GEOMETRY_DGF_BLOCK_BYTES} * blocks;
+    const std::uint64_t attributes_at = tables_at + table_bytes;
+    const std::uint64_t fallback_vertices_at = attributes_at + attribute_bytes;
+    const std::uint64_t fallback_indices_at = fallback_vertices_at + fallback_vertex_bytes;
+    if (clusters != record.cluster_count || layout.bytes != record.decoded || fallback_indices_at + fallback_index_bytes != encoded.size()
+        || page_scratch_bytes(GeometryCodec::DGF, record.encoded, vertices, triangles, stride) > scratch.size()
+        || (attribute_stride == 0) != (attribute_bytes == 0))
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+
+    // The clusters' counts, as their records say; what the fallback streams hold.
+    std::uint32_t vertex_total = 0;
+    std::uint32_t triangle_total = 0;
+    std::uint64_t block_total = 0;
+    std::uint32_t fallback_vertices = 0;
+    std::uint32_t fallback_triangles = 0;
+    for (std::uint32_t index = 0; index < clusters; ++index)
+    {
+        const GeometryCluster cluster = view.cluster(record.first_cluster + index);
+        const std::size_t at = DGF_HEADER_BYTES + DGF_CLUSTER_BYTES * index;
+        const auto cluster_blocks = load<std::uint16_t>(encoded, at + 4);
+        if (load<std::uint16_t>(encoded, at) != cluster.vertices || load<std::uint16_t>(encoded, at + 2) != cluster.triangles
+            || load<std::uint16_t>(encoded, at + 6) != 0)
+        {
+            return AssetErrorCode::CORRUPT;
+        }
+        vertex_total += cluster.vertices;
+        triangle_total += cluster.triangles;
+        block_total += cluster_blocks;
+        if (cluster_blocks == 0)
+        {
+            fallback_vertices += cluster.vertices;
+            fallback_triangles += cluster.triangles;
+        }
+    }
+    if (vertex_total != vertices || triangle_total != triangles || block_total != blocks || (fallback_vertices == 0) != (fallback_vertex_bytes == 0)
+        || (fallback_triangles == 0) != (fallback_index_bytes == 0))
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+
+    // The streams into the scratch: attribute words, the fallback clusters' grid coordinates and indices.
+    std::ranges::fill(decoded, std::byte{0});
+    std::size_t scratch_at = static_cast<std::size_t>(align_up(record.encoded, 16));
+    const std::span<std::byte> attribute_words = scratch.subspan(scratch_at, std::size_t{attribute_stride} * vertices);
+    scratch_at += static_cast<std::size_t>(align_up(std::uint64_t{attribute_stride} * vertices, 16));
+    const std::span<std::byte> fallback_positions = scratch.subspan(scratch_at, std::size_t{fallback_vertices} * 12U);
+    scratch_at += static_cast<std::size_t>(align_up(12U * std::uint64_t{vertices}, 16));
+    const std::span<std::byte> fallback_indices = scratch.subspan(scratch_at, std::size_t{fallback_triangles} * 12U);
+    const auto stream = [&](std::uint64_t at) { return reinterpret_cast<const unsigned char*>(encoded.data()) + at; };
+    if (attribute_stride != 0
+        && gfx_mesh_decode_vertices(attribute_words.data(), vertices, attribute_stride, stream(attributes_at), attribute_bytes) != 0)
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+    if (fallback_vertices != 0
+        && (gfx_mesh_decode_vertices(fallback_positions.data(), fallback_vertices, 12, stream(fallback_vertices_at), fallback_vertex_bytes) != 0
+            || gfx_mesh_decode_indices(fallback_indices.data(), std::uint64_t{fallback_triangles} * 3U, 4, stream(fallback_indices_at),
+                                       fallback_index_bytes) != 0))
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+
+    // Clusters: positions turned from grid coordinates into floats, triangles as three 8-bit indices into the cluster's vertices.
+    const std::array<float, 3> origin = view.origin();
+    const float step = view.step();
+    const std::span<std::byte> vertex_out = decoded.subspan(layout.vertices, std::size_t{vertices} * stride);
+    const auto store_position = [&](std::uint32_t vertex, std::size_t axis, std::uint32_t quantized)
+    { store_little_endian(vertex_out, std::size_t{vertex} * stride + axis * 4U, geometry_position(origin[axis], step, quantized)); };
+    const auto tables = encoded.subspan(static_cast<std::size_t>(tables_at), table_bytes);
+    std::uint32_t first_vertex = 0;
+    std::uint32_t first_triangle = 0;
+    std::uint32_t block = 0;
+    std::uint32_t table_cursor = 0;
+    std::uint32_t fallback_vertex = 0;
+    std::uint32_t fallback_triangle = 0;
+    for (std::uint32_t index = 0; index < clusters; ++index)
+    {
+        const std::size_t at = DGF_HEADER_BYTES + DGF_CLUSTER_BYTES * index;
+        const auto cluster_vertices = load<std::uint16_t>(encoded, at);
+        const auto cluster_triangles = load<std::uint16_t>(encoded, at + 2);
+        const auto cluster_blocks = load<std::uint16_t>(encoded, at + 4);
+        store_decoded_cluster(decoded, layout, index, first_vertex, cluster_vertices, first_triangle, cluster_triangles);
+        if (cluster_blocks == 0)
+        {
+            // Through meshoptimizer's codecs (a cluster too wide for DGF's offsets).
+            for (std::uint32_t vertex = 0; vertex < cluster_vertices; ++vertex)
+            {
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                {
+                    store_position(first_vertex + vertex, axis, load<std::uint32_t>(fallback_positions, (std::size_t{fallback_vertex + vertex} * 3U + axis) * 4U));
+                }
+            }
+            for (std::uint32_t triangle = 0; triangle < cluster_triangles; ++triangle)
+            {
+                std::uint32_t word = 0;
+                for (std::uint32_t corner = 0; corner < 3; ++corner)
+                {
+                    const auto vertex = load<std::uint32_t>(fallback_indices, (std::size_t{fallback_triangle + triangle} * 3U + corner) * 4U);
+                    if (vertex < fallback_vertex || vertex - fallback_vertex >= cluster_vertices)
+                    {
+                        return AssetErrorCode::CORRUPT;
+                    }
+                    word |= (vertex - fallback_vertex) << (8U * corner);
+                }
+                store_little_endian(decoded, layout.triangles + std::size_t{first_triangle + triangle} * 4U, word);
+            }
+            fallback_vertex += cluster_vertices;
+            fallback_triangle += cluster_triangles;
+        }
+        else
+        {
+            // Block after block: each block vertex is the cluster vertex its table entry names; every cluster vertex in a block.
+            std::array<std::uint64_t, 4> covered{};
+            std::uint32_t written = 0;
+            for (std::uint32_t local_block = 0; local_block < cluster_blocks; ++local_block, ++block)
+            {
+                std::array<int, 3 * GEOMETRY_DGF_BLOCK_TRIANGLES> positions{};
+                std::array<unsigned char, 3 * GEOMETRY_DGF_BLOCK_TRIANGLES> local{};
+                unsigned block_vertices = 0;
+                unsigned block_triangles = 0;
+                const auto* bytes = reinterpret_cast<const unsigned char*>(encoded.data()) + blocks_at + std::size_t{block} * GEOMETRY_DGF_BLOCK_BYTES;
+                if (gfx_dgf_decode_block(bytes, positions.data(), local.data(), &block_vertices, &block_triangles) != 0
+                    || std::uint64_t{table_cursor} + block_vertices > table_bytes || written + block_triangles > cluster_triangles)
+                {
+                    return AssetErrorCode::CORRUPT;
+                }
+                for (std::uint32_t vertex = 0; vertex < block_vertices; ++vertex)
+                {
+                    const auto target = std::to_integer<std::uint32_t>(tables[table_cursor + vertex]);
+                    if (target >= cluster_vertices)
+                    {
+                        return AssetErrorCode::CORRUPT;
+                    }
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                    {
+                        const std::int64_t quantized = std::int64_t{positions[3U * vertex + axis]} + GEOMETRY_DGF_POSITION_BIAS;
+                        if (quantized < 0 || quantized >= (std::int64_t{1} << MAXIMUM_GEOMETRY_POSITION_BITS))
+                        {
+                            return AssetErrorCode::CORRUPT;
+                        }
+                        store_position(first_vertex + target, axis, static_cast<std::uint32_t>(quantized));
+                    }
+                    covered[target / 64U] |= std::uint64_t{1} << (target % 64U);
+                }
+                for (std::uint32_t triangle = 0; triangle < block_triangles; ++triangle)
+                {
+                    std::uint32_t word = 0;
+                    for (std::uint32_t corner = 0; corner < 3; ++corner)
+                    {
+                        word |= std::to_integer<std::uint32_t>(tables[table_cursor + local[3U * triangle + corner]]) << (8U * corner);
+                    }
+                    store_little_endian(decoded, layout.triangles + std::size_t{first_triangle + written + triangle} * 4U, word);
+                }
+                written += block_triangles;
+                table_cursor += block_vertices;
+            }
+            std::uint32_t covered_count = 0;
+            for (const std::uint64_t bits : covered)
+            {
+                covered_count += static_cast<std::uint32_t>(std::popcount(bits));
+            }
+            if (written != cluster_triangles || covered_count != cluster_vertices)
+            {
+                return AssetErrorCode::CORRUPT;
+            }
+        }
+        first_vertex += cluster_vertices;
+        first_triangle += cluster_triangles;
+    }
+    if (table_cursor != table_bytes)
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+
+    // Every vertex's attribute words after its position.
+    if (attribute_stride != 0)
+    {
+        for (std::uint32_t vertex = 0; vertex < vertices; ++vertex)
+        {
+            std::ranges::copy(attribute_words.subspan(std::size_t{vertex} * attribute_stride, attribute_stride), vertex_out.begin() + std::size_t{vertex} * stride + 12U);
+        }
+    }
+    store_decoded_header(decoded, clusters, vertices, triangles, stride);
+    return AssetErrorCode::NONE;
+}
+
+} // namespace
+
+auto
+read_geometry_page(const GeometryView& view,
+                   std::uint32_t page,
+                   std::span<const std::byte> stored,
+                   std::span<std::byte> decoded,
+                   std::span<std::byte> scratch) noexcept -> AssetErrorCode
+{
+    const GeometryPage record = view.page(page);
+    if (stored.size() != record.stored || decoded.size() != record.decoded || scratch.size() < view.scratch_bytes()
+        || static_cast<std::uint32_t>(xxh3_64(stored)) != record.checksum)
+    {
+        return AssetErrorCode::CORRUPT;
+    }
+
+    // The encoded clusters: as stored, or decompressed into the scratch.
+    std::span<const std::byte> encoded;
+    if (record.stored == record.encoded)
+    {
+        encoded = stored;
+    }
+    else
+    {
+        const std::span<std::byte> target = scratch.first(record.encoded);
+        if (!decompress(view.compression(), stored, target))
+        {
+            return AssetErrorCode::CORRUPT;
+        }
+        encoded = target;
+    }
+    if (view.codec() == GeometryCodec::DGF)
+    {
+        return decode_dgf_page(view, record, encoded, decoded, scratch);
+    }
+    return decode_meshoptimizer_page(view, record, encoded, decoded, scratch);
 }
 
 auto

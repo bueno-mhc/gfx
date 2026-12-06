@@ -386,7 +386,8 @@ The head, little-endian. A 128-byte header:
 | 60 | f32 | the position grid's step |
 | 64 | u64 × 2 | the page data's GUID (high, low) |
 | 80 | u32 | the page data's variant |
-| 84 | u32 | reserved (0) |
+| 84 | u8 | codec (`GeometryCodec`: `MESHOPTIMIZER` 0, `DGF` 1): how pages encode their clusters |
+| 85 | u8[3] | reserved (0) |
 | 88 | u64 | bytes of page data (the footer and trailer included) |
 | 96 | u64 | where the footer starts in the page data |
 | 104 | 24 bytes | reserved (0) |
@@ -415,10 +416,27 @@ build does not know is refused), offset in the head (u32), bytes (u32) — and t
 - `ROOT_PAGES` (6): the root pages' stored bytes, one after the other.
 
 **A page as stored**: its encoded bytes, compressed alone with the head's compression, or as they are when that does not
-shrink them (stored = encoded). **Encoded**: clusters, vertices, triangles, bytes of the vertex stream (u32 each), a {vertices
-u16, triangles u16} per cluster, meshoptimizer's vertex codec over the page's vertices (stride = 12 + 4 per attribute:
-positions as u32 grid coordinates, a normal as octahedral snorm16 × 2, a texture coordinate as float16 × 2), meshoptimizer's
-index codec over the page's 32-bit indices (three a triangle, into the page's vertices). **Decoded** (`read_geometry_page()`,
+shrink them (stored = encoded). **Encoded with `MESHOPTIMIZER`**: clusters, vertices, triangles, bytes of the vertex stream
+(u32 each), a {vertices u16, triangles u16} per cluster, meshoptimizer's vertex codec over the page's vertices (stride = 12 + 4
+per attribute: positions as u32 grid coordinates, a normal as octahedral snorm16 × 2, a texture coordinate as float16 × 2),
+meshoptimizer's index codec over the page's 32-bit indices (three a triangle, into the page's vertices).
+
+**Encoded with `DGF`** (AMD's Dense Geometry Format, DGF SDK 1.2.0: 128-byte blocks of at most 64 triangles and 64 vertices,
+positions as offsets of up to 16 bits an axis from a signed 24-bit anchor, scaled by a power of two): a 32-byte header —
+clusters, vertices, triangles, blocks, bytes of the vertex tables, of the attribute stream, of the fallback vertex stream, of
+the fallback index stream (u32 each) —, an 8-byte record per cluster {vertices u16, triangles u16, blocks u16 (0: the cluster
+is in the fallback streams), 0 u16}, then the blocks (`GEOMETRY_DGF_BLOCK_BYTES` 128 each, cluster after cluster), the vertex
+tables (a u8 per block vertex: the cluster vertex it is, block after block), meshoptimizer's vertex codec over the attribute
+words of every vertex of the page (stride − 12; absent without attributes), meshoptimizer's vertex codec over the fallback
+clusters' positions (u32 grid coordinates × 3) and its index codec over their indices (into the fallback vertices, cluster
+after cluster). A block's positions are the grid coordinates minus `GEOMETRY_DGF_POSITION_BIAS` (2^23), encoded exactly (the
+block exponent is 127 + the bits the block's offsets share as trailing zeros): the decoder adds the bias back and decodes
+the grid coordinate as the meshoptimizer codec does — both codecs decode to the same bytes. A cluster spanning 2^16 grid steps
+or more on an axis (DGF's offsets cannot reach), or one DGF's packer refuses, goes through the fallback streams. The decoder
+checks each block's header (no opacity micromaps or user data, constant geometry identifier, counts, offset widths and
+exponent in range), every index, and that each cluster vertex appears in a block and each triangle once.
+
+**Decoded** (`read_geometry_page()`,
 the layout GPU page pools hold; `geometry_page_layout()`): a 16-byte header {clusters, vertices, triangles, stride}, a uvec4 per
 cluster {first vertex, vertices, first triangle, triangles}, the vertices (positions as f32 × 3, then the attribute words), and
 from the next 16-byte boundary a word per triangle (three 8-bit indices into its cluster's vertices, the fourth byte 0).
@@ -677,7 +695,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
-| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`), `geometry` (even `{}`: meshes of at least `minimum_triangles` triangles (4096) cooked as virtualized geometry, with `cluster_triangles` (16–256; 128), `position_bits` (8–24; 18), `page_bytes` (16 KiB–1 MiB; 128 KiB), `hierarchy_width` (2–8; 4), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (9), `normal_weight` and `uv_weight` (how much normals and texture coordinates count against positions when simplifying: 0 or more; 0.5)); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`), `geometry` (even `{}`: meshes of at least `minimum_triangles` triangles (4096) cooked as virtualized geometry, with `cluster_triangles` (16–256; 128), `position_bits` (8–24; 18), `page_bytes` (16 KiB–1 MiB; 128 KiB), `hierarchy_width` (2–8; 4), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (9), `codec` (`MESHOPTIMIZER` or `DGF`; `MESHOPTIMIZER`), `normal_weight` and `uv_weight` (how much normals and texture coordinates count against positions when simplifying: 0 or more; 0.5)); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
 | `physics` | `scale` (multiplies a TetGen mesh's positions; 1 by default) |
 | `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
 | `virtual_texture` | a texture source cooked as a virtual texture (even `{}`): `tile_size` (64, 128 or 256; 128), `address` (`CLAMP`, `WRAP`), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (0–22; 9), `layers` (up to three `{"source": "file beside this one", "encoding", "content", "quality"}` after the source's own layer, which `cook` describes; imported linear unless their `content` is `COLOR`). Virtual textures have no variants yet (skipped with a warning) |

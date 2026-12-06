@@ -17,6 +17,7 @@ gfx_require_lz4()
 gfx_require_xxhash()
 gfx_require_ktx()
 gfx_require_meshoptimizer()
+gfx_require_dgf()
 gfx_require_opusfile()
 gfx_require_stb_vorbis()
 
@@ -93,6 +94,7 @@ target_sources(gfx_assets
         geometry/provider.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
+        types/dgf_codec.cpp        # plain translation unit: AMD's DGFLib
         types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis
         storage/codecs.cpp         # plain translation unit: xxHash, zstd and LZ4 headers
         storage/native_files.cpp)  # plain translation unit: <windows.h> (or POSIX) files, completion ports, mappings
@@ -101,7 +103,7 @@ target_compile_features(gfx_assets PUBLIC cxx_std_23)
 target_link_libraries(gfx_assets
     PUBLIC gfx::core gfx::profiler
     # xxHash before LZ4: LZ4's lib/ holds an older xxhash.h of its own, and include directories follow this order.
-    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx gfx::meshoptimizer gfx::opusfile gfx::stb_vorbis)
+    PRIVATE gfx::project_options gfx::xxhash gfx::zstd gfx::lz4 gfx::ktx gfx::meshoptimizer gfx::dgf gfx::opusfile gfx::stb_vorbis)
 gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 
 # The GLSL include of virtual textures (AM6.3: gfx/assets/virtual_texture.glsl): shaders sampling them add this directory to
@@ -205,12 +207,13 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
             import/json_canonical.cpp    # plain translation unit: nlohmann/json
             import/directory_watch.cpp   # plain translation unit: ReadDirectoryChangesW
-            import/cluster_lod.cpp)      # plain translation unit: meshoptimizer's clusterlod.h
+            import/cluster_lod.cpp       # plain translation unit: meshoptimizer's clusterlod.h
+            import/dgf_encode.cpp)       # plain translation unit: AMD's DGFBaker
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets
         PRIVATE gfx::project_options gfx::stb_image gfx::glslang gfx::spirv_cross gfx::nlohmann_json gfx::directxtex gfx::openexr gfx::cgltf gfx::draco
-                gfx::meshoptimizer gfx::dr_libs gfx::opus gfx::ogg)
+                gfx::meshoptimizer gfx::dgf_baker gfx::dr_libs gfx::opus gfx::ogg)
     # GCC 16's jump threading miscompiles stb_image's flat HDR loop, which a goto enters from the run-length branch: rows
     # past the first land at twice their offset, out of the image (toolchain defect 18,
     # CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto).

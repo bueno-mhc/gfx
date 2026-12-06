@@ -537,6 +537,15 @@ enum class GeometryAttribute : std::uint8_t
     UV0 = 1U << 1,    ///< float16 × 2.
 };
 
+/// @brief How a virtualized geometry's pages encode their clusters before compression (docs/asset-formats.md "Virtualized
+///        geometry"). Stored in the head: never renumbered. Both are lossless: a page decodes to the same vertices either way.
+enum class GeometryCodec : std::uint8_t
+{
+    MESHOPTIMIZER = 0, ///< meshoptimizer's vertex and index codecs over the page's vertices and triangles.
+    DGF = 1,           ///< AMD's Dense Geometry Format: each cluster's positions and triangles in 128-byte blocks (attributes, and
+                       ///< clusters too wide for a block's 16-bit offsets, through meshoptimizer's codecs).
+};
+
 /// @brief The sections of a virtualized geometry's head (docs/asset-formats.md "Virtualized geometry"). The values are stored:
 ///        never renumbered.
 enum class GeometrySection : std::uint8_t
@@ -1080,6 +1089,19 @@ inline constexpr std::uint32_t GEOMETRY_DECODED_PAGE_HEADER_BYTES = 16;
 
 /// @brief Bytes of a decoded page's cluster record (first vertex, vertices, first triangle, triangles).
 inline constexpr std::uint32_t GEOMETRY_DECODED_CLUSTER_BYTES = 16;
+
+/// @brief Bytes of a DGF block (GeometryCodec::DGF pages: AMD's Dense Geometry Format).
+inline constexpr std::uint32_t GEOMETRY_DGF_BLOCK_BYTES = 128;
+
+/// @brief Triangles, and vertices, of a DGF block at most.
+inline constexpr std::uint32_t GEOMETRY_DGF_BLOCK_TRIANGLES = 64;
+
+/// @brief Bits of a DGF block's vertex offsets at most: a cluster spanning 2^16 grid steps or more on an axis is encoded through
+///        meshoptimizer's codecs instead (DGF pages hold both kinds of clusters).
+inline constexpr std::uint32_t GEOMETRY_DGF_OFFSET_BITS = 16;
+
+/// @brief What a DGF page subtracts from grid coordinates (0 to 2^24 − 1) so that a block's anchor fits DGF's signed 24 bits.
+inline constexpr std::int32_t GEOMETRY_DGF_POSITION_BIAS = 1 << 23;
 
 /// @brief Bit of a geometry page-table entry set when the page is resident.
 inline constexpr std::uint32_t GEOMETRY_PAGE_VALID = 1U << 31U;
@@ -1778,6 +1800,16 @@ struct EnumerationTraits<assets::GeometryAttribute>
 };
 
 template<>
+struct EnumerationTraits<assets::GeometryCodec>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometryCodec::MESHOPTIMIZER, "MESHOPTIMIZER"},
+        EnumeratorName{assets::GeometryCodec::DGF, "DGF"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::GeometrySection>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1867,6 +1899,7 @@ static_assert(verify<assets::VirtualTextureState>(), "EnumerationTraits<assets::
 static_assert(verify<assets::GeometryState>(), "EnumerationTraits<assets::GeometryState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryPageState>(), "EnumerationTraits<assets::GeometryPageState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometryCodec>(), "EnumerationTraits<assets::GeometryCodec>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GpuFieldType>(), "EnumerationTraits<assets::GpuFieldType>::NAMES is out of sync with the enumeration");

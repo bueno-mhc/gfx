@@ -28,7 +28,8 @@
 ///
 /// `scene`'s `geometry` (even empty: `{}`) cooks the scene's meshes of at least `minimum_triangles` triangles as virtualized
 /// geometry (docs/asset-formats.md "Virtualized geometry") instead of MeshAssets: `cluster_triangles`, `position_bits`,
-/// `page_bytes`, `hierarchy_width`, `compression`, `compression_level`, `normal_weight`, `uv_weight` (GeometryCookSettings).
+/// `page_bytes`, `hierarchy_width`, `compression`, `compression_level`, `codec` (`MESHOPTIMIZER` or `DGF`), `normal_weight`,
+/// `uv_weight` (GeometryCookSettings).
 export module gfx.assets.import:meta;
 
 import std;
