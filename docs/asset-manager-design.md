@@ -1773,3 +1773,122 @@ strengthened to compare the edges themselves).
    the provider AM7.2's; the validator is a library function (no `gfx_asset_inspector` tool).
 7. **The cache key now includes the sidecar's GUID** for virtual textures and scenes cooking geometry (a fix to AM6.1 found
    here): an existing derived-data cache cooks those assets again once.
+
+### AM7.2 as built (2026-12-06): the geometry page provider
+
+**Built.** Module `gfx.assets.geometry` (source/assets/geometry/provider.cppm/.cpp, in gfx::assets; layout in
+docs/asset-formats.md "Virtualized-geometry page tables"). **`GeometryPageProvider`** (a `ResidencyProvider`):
+`GeometryPageProviderDescription` {filesystem, sink, scheduler, slot_bytes (`GEOMETRY_PAGE_BYTES`), slots 512,
+maximum_geometries 64, page_table_entries 2^18, frames_in_flight (0: the sink's), loads_in_flight 32, loads_per_frame 16,
+upload_bytes_per_frame (0: the staging), page_table_bytes_per_frame 64 KiB, feedback_capacity 2^16, request_capacity 2^14,
+demand_decay 0.9, name}; the **pool** is one storage buffer of `slots` slots of `slot_bytes` (a decoded page at the start of each,
+in `geometry_page_layout()`'s layout); `add_geometry(GeometryView)` (the head stays the caller's — keep its `AssetReference`;
+refused: WRONG_TYPE pages decoding to more than a slot, NOT_FOUND page data not in a mounted pack, CORRUPT an invalid view or page
+data compressed or of another size, LIMIT_EXCEEDED geometries, entries, the root pages of every geometry with a slot to spare or the
+read alignment, OUT_OF_MEMORY no head buffer) / `remove_geometry()` / `information()` (`GeometryInformation`: index, state, pages,
+root pages, resident and quarantined pages, first entry word, head buffer) / `state()` (`GeometryState` LOADING, READY,
+**ROOT_FAILED**) / `page_state()` (`GeometryPageState` NOT_RESIDENT, LOADING, RESIDENT, QUARANTINED, BLOCKED — FAILED is a
+windows.h macro) / `retry_failed()`; `submit_feedback(span<GeometryFeedback>)` (two words per entry: geometry index, page);
+**`update(frame)`** once a frame; `current_page_table()`, `page_table(copy)`, `current_copy()`, `copies()`, `page_table_bytes()`,
+`page_table_words()` (the words every copy converges to), `copy_words(copy)` (what a copy holds as written), `page()`, `pool()`,
+`slot_bytes()`, `slot_count()`, `head_buffer()`, `lod_bias()`, `lod_scale_factor()` (2^−bias), `statistics()`
+(`GeometryStreamingStatistics`: the last update's feedback, hits, misses, loads, uploads, evictions, failures, blocked requests,
+bytes, page-table changes deferred, pool exhausted; totals; a histogram of updates to resolve, `hit_rate()`,
+`resolve_percentile()`; what is resident now). Free functions: constexpr `make_geometry_page()`, `geometry_page_valid()`,
+`geometry_page_slot()`; **`append_geometry_feedback(view, geometry, groups, feedback)`** (the pages of the groups a traversal found
+not coarse enough, each once, in page order); `geometry_page_residency(table, geometry, resident)` (the residency bitset
+`select_geometry_clusters()` takes, from a page table's words); `geometry_lod_scale_factor(table)`. In `gfx.assets.types`:
+**`select_geometry_groups(view, mesh, lod, groups)`** — the traversal without residency, listing every group not coarse enough
+for the view by its error alone (the pages the view wants). `GpuSink::shader_index(GpuBufferHandle)` (virtual, default 0; the
+graphics sink: the buffer's bindless storage-buffer index; the simulated sink: its slot + 1) names the pool in the page table's
+header and each head in its record, so a shader reaches everything from the page table alone.
+
+An update: the sink's frame begun; slots, geometry indices (with their heads) and entry ranges retired earlier released once every
+copy was written after the change; feedback (deduplicated by open addressing) turned into touches of resident pages and demand for
+the others (decayed by `demand_decay` per update unseen; requests unseen for `GEOMETRY_REQUEST_FRAMES` 60 dropped); finished
+reads collected; loads started — root pages of geometries not yet complete first, then the requests scoring highest (demand ×
+(1 + 0.5 × level) × (1 + 0.05 × age ≤ 60), at most `loads_per_frame`, a geometry's requests only once its root pages are resident),
+each with the pages it needs that are missing (a walk over the page dependencies, coarse first; a request needing a quarantined
+page is dropped and counted as blocked); reads on the scheduler's jobs (or inline): a positional read of the page's stored bytes
+(mapped packs: a copy from the mapping; unbuffered: aligned to the pack's alignment, ≤ `GEOMETRY_MAXIMUM_READ_ALIGNMENT`), checked
+and decoded by `read_geometry_page()` into the load's buffers (sized when geometries are added: updates allocate nothing), handed
+back through a two-arrival handoff; failures retried after `GEOMETRY_RETRY_FRAMES` (30) and quarantined after
+`GEOMETRY_MAXIMUM_FAILURES` (3) — a quarantined root page makes its geometry ROOT_FAILED (its feedback ignored), a quarantined
+page blocks every page needing it; **uploads** of heads (in parts, through the staging) then of read pages in page order (a page
+only once every page it depends on is resident, else it waits while they load), within the upload budget and the staging left
+beside the page table's reserve, into a slot from the free list or by evicting the least recently used **leaf** (a resident page
+no resident page depends on) unused for `GEOMETRY_PROTECTED_FRAMES` (4); root pages pinned (never evicted; they may go past a
+shrunk limit); a reserve of free slots kept (an update's loads, at most an eighth of the pool); the level-of-detail bias relaxed
+after `GEOMETRY_RELAX_FRAMES` (120) quiet updates; **the copy of this update written** (update mod copies); states refreshed
+(READY once the head is uploaded and the root pages resident, and every copy was written after both); the sink submitted.
+
+**Every copy stays closed under dependencies** (so every frame draws a watertight cut, whatever staging allowed): the provider
+keeps each copy's words as written (a shadow per copy) and a dirty list per copy (65 536 words; a copy whose list overflows scans
+every word). A flush decides, against the mirror: header and record words; **entries cleared** (the copy names a slot the mirror
+no longer does), from the finest page down; **entries set**, from the coarsest page up, a page only once the copy holds every page
+it depends on — root pages and pages moved to another slot always (required), new pages within `page_table_bytes_per_frame`. The
+changes are written in that order in runs of neighboring words (each run one staging allocation, written whole or not at all); when
+staging runs out, the changes left are undone in the shadow, last first, for the copy's next turn — every prefix of that order
+keeps the copy closed. A record's flags word (live) is written after its other words and is the only word cleared when the
+geometry is removed. A copy counts as written through an update only when every required change was written; slots, indices and
+entry ranges are reused only once every copy was written through the update that let them go. The first write of a copy is the
+whole table. Staging reserved for the page table before uploads: the whole table while a copy was never written, else
+`page_table_bytes_per_frame` + 16 KiB (a quarter of the staging when the budget is 0); the construction refuses a sink whose staging
+holds neither the whole table nor a slot beside that reserve.
+
+**Residency**: `usage(GPU)` = resident slots + heads; `shrink()` evicts least recently used leaves past their protection, keeps the
+pool at what it then holds (`limit`, never below the root pages + 1) and, under HIGH or CRITICAL pressure, raises the bias once per
+update (≤ `MAXIMUM_GEOMETRY_LOD_BIAS` 4: the header's scale factor halves, so traversals choose coarser cuts); after 120 updates
+without pressure the bias goes one step down and the limit an eighth up. Enumerations `GeometryState`, `GeometryPageState`; handle
+`GeometryHandle`; constants `MAXIMUM_STREAMED_GEOMETRIES` 2^16, `GEOMETRY_TABLE_HEADER_WORDS` 16, `GEOMETRY_RECORD_WORDS` 8,
+`GEOMETRY_PAGE_VALID`, `GEOMETRY_PAGE_SLOT_MASK`, `MAXIMUM_GEOMETRY_LOD_BIAS`, `GEOMETRY_REQUEST_FRAMES`, `GEOMETRY_PROTECTED_FRAMES`,
+`GEOMETRY_RELAX_FRAMES`, `GEOMETRY_RETRY_FRAMES`, `GEOMETRY_MAXIMUM_FAILURES`, `GEOMETRY_MAXIMUM_READ_ALIGNMENT`,
+`GEOMETRY_RESOLVE_BUCKETS` 64.
+
+Tests (gfx_asset_import_tests + 8, `GeometryProviderTest`; new executable **gfx_geometry_allocation_tests** + 1;
+`GraphicsGpuSinkTest` checks `shader_index()`): the formulas (entries, feedback in page order once each, the groups a view wants =
+every group `select_geometry_clusters()` refines past, the residency bitset and the scale factor read from words); a geometry READY
+only once its head and root pages are in every one of three copies, the header and the record's words; **two toruses streamed
+through a pool holding about a third of their pages, the camera swinging near and far for 260 updates — inline from a mapped pack,
+on jobs from an unbuffered one, with 48 KiB of staging and new entries limited to 16 a copy, with one staging allocation in five
+refused — after every update every copy is closed under dependencies, names each slot once, and each slot holds its page's decoded
+bytes; the cuts drawn from each copy's residency out of the pool's bytes are watertight** (directed edges matched); then a held view
+resolves (every wanted page resident, no miss) and every copy draws the cut every page would draw; a damaged page retried, given up
+after three failures, the pages needing it BLOCKED (transitively), the rest still streamed and every copy's cut watertight,
+`retry_failed()` letting it be read again (and given up again); a damaged root page → ROOT_FAILED only after its retries, LOADING
+again after `retry_failed()`; a removed geometry's slots kept until every copy dropped its entries (each copy still naming a page
+finds it in its slot), its record's flags and entries cleared in every copy, its index and entries then taken by the next geometry;
+shrinking: recently used pages protected, then every page but the root pages evicted, the pool kept at the root pages + 1, the bias
+raised once per update and written into every copy (header words 6–7: the scale factor 0.5 read from the words), back to 0 and the
+pool grown back after quiet updates, raised again by a governor whose budget is below the usage; cycles of streaming most pages in
+and evicting them a third at a time then all at once while staging refuses one allocation in three (page-table changes deferred):
+every copy closed after every update; descriptions refused (among them sinks whose staging holds neither a page beside the table's reserve
+nor a whole table), geometries refused (an invalid view, pages larger than a slot, page data compressed or in no mounted pack, no
+room for the entries — refusals take no index), feedback naming no geometry or page dropped and counted. Steady-state updates
+allocate nothing (two toruses, a 240-update orbit after a first one, inline from a mapped pack and on jobs from an unbuffered one,
+evicting and uploading throughout). Mutation-checked: slots reused before every copy dropped them, sets written finest first,
+clears written coarsest first (with partial evictions) — each makes the tests fail; removing the dependency check of a set passes
+(the coarse-to-fine order, required roots and the undo already keep copies closed: kept as a guard).
+
+Found by the tests (fixed while building): a run written partly when staging ran out (runs are now one allocation each); a scan
+truncated by a full list broke the closure (clears and sets are gathered in their order); a live record could show before its
+fields (flags last); uploads could take the staging the page table needed (strict room and the construction check); a load's
+scratch grew at its first use for a second geometry (sized at add_geometry()).
+
+**Deviations, for validation.**
+
+1. **The page table is a storage buffer of 32-bit words, one entry per page** (valid bit + slot), not a residency bitset beside
+   a slot table: the traversal's residency test reads the word that also names the slot; one copy per frame in flight, as the
+   virtual textures' page tables.
+2. **Feedback comes from the CPU for now**: `select_geometry_groups()` + `append_geometry_feedback()`; the GPU traversal include,
+   its feedback append and readback are AM7.3's. Requests are scored by demand (how often fed back), level and age, without
+   distance or projected error (the provider knows no camera).
+3. **No prefetch and no pinned levels** beyond the root pages; no cross-fade hook (the traversal's).
+4. **Heads uploaded whole**, one buffer per geometry (the hierarchy, groups, clusters and pages as in the file), not each graph
+   array copied to a buffer of its own; the head stays the caller's asset.
+5. **Pages do not go through the AssetManager's pipeline**: positional reads on the provider's own jobs, one read per page (no
+   coalescing of neighboring pages), decoded on the job, uploaded through the sink within the provider's budgets.
+6. **Retries after a fixed 30 updates** (no exponential backoff or jitter), quarantine until `retry_failed()`; BLOCKED is a state
+   computed from the dependencies, not stored.
+7. **Shrinking gives back slots, not device memory** (the pool buffer is made whole at construction), as the virtual textures'
+   atlas pools.

@@ -510,6 +510,24 @@ enum class VirtualTextureState : std::uint8_t
     TAIL_FAILED, ///< Its tail tile could not be read (VIRTUAL_TEXTURE_MAXIMUM_FAILURES times): it stays unusable.
 };
 
+/// @brief Where a virtualized geometry added to a GeometryPageProvider stands.
+enum class GeometryState : std::uint8_t
+{
+    LOADING,     ///< Its head or root pages are not on the GPU yet, or not yet in every copy of the page table: do not draw it.
+    READY,       ///< Its head is uploaded and its root pages are in every copy: draw it (pages not resident draw coarser).
+    ROOT_FAILED, ///< A root page could not be read (GEOMETRY_MAXIMUM_FAILURES times): unusable until retry_failed().
+};
+
+/// @brief Where a page of a virtualized geometry streamed by a GeometryPageProvider stands.
+enum class GeometryPageState : std::uint8_t
+{
+    NOT_RESIDENT, ///< Not in the pool: its groups count as coarse enough (the coarser clusters made of them are drawn).
+    LOADING,      ///< Being read, or read and waiting for its upload (or for the pages it depends on).
+    RESIDENT,     ///< In the pool (in a page-table copy once that copy holds every page it depends on).
+    QUARANTINED,  ///< Given up after GEOMETRY_MAXIMUM_FAILURES failed reads (until retry_failed()).
+    BLOCKED,      ///< A page it depends on was given up: it cannot become resident.
+};
+
 /// @brief The attributes a virtualized geometry's vertices hold after their position (docs/asset-formats.md "Virtualized
 ///        geometry"), one word each, in this order. Bitmask; stored: never renumbered.
 enum class GeometryAttribute : std::uint8_t
@@ -1036,6 +1054,47 @@ inline constexpr std::string_view GEOMETRY_ASSET_TYPE_NAME = "Geometry";
 
 /// @brief The type of a virtualized geometry's page data in a pack (read by ranges, never loaded whole as an asset).
 inline constexpr std::string_view GEOMETRY_PAGES_TYPE_NAME = "GeometryPages";
+
+/// @brief Virtualized geometries a GeometryPageProvider streams at most (a feedback entry names one in a word).
+inline constexpr std::uint32_t MAXIMUM_STREAMED_GEOMETRIES = 1U << 16U;
+
+/// @brief Words of a geometry page table's header (docs/asset-formats.md "Virtualized-geometry page tables").
+inline constexpr std::uint32_t GEOMETRY_TABLE_HEADER_WORDS = 16;
+
+/// @brief Words of a geometry's record in the page table.
+inline constexpr std::uint32_t GEOMETRY_RECORD_WORDS = 8;
+
+/// @brief Bit of a geometry page-table entry set when the page is resident.
+inline constexpr std::uint32_t GEOMETRY_PAGE_VALID = 1U << 31U;
+
+/// @brief Mask of a geometry page-table entry's pool slot.
+inline constexpr std::uint32_t GEOMETRY_PAGE_SLOT_MASK = (1U << 24U) - 1U;
+
+/// @brief The highest level-of-detail bias (halvings of the traversal's lod_scale) a GeometryPageProvider raises under
+///        memory pressure.
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_LOD_BIAS = 4;
+
+/// @brief Updates a geometry page request stays without feedback asking for it again.
+inline constexpr std::uint32_t GEOMETRY_REQUEST_FRAMES = 60;
+
+/// @brief Updates since its last use during which a resident page is not evicted.
+inline constexpr std::uint32_t GEOMETRY_PROTECTED_FRAMES = 4;
+
+/// @brief Updates without memory pressure after which a GeometryPageProvider lowers its level-of-detail bias by one and lets
+///        its pool grow back by an eighth.
+inline constexpr std::uint32_t GEOMETRY_RELAX_FRAMES = 120;
+
+/// @brief Updates before a page that failed to load is read again.
+inline constexpr std::uint32_t GEOMETRY_RETRY_FRAMES = 30;
+
+/// @brief Failures after which a page is not read again (a root page: the geometry is ROOT_FAILED).
+inline constexpr std::uint32_t GEOMETRY_MAXIMUM_FAILURES = 3;
+
+/// @brief The largest read alignment (unbuffered packs: the sector size) a GeometryPageProvider reads pages with.
+inline constexpr std::uint32_t GEOMETRY_MAXIMUM_READ_ALIGNMENT = 4096;
+
+/// @brief Buckets of a GeometryPageProvider's frames-to-resolve histogram (the last counts that many frames and more).
+inline constexpr std::uint32_t GEOMETRY_RESOLVE_BUCKETS = 64;
 
 /// @brief The key a virtualized geometry's page data derives its GUID from (derive_asset_guid(head's GUID, this)); a scene's
 ///        meshes use "geometry/<index>/pages" under the scene's GUID.
@@ -1668,6 +1727,30 @@ struct EnumerationTraits<assets::VirtualTextureState>
 };
 
 template<>
+struct EnumerationTraits<assets::GeometryState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometryState::LOADING, "LOADING"},
+        EnumeratorName{assets::GeometryState::READY, "READY"},
+        EnumeratorName{assets::GeometryState::ROOT_FAILED, "ROOT_FAILED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::GeometryPageState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometryPageState::NOT_RESIDENT, "NOT_RESIDENT"},
+        EnumeratorName{assets::GeometryPageState::LOADING, "LOADING"},
+        EnumeratorName{assets::GeometryPageState::RESIDENT, "RESIDENT"},
+        EnumeratorName{assets::GeometryPageState::QUARANTINED, "QUARANTINED"},
+        EnumeratorName{assets::GeometryPageState::BLOCKED, "BLOCKED"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::GeometryAttribute>
 {
     static constexpr bool IS_BITMASK = true;
@@ -1753,6 +1836,8 @@ static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioE
 static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::VirtualTextureAddress>(), "EnumerationTraits<assets::VirtualTextureAddress>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::VirtualTextureState>(), "EnumerationTraits<assets::VirtualTextureState>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometryState>(), "EnumerationTraits<assets::GeometryState>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometryPageState>(), "EnumerationTraits<assets::GeometryPageState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");

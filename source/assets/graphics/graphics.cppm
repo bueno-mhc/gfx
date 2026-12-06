@@ -89,6 +89,9 @@ public:
     /// @brief The bindless sampled-image index of @p texture's view (0 when it does not exist).
     [[nodiscard]] auto shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t override;
 
+    /// @brief The bindless storage-buffer index of @p buffer (made with GpuBufferUsage::STORAGE), or 0.
+    [[nodiscard]] auto shader_index(GpuBufferHandle buffer) const noexcept -> std::uint32_t override;
+
     /// @brief The gfx buffer @p buffer names (nullptr when it does not exist).
     [[nodiscard]] auto buffer(GpuBufferHandle buffer) const noexcept -> Buffer*;
 

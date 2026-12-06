@@ -1975,6 +1975,34 @@ Original hard requirements (from the user's initial specification):
   am71_mutate.py: monotonic, dependencies, borders). Found: clusterlod.h's default partition (16 clusters) did not fit 16 KiB pages
   (LIMIT_EXCEEDED); a validator DFS sharing one path array reported uncovered groups; AssetReloadTest.ReadersOnOtherThreadsSeeOne
   VersionOrAnother failed once under the full gfx_assets_tests load (20/20 alone).
+- **Asset manager AM7.2 as built (2026-12-06)** — docs/asset-manager-design.md "AM7.2 as built" (7 deviations), docs/asset-formats.md
+  "Virtualized-geometry page tables". Module `gfx.assets.geometry` (source/assets/geometry/provider.cppm/.cpp, in gfx::assets):
+  **`GeometryPageProvider`** (ResidencyProvider; description {filesystem, sink, scheduler, slot_bytes, slots 512, maximum_geometries
+  64, page_table_entries 2^18, frames_in_flight → copies, loads_in_flight/per_frame, upload/page-table bytes per frame (64 KiB),
+  feedback/request capacity, demand_decay}); pool = one storage buffer of fixed slots (decoded page at each slot's start); head
+  buffer per geometry (uploaded whole; the GeometryView stays the caller's); add/remove_geometry, information, state (GeometryState
+  LOADING/READY/**ROOT_FAILED**), page_state (GeometryPageState NOT_RESIDENT/LOADING/RESIDENT/QUARANTINED/BLOCKED), retry_failed,
+  submit_feedback (GeometryFeedback {geometry index, page}), update(frame), current_page_table/page_table(copy)/copy_words/
+  page_table_words, pool, head_buffer, lod_bias/lod_scale_factor, statistics. **Page table** (u32 words, one copy per frame in flight):
+  header 16 words ([0] maximum geometries, [1] records 16, [2] entries, [3] slot bytes, [4] slots, [5] pool shader index, [6] lod
+  scale float bits 2^-bias, [7] bias, [8] copies), records of 8 words ([0] first entry, pages, roots, meshes, head shader index,
+  head bytes, page bytes, [7] flags bit 0 live — written last, the only word cleared on removal), entries VALID bit 31 | slot 24 bits.
+  **Every copy closed under dependencies**: per-copy shadow words + dirty lists (2^16, else a scan); flush = header/records, clears
+  finest first, sets coarsest first (a page only when its dependencies are valid in that copy; roots and moved pages required, new
+  ones within the budget), runs of neighboring words one staging allocation each (whole or nothing), what does not fit undone last
+  first (every prefix closed); a copy counts as written through an update only when every required change was; slots/indices/entry
+  ranges reused after every copy was written past the release; first write of a copy = whole table; staging reserved for the table
+  (whole table while a copy is unknown, else budget + 16 KiB), the construction refuses sinks too small. Residency: leaf LRU (no
+  resident dependent), root pages pinned, eviction past GEOMETRY_PROTECTED_FRAMES 4, reserve of free slots; requests scored demand ×
+  (1 + 0.5 level) × (1 + 0.05 age), loaded with their missing dependencies (walk, coarse first); retries after 30 updates, quarantine
+  after 3 (root → ROOT_FAILED; dependents BLOCKED); shrink: evict, limit, bias + 1 per update under pressure (≤ 4), relax after 120.
+  READY = head uploaded + roots resident + every copy written after both. `select_geometry_groups()` (gfx.assets.types: groups not
+  coarse enough by error alone) + `append_geometry_feedback()` (pages, once each, sorted), `geometry_page_residency(table, geometry,
+  bitset)`, `geometry_lod_scale_factor(table)`. **`GpuSink::shader_index(GpuBufferHandle)`** (default 0; graphics sink: bindless
+  storage index; simulated: slot + 1). Tests GeometryProviderTest (8, in gfx_asset_import_tests; cuts drawn from every copy's
+  residency out of the pool's bytes watertight while streaming inline/jobs/little staging/staging refused 1 in 5; RefusingSink test
+  decorator) + new executable **gfx_geometry_allocation_tests** (0 allocations; load buffers sized at add_geometry). Mutation-checked:
+  quarantine, set order, clear order (needs partial evictions); the set's dependency check is implied (kept as a guard).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2563,11 +2591,15 @@ under governor pressure; GpuSink::submitted() for shared sinks) committed (8df9c
 gfx/assets/virtual_texture.glsl, VirtualTextureFeedbackReadback, GpuSink::shader_index() in 16-word pool records,
 GpuTextureFlag::ARRAY, GPU sampling tests on both GPUs, sparse pools measured and not built) committed** — AM6 complete; **AM7.1 (virtualized geometry: GGEO heads + page data with footer, clusterlod.h graphs with monotonic spheres/errors, locked open
 borders, Hilbert-ordered pages with dependencies, per-mesh hierarchies, CPU cuts, validator, glTF export, scene.geometry in
-sidecars; cache key now names the GUID) committed**; AM7.2 (geometry page provider) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+sidecars; cache key now names the GUID) committed**; **AM7.2 (GeometryPageProvider: slot pool, page-table copies per frame in
+flight each closed under dependencies whatever staging allowed, leaf LRU, root pages pinned, retries/quarantine/BLOCKED, lod bias under
+governor pressure; GpuSink::shader_index(buffer)) committed**; AM7.3 (GPU traversal include, DGF, benchmarks) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2046**, 2026-12-06 (asset manager AM7.1: + 10 GeometryCookTest, + 1 SceneCookTest; Debug 2046/2046 (664 s), Release 2046/2046 (743 s).
+Test count at last report: **2055**, 2026-12-06 (asset manager AM7.2: + 8 GeometryProviderTest, + 1 gfx_geometry_allocation_tests;
+Debug 2055/2055 (712 s), Release 2055/2055 (640 s)).
+Before: **2046**, 2026-12-06 (asset manager AM7.1: + 10 GeometryCookTest, + 1 SceneCookTest; Debug 2046/2046 (664 s), Release 2046/2046 (743 s).
 Before: **2035**, 2026-12-05 (asset manager AM6.3: + 9 gfx_virtual_texture_gpu_tests (3 × 2 GPUs, sparse
 measurement × 2, the include's constants); Debug 2035/2035 (658 s), Release 2035/2035 (618 s)).
 Before: **2026**, 2026-12-05 (asset manager AM6.2: + 9 VirtualTextureProviderTest, + 1 allocation test;

@@ -1105,6 +1105,51 @@ select_geometry_clusters(const GeometryView& view,
 }
 
 auto
+select_geometry_groups(const GeometryView& view,
+                       std::uint32_t mesh,
+                       const GeometryLodView& lod,
+                       std::vector<std::uint32_t>& groups,
+                       GeometryTraversalStatistics* statistics) noexcept -> void
+{
+    // The traversal of select_geometry_clusters() without residency: groups whose error is too large from the view.
+    std::array<std::uint32_t, MAXIMUM_GEOMETRY_HIERARCHY_DEPTH * MAXIMUM_GEOMETRY_HIERARCHY_WIDTH> stack{};
+    std::size_t size = 0;
+    stack[size++] = view.mesh(mesh).root_node;
+    GeometryTraversalStatistics counted{};
+    while (size > 0)
+    {
+        const std::uint32_t node = stack[--size];
+        ++counted.nodes;
+        for (std::uint32_t slot = 0; slot < view.hierarchy_width(); ++slot)
+        {
+            const GeometryChild child = view.child(node, slot);
+            if (child.kind == GeometryChildKind::EMPTY || geometry_lod_ok(child.sphere, child.error, lod))
+            {
+                continue;
+            }
+            if (child.kind == GeometryChildKind::NODE)
+            {
+                stack[size++] = child.index;
+                continue;
+            }
+            for (std::uint32_t index = child.index; index < child.index + child.count; ++index)
+            {
+                ++counted.groups;
+                const GeometryGroup group = view.group(index);
+                if (!geometry_lod_ok(group.sphere, group.error, lod))
+                {
+                    groups.push_back(index);
+                }
+            }
+        }
+    }
+    if (statistics != nullptr)
+    {
+        *statistics = counted;
+    }
+}
+
+auto
 select_geometry_level(const GeometryView& view,
                       std::uint32_t mesh,
                       std::uint32_t level,

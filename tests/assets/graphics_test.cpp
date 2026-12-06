@@ -558,14 +558,28 @@ TEST_P(AssetGraphicsTest, EvictedAssetsReleaseTheirObjectsOnceTheGpuIsDone)
     const GpuBufferHandle buffer = m_manager->get(mesh).buffer;
     const GpuTextureHandle image = m_manager->get(texture).texture;
     ASSERT_NE(m_sink->buffer(buffer), nullptr);
+
+    // Shader indices of buffers (geometry page tables name pools and heads by them): a storage buffer's bindless index; none
+    // for a buffer shaders do not read, or one that does not exist.
+    const std::expected<GpuBufferHandle, AssetError> storage = m_sink->create_buffer({.size = 256, .usage = GpuBufferUsage::STORAGE, .name = "storage"});
+    const std::expected<GpuBufferHandle, AssetError> vertices = m_sink->create_buffer({.size = 256, .usage = GpuBufferUsage::VERTICES, .name = "vertices"});
+    ASSERT_TRUE(storage && vertices);
+    ASSERT_TRUE(m_sink->buffer(*storage)->bindless_index());
+    EXPECT_EQ(m_sink->shader_index(*storage), m_sink->buffer(*storage)->bindless_index().value());
+    EXPECT_FALSE(m_sink->buffer(*vertices)->bindless_index());
+    EXPECT_EQ(m_sink->shader_index(*vertices), 0U);
+    EXPECT_EQ(m_sink->shader_index(GpuBufferHandle{}), 0U);
+    m_sink->destroy(*storage);
+    m_sink->destroy(*vertices);
+
     mesh.reset();
     texture.reset();
     m_manager->pump(++m_frame);
     EXPECT_EQ(m_manager->evict_unreferenced(10), 2U);
-    ASSERT_TRUE(pump_until([&] { return m_sink->buffer(buffer) == nullptr && m_sink->image(image) == nullptr; }, 1000));
+    ASSERT_TRUE(pump_until([&] { return m_sink->buffer(buffer) == nullptr && m_sink->image(image) == nullptr && m_sink->buffer(*storage) == nullptr; }, 1000));
     const GpuSinkStatistics statistics = m_sink->statistics();
     EXPECT_EQ(statistics.live_buffers + statistics.live_textures, 0U);
-    EXPECT_EQ(statistics.buffers_destroyed + statistics.textures_destroyed, 2U);
+    EXPECT_EQ(statistics.buffers_destroyed + statistics.textures_destroyed, 4U);
     EXPECT_EQ(statistics.live_bytes, 0U);
     EXPECT_EQ(m_manager->statistics().gpu_bytes, 0U);
 }

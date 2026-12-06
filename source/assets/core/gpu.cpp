@@ -613,4 +613,10 @@ SimulatedGpuSink::shader_index(GpuTextureHandle texture) const noexcept -> std::
     return exists(texture) ? texture.index(handle_key()) + 1 : 0;
 }
 
+auto
+SimulatedGpuSink::shader_index(GpuBufferHandle buffer) const noexcept -> std::uint32_t
+{
+    return exists(buffer) ? buffer.index(handle_key()) + 1 : 0;
+}
+
 } // namespace gfx::assets

@@ -717,6 +717,13 @@ GraphicsGpuSink::shader_index(GpuTextureHandle texture) const noexcept -> std::u
 }
 
 auto
+GraphicsGpuSink::shader_index(GpuBufferHandle handle) const noexcept -> std::uint32_t
+{
+    const Buffer* found = buffer(handle);
+    return found != nullptr && found->bindless_index() ? found->bindless_index().value() : 0;
+}
+
+auto
 GraphicsGpuSink::uploads_wait(PipelineStage stages) const noexcept -> TimelineSemaphoreWait
 {
     return TimelineSemaphoreWait{.semaphore = m_state->timeline->handle(), .value = m_state->completed, .stages = stages};

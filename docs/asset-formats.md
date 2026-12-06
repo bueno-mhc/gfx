@@ -444,6 +444,39 @@ jobs (a job a mesh), then monotonic; groups ordered and packed into pages; pages
 bytes on any number of threads); hierarchies built and quantized; the head's size predicted (the page data's length is in it),
 the head written and copied after the pages. Packs store the page data uncompressed (its pages are compressed one by one).
 
+## Virtualized-geometry page tables (GPU memory, `GeometryPageProvider`)
+
+Not stored in files: the layout a `GeometryPageProvider` writes into its page-table storage buffers and its pool, which a
+traversal reads (the CPU's through `geometry_page_residency()`; the GPU include is AM7.3's). One copy of the buffer per frame in
+flight; update number *n* writes copy *n* mod copies, read by that frame. All words are 32-bit, little-endian.
+
+| Words | Content |
+|---|---|
+| 0–15 | header: [0] maximum geometries, [1] first record word (16), [2] first entry word, [3] bytes of a pool slot, [4] slots of the pool, [5] the pool as shaders reach it (`GpuSink::shader_index()`: the graphics sink's bindless storage-buffer index), [6] the level-of-detail scale factor (float bits, 2^−bias: multiply a view's `lod_scale` by it), [7] the bias, [8] copies, the rest 0 |
+| 16 – 16 + 8 × maximum − 1 | a record of 8 words per geometry index: [0] its first entry word, [1] pages, [2] root pages, [3] meshes, [4] its head buffer as shaders reach it, [5] the head's bytes, [6] the bytes a page decodes to at most, [7] flags (bit 0: live; 0 while no geometry holds the index) |
+| then | the entries: one word per page of each geometry, page *p* at word (first entry word + *p*) |
+
+**Entries.** `GEOMETRY_PAGE_VALID` (bit 31) set when the page is resident; bits 0–23 (`GEOMETRY_PAGE_SLOT_MASK`) its pool slot.
+A page that is not resident has entry 0: the traversal counts its groups as coarse enough (`geometry_lod_ok()` … or not
+resident) and draws the coarser clusters, so a cut never waits and never holds a hole. **Every copy is closed under dependencies**:
+a valid entry's page has every page it depends on valid in the same copy (the root pages are valid in every copy of a READY
+geometry). A geometry's record is live once its other words are written and only its flags word is cleared when it is removed;
+its entries are cleared before the index and entry range are given to another geometry.
+
+**The pool**: slot *s* is bytes [*s* × slot bytes, (*s* + 1) × slot bytes) of the pool buffer, holding at its start the page's
+decoded layout (`geometry_page_layout()`: a 16-byte header, a uvec4 per cluster, the vertices, the triangles). **The head
+buffer**: a geometry's head as it is in its file.
+
+**Writing order** (why every frame reads a closed copy whatever staging allowed): header and record words (a record's flags
+last), then entries cleared from the finest page down, then entries set from the coarsest page up — a page set only once the copy
+holds every page it depends on. Each run of neighboring words is one staging copy, written whole or not at all; changes that do not
+fit are kept for the copy's next turn (every prefix of that order is closed). A slot, a geometry index or an entry range is reused
+only once every copy was written after it was let go.
+
+**Feedback** (`GeometryFeedback`, given to `submit_feedback()`): two words per entry — the geometry's index, the page — for the
+pages of every group a traversal found not coarse enough for its view by its error alone (`select_geometry_groups()` +
+`append_geometry_feedback()` on the CPU).
+
 ## Cooked meshes (`MeshAsset`)
 
 A mesh is a 64-byte header, its submeshes, then two meshoptimizer streams (meshoptimizer 1.1: its vertex codec over the

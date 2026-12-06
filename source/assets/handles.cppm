@@ -86,6 +86,15 @@ struct VirtualTextureTag
 /// @brief Names a virtual texture added to a VirtualTextureProvider.
 using VirtualTextureHandle = Handle<VirtualTextureTag>;
 
+/// @brief Tag of GeometryHandle.
+struct GeometryTag
+{
+    static constexpr std::string_view NAME = "Geometry";
+};
+
+/// @brief Names a virtualized geometry added to a GeometryPageProvider.
+using GeometryHandle = Handle<GeometryTag>;
+
 // ================================================================================================= GUIDs
 
 /// @brief The stable identity of an asset: 128 bits, the nil GUID (all zero) naming nothing.
@@ -242,3 +251,4 @@ template class gfx::Handle<gfx::assets::MountTag>;
 template class gfx::Handle<gfx::assets::GpuBufferTag>;
 template class gfx::Handle<gfx::assets::GpuTextureTag>;
 template class gfx::Handle<gfx::assets::VirtualTextureTag>;
+template class gfx::Handle<gfx::assets::GeometryTag>;

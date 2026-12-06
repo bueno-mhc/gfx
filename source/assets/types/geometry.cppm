@@ -372,6 +372,16 @@ auto select_geometry_clusters(const GeometryView& view,
                               std::vector<std::uint32_t>& clusters,
                               GeometryTraversalStatistics* statistics = nullptr) noexcept -> void;
 
+/// @brief The groups of mesh @p mesh not coarse enough from @p lod by their error alone (whatever is resident), appended to
+///        @p groups in traversal order: the groups whose clusters a cut from @p lod draws with every page resident, and the
+///        coarser groups they come from — their pages are what a traversal reports as wanted (append_geometry_feedback()).
+///        Allocates nothing once @p groups has room.
+auto select_geometry_groups(const GeometryView& view,
+                            std::uint32_t mesh,
+                            const GeometryLodView& lod,
+                            std::vector<std::uint32_t>& groups,
+                            GeometryTraversalStatistics* statistics = nullptr) noexcept -> void;
+
 /// @brief The clusters of level @p level of mesh @p mesh (clusters of groups of that level, and of terminal groups below
 ///        it: the cut a whole level makes), appended to @p clusters.
 auto select_geometry_level(const GeometryView& view,

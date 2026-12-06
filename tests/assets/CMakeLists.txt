@@ -49,11 +49,19 @@ if(TARGET gfx_asset_import)
                 hot_reload_test.cpp
                 virtual_texture_test.cpp
                 geometry_test.cpp
+                geometry_provider_test.cpp
                 exr_writer.cpp       # plain translation unit: OpenEXR's writer
                 scene_writers.cpp    # plain translation unit: Draco's encoder, meshoptimizer's codecs
                 audio_writers.cpp    # plain translation unit: libvorbis' encoder
         MODULES assets_test_support.cppm
         LIBRARIES gfx::asset_import gfx::openexr gfx::draco gfx::meshoptimizer gfx::vorbis)
+    # The geometry page provider's updates allocate nothing once warm (global operator new counted: an executable of its own;
+    # it cooks its geometry, so it links the import side).
+    gfx_add_test(gfx_geometry_allocation_tests
+        SOURCES geometry_allocation_test.cpp
+        MODULES assets_test_support.cppm
+        LIBRARIES gfx::asset_import)
+
     # The cooking corpus: copied by the cooker tests, and cooked at build time by gfx_add_assets() (no cache: the test
     # checks the cooker itself).
     include(GfxAssets)

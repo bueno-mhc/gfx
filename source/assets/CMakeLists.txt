@@ -65,6 +65,7 @@ target_sources(gfx_assets
             types/virtual_texture.cppm
             types/geometry.cppm
             virtual_texture/provider.cppm
+            geometry/provider.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -87,6 +88,7 @@ target_sources(gfx_assets
         types/virtual_texture.cpp
         types/geometry.cpp
         virtual_texture/provider.cpp
+        geometry/provider.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
         types/audio_codec.cpp      # plain translation unit: opusfile, stb_vorbis

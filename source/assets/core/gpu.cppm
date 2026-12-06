@@ -243,6 +243,14 @@ public:
         return 0;
     }
 
+    /// @brief The index shaders reach @p buffer by — a graphics sink: its bindless storage-buffer index (buffers made with
+    ///        GpuBufferUsage::STORAGE) —, written into tables the GPU reads (geometry page tables); 0 when the sink has none or
+    ///        @p buffer does not exist.
+    [[nodiscard]] virtual auto shader_index(GpuBufferHandle /*buffer*/) const noexcept -> std::uint32_t
+    {
+        return 0;
+    }
+
 protected:
     GpuSink() = default;
     GpuSink(const GpuSink&) = default;
@@ -465,6 +473,9 @@ public:
     /// @brief A number per live texture: its slot plus one (0 when @p texture does not exist), so tests see which texture a
     ///        table names.
     [[nodiscard]] auto shader_index(GpuTextureHandle texture) const noexcept -> std::uint32_t override;
+
+    /// @brief A number per live buffer: its slot plus one (0 when @p buffer does not exist).
+    [[nodiscard]] auto shader_index(GpuBufferHandle buffer) const noexcept -> std::uint32_t override;
 
     /// @brief The bytes copied into @p buffer so far (keep_buffer_contents only; empty otherwise or when it does not exist).
     [[nodiscard]] auto contents(GpuBufferHandle buffer) const noexcept -> std::span<const std::byte>;
