@@ -558,6 +558,14 @@ enum class GeometryChildKind : std::uint8_t
     GROUP = 2, ///< Cluster groups (the first's index and their count).
 };
 
+/// @brief How shaders read a field of a GPU-visible record (GpuRecordField).
+enum class GpuFieldType : std::uint8_t
+{
+    UINT,    ///< A 32-bit unsigned integer, or some of its bits.
+    FLOAT,   ///< A 32-bit float.
+    FLOAT_3, ///< Three 32-bit floats (a vec3).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -1063,6 +1071,15 @@ inline constexpr std::uint32_t GEOMETRY_TABLE_HEADER_WORDS = 16;
 
 /// @brief Words of a geometry's record in the page table.
 inline constexpr std::uint32_t GEOMETRY_RECORD_WORDS = 8;
+
+/// @brief A geometry record's flag: the geometry is streamed (its record and entries are valid).
+inline constexpr std::uint32_t GEOMETRY_RECORD_LIVE = 1;
+
+/// @brief Bytes of a decoded page's header (geometry_page_layout(): clusters, vertices, triangles, vertex stride).
+inline constexpr std::uint32_t GEOMETRY_DECODED_PAGE_HEADER_BYTES = 16;
+
+/// @brief Bytes of a decoded page's cluster record (first vertex, vertices, first triangle, triangles).
+inline constexpr std::uint32_t GEOMETRY_DECODED_CLUSTER_BYTES = 16;
 
 /// @brief Bit of a geometry page-table entry set when the page is resident.
 inline constexpr std::uint32_t GEOMETRY_PAGE_VALID = 1U << 31U;
@@ -1786,6 +1803,17 @@ struct EnumerationTraits<assets::GeometryChildKind>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::GpuFieldType>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GpuFieldType::UINT, "UINT"},
+        EnumeratorName{assets::GpuFieldType::FLOAT, "FLOAT"},
+        EnumeratorName{assets::GpuFieldType::FLOAT_3, "FLOAT_3"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -1841,4 +1869,5 @@ static_assert(verify<assets::GeometryPageState>(), "EnumerationTraits<assets::Ge
 static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GpuFieldType>(), "EnumerationTraits<assets::GpuFieldType>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

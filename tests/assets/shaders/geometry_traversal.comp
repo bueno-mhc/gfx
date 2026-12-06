@@ -1,0 +1,231 @@
+#version 460
+// A GPU traversal of virtualized geometry through gfx/assets/geometry.glsl (AM7.3), pass by pass, every list in one scratch
+// buffer, the passes over lists dispatched indirectly:
+//   mode 0 START   — one invocation per request (geometry index, mesh): its root node into the first node list;
+//   mode 1 COUNT   — one invocation: dispatch arguments (at word `arguments`, a place of their own per pass) for the list
+//                    whose count is at word `source`, the count at word `destination` cleared (the list the next pass appends
+//                    to) unless it is the same;
+//   mode 2 NODES   — one invocation per node of the list at `source`: children that hold something to draw from the view
+//                    appended to the list at `destination` (nodes) or to the group list (groups);
+//   mode 3 GROUPS  — one invocation per group: wanted pages reported as feedback (once per frame), the clusters drawn
+//                    appended to the cluster list;
+//   mode 4 EXPAND  — one invocation per drawn cluster: its triangles' positions read from the pool into the output buffer;
+//   mode 5 ERRORS  — one invocation per error code (request_count of them): gfx_geometry_error_value() into the output;
+//   mode 6 CHILDREN — one invocation per child of geometry `source` (node × width + slot, request_count of them):
+//                    gfx_geometry_child() into the output, 8 words each.
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64) in;
+
+#include "gfx/assets/geometry.glsl"
+
+layout(push_constant) uniform Push
+{
+    uint table;        // the page-table copy
+    uint scratch;      // counts, dispatch arguments, lists
+    uint output_words; // EXPAND: triangles
+    uint requests;     // START: requests (geometry index, mesh)
+    uint feedback;     // GROUPS: the feedback buffer
+    uint marks;        // GROUPS: feedback marks
+    uint frame;        // GROUPS: the frame (> 0)
+    uint mode;
+    uint request_count;
+    uint source;       // COUNT/NODES: the word of the count of the list read
+    uint destination;  // COUNT/NODES: the word of the count of the list written
+    uint arguments;    // COUNT: the word of the dispatch arguments written
+    uint list_capacity; // entries of each list
+    uint output_stride; // EXPAND: words per cluster (1 + maximum triangles × 9)
+    float camera_x;
+    float camera_y;
+    float camera_z;
+    float lod_scale;
+    float near_distance;
+} push;
+
+// Scratch words: counts of the two node lists, the groups and the clusters (words 0-3); dispatch arguments of each pass from
+// word 16; then the four lists (uvec2 entries: geometry index, node / group / cluster) from word 128, list i (= its count's
+// word) after list i - 1.
+#define COUNT_NODES_0 0u
+#define COUNT_NODES_1 1u
+#define COUNT_GROUPS 2u
+#define COUNT_CLUSTERS 3u
+#define LISTS 128u
+
+layout(set = 0, binding = 3, std430) buffer ScratchWords
+{
+    uint words[];
+} scratch_buffers[];
+
+layout(set = 0, binding = 3, std430) buffer OutputWords
+{
+    uint words[];
+} output_buffers[];
+
+layout(set = 0, binding = 3, std430) readonly buffer RequestWords
+{
+    uvec2 entries[];
+} request_buffers[];
+
+uint scratch_word(uint word)
+{
+    return scratch_buffers[nonuniformEXT(push.scratch)].words[word];
+}
+
+// The first word of list @p list's entries.
+uint list_word(uint list)
+{
+    return LISTS + list * push.list_capacity * 2u;
+}
+
+// Appends (@p a, @p b) to list @p list (dropped past its capacity, counted always).
+void append(uint list, uint a, uint b)
+{
+    uint index = atomicAdd(scratch_buffers[nonuniformEXT(push.scratch)].words[list], 1u);
+    if (index < push.list_capacity)
+    {
+        uint word = list_word(list) + index * 2u;
+        scratch_buffers[nonuniformEXT(push.scratch)].words[word] = a;
+        scratch_buffers[nonuniformEXT(push.scratch)].words[word + 1u] = b;
+    }
+}
+
+uvec2 entry(uint list, uint index)
+{
+    uint word = list_word(list) + index * 2u;
+    return uvec2(scratch_word(word), scratch_word(word + 1u));
+}
+
+GfxGeometryView view_of(GfxGeometry geometry)
+{
+    return gfx_geometry_view(geometry, vec3(push.camera_x, push.camera_y, push.camera_z), push.lod_scale, push.near_distance);
+}
+
+void main()
+{
+    uint invocation = gl_GlobalInvocationID.x;
+    if (push.mode == 0u)
+    {
+        if (invocation < push.request_count)
+        {
+            uvec2 request = request_buffers[nonuniformEXT(push.requests)].entries[invocation];
+            GfxGeometry geometry = gfx_geometry(push.table, request.x);
+            if (geometry.live)
+            {
+                append(COUNT_NODES_0, request.x, gfx_geometry_root_node(geometry, request.y));
+            }
+        }
+        return;
+    }
+    if (push.mode == 5u)
+    {
+        if (invocation < push.request_count)
+        {
+            output_buffers[nonuniformEXT(push.output_words)].words[invocation] = floatBitsToUint(gfx_geometry_error_value(invocation));
+        }
+        return;
+    }
+    if (push.mode == 6u)
+    {
+        GfxGeometry geometry = gfx_geometry(push.table, push.source);
+        if (invocation < push.request_count)
+        {
+            GfxGeometryChild child = gfx_geometry_child(geometry, invocation / geometry.width, invocation % geometry.width);
+            uint base = invocation * 8u;
+            output_buffers[nonuniformEXT(push.output_words)].words[base] = floatBitsToUint(child.center.x);
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 1u] = floatBitsToUint(child.center.y);
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 2u] = floatBitsToUint(child.center.z);
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 3u] = floatBitsToUint(child.radius);
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 4u] = floatBitsToUint(child.error);
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 5u] = child.kind;
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 6u] = child.index;
+            output_buffers[nonuniformEXT(push.output_words)].words[base + 7u] = child.count;
+        }
+        return;
+    }
+    if (push.mode == 1u)
+    {
+        if (invocation == 0u)
+        {
+            uint count = min(scratch_word(push.source), push.list_capacity);
+            scratch_buffers[nonuniformEXT(push.scratch)].words[push.arguments] = (count + 63u) / 64u;
+            scratch_buffers[nonuniformEXT(push.scratch)].words[push.arguments + 1u] = 1u;
+            scratch_buffers[nonuniformEXT(push.scratch)].words[push.arguments + 2u] = 1u;
+            if (push.destination != push.source)
+            {
+                scratch_buffers[nonuniformEXT(push.scratch)].words[push.destination] = 0u;
+            }
+        }
+        return;
+    }
+    uint count = min(scratch_word(push.mode == 2u ? push.source : (push.mode == 3u ? COUNT_GROUPS : COUNT_CLUSTERS)), push.list_capacity);
+    if (invocation >= count)
+    {
+        return;
+    }
+    if (push.mode == 2u)
+    {
+        uvec2 node = entry(push.source, invocation);
+        GfxGeometry geometry = gfx_geometry(push.table, node.x);
+        GfxGeometryView view = view_of(geometry);
+        for (uint slot = 0u; slot < geometry.width; ++slot)
+        {
+            GfxGeometryChild child = gfx_geometry_child(geometry, node.y, slot);
+            if (gfx_geometry_child_coarse_enough(child, view))
+            {
+                continue;
+            }
+            if (child.kind == GFX_GEOMETRY_CHILD_NODE)
+            {
+                append(push.destination, node.x, child.index);
+                continue;
+            }
+            for (uint group = child.index; group < child.index + child.count; ++group)
+            {
+                append(COUNT_GROUPS, node.x, group);
+            }
+        }
+        return;
+    }
+    if (push.mode == 3u)
+    {
+        uvec2 item = entry(COUNT_GROUPS, invocation);
+        GfxGeometry geometry = gfx_geometry(push.table, item.x);
+        GfxGeometryView view = view_of(geometry);
+        GfxGeometryGroup group = gfx_geometry_group(geometry, item.y);
+        if (!gfx_geometry_group_wanted(group, view))
+        {
+            return;
+        }
+        gfx_geometry_feedback(push.feedback, push.marks, push.frame, geometry, group.page);
+        if (!gfx_geometry_resident(geometry, group.page))
+        {
+            return;
+        }
+        for (uint cluster = group.first_cluster; cluster < group.first_cluster + group.cluster_count; ++cluster)
+        {
+            if (gfx_geometry_cluster_drawn(geometry, gfx_geometry_cluster(geometry, cluster), view))
+            {
+                append(COUNT_CLUSTERS, item.x, cluster);
+            }
+        }
+        return;
+    }
+    // EXPAND.
+    uvec2 item = entry(COUNT_CLUSTERS, invocation);
+    GfxGeometry geometry = gfx_geometry(push.table, item.x);
+    GfxGeometryClusterData data = gfx_geometry_cluster_data(geometry, item.y);
+    uint base = invocation * push.output_stride;
+    output_buffers[nonuniformEXT(push.output_words)].words[base] = data.triangles;
+    for (uint triangle = 0u; triangle < data.triangles; ++triangle)
+    {
+        uvec3 corners = gfx_geometry_triangle(geometry, data, triangle);
+        for (uint corner = 0u; corner < 3u; ++corner)
+        {
+            vec3 position = gfx_geometry_position(geometry, data, corners[corner]);
+            uint word = base + 1u + triangle * 9u + corner * 3u;
+            output_buffers[nonuniformEXT(push.output_words)].words[word] = floatBitsToUint(position.x);
+            output_buffers[nonuniformEXT(push.output_words)].words[word + 1u] = floatBitsToUint(position.y);
+            output_buffers[nonuniformEXT(push.output_words)].words[word + 2u] = floatBitsToUint(position.z);
+        }
+    }
+}

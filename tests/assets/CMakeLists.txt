@@ -9,8 +9,12 @@ gfx_add_test(gfx_assets_tests
         residency_test.cpp
         reload_test.cpp
         virtual_texture_provider_test.cpp
+        gpu_records_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
+# The generated GLSL of the geometry's records, compared with the library's text (AM7.3).
+target_compile_definitions(gfx_assets_tests PRIVATE GFX_TEST_GEOMETRY_RECORDS_GLSL="${GFX_ASSETS_GEOMETRY_RECORDS_GLSL}")
+add_dependencies(gfx_assets_tests gfx_asset_shader_records_glsl)
 
 # The storage layer's readers under a deterministic mutation fuzzer (400 mutations per seed here; GFX_FUZZ_ITERATIONS=40000
 # for a long campaign).
@@ -143,5 +147,21 @@ if(TARGET gfx_assets_graphics)
             NAMESPACE gfx::tests::virtual_texture_shaders
             INCLUDE_DIRECTORIES ${GFX_ASSETS_SHADER_INCLUDE_DIRECTORY}
             SHADERS shaders/virtual_texture_probe.comp)
+
+        # Virtualized geometry on the GPU (AM7.3): toruses cooked by gfx::asset_import, streamed by the GeometryPageProvider
+        # into a GraphicsGpuSink, traversed through gfx/assets/geometry.glsl by a test shader against the CPU's traversal.
+        gfx_add_test(gfx_geometry_gpu_tests
+            SOURCES geometry_gpu_test.cpp
+            MODULES assets_test_support.cppm
+            LIBRARIES gfx::assets_graphics gfx::asset_import
+            GPU_TESTS ^Gpu/)
+        target_compile_definitions(gfx_geometry_gpu_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_assets_layer_directory}")
+        target_include_directories(gfx_geometry_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+        gfx_add_shaders(gfx_geometry_gpu_tests
+            MODULE gfx.tests.geometry_shaders
+            NAMESPACE gfx::tests::geometry_shaders
+            INCLUDE_DIRECTORIES ${GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES}
+            DEPENDS ${GFX_ASSETS_SHADER_DEPENDENCIES}
+            SHADERS shaders/geometry_traversal.comp)
     endif()
 endif()

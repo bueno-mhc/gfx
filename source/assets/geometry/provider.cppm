@@ -98,6 +98,55 @@ auto append_geometry_feedback(const GeometryView& view,
 /// @brief The level-of-detail scale factor a page table's words @p table hold (header): multiply a view's lod_scale by it.
 [[nodiscard]] auto geometry_lod_scale_factor(std::span<const std::uint32_t> table) noexcept -> float;
 
+// ================================================================================================= Records shaders read
+
+/// @brief Fields of a geometry page table's header (docs/asset-formats.md "Virtualized-geometry page tables").
+inline constexpr std::array GEOMETRY_TABLE_HEADER_FIELDS{
+    GpuRecordField{.name = "geometries", .offset = 0, .description = "geometry records (maximum geometries)"},
+    GpuRecordField{.name = "records", .offset = 4, .description = "word of the first geometry record"},
+    GpuRecordField{.name = "entries", .offset = 8, .description = "word of the first entry"},
+    GpuRecordField{.name = "slot_bytes", .offset = 12, .description = "bytes of a pool slot"},
+    GpuRecordField{.name = "slots", .offset = 16, .description = "slots of the pool"},
+    GpuRecordField{.name = "pool", .offset = 20, .description = "the pool as shaders reach it (GpuSink::shader_index())"},
+    GpuRecordField{.name = "lod_scale", .type = GpuFieldType::FLOAT, .offset = 24, .description = "the level-of-detail scale factor (2^-bias)"},
+    GpuRecordField{.name = "lod_bias", .offset = 28, .description = "the level-of-detail bias"},
+    GpuRecordField{.name = "copies", .offset = 32, .description = "copies of the page table"},
+};
+
+/// @brief Fields of a geometry's record in the page table.
+inline constexpr std::array GEOMETRY_TABLE_RECORD_FIELDS{
+    GpuRecordField{.name = "first_entry", .offset = 0, .description = "word of its page 0's entry"},
+    GpuRecordField{.name = "pages", .offset = 4, .description = "its pages"},
+    GpuRecordField{.name = "root_pages", .offset = 8, .description = "its root pages"},
+    GpuRecordField{.name = "meshes", .offset = 12, .description = "its meshes"},
+    GpuRecordField{.name = "head", .offset = 16, .description = "its head buffer as shaders reach it"},
+    GpuRecordField{.name = "head_bytes", .offset = 20, .description = "bytes of its head"},
+    GpuRecordField{.name = "page_bytes", .offset = 24, .description = "bytes a page decodes to at most"},
+    GpuRecordField{.name = "flags", .offset = 28, .description = "bit 0: live"},
+};
+
+/// @brief A geometry page table's header.
+inline constexpr GpuRecordLayout GEOMETRY_TABLE_HEADER_RECORD{
+    .name = "geometry_table_header", .bytes = 4 * GEOMETRY_TABLE_HEADER_WORDS, .fields = GEOMETRY_TABLE_HEADER_FIELDS,
+    .description = "A geometry page table's header"};
+
+/// @brief A geometry's record in the page table.
+inline constexpr GpuRecordLayout GEOMETRY_TABLE_RECORD_RECORD{
+    .name = "geometry_table_record", .bytes = 4 * GEOMETRY_RECORD_WORDS, .fields = GEOMETRY_TABLE_RECORD_FIELDS,
+    .description = "A geometry's record in the page table"};
+
+/// @brief The page table's records shaders read.
+inline constexpr std::array GEOMETRY_TABLE_GPU_RECORDS{GEOMETRY_TABLE_HEADER_RECORD, GEOMETRY_TABLE_RECORD_RECORD};
+
+static_assert(std::ranges::all_of(GEOMETRY_TABLE_GPU_RECORDS, [](const GpuRecordLayout& record) { return record.valid(); }),
+              "a page table record's description is inconsistent");
+
+/// @brief The GLSL of every record and constant of virtualized geometry shaders read (gfx/assets/geometry_records.glsl, which
+///        the build writes with gfx_asset_shader_records): the head's records (GEOMETRY_GPU_RECORDS), the page table's
+///        (GEOMETRY_TABLE_GPU_RECORDS), the constants and the error scale's mantissas.
+[[nodiscard]] auto geometry_records_glsl() -> std::string;
+
+
 // ================================================================================================= Descriptions
 
 /// @brief How a GeometryPageProvider works.

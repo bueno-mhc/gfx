@@ -205,6 +205,11 @@ public:
     ///        frame's pair is reset.
     [[nodiscard]] auto entries(std::uint64_t frame) -> std::span<const VirtualTextureFeedback>;
 
+    /// @brief The same entries read as virtualized-geometry feedback (gfx_geometry_feedback() of gfx/assets/geometry.glsl
+    ///        writes (geometry index, page) in the same two words), for GeometryPageProvider::submit_feedback(): one readback
+    ///        can serve virtual textures or geometry, not both at once.
+    [[nodiscard]] auto geometry_entries(std::uint64_t frame) -> std::span<const GeometryFeedback>;
+
     /// @brief The entries frame @p frame's shaders appended, also those past the capacity (dropped), once its commands
     ///        completed.
     [[nodiscard]] auto appended(std::uint64_t frame) -> std::uint32_t;

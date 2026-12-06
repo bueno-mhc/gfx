@@ -21,25 +21,47 @@ namespace gfx::assets
 namespace
 {
 
-// Header fields (offsets in bytes).
-constexpr std::size_t MAGIC = 0;
-constexpr std::size_t VERSION = 4;
-constexpr std::size_t WIDTH = 6;
-constexpr std::size_t COMPRESSION = 7;
-constexpr std::size_t ATTRIBUTES = 8;
-constexpr std::size_t HIERARCHY_DEPTH = 9;
-constexpr std::size_t CLUSTER_TRIANGLES = 10;
-constexpr std::size_t SECTION_COUNT = 12;
-constexpr std::size_t MESH_COUNT = 16;
-constexpr std::size_t NODE_COUNT = 20;
-constexpr std::size_t GROUP_COUNT = 24;
-constexpr std::size_t CLUSTER_COUNT = 28;
-constexpr std::size_t PAGE_COUNT = 32;
-constexpr std::size_t ROOT_PAGE_COUNT = 36;
-constexpr std::size_t DEPENDENCY_COUNT = 40;
-constexpr std::size_t PAGE_BYTES = 44;
-constexpr std::size_t ORIGIN = 48;
-constexpr std::size_t STEP = 60;
+// Offsets in bytes of the fields shaders read too, from their descriptions (GEOMETRY_GPU_RECORDS: the GLSL is written from
+// the same descriptions); the CPU's own fields after them.
+[[nodiscard]] consteval auto
+offset_of(const GpuRecordLayout& record,
+          std::string_view field) -> std::size_t
+{
+    return record.field(field).byte_offset();
+}
+
+/// Whether @p field of @p record is the bits [shift, shift + bits) of its word (what the code below assumes).
+[[nodiscard]] consteval auto
+packed_as(const GpuRecordLayout& record,
+          std::string_view field,
+          std::uint32_t shift,
+          std::uint32_t bits) -> bool
+{
+    return record.field(field).shift == shift && record.field(field).bits == bits;
+}
+
+// Header fields.
+constexpr std::size_t MAGIC = offset_of(GEOMETRY_HEADER_RECORD, "magic");
+constexpr std::size_t VERSION = offset_of(GEOMETRY_HEADER_RECORD, "version");
+constexpr std::size_t WIDTH = offset_of(GEOMETRY_HEADER_RECORD, "hierarchy_width");
+constexpr std::size_t COMPRESSION = offset_of(GEOMETRY_HEADER_RECORD, "compression");
+constexpr std::size_t ATTRIBUTES = offset_of(GEOMETRY_HEADER_RECORD, "attributes");
+constexpr std::size_t HIERARCHY_DEPTH = offset_of(GEOMETRY_HEADER_RECORD, "hierarchy_depth");
+constexpr std::size_t CLUSTER_TRIANGLES = offset_of(GEOMETRY_HEADER_RECORD, "cluster_triangles");
+constexpr std::size_t SECTION_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "section_count");
+constexpr std::size_t MESH_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "meshes");
+constexpr std::size_t NODE_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "nodes");
+constexpr std::size_t GROUP_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "groups");
+constexpr std::size_t CLUSTER_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "clusters");
+constexpr std::size_t PAGE_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "pages");
+constexpr std::size_t ROOT_PAGE_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "root_pages");
+constexpr std::size_t DEPENDENCY_COUNT = offset_of(GEOMETRY_HEADER_RECORD, "dependencies");
+constexpr std::size_t PAGE_BYTES = offset_of(GEOMETRY_HEADER_RECORD, "page_bytes");
+constexpr std::size_t ORIGIN = offset_of(GEOMETRY_HEADER_RECORD, "origin");
+constexpr std::size_t STEP = offset_of(GEOMETRY_HEADER_RECORD, "step");
+static_assert(packed_as(GEOMETRY_HEADER_RECORD, "version", 0, 16) && packed_as(GEOMETRY_HEADER_RECORD, "hierarchy_width", 16, 8)
+              && packed_as(GEOMETRY_HEADER_RECORD, "compression", 24, 8) && packed_as(GEOMETRY_HEADER_RECORD, "attributes", 0, 8)
+              && packed_as(GEOMETRY_HEADER_RECORD, "hierarchy_depth", 8, 8) && packed_as(GEOMETRY_HEADER_RECORD, "cluster_triangles", 16, 16));
 constexpr std::size_t PAGES_GUID_HIGH = 64;
 constexpr std::size_t PAGES_GUID_LOW = 72;
 constexpr std::size_t PAGES_VARIANT = 80;
@@ -49,58 +71,83 @@ constexpr std::size_t FOOTER_OFFSET = 96;
 constexpr std::size_t HEADER_RESERVED_1 = 104;
 
 // Section table entry fields.
-constexpr std::size_t SECTION_KIND = 0;
-constexpr std::size_t SECTION_FLAGS = 4;
-constexpr std::size_t SECTION_OFFSET = 8;
-constexpr std::size_t SECTION_SIZE = 12;
+constexpr std::size_t SECTION_KIND = offset_of(GEOMETRY_SECTION_RECORD, "kind");
+constexpr std::size_t SECTION_FLAGS = offset_of(GEOMETRY_SECTION_RECORD, "flags");
+constexpr std::size_t SECTION_OFFSET = offset_of(GEOMETRY_SECTION_RECORD, "offset");
+constexpr std::size_t SECTION_SIZE = offset_of(GEOMETRY_SECTION_RECORD, "bytes");
 constexpr std::uint32_t SECTION_REQUIRED = 1;
 constexpr std::uint32_t MAXIMUM_SECTIONS = 16;
 constexpr std::uint32_t KNOWN_SECTIONS = 7;
 
 // Mesh record fields.
-constexpr std::size_t MESH_ROOT_NODE = 0;
-constexpr std::size_t MESH_MATERIAL = 4;
-constexpr std::size_t MESH_TRIANGLES = 8;
-constexpr std::size_t MESH_FINEST_CLUSTERS = 12;
-constexpr std::size_t MESH_GROUPS = 16;
-constexpr std::size_t MESH_CLUSTERS = 20;
-constexpr std::size_t MESH_LEVELS = 24;
-constexpr std::size_t MESH_MINIMUM = 32;
-constexpr std::size_t MESH_MAXIMUM = 44;
+constexpr std::size_t MESH_ROOT_NODE = offset_of(GEOMETRY_MESH_RECORD, "root_node");
+constexpr std::size_t MESH_MATERIAL = offset_of(GEOMETRY_MESH_RECORD, "material");
+constexpr std::size_t MESH_TRIANGLES = offset_of(GEOMETRY_MESH_RECORD, "triangles");
+constexpr std::size_t MESH_FINEST_CLUSTERS = offset_of(GEOMETRY_MESH_RECORD, "finest_clusters");
+constexpr std::size_t MESH_GROUPS = offset_of(GEOMETRY_MESH_RECORD, "groups");
+constexpr std::size_t MESH_CLUSTERS = offset_of(GEOMETRY_MESH_RECORD, "clusters");
+constexpr std::size_t MESH_LEVELS = offset_of(GEOMETRY_MESH_RECORD, "levels");
+constexpr std::size_t MESH_MINIMUM = offset_of(GEOMETRY_MESH_RECORD, "minimum");
+constexpr std::size_t MESH_MAXIMUM = offset_of(GEOMETRY_MESH_RECORD, "maximum");
 
 // Node frame fields (then a 16-byte child record per slot: qx | qy << 16, qz | qr << 16, code | count << 16 | kind << 24, index).
-constexpr std::size_t FRAME_ORIGIN = 0;
-constexpr std::size_t FRAME_SCALE = 12;
+constexpr std::size_t FRAME_ORIGIN = offset_of(GEOMETRY_NODE_FRAME_RECORD, "origin");
+constexpr std::size_t FRAME_SCALE = offset_of(GEOMETRY_NODE_FRAME_RECORD, "scale");
+constexpr std::size_t CHILD_CENTER_XY = GEOMETRY_NODE_CHILD_RECORD.field("x").offset;
+constexpr std::size_t CHILD_CENTER_Z_RADIUS = GEOMETRY_NODE_CHILD_RECORD.field("z").offset;
+constexpr std::size_t CHILD_PACKED = GEOMETRY_NODE_CHILD_RECORD.field("error_code").offset;
+constexpr std::size_t CHILD_INDEX = offset_of(GEOMETRY_NODE_CHILD_RECORD, "index");
+static_assert(packed_as(GEOMETRY_NODE_CHILD_RECORD, "x", 0, 16) && packed_as(GEOMETRY_NODE_CHILD_RECORD, "y", 16, 16)
+              && packed_as(GEOMETRY_NODE_CHILD_RECORD, "z", 0, 16) && packed_as(GEOMETRY_NODE_CHILD_RECORD, "radius", 16, 16)
+              && packed_as(GEOMETRY_NODE_CHILD_RECORD, "error_code", 0, 16) && packed_as(GEOMETRY_NODE_CHILD_RECORD, "count", 16, 8)
+              && packed_as(GEOMETRY_NODE_CHILD_RECORD, "kind", 24, 8) && GEOMETRY_NODE_CHILD_RECORD.field("y").offset == CHILD_CENTER_XY
+              && GEOMETRY_NODE_CHILD_RECORD.field("radius").offset == CHILD_CENTER_Z_RADIUS
+              && GEOMETRY_NODE_CHILD_RECORD.field("count").offset == CHILD_PACKED && GEOMETRY_NODE_CHILD_RECORD.field("kind").offset == CHILD_PACKED);
 
 // Group record fields.
-constexpr std::size_t GROUP_CENTER = 0;
-constexpr std::size_t GROUP_RADIUS = 12;
-constexpr std::size_t GROUP_ERROR = 16;
-constexpr std::size_t GROUP_FIRST_CLUSTER = 20;
-constexpr std::size_t GROUP_PAGE = 24;
-constexpr std::size_t GROUP_COUNTS = 28; // cluster count u8, level u8, mesh u16
+constexpr std::size_t GROUP_CENTER = offset_of(GEOMETRY_GROUP_RECORD, "center");
+constexpr std::size_t GROUP_RADIUS = offset_of(GEOMETRY_GROUP_RECORD, "radius");
+constexpr std::size_t GROUP_ERROR = offset_of(GEOMETRY_GROUP_RECORD, "error");
+constexpr std::size_t GROUP_FIRST_CLUSTER = offset_of(GEOMETRY_GROUP_RECORD, "first_cluster");
+constexpr std::size_t GROUP_PAGE = offset_of(GEOMETRY_GROUP_RECORD, "page");
+constexpr std::size_t GROUP_COUNTS = GEOMETRY_GROUP_RECORD.field("cluster_count").offset; // cluster count u8, level u8, mesh u16
+static_assert(packed_as(GEOMETRY_GROUP_RECORD, "cluster_count", 0, 8) && packed_as(GEOMETRY_GROUP_RECORD, "level", 8, 8)
+              && packed_as(GEOMETRY_GROUP_RECORD, "mesh", 16, 16) && GEOMETRY_GROUP_RECORD.field("level").offset == GROUP_COUNTS
+              && GEOMETRY_GROUP_RECORD.field("mesh").offset == GROUP_COUNTS);
 
 // Cluster record fields.
-constexpr std::size_t CLUSTER_CENTER = 0;
-constexpr std::size_t CLUSTER_RADIUS = 12;
-constexpr std::size_t CLUSTER_REFINED = 16;
-constexpr std::size_t CLUSTER_GROUP = 20;
-constexpr std::size_t CLUSTER_TRIANGLE_COUNT = 24;
-constexpr std::size_t CLUSTER_VERTEX_COUNT = 26;
+constexpr std::size_t CLUSTER_CENTER = offset_of(GEOMETRY_CLUSTER_RECORD, "center");
+constexpr std::size_t CLUSTER_RADIUS = offset_of(GEOMETRY_CLUSTER_RECORD, "radius");
+constexpr std::size_t CLUSTER_REFINED = offset_of(GEOMETRY_CLUSTER_RECORD, "refined");
+constexpr std::size_t CLUSTER_GROUP = offset_of(GEOMETRY_CLUSTER_RECORD, "group");
+constexpr std::size_t CLUSTER_TRIANGLE_COUNT = offset_of(GEOMETRY_CLUSTER_RECORD, "triangles");
+constexpr std::size_t CLUSTER_VERTEX_COUNT = offset_of(GEOMETRY_CLUSTER_RECORD, "vertices");
 constexpr std::size_t CLUSTER_RESERVED = 28;
+static_assert(packed_as(GEOMETRY_CLUSTER_RECORD, "triangles", 0, 16) && packed_as(GEOMETRY_CLUSTER_RECORD, "vertices", 16, 16));
 
-// Page record fields.
-constexpr std::size_t PAGE_OFFSET = 0;
-constexpr std::size_t PAGE_STORED = 8;
-constexpr std::size_t PAGE_ENCODED = 12;
-constexpr std::size_t PAGE_DECODED = 16;
-constexpr std::size_t PAGE_CHECKSUM = 20;
-constexpr std::size_t PAGE_FIRST_GROUP = 24;
-constexpr std::size_t PAGE_GROUP_COUNT = 28;
-constexpr std::size_t PAGE_FIRST_CLUSTER = 32;
-constexpr std::size_t PAGE_CLUSTER_COUNT = 36;
-constexpr std::size_t PAGE_FIRST_DEPENDENCY = 40;
-constexpr std::size_t PAGE_DEPENDENCY_COUNT = 44;
+// Page record fields (the offset is a 64-bit value in two words).
+constexpr std::size_t PAGE_OFFSET = offset_of(GEOMETRY_PAGE_RECORD, "offset_low");
+constexpr std::size_t PAGE_STORED = offset_of(GEOMETRY_PAGE_RECORD, "stored");
+constexpr std::size_t PAGE_ENCODED = offset_of(GEOMETRY_PAGE_RECORD, "encoded");
+constexpr std::size_t PAGE_DECODED = offset_of(GEOMETRY_PAGE_RECORD, "decoded");
+constexpr std::size_t PAGE_CHECKSUM = offset_of(GEOMETRY_PAGE_RECORD, "checksum");
+constexpr std::size_t PAGE_FIRST_GROUP = offset_of(GEOMETRY_PAGE_RECORD, "first_group");
+constexpr std::size_t PAGE_GROUP_COUNT = offset_of(GEOMETRY_PAGE_RECORD, "group_count");
+constexpr std::size_t PAGE_FIRST_CLUSTER = offset_of(GEOMETRY_PAGE_RECORD, "first_cluster");
+constexpr std::size_t PAGE_CLUSTER_COUNT = offset_of(GEOMETRY_PAGE_RECORD, "cluster_count");
+constexpr std::size_t PAGE_FIRST_DEPENDENCY = offset_of(GEOMETRY_PAGE_RECORD, "first_dependency");
+constexpr std::size_t PAGE_DEPENDENCY_COUNT = offset_of(GEOMETRY_PAGE_RECORD, "dependency_count");
+static_assert(offset_of(GEOMETRY_PAGE_RECORD, "offset_high") == PAGE_OFFSET + 4);
+
+// Decoded page fields (the pool's layout).
+constexpr std::size_t DECODED_CLUSTERS = offset_of(GEOMETRY_DECODED_PAGE_RECORD, "clusters");
+constexpr std::size_t DECODED_VERTICES = offset_of(GEOMETRY_DECODED_PAGE_RECORD, "vertices");
+constexpr std::size_t DECODED_TRIANGLES = offset_of(GEOMETRY_DECODED_PAGE_RECORD, "triangles");
+constexpr std::size_t DECODED_STRIDE = offset_of(GEOMETRY_DECODED_PAGE_RECORD, "stride");
+constexpr std::size_t DECODED_FIRST_VERTEX = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "first_vertex");
+constexpr std::size_t DECODED_CLUSTER_VERTICES = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "vertices");
+constexpr std::size_t DECODED_FIRST_TRIANGLE = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "first_triangle");
+constexpr std::size_t DECODED_CLUSTER_TRIANGLES = offset_of(GEOMETRY_DECODED_CLUSTER_RECORD, "triangles");
 
 // Encoded page fields: clusters u32, vertices u32, triangles u32, encoded vertex bytes u32, then a {vertices u16, triangles u16}
 // per cluster, the encoded vertices, the encoded indices (page-wide, three per triangle).
@@ -225,12 +272,24 @@ geometry_lod_ok(const GeometrySphere& sphere,
                 float error,
                 const GeometryLodView& view) noexcept -> bool
 {
+    // t ≤ max(d − r, near) as t ≤ near or (t + r)² ≤ d² (t > near ≥ 0 makes both sides non-negative): adds, multiplies and
+    // comparisons only, each correctly rounded on the CPU and on the GPU (no contraction: -ffp-contract=off here, `precise`
+    // there), in the same order.
+    const float threshold = error * view.lod_scale;
+    if (!(threshold < std::numeric_limits<float>::infinity()))
+    {
+        return false; // an infinite error (or one whose threshold overflows) is never small enough, even infinitely far
+    }
+    if (threshold <= view.near_distance)
+    {
+        return true;
+    }
     const float x = sphere.center[0] - view.camera[0];
     const float y = sphere.center[1] - view.camera[1];
     const float z = sphere.center[2] - view.camera[2];
-    const float squared = x * x + y * y + z * z;
-    const float distance = std::sqrt(squared) - sphere.radius;
-    return error * view.lod_scale <= std::max(distance, view.near_distance);
+    const float squared = (x * x + y * y) + z * z;
+    const float reach = threshold + sphere.radius;
+    return reach * reach <= squared;
 }
 
 auto
@@ -252,7 +311,9 @@ geometry_error_value(std::uint32_t code) noexcept -> float
     {
         return std::numeric_limits<float>::infinity();
     }
-    return static_cast<float>(std::exp2(static_cast<double>(code) / GEOMETRY_ERROR_STEPS - static_cast<double>(GEOMETRY_ERROR_OFFSET)));
+    // A mantissa of [1, 2) rounded once, scaled by an exact power of two (subnormal results rounded once more).
+    const auto mantissa = static_cast<float>(std::exp2(static_cast<double>(code % GEOMETRY_ERROR_STEPS) / GEOMETRY_ERROR_STEPS));
+    return std::ldexp(mantissa, static_cast<int>(code / GEOMETRY_ERROR_STEPS) - static_cast<int>(GEOMETRY_ERROR_OFFSET));
 }
 
 auto
@@ -634,8 +695,8 @@ GeometryView::parse(std::span<const std::byte> head) noexcept -> std::expected<G
             for (std::uint32_t slot = 0; slot < view.m_width; ++slot)
             {
                 const std::size_t record = frame + GEOMETRY_NODE_ENTRY_BYTES * (1U + slot);
-                const auto packed = load<std::uint32_t>(head, record + 8);
-                const auto index_word = load<std::uint32_t>(head, record + 12);
+                const auto packed = load<std::uint32_t>(head, record + CHILD_PACKED);
+                const auto index_word = load<std::uint32_t>(head, record + CHILD_INDEX);
                 const std::uint32_t kind = packed >> 24U;
                 const std::uint32_t count = (packed >> 16U) & 0xFFU;
                 if (kind == std::to_underlying(GeometryChildKind::NODE))
@@ -849,16 +910,16 @@ GeometryView::child(std::uint32_t node,
 {
     const std::size_t frame = m_offsets[1] + std::size_t{node} * node_bytes();
     const std::size_t record = frame + GEOMETRY_NODE_ENTRY_BYTES * (1U + slot);
-    const auto first = load<std::uint32_t>(m_head, record);
-    const auto second = load<std::uint32_t>(m_head, record + 4);
-    const auto packed = load<std::uint32_t>(m_head, record + 8);
+    const auto first = load<std::uint32_t>(m_head, record + CHILD_CENTER_XY);
+    const auto second = load<std::uint32_t>(m_head, record + CHILD_CENTER_Z_RADIUS);
+    const auto packed = load<std::uint32_t>(m_head, record + CHILD_PACKED);
     GeometryChild child{};
     child.kind = static_cast<GeometryChildKind>(packed >> 24U);
     child.sphere = geometry_child_sphere(load_vector(m_head, frame + FRAME_ORIGIN), load<float>(m_head, frame + FRAME_SCALE),
                                          {first & 0xFFFFU, first >> 16U, second & 0xFFFFU}, second >> 16U);
     child.error = geometry_error_value(packed & 0xFFFFU);
     child.count = (packed >> 16U) & 0xFFU;
-    child.index = load<std::uint32_t>(m_head, record + 12);
+    child.index = load<std::uint32_t>(m_head, record + CHILD_INDEX);
     return child;
 }
 
@@ -966,11 +1027,11 @@ read_geometry_page(const GeometryView& view,
     {
         const auto cluster_vertices = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index);
         const auto cluster_triangles = load<std::uint16_t>(encoded, ENCODED_HEADER_BYTES + 4U * index + 2);
-        const std::size_t table = layout.clusters + std::size_t{index} * 16U;
-        store_little_endian(decoded, table, first_vertex);
-        store_little_endian(decoded, table + 4, std::uint32_t{cluster_vertices});
-        store_little_endian(decoded, table + 8, first_triangle);
-        store_little_endian(decoded, table + 12, std::uint32_t{cluster_triangles});
+        const std::size_t table = layout.clusters + std::size_t{index} * GEOMETRY_DECODED_CLUSTER_BYTES;
+        store_little_endian(decoded, table + DECODED_FIRST_VERTEX, first_vertex);
+        store_little_endian(decoded, table + DECODED_CLUSTER_VERTICES, std::uint32_t{cluster_vertices});
+        store_little_endian(decoded, table + DECODED_FIRST_TRIANGLE, first_triangle);
+        store_little_endian(decoded, table + DECODED_CLUSTER_TRIANGLES, std::uint32_t{cluster_triangles});
         for (std::uint32_t triangle = first_triangle; triangle < first_triangle + cluster_triangles; ++triangle)
         {
             std::uint32_t word = 0;
@@ -988,10 +1049,10 @@ read_geometry_page(const GeometryView& view,
         first_vertex += cluster_vertices;
         first_triangle += cluster_triangles;
     }
-    store_little_endian(decoded, 0, clusters);
-    store_little_endian(decoded, 4, vertices);
-    store_little_endian(decoded, 8, triangles);
-    store_little_endian(decoded, 12, stride);
+    store_little_endian(decoded, DECODED_CLUSTERS, clusters);
+    store_little_endian(decoded, DECODED_VERTICES, vertices);
+    store_little_endian(decoded, DECODED_TRIANGLES, triangles);
+    store_little_endian(decoded, DECODED_STRIDE, stride);
     return AssetErrorCode::NONE;
 }
 
@@ -1222,7 +1283,8 @@ validate_geometry(const GeometryView& view,
             continue;
         }
         const GeometryPage record = view.page(page);
-        const GeometryPageLayout layout = geometry_page_layout(record.cluster_count, load<std::uint32_t>(*decoded, 4), load<std::uint32_t>(*decoded, 8), stride);
+        const GeometryPageLayout layout = geometry_page_layout(record.cluster_count, load<std::uint32_t>(*decoded, DECODED_VERTICES),
+                                                               load<std::uint32_t>(*decoded, DECODED_TRIANGLES), stride);
         for (std::uint32_t index = 0; index < record.cluster_count; ++index)
         {
             const GeometryCluster cluster = view.cluster(record.first_cluster + index);
@@ -1388,10 +1450,11 @@ export_geometry_gltf(const GeometryView& view,
         }
         const std::vector<std::byte>& page = found->second;
         const GeometryPage record = view.page(group.page);
-        const GeometryPageLayout layout = geometry_page_layout(record.cluster_count, load<std::uint32_t>(page, 4), load<std::uint32_t>(page, 8), stride);
-        const std::size_t table = layout.clusters + std::size_t{index - record.first_cluster} * 16U;
-        const auto first_vertex = load<std::uint32_t>(page, table);
-        const auto first_triangle = load<std::uint32_t>(page, table + 8);
+        const GeometryPageLayout layout = geometry_page_layout(record.cluster_count, load<std::uint32_t>(page, DECODED_VERTICES),
+                                                               load<std::uint32_t>(page, DECODED_TRIANGLES), stride);
+        const std::size_t table = layout.clusters + std::size_t{index - record.first_cluster} * GEOMETRY_DECODED_CLUSTER_BYTES;
+        const auto first_vertex = load<std::uint32_t>(page, table + DECODED_FIRST_VERTEX);
+        const auto first_triangle = load<std::uint32_t>(page, table + DECODED_FIRST_TRIANGLE);
         Primitive& primitive = meshes[group.mesh];
         const auto base = static_cast<std::uint32_t>(primitive.positions.size() / 3);
         for (std::uint32_t vertex = 0; vertex < cluster.vertices; ++vertex)

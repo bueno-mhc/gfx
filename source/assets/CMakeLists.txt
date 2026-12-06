@@ -43,6 +43,7 @@ target_sources(gfx_assets
             foundation/histogram.cppm
             core/core.cppm
             core/gpu.cppm
+            core/gpu_records.cppm
             core/types.cppm
             core/source.cppm
             core/residency.cppm
@@ -70,6 +71,7 @@ target_sources(gfx_assets
         errors.cpp
         foundation/counters.cpp
         core/gpu.cpp
+        core/gpu_records.cpp
         core/source.cpp
         core/residency.cpp
         core/manager.cpp
@@ -106,6 +108,35 @@ gfx_require_decoupled(gfx_assets FORBIDDEN ${GFX_ASSETS_FORBIDDEN_DEPENDENCIES})
 # their gfx_add_shaders() include directories.
 set(GFX_ASSETS_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/virtual_texture/shaders/include
     CACHE INTERNAL "Include directory of the asset libraries' GLSL headers")
+
+# AM7.3: the GLSL of the records virtualized-geometry shaders read (gfx/assets/geometry_records.glsl) is written at build time
+# by gfx_asset_shader_records from the C++ descriptions of the records (GpuRecordLayout: gfx.assets.types, gfx.assets.geometry),
+# so shaders and the CPU cannot drift; the file is rewritten only when its text changes. Shaders using the asset libraries'
+# includes (virtual textures, gfx/assets/geometry.glsl) pass GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES to gfx_add_shaders()'s
+# INCLUDE_DIRECTORIES and GFX_ASSETS_SHADER_DEPENDENCIES to its DEPENDS.
+set(_gfx_assets_generated_shaders ${CMAKE_CURRENT_BINARY_DIR}/shaders/include)
+add_executable(gfx_asset_shader_records tools/shader_records.cpp)
+target_link_libraries(gfx_asset_shader_records PRIVATE gfx::assets gfx::project_options)
+include(GfxRuntimeDeployment)
+gfx_deploy_runtime_dependencies(gfx_asset_shader_records)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shader_records.stamp
+    BYPRODUCTS ${_gfx_assets_generated_shaders}/gfx/assets/geometry_records.glsl
+    COMMAND gfx_asset_shader_records ${_gfx_assets_generated_shaders}
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/shader_records.stamp
+    DEPENDS gfx_asset_shader_records
+    COMMENT "Writing the GLSL of the asset libraries' GPU records"
+    VERBATIM)
+add_custom_target(gfx_asset_shader_records_glsl ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shader_records.stamp)
+set(GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES
+    ${CMAKE_CURRENT_SOURCE_DIR}/virtual_texture/shaders/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/shaders/include
+    ${_gfx_assets_generated_shaders}
+    CACHE INTERNAL "Include directories of the asset libraries' GLSL headers, the generated ones included")
+set(GFX_ASSETS_GEOMETRY_RECORDS_GLSL ${_gfx_assets_generated_shaders}/gfx/assets/geometry_records.glsl
+    CACHE INTERNAL "The generated GLSL of the records virtualized-geometry shaders read")
+set(GFX_ASSETS_SHADER_DEPENDENCIES gfx_asset_shader_records_glsl ${GFX_ASSETS_GEOMETRY_RECORDS_GLSL}
+    CACHE INTERNAL "What shaders including the asset libraries' GLSL headers depend on (the generated records)")
 
 # ------------------------------------------------------------------------------
 # gfx::asset_import (AM4, tools only): the importer interface, intermediate representations, the registry, adapters over

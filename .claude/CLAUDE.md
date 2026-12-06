@@ -2003,6 +2003,28 @@ Original hard requirements (from the user's initial specification):
   residency out of the pool's bytes watertight while streaming inline/jobs/little staging/staging refused 1 in 5; RefusingSink test
   decorator) + new executable **gfx_geometry_allocation_tests** (0 allocations; load buffers sized at add_geometry). Mutation-checked:
   quarantine, set order, clear order (needs partial evictions); the set's dependency check is implied (kept as a guard).
+- **Asset manager AM7.3 as built (2026-12-06)** — docs/asset-manager-design.md "AM7.3 as built" (6 deviations; DGF + benchmarks moved to
+  **AM7.4**), docs/asset-formats.md "The GLSL of virtualized geometry". `gfx.assets.core :gpu_records`: `GpuRecordField` {name,
+  type GpuFieldType UINT/FLOAT/FLOAT_3, word offset, shift, bits, description; byte_offset()}, `GpuRecordLayout` {name, bytes,
+  fields; constexpr field(name) (throws logic_error: compile error in consteval), valid()}, read/write_gpu_field(),
+  `gpu_record_glsl()` (#defines, structs, loaders `gfx_load_<name>(uint source, uint word)` via `GFX_ASSET_WORD(source, word)` —
+  **`buffer` is a GLSL keyword**). Records: GEOMETRY_*_RECORD + GEOMETRY_GPU_RECORDS (types/geometry.cppm), GEOMETRY_TABLE_HEADER_RECORD/
+  GEOMETRY_TABLE_RECORD_RECORD + GEOMETRY_TABLE_GPU_RECORDS (geometry/provider.cppm); types/geometry.cpp and provider.cpp derive their
+  offsets (consteval offset_of/word_of, static_asserts on hand-packed shifts). `geometry_records_glsl()` (provider.cpp). Tool
+  **gfx_asset_shader_records** (source/assets/tools/) → `<build>/source/assets/shaders/include/gfx/assets/geometry_records.glsl`
+  (stamp OUTPUT + BYPRODUCTS, written only when changed; target gfx_asset_shader_records_glsl ALL); cache vars
+  `GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES`, `GFX_ASSETS_SHADER_DEPENDENCIES`, `GFX_ASSETS_GEOMETRY_RECORDS_GLSL`; **gfx_add_shaders DEPENDS**.
+  `gfx/assets/geometry.glsl` (source/assets/geometry/shaders/include): GfxGeometry/gfx_geometry(table, index), views with the bias,
+  error decode (mantissa table + ldexp), lod test, hierarchy children, drawing rule, pool cluster data, positions/normals/uvs/
+  triangles, `gfx_geometry_feedback(feedback, marks, frame, geometry, page)` (mark word per page-table word). **CPU decisions changed
+  for bit-identical GPU ones**: geometry_lod_ok sqrt-free (t = e·s; !(t < inf) → false; t ≤ near → true; (t+r)² ≤ (x²+y²)+z²),
+  geometry_error_value = ldexp(float(exp2(step/256)), code/256 − 128). `VirtualTextureFeedbackReadback::geometry_entries()`.
+  Constants GEOMETRY_RECORD_LIVE, GEOMETRY_DECODED_PAGE_HEADER_BYTES/CLUSTER_BYTES. Tests: gfx_assets_tests + 5 (GpuRecordsTest 3,
+  GeometryDecisionTest 2), new executable **gfx_geometry_gpu_tests** (4 × 2 GPUs; test shader tests/assets/shaders/
+  geometry_traversal.comp: modes START/COUNT/NODES/GROUPS/EXPAND (indirect, arguments per pass at word 16 + 3k, lists from word 128)
+  + ERRORS/CHILDREN decode modes). Mutation-checked (scratchpad am73/mutate.py): sqrt decision, no marks, exp2 decode, triangle
+  alignment. Gotchas: `FP_SUBNORMAL` (a <cmath> macro) is not visible under `import std` (use isnormal); PackWriter compresses
+  by default (geometry page data must be CompressionKind::NONE).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2593,11 +2615,15 @@ GpuTextureFlag::ARRAY, GPU sampling tests on both GPUs, sparse pools measured an
 borders, Hilbert-ordered pages with dependencies, per-mesh hierarchies, CPU cuts, validator, glTF export, scene.geometry in
 sidecars; cache key now names the GUID) committed**; **AM7.2 (GeometryPageProvider: slot pool, page-table copies per frame in
 flight each closed under dependencies whatever staging allowed, leaf LRU, root pages pinned, retries/quarantine/BLOCKED, lod bias under
-governor pressure; GpuSink::shader_index(buffer)) committed**; AM7.3 (GPU traversal include, DGF, benchmarks) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+governor pressure; GpuSink::shader_index(buffer)) committed**; **AM7.3 (records described once in C++ with their GLSL generated at build time,
+gfx/assets/geometry.glsl, CPU decisions made bit-identical on the GPU, GPU traversals against the CPU on both GPUs) committed**;
+AM7.4 (DGF codec, geometry benchmarks in PERFORMANCE.md) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2055**, 2026-12-06 (asset manager AM7.2: + 8 GeometryProviderTest, + 1 gfx_geometry_allocation_tests;
+Test count at last report: **2068**, 2026-12-06 (asset manager AM7.3: + 5 gfx_assets_tests, + 8 gfx_geometry_gpu_tests;
+Debug 2068/2068 (714 s), Release 2068/2068 (683 s)).
+Before: **2055**, 2026-12-06 (asset manager AM7.2: + 8 GeometryProviderTest, + 1 gfx_geometry_allocation_tests;
 Debug 2055/2055 (712 s), Release 2055/2055 (640 s)).
 Before: **2046**, 2026-12-06 (asset manager AM7.1: + 10 GeometryCookTest, + 1 SceneCookTest; Debug 2046/2046 (664 s), Release 2046/2046 (743 s).
 Before: **2035**, 2026-12-05 (asset manager AM6.3: + 9 gfx_virtual_texture_gpu_tests (3 × 2 GPUs, sparse

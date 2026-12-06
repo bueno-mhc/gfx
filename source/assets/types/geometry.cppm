@@ -132,8 +132,10 @@ geometry_lod_scale(float cotangent,
 }
 
 /// @brief Whether the error @p error of @p sphere is small enough seen from @p view: e × lod_scale ≤ max(|camera − center| −
-///        radius, near_distance) (an infinite error never is). The decision every traversal makes (the GPU's with the same
-///        operations, `precise`): one definition, so a group's two decisions (for its clusters, for the clusters made of its
+///        radius, near_distance) (an infinite error never is), evaluated without a square root — t = e × lod_scale; t ≤
+///        near_distance, or (t + radius)² ≤ |camera − center|² — so that every operation is a correctly rounded add, multiply or
+///        comparison: the GPU's traversal (gfx/assets/geometry.glsl, gfx_geometry_lod_ok(), `precise`) makes the same decision
+///        bit for bit. One definition, so a group's two decisions (for its clusters, for the clusters made of its
 ///        simplification) always agree.
 [[nodiscard]] auto geometry_lod_ok(const GeometrySphere& sphere,
                                    float error,
@@ -156,7 +158,9 @@ geometry_lod_scale(float cotangent,
 ///        infinity and errors past the scale).
 [[nodiscard]] auto geometry_error_code(float error) noexcept -> std::uint32_t;
 
-/// @brief The error a hierarchy error code @p code stands for.
+/// @brief The error a hierarchy error code @p code stands for: 0 for 0, infinity for GEOMETRY_ERROR_INFINITE, else
+///        2^(code / GEOMETRY_ERROR_STEPS − GEOMETRY_ERROR_OFFSET) as ldexp(mantissa, exponent) — the mantissas of one power of
+///        two rounded to float, scaled exactly — so that shaders, holding the same mantissas, decode the same float.
 [[nodiscard]] auto geometry_error_value(std::uint32_t code) noexcept -> float;
 
 /// @brief Bytes of a vertex of a geometry of @p attributes (position, then a word per attribute).
@@ -185,8 +189,8 @@ geometry_page_layout(std::uint32_t clusters,
                      std::uint32_t stride) noexcept -> GeometryPageLayout
 {
     GeometryPageLayout layout{};
-    layout.clusters = 16;
-    layout.vertices = layout.clusters + 16U * clusters;
+    layout.clusters = GEOMETRY_DECODED_PAGE_HEADER_BYTES;
+    layout.vertices = layout.clusters + GEOMETRY_DECODED_CLUSTER_BYTES * clusters;
     layout.triangles = (layout.vertices + vertices * stride + 15U) & ~15U;
     layout.bytes = layout.triangles + 4U * triangles;
     return layout;
@@ -435,6 +439,168 @@ struct GeometryAsset
         return sizeof(GeometryAsset) + bytes.capacity() + materials.capacity() * sizeof(UntypedAssetHandle);
     }
 };
+
+// =================================================================================================
+// The records shaders read (gfx/assets/geometry_records.glsl is written from these at build time)
+// =================================================================================================
+
+/// @brief Fields of a head's header that readers use (the page data's GUID, variant and sizes, and the reserved words, are the
+///        CPU's only).
+inline constexpr std::array GEOMETRY_HEADER_FIELDS{
+    GpuRecordField{.name = "magic", .offset = 0, .description = "GGEO"},
+    GpuRecordField{.name = "version", .offset = 4, .shift = 0, .bits = 16, .description = "the format's version"},
+    GpuRecordField{.name = "hierarchy_width", .offset = 4, .shift = 16, .bits = 8, .description = "children of a hierarchy node"},
+    GpuRecordField{.name = "compression", .offset = 4, .shift = 24, .bits = 8, .description = "CompressionKind of the pages"},
+    GpuRecordField{.name = "attributes", .offset = 8, .shift = 0, .bits = 8, .description = "GeometryAttribute bits"},
+    GpuRecordField{.name = "hierarchy_depth", .offset = 8, .shift = 8, .bits = 8, .description = "levels of the deepest hierarchy"},
+    GpuRecordField{.name = "cluster_triangles", .offset = 8, .shift = 16, .bits = 16, .description = "triangles of a cluster at most"},
+    GpuRecordField{.name = "section_count", .offset = 12, .description = "entries of the section table"},
+    GpuRecordField{.name = "meshes", .offset = 16, .description = "meshes"},
+    GpuRecordField{.name = "nodes", .offset = 20, .description = "hierarchy nodes"},
+    GpuRecordField{.name = "groups", .offset = 24, .description = "groups"},
+    GpuRecordField{.name = "clusters", .offset = 28, .description = "clusters"},
+    GpuRecordField{.name = "pages", .offset = 32, .description = "pages"},
+    GpuRecordField{.name = "root_pages", .offset = 36, .description = "root pages (the first pages)"},
+    GpuRecordField{.name = "dependencies", .offset = 40, .description = "page dependency entries"},
+    GpuRecordField{.name = "page_bytes", .offset = 44, .description = "bytes a decoded page takes at most"},
+    GpuRecordField{.name = "origin", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "the position grid's origin"},
+    GpuRecordField{.name = "step", .type = GpuFieldType::FLOAT, .offset = 60, .description = "the position grid's step"},
+};
+
+/// @brief Fields of a section table entry.
+inline constexpr std::array GEOMETRY_SECTION_FIELDS{
+    GpuRecordField{.name = "kind", .offset = 0, .description = "GeometrySection"},
+    GpuRecordField{.name = "flags", .offset = 4, .description = "bit 0: required"},
+    GpuRecordField{.name = "offset", .offset = 8, .description = "bytes from the head's start"},
+    GpuRecordField{.name = "bytes", .offset = 12, .description = "its size"},
+};
+
+/// @brief Fields of a mesh record.
+inline constexpr std::array GEOMETRY_MESH_FIELDS{
+    GpuRecordField{.name = "root_node", .offset = 0, .description = "its hierarchy's root node"},
+    GpuRecordField{.name = "material", .offset = 4, .description = "its material slot"},
+    GpuRecordField{.name = "triangles", .offset = 8, .description = "triangles of its finest level"},
+    GpuRecordField{.name = "finest_clusters", .offset = 12, .description = "clusters of its finest level"},
+    GpuRecordField{.name = "groups", .offset = 16, .description = "its groups"},
+    GpuRecordField{.name = "clusters", .offset = 20, .description = "its clusters"},
+    GpuRecordField{.name = "levels", .offset = 24, .description = "levels of its graph"},
+    GpuRecordField{.name = "minimum", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "its box's minimum"},
+    GpuRecordField{.name = "maximum", .type = GpuFieldType::FLOAT_3, .offset = 44, .description = "its box's maximum"},
+};
+
+/// @brief Fields of a hierarchy node's frame (its first 16 bytes; a child record of 16 bytes per slot follows).
+inline constexpr std::array GEOMETRY_NODE_FRAME_FIELDS{
+    GpuRecordField{.name = "origin", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "the frame's origin"},
+    GpuRecordField{.name = "scale", .type = GpuFieldType::FLOAT, .offset = 12, .description = "the frame's scale"},
+};
+
+/// @brief Fields of a hierarchy node's child record.
+inline constexpr std::array GEOMETRY_NODE_CHILD_FIELDS{
+    GpuRecordField{.name = "x", .offset = 0, .shift = 0, .bits = 16, .description = "its sphere's center, quantized in the frame"},
+    GpuRecordField{.name = "y", .offset = 0, .shift = 16, .bits = 16, .description = "its sphere's center, quantized in the frame"},
+    GpuRecordField{.name = "z", .offset = 4, .shift = 0, .bits = 16, .description = "its sphere's center, quantized in the frame"},
+    GpuRecordField{.name = "radius", .offset = 4, .shift = 16, .bits = 16, .description = "its sphere's radius, quantized in the frame"},
+    GpuRecordField{.name = "error_code", .offset = 8, .shift = 0, .bits = 16, .description = "its error on the logarithmic scale"},
+    GpuRecordField{.name = "count", .offset = 8, .shift = 16, .bits = 8, .description = "groups (GROUP children)"},
+    GpuRecordField{.name = "kind", .offset = 8, .shift = 24, .bits = 8, .description = "GeometryChildKind"},
+    GpuRecordField{.name = "index", .offset = 12, .description = "the node, or the first group"},
+};
+
+/// @brief Fields of a group record.
+inline constexpr std::array GEOMETRY_GROUP_FIELDS{
+    GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "its simplified version's sphere"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 12, .description = "its simplified version's sphere"},
+    GpuRecordField{.name = "error", .type = GpuFieldType::FLOAT, .offset = 16, .description = "its simplified version's error (+infinity: terminal)"},
+    GpuRecordField{.name = "first_cluster", .offset = 20, .description = "its first cluster"},
+    GpuRecordField{.name = "page", .offset = 24, .description = "the page holding it"},
+    GpuRecordField{.name = "cluster_count", .offset = 28, .shift = 0, .bits = 8, .description = "its clusters"},
+    GpuRecordField{.name = "level", .offset = 28, .shift = 8, .bits = 8, .description = "its level (0: the finest)"},
+    GpuRecordField{.name = "mesh", .offset = 28, .shift = 16, .bits = 16, .description = "its mesh"},
+};
+
+/// @brief Fields of a cluster record.
+inline constexpr std::array GEOMETRY_CLUSTER_FIELDS{
+    GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "its culling sphere"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 12, .description = "its culling sphere"},
+    GpuRecordField{.name = "refined", .offset = 16, .description = "the group it refines (GEOMETRY_NO_GROUP: none)"},
+    GpuRecordField{.name = "group", .offset = 20, .description = "its group"},
+    GpuRecordField{.name = "triangles", .offset = 24, .shift = 0, .bits = 16, .description = "its triangles"},
+    GpuRecordField{.name = "vertices", .offset = 24, .shift = 16, .bits = 16, .description = "its vertices"},
+};
+
+/// @brief Fields of a page record.
+inline constexpr std::array GEOMETRY_PAGE_FIELDS{
+    GpuRecordField{.name = "offset_low", .offset = 0, .description = "where its stored bytes are in the page data (low word)"},
+    GpuRecordField{.name = "offset_high", .offset = 4, .description = "where its stored bytes are in the page data (high word)"},
+    GpuRecordField{.name = "stored", .offset = 8, .description = "bytes stored"},
+    GpuRecordField{.name = "encoded", .offset = 12, .description = "bytes once decompressed"},
+    GpuRecordField{.name = "decoded", .offset = 16, .description = "bytes once decoded (the pool's layout)"},
+    GpuRecordField{.name = "checksum", .offset = 20, .description = "low 32 bits of the XXH3-64 of the stored bytes"},
+    GpuRecordField{.name = "first_group", .offset = 24, .description = "its first group"},
+    GpuRecordField{.name = "group_count", .offset = 28, .description = "its groups"},
+    GpuRecordField{.name = "first_cluster", .offset = 32, .description = "its first cluster"},
+    GpuRecordField{.name = "cluster_count", .offset = 36, .description = "its clusters"},
+    GpuRecordField{.name = "first_dependency", .offset = 40, .description = "its first dependency entry"},
+    GpuRecordField{.name = "dependency_count", .offset = 44, .description = "its dependency entries"},
+};
+
+/// @brief Fields of a decoded page's header (geometry_page_layout(): what a pool slot starts with).
+inline constexpr std::array GEOMETRY_DECODED_PAGE_FIELDS{
+    GpuRecordField{.name = "clusters", .offset = 0, .description = "clusters (a decoded cluster record each follows)"},
+    GpuRecordField{.name = "vertices", .offset = 4, .description = "vertices (after the cluster records)"},
+    GpuRecordField{.name = "triangles", .offset = 8, .description = "triangles (a word each, from the next 16-byte boundary)"},
+    GpuRecordField{.name = "stride", .offset = 12, .description = "bytes of a vertex"},
+};
+
+/// @brief Fields of a decoded page's cluster record.
+inline constexpr std::array GEOMETRY_DECODED_CLUSTER_FIELDS{
+    GpuRecordField{.name = "first_vertex", .offset = 0, .description = "its first vertex in the page"},
+    GpuRecordField{.name = "vertices", .offset = 4, .description = "its vertices"},
+    GpuRecordField{.name = "first_triangle", .offset = 8, .description = "its first triangle in the page"},
+    GpuRecordField{.name = "triangles", .offset = 12, .description = "its triangles"},
+};
+
+/// @brief A head's header.
+inline constexpr GpuRecordLayout GEOMETRY_HEADER_RECORD{
+    .name = "geometry_header", .bytes = GEOMETRY_HEADER_BYTES, .fields = GEOMETRY_HEADER_FIELDS, .description = "A head's header"};
+/// @brief A section table entry.
+inline constexpr GpuRecordLayout GEOMETRY_SECTION_RECORD{
+    .name = "geometry_section", .bytes = GEOMETRY_SECTION_ENTRY_BYTES, .fields = GEOMETRY_SECTION_FIELDS, .description = "A section table entry"};
+/// @brief A mesh record.
+inline constexpr GpuRecordLayout GEOMETRY_MESH_RECORD{
+    .name = "geometry_mesh", .bytes = GEOMETRY_MESH_BYTES, .fields = GEOMETRY_MESH_FIELDS, .description = "A mesh"};
+/// @brief A hierarchy node's frame.
+inline constexpr GpuRecordLayout GEOMETRY_NODE_FRAME_RECORD{
+    .name = "geometry_node_frame", .bytes = GEOMETRY_NODE_ENTRY_BYTES, .fields = GEOMETRY_NODE_FRAME_FIELDS, .description = "A hierarchy node's frame"};
+/// @brief A hierarchy node's child.
+inline constexpr GpuRecordLayout GEOMETRY_NODE_CHILD_RECORD{
+    .name = "geometry_node_child", .bytes = GEOMETRY_NODE_ENTRY_BYTES, .fields = GEOMETRY_NODE_CHILD_FIELDS, .description = "A hierarchy node's child"};
+/// @brief A group record.
+inline constexpr GpuRecordLayout GEOMETRY_GROUP_RECORD{
+    .name = "geometry_group", .bytes = GEOMETRY_GROUP_BYTES, .fields = GEOMETRY_GROUP_FIELDS, .description = "A cluster group"};
+/// @brief A cluster record.
+inline constexpr GpuRecordLayout GEOMETRY_CLUSTER_RECORD{
+    .name = "geometry_cluster", .bytes = GEOMETRY_CLUSTER_BYTES, .fields = GEOMETRY_CLUSTER_FIELDS, .description = "A cluster"};
+/// @brief A page record.
+inline constexpr GpuRecordLayout GEOMETRY_PAGE_RECORD{
+    .name = "geometry_page", .bytes = GEOMETRY_PAGE_RECORD_BYTES, .fields = GEOMETRY_PAGE_FIELDS, .description = "A page"};
+/// @brief A decoded page's header.
+inline constexpr GpuRecordLayout GEOMETRY_DECODED_PAGE_RECORD{
+    .name = "geometry_decoded_page", .bytes = GEOMETRY_DECODED_PAGE_HEADER_BYTES, .fields = GEOMETRY_DECODED_PAGE_FIELDS,
+    .description = "A decoded page's header"};
+/// @brief A decoded page's cluster record.
+inline constexpr GpuRecordLayout GEOMETRY_DECODED_CLUSTER_RECORD{
+    .name = "geometry_decoded_cluster", .bytes = GEOMETRY_DECODED_CLUSTER_BYTES, .fields = GEOMETRY_DECODED_CLUSTER_FIELDS,
+    .description = "A decoded page's cluster record"};
+
+/// @brief Every record of a virtualized geometry shaders read, in the order gfx/assets/geometry_records.glsl declares them.
+inline constexpr std::array GEOMETRY_GPU_RECORDS{
+    GEOMETRY_HEADER_RECORD, GEOMETRY_SECTION_RECORD, GEOMETRY_MESH_RECORD, GEOMETRY_NODE_FRAME_RECORD, GEOMETRY_NODE_CHILD_RECORD,
+    GEOMETRY_GROUP_RECORD, GEOMETRY_CLUSTER_RECORD, GEOMETRY_PAGE_RECORD, GEOMETRY_DECODED_PAGE_RECORD, GEOMETRY_DECODED_CLUSTER_RECORD,
+};
+
+static_assert(std::ranges::all_of(GEOMETRY_GPU_RECORDS, [](const GpuRecordLayout& record) { return record.valid(); }),
+              "a geometry record's description is inconsistent");
 
 } // namespace gfx::assets
 

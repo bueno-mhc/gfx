@@ -1892,3 +1892,66 @@ scratch grew at its first use for a second geometry (sized at add_geometry()).
    computed from the dependencies, not stored.
 7. **Shrinking gives back slots, not device memory** (the pool buffer is made whole at construction), as the virtual textures'
    atlas pools.
+
+### AM7.3 as built (2026-12-06): records generated from C++, the traversal include, GPU traversals against the CPU
+
+**Built.** Records described once — `gfx.assets.core :gpu_records`: `GpuRecordField` {name, type (`GpuFieldType` UINT, FLOAT,
+FLOAT_3), offset of its word, shift, bits, description; `byte_offset()`, `words()`}, `GpuRecordLayout` {name, bytes, fields,
+description; constexpr `field(name)`, `valid()` (size of words, fields on words inside the record, packed fields in their word, no
+bits shared, names once)}, `read_gpu_field()` / `write_gpu_field()`, **`gpu_record_glsl(records)`** (per record `#define`s of its
+bytes and words, per field its word (+ shift and width), a struct and a loader `gfx_load_<name>(uint source, uint word)` reading
+through `GFX_ASSET_WORD(source, word)`, which the including file defines — `buffer` is a GLSL keyword). The head's records in
+`gfx.assets.types` (`GEOMETRY_HEADER_RECORD`, `_SECTION_`, `_MESH_`, `_NODE_FRAME_`, `_NODE_CHILD_`, `_GROUP_`, `_CLUSTER_`,
+`_PAGE_`, `_DECODED_PAGE_`, `_DECODED_CLUSTER_RECORD`, `GEOMETRY_GPU_RECORDS`) and the page table's in `gfx.assets.geometry`
+(`GEOMETRY_TABLE_HEADER_RECORD`, `GEOMETRY_TABLE_RECORD_RECORD`, `GEOMETRY_TABLE_GPU_RECORDS`), checked by `static_assert`; the
+CPU's reader and writer (types/geometry.cpp) and the provider (provider.cpp) take their offsets and words from them (consteval
+`offset_of()`, `word_of()`; `static_assert`s on the shifts and widths the code packs by hand). **`geometry_records_glsl()`**: the
+constants, `GFX_GEOMETRY_ERROR_MANTISSAS[256]` and both record sets. The build-time tool **`gfx_asset_shader_records`**
+(source/assets/tools/shader_records.cpp) writes `<build>/source/assets/shaders/include/gfx/assets/geometry_records.glsl` when its
+text changes (a stamp output, the file a byproduct: shaders recompile only when the text does; custom target
+`gfx_asset_shader_records_glsl`, built by default); cache variables `GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES`,
+`GFX_ASSETS_SHADER_DEPENDENCIES`, `GFX_ASSETS_GEOMETRY_RECORDS_GLSL`; **`gfx_add_shaders(… DEPENDS …)`** (new argument).
+**`gfx/assets/geometry.glsl`** (source/assets/geometry/shaders/include; docs/asset-formats.md "The GLSL of virtualized geometry"):
+geometries and views from a page-table copy, error decoding, the level-of-detail test, the hierarchy, groups, clusters, pages,
+entries, the drawing rule, where a resident cluster's data is in the pool, decoded positions, normals, texture coordinates and
+triangles, feedback once a frame through a mark word per page-table word. **Decisions bit for bit**: `geometry_lod_ok()` now
+decides without a square root — t = e × scale; not finite → never small enough (the old form said yes for a camera at 1e30, where
+d² overflows); t ≤ near; (t + r)² ≤ (x² + y²) + z² — and `geometry_error_value()` is ldexp(float(2^(step/256)), code/256 − 128):
+both used only by traversals (the cooked bytes do not change), both copied by the include with `precise` operations; Vulkan
+rounds adds and multiplies correctly. `VirtualTextureFeedbackReadback::geometry_entries(frame)` reads a feedback buffer's entries
+as `GeometryFeedback`. Constants `GEOMETRY_RECORD_LIVE`, `GEOMETRY_DECODED_PAGE_HEADER_BYTES`, `GEOMETRY_DECODED_CLUSTER_BYTES`.
+
+**Tests.** gfx_assets_tests + 5: GpuRecordsTest (fields read and written where their descriptions say, packed fields keeping their
+word's other bits; every description consistent, eight inconsistent ones found; the generated file is the library's text),
+GeometryDecisionTest (every code decodes as a scaled mantissa, the scale increases, codes cover the errors they stand for; the
+decision without a square root agrees with the exact distance form on 200 000 random spheres and views, half near the boundary,
+outside a relative band of 10⁻⁵; the near distance; infinite errors). New executable **gfx_geometry_gpu_tests**
+(tests/assets/geometry_gpu_test.cpp, test shader shaders/geometry_traversal.comp; every GPU, validation layers):
+`TraversalsDrawTheCpusClustersFromEveryResidencyWhileStreaming` (two toruses, a pool of a third of their pages, a 96-update orbit
+from near to far with the CPU's feedback; every sixth update the GPU traverses the copy just written: its clusters are the CPU's
+for that copy's residency, its triangles the CPU's decoded bits, each geometry's cut closed, its pages the CPU's, each reported
+once), `GpuFeedbackStreamsTheViewInAndTheBiasIsFollowed` (only the GPU's feedback, read back, loads pages: within a bounded
+number of frames every page the view wants is resident and the cut is the one every page resident gives; a governor's pressure
+raises the bias, the GPU follows the scale in the page table: the CPU's cut and pages with the same factor, fewer pages wanted),
+`ErrorCodesAndHierarchyChildrenDecodeAsOnTheCpu` (all 65 536 codes and every child of every node, bit for bit; subnormal codes
+may flush), `DecisionsMatchTheCpuBitForBitEvenOnDecisionBoundaries` (every page resident, 64 views, 32 placed exactly on a
+group's boundary). Mutation-checked: the decision with a square root (the boundary test fails), feedback without the marks (pages
+reported twice), errors decoded with exp2 (the decoding test fails at code 514/515), the triangles' 16-byte alignment (every
+test) — each caught.
+
+**Deviations, for validation.**
+
+1. **AM7 split once more: DGF and the measurements move to AM7.4** — the AMD DGF codec (SDK 1.2.0, MIT; it builds with MinGW
+   given `SIGTRAP`) and the benchmarks §8 lists (graph bytes per cluster, request → first coarse mesh, graph read/verify/upload,
+   traversal 4- vs 8-wide on the CPU and the GPU, chunked vs single graph, meshopt vs DGF decode), recorded in PERFORMANCE.md.
+2. **The include is a library of functions, not a traversal pass** (the passes are the application's; the test shader is one
+   way: a pass per hierarchy level with indirect dispatches, then groups, then clusters); no persistent-threads traversal, no
+   culling (frustum, occlusion) — what to draw is the application's.
+3. **Generated: GLSL loaders over word buffers, not std430 struct declarations** — shaders read heads, page tables and the pool
+   as words through the bindless storage buffers (packed fields need shifts anyway); the file is `gfx/assets/geometry_records.glsl`,
+   the hand-written helpers `gfx/assets/geometry.glsl` (`cluster_hierarchy.glsl` in §8's text).
+4. **Bit-identical decisions by changing the CPU's definitions** (no square root, errors as scaled mantissas) rather than a GPU
+   tolerance; an infinite threshold is now never small enough.
+5. **Feedback through `VirtualTextureFeedbackReadback`** (`geometry_entries()`), not a readback class of its own: a buffer serves
+   virtual textures or geometry, not both at once; the marks buffer (a page reported once a frame) is the application's.
+6. **No cross-fade hook** and no instancing helpers in the include (§8): the application draws a cluster where it wants.

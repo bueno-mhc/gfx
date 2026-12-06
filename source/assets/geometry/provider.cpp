@@ -69,27 +69,36 @@ constexpr std::uint64_t AGE_LIMIT = 60;
 /// Pages a dependency walk collects at most (a requested page and the pages it needs that are missing).
 constexpr std::uint32_t WALK_CAPACITY = 256;
 
+/// The word of field @p field of @p record (the descriptions shaders' GLSL is written from).
+[[nodiscard]] consteval auto
+word_of(const GpuRecordLayout& record,
+        std::string_view field) -> std::uint32_t
+{
+    return record.field(field).offset / 4U;
+}
+
 /// Header words of the page-table buffer (docs/asset-formats.md "Virtualized-geometry page tables").
-constexpr std::uint32_t HEADER_GEOMETRIES = 0;
-constexpr std::uint32_t HEADER_RECORDS = 1;
-constexpr std::uint32_t HEADER_ENTRIES = 2;
-constexpr std::uint32_t HEADER_SLOT_BYTES = 3;
-constexpr std::uint32_t HEADER_SLOTS = 4;
-constexpr std::uint32_t HEADER_POOL = 5;
-constexpr std::uint32_t HEADER_LOD_SCALE = 6;
-constexpr std::uint32_t HEADER_LOD_BIAS = 7;
-constexpr std::uint32_t HEADER_COPIES = 8;
+constexpr std::uint32_t HEADER_GEOMETRIES = word_of(GEOMETRY_TABLE_HEADER_RECORD, "geometries");
+constexpr std::uint32_t HEADER_RECORDS = word_of(GEOMETRY_TABLE_HEADER_RECORD, "records");
+constexpr std::uint32_t HEADER_ENTRIES = word_of(GEOMETRY_TABLE_HEADER_RECORD, "entries");
+constexpr std::uint32_t HEADER_SLOT_BYTES = word_of(GEOMETRY_TABLE_HEADER_RECORD, "slot_bytes");
+constexpr std::uint32_t HEADER_SLOTS = word_of(GEOMETRY_TABLE_HEADER_RECORD, "slots");
+constexpr std::uint32_t HEADER_POOL = word_of(GEOMETRY_TABLE_HEADER_RECORD, "pool");
+constexpr std::uint32_t HEADER_LOD_SCALE = word_of(GEOMETRY_TABLE_HEADER_RECORD, "lod_scale");
+constexpr std::uint32_t HEADER_LOD_BIAS = word_of(GEOMETRY_TABLE_HEADER_RECORD, "lod_bias");
+constexpr std::uint32_t HEADER_COPIES = word_of(GEOMETRY_TABLE_HEADER_RECORD, "copies");
 
 /// Words of a geometry's record (its flags last: written after the rest).
-constexpr std::uint32_t RECORD_FIRST_ENTRY = 0;
-constexpr std::uint32_t RECORD_PAGES = 1;
-constexpr std::uint32_t RECORD_ROOT_PAGES = 2;
-constexpr std::uint32_t RECORD_MESHES = 3;
-constexpr std::uint32_t RECORD_HEAD = 4;
-constexpr std::uint32_t RECORD_HEAD_BYTES = 5;
-constexpr std::uint32_t RECORD_PAGE_BYTES = 6;
-constexpr std::uint32_t RECORD_FLAGS = 7;
-constexpr std::uint32_t RECORD_LIVE = 1;
+constexpr std::uint32_t RECORD_FIRST_ENTRY = word_of(GEOMETRY_TABLE_RECORD_RECORD, "first_entry");
+constexpr std::uint32_t RECORD_PAGES = word_of(GEOMETRY_TABLE_RECORD_RECORD, "pages");
+constexpr std::uint32_t RECORD_ROOT_PAGES = word_of(GEOMETRY_TABLE_RECORD_RECORD, "root_pages");
+constexpr std::uint32_t RECORD_MESHES = word_of(GEOMETRY_TABLE_RECORD_RECORD, "meshes");
+constexpr std::uint32_t RECORD_HEAD = word_of(GEOMETRY_TABLE_RECORD_RECORD, "head");
+constexpr std::uint32_t RECORD_HEAD_BYTES = word_of(GEOMETRY_TABLE_RECORD_RECORD, "head_bytes");
+constexpr std::uint32_t RECORD_PAGE_BYTES = word_of(GEOMETRY_TABLE_RECORD_RECORD, "page_bytes");
+constexpr std::uint32_t RECORD_FLAGS = word_of(GEOMETRY_TABLE_RECORD_RECORD, "flags");
+constexpr std::uint32_t RECORD_LIVE = GEOMETRY_RECORD_LIVE;
+static_assert(RECORD_FLAGS == GEOMETRY_RECORD_WORDS - 1, "the flags word is written last: it must be the record's last");
 
 /// The key of a page in the request and feedback tables.
 [[nodiscard]] constexpr auto
@@ -2358,6 +2367,53 @@ GeometryPageProvider::shrink(MemoryTier tier,
     state.last_pressure = state.updates;
     state.refresh_statistics();
     return freed;
+}
+
+// =================================================================================================
+// The records' GLSL
+// =================================================================================================
+
+auto
+geometry_records_glsl() -> std::string
+{
+    std::string text =
+        "// gfx/assets/geometry_records.glsl — generated at build time by gfx_asset_shader_records from the C++ descriptions of the\n"
+        "// records virtualized-geometry shaders read (gfx.assets.types: GEOMETRY_GPU_RECORDS; gfx.assets.geometry:\n"
+        "// GEOMETRY_TABLE_GPU_RECORDS): do not edit. gfx/assets/geometry.glsl includes it after defining GFX_ASSET_WORD(source, word).\n"
+        "#ifndef GFX_ASSETS_GEOMETRY_RECORDS_GLSL\n"
+        "#define GFX_ASSETS_GEOMETRY_RECORDS_GLSL\n\n";
+    const auto constant = [&text](std::string_view name, std::uint32_t value, std::string_view description)
+    { std::format_to(std::back_inserter(text), "#define GFX_{} 0x{:08X}u // {}\n", name, value, description); };
+    constant("GEOMETRY_NO_GROUP", GEOMETRY_NO_GROUP, "a cluster of the finest level refines no group");
+    constant("GEOMETRY_ERROR_STEPS", GEOMETRY_ERROR_STEPS, "error codes a power of two");
+    constant("GEOMETRY_ERROR_OFFSET", GEOMETRY_ERROR_OFFSET, "code c stands for 2^(c / steps - offset)");
+    constant("GEOMETRY_ERROR_INFINITE", GEOMETRY_ERROR_INFINITE, "the infinite error's code");
+    constant("GEOMETRY_PAGE_VALID", GEOMETRY_PAGE_VALID, "an entry naming a resident page");
+    constant("GEOMETRY_PAGE_SLOT_MASK", GEOMETRY_PAGE_SLOT_MASK, "an entry's pool slot");
+    constant("GEOMETRY_RECORD_LIVE", GEOMETRY_RECORD_LIVE, "a page-table record's flag: the geometry is streamed");
+    constant("GEOMETRY_CHILD_EMPTY", std::to_underlying(GeometryChildKind::EMPTY), "a hierarchy child holding nothing");
+    constant("GEOMETRY_CHILD_NODE", std::to_underlying(GeometryChildKind::NODE), "a hierarchy child naming a node");
+    constant("GEOMETRY_CHILD_GROUP", std::to_underlying(GeometryChildKind::GROUP), "a hierarchy child naming groups");
+    constant("GEOMETRY_ATTRIBUTE_NORMAL", std::to_underlying(GeometryAttribute::NORMAL), "vertices hold an octahedral normal");
+    constant("GEOMETRY_ATTRIBUTE_UV0", std::to_underlying(GeometryAttribute::UV0), "vertices hold a texture coordinate");
+    for (std::uint32_t kind = 0; kind < ENUMERATOR_COUNT<GeometrySection>; ++kind)
+    {
+        constant(std::format("GEOMETRY_SECTION_{}", to_string(static_cast<GeometrySection>(kind))), kind, "a section of the head");
+    }
+    // The error scale's mantissas: geometry_error_value() of the codes of one power of two (the GPU scales them by ldexp(), which
+    // is exact, so an error decodes to the CPU's float).
+    text += "\n// geometry_error_value(code) = ldexp(mantissa[code % steps], code / steps - offset): the CPU's floats.\n";
+    text += "const uint GFX_GEOMETRY_ERROR_MANTISSAS[256] = uint[256](";
+    for (std::uint32_t step = 0; step < GEOMETRY_ERROR_STEPS; ++step)
+    {
+        const float value = geometry_error_value(GEOMETRY_ERROR_OFFSET * GEOMETRY_ERROR_STEPS + step);
+        std::format_to(std::back_inserter(text), "{}{}0x{:08X}u", step == 0 ? "" : ",", step % 8 == 0 ? "\n    " : " ", std::bit_cast<std::uint32_t>(value));
+    }
+    text += ");\n";
+    text += gpu_record_glsl(GEOMETRY_GPU_RECORDS);
+    text += gpu_record_glsl(GEOMETRY_TABLE_GPU_RECORDS);
+    text += "\n#endif // GFX_ASSETS_GEOMETRY_RECORDS_GLSL\n";
+    return text;
 }
 
 } // namespace gfx::assets

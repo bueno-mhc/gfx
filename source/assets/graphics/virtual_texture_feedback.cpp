@@ -131,21 +131,40 @@ VirtualTextureFeedbackReadback::appended(std::uint64_t frame) -> std::uint32_t
     return value;
 }
 
-auto
-VirtualTextureFeedbackReadback::entries(std::uint64_t frame) -> std::span<const VirtualTextureFeedback>
+namespace
 {
-    // The entries written: as many as appended, at most the capacity, after the header.
-    State& state = *m_state;
-    Buffer& readback = *state.pairs[frame % state.pairs.size()].readback;
+
+/// The entries frame @p frame's shaders wrote (as many as appended, at most the capacity, after the header), as @p Entry.
+template<class Entry>
+[[nodiscard]] auto
+written_entries(Buffer& readback,
+                std::uint32_t capacity) -> std::span<const Entry>
+{
+    static_assert(sizeof(Entry) == 2 * sizeof(std::uint32_t) && std::is_trivially_copyable_v<Entry>);
     readback.invalidate_mapped_range();
     const std::span<std::byte> bytes = readback.mapped_memory();
     std::uint32_t appended = 0;
     std::memcpy(&appended, bytes.data(), sizeof(appended));
-    const std::size_t count = std::min(appended, state.description.capacity);
-    const std::span<std::byte> stored = bytes.subspan(std::size_t{VIRTUAL_TEXTURE_FEEDBACK_HEADER_WORDS} * sizeof(std::uint32_t), count * sizeof(VirtualTextureFeedback));
-    static_assert(sizeof(VirtualTextureFeedback) == 2 * sizeof(std::uint32_t) && std::is_trivially_copyable_v<VirtualTextureFeedback>);
+    const std::size_t count = std::min(appended, capacity);
+    const std::span<std::byte> stored = bytes.subspan(std::size_t{VIRTUAL_TEXTURE_FEEDBACK_HEADER_WORDS} * sizeof(std::uint32_t), count * sizeof(Entry));
     // (start_lifetime_as_array<T> over a const pointer: libstdc++ 16 cannot instantiate it for a const T.)
-    return {std::start_lifetime_as_array<VirtualTextureFeedback>(static_cast<const void*>(stored.data()), count), count};
+    return {std::start_lifetime_as_array<Entry>(static_cast<const void*>(stored.data()), count), count};
+}
+
+} // namespace
+
+auto
+VirtualTextureFeedbackReadback::entries(std::uint64_t frame) -> std::span<const VirtualTextureFeedback>
+{
+    State& state = *m_state;
+    return written_entries<VirtualTextureFeedback>(*state.pairs[frame % state.pairs.size()].readback, state.description.capacity);
+}
+
+auto
+VirtualTextureFeedbackReadback::geometry_entries(std::uint64_t frame) -> std::span<const GeometryFeedback>
+{
+    State& state = *m_state;
+    return written_entries<GeometryFeedback>(*state.pairs[frame % state.pairs.size()].readback, state.description.capacity);
 }
 
 } // namespace gfx::assets

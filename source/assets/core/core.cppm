@@ -5,6 +5,7 @@
 export module gfx.assets.core;
 
 export import :gpu;
+export import :gpu_records;
 export import :types;
 export import :source;
 export import :residency;

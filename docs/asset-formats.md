@@ -475,7 +475,46 @@ only once every copy was written after it was let go.
 
 **Feedback** (`GeometryFeedback`, given to `submit_feedback()`): two words per entry — the geometry's index, the page — for the
 pages of every group a traversal found not coarse enough for its view by its error alone (`select_geometry_groups()` +
-`append_geometry_feedback()` on the CPU).
+`append_geometry_feedback()` on the CPU, `gfx_geometry_feedback()` on the GPU: written into a
+`VirtualTextureFeedbackReadback`'s buffer — the same header and two words per entry — and read back with `geometry_entries()`).
+
+## The GLSL of virtualized geometry (`gfx/assets/geometry.glsl`, `gfx/assets/geometry_records.glsl`)
+
+Shaders add `GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES` to their include directories (and `GFX_ASSETS_SHADER_DEPENDENCIES` to
+`gfx_add_shaders()`'s `DEPENDS`) and `#include "gfx/assets/geometry.glsl"` (`GL_GOOGLE_include_directive`); it enables
+`GL_EXT_nonuniform_qualifier`, declares aliases of the graphics library's bindless storage buffers (set 0, binding 3: words
+read-only, feedback buffers, feedback marks) and includes **`gfx/assets/geometry_records.glsl`**, which the build writes with
+`gfx_asset_shader_records` from the C++ descriptions of the records (`GpuRecordLayout`: `GEOMETRY_GPU_RECORDS` of the head's
+records, `GEOMETRY_TABLE_GPU_RECORDS` of the page table's; the CPU's readers and writers take their offsets from the same
+descriptions): per record `GFX_<NAME>_BYTES` and `_WORDS`, per field `GFX_<NAME>_<FIELD>_WORD` (packed fields also `_SHIFT`,
+`_BITS`), a struct `Gfx<Name>` and a loader `gfx_load_<name>(uint source, uint word)`; the constants (`GFX_GEOMETRY_NO_GROUP`,
+the error scale, `GFX_GEOMETRY_PAGE_VALID`, `_PAGE_SLOT_MASK`, `_RECORD_LIVE`, the child kinds, attributes and sections) and
+`GFX_GEOMETRY_ERROR_MANTISSAS[256]`, the floats of one power of two of the error scale.
+
+| Function | What it does |
+|---|---|
+| `gfx_geometry(table, index)` | Geometry `index` of a page-table copy: `live`, its first entry, pages, head buffer, the pool, slot words, hierarchy width, the head's section words, vertex words, the provider's scale factor |
+| `gfx_geometry_view(geometry, camera, lod_scale, near_distance)` | A view with the provider's bias applied (lod_scale × 2^−bias, one rounding) |
+| `gfx_geometry_error_value(code)` | `geometry_error_value()`: 0, infinity, or ldexp(mantissa[code % 256], code / 256 − 128) |
+| `gfx_geometry_lod_ok(center, radius, error, view)` | `geometry_lod_ok()`, the same operations (`precise`): t = error × scale; not finite → false; t ≤ near → true; (t + r)² ≤ (x² + y²) + z² |
+| `gfx_geometry_root_node(geometry, mesh)`, `gfx_geometry_child(geometry, node, slot)` | The hierarchy: a child's sphere (origin + q × scale, `precise`), error, kind, index, count — `GeometryView::child()`'s bits |
+| `gfx_geometry_child_coarse_enough(child, view)` | An empty child, or one whose sphere and error are small enough: nothing to draw below it |
+| `gfx_geometry_group(geometry, group)`, `gfx_geometry_cluster(…)`, `gfx_geometry_page(…)` | Records of the head |
+| `gfx_geometry_page_entry(geometry, page)`, `gfx_geometry_resident(geometry, page)` | The page's entry (VALID bit, slot) |
+| `gfx_geometry_group_wanted(group, view)` | Its error too large from the view: its page is fed back, whatever is resident |
+| `gfx_geometry_group_coarse_enough(geometry, group, view)` | Its page not resident, or its error small enough |
+| `gfx_geometry_cluster_drawn(geometry, cluster, view)` | A cluster of a group that is not coarse enough: it refines no group, or the group it refines is coarse enough |
+| `gfx_geometry_cluster_data(geometry, cluster)` | Where a resident cluster's vertices and triangles are in the pool (`geometry_page_layout()` of its slot) |
+| `gfx_geometry_position/normal/uv(geometry, data, vertex)`, `gfx_geometry_triangle(geometry, data, triangle)` | A vertex's decoded attributes (positions: the CPU's floats); a triangle's three vertices |
+| `gfx_geometry_feedback(feedback, marks, frame, geometry, page)` | Appends (geometry index, page) once per frame: the mark word at the page's entry word swapped to `frame` (> 0) first |
+
+A traversal selects exactly the clusters `select_geometry_clusters()` selects for the same view and residency, and reports the
+pages `select_geometry_groups()` + `append_geometry_feedback()` report (every decision a correctly rounded add, multiply or
+comparison in the CPU's order; error codes decoded through the CPU's own mantissas — codes below 2 × 256 stand for subnormal
+floats, which a GPU may flush to zero: the same decision). The passes are the application's; tests/assets/shaders/
+geometry_traversal.comp shows one: the requests' root nodes, a pass per hierarchy level appending the children that hold something
+to draw to the next level's list (dispatched indirectly from the list's count), the groups' pass (feedback, clusters drawn), the
+clusters' pass. Feedback marks: one word per page-table word, zero at first, in a storage buffer the application keeps.
 
 ## Cooked meshes (`MeshAsset`)
 

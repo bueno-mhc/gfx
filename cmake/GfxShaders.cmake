@@ -25,6 +25,7 @@ set(_GFX_SHADER_STAGES
 #     [NAMESPACE <namespace>]         namespace of its constants (default: the module name, . -> ::)
 #     [INCLUDE_DIRECTORIES <dir>...]  where #include looks (after the including file's directory)
 #     [DEFINES <name[=value]>...]     preprocessor definitions
+#     [DEPENDS <file|target>...]      what the shaders depend on besides what they include (generated headers and their targets)
 #     [HLSL_ENTRY_POINT <name>]       entry point of HLSL shaders (default: main)
 #     [PUBLIC])                       export the module to the target's consumers (default: private)
 #
@@ -39,7 +40,7 @@ set(_GFX_SHADER_STAGES
 # built-in gl_PerVertex block of vertex shaders.)
 function(gfx_add_shaders target)
     cmake_parse_arguments(PARSE_ARGV 1 argument "PUBLIC" "MODULE;NAMESPACE;HLSL_ENTRY_POINT"
-                          "SHADERS;INCLUDE_DIRECTORIES;DEFINES")
+                          "SHADERS;INCLUDE_DIRECTORIES;DEFINES;DEPENDS")
     if(argument_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "gfx_add_shaders(${target}): unknown arguments ${argument_UNPARSED_ARGUMENTS}.")
     endif()
@@ -131,7 +132,7 @@ function(gfx_add_shaders target)
             COMMAND "${compiler}" -V --target-env vulkan1.3 -S "${extension}" --quiet ${language_options}
                     ${include_options} ${define_options} "$<$<CONFIG:Debug>:-g>"
                     --depfile "${depfile}" -o "${spirv}" "${source}"
-            DEPENDS "${source}"
+            DEPENDS "${source}" ${argument_DEPENDS}
             DEPFILE "${depfile}"
             COMMENT "Compiling shader ${file_name} to SPIR-V"
             COMMAND_EXPAND_LISTS
