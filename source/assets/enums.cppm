@@ -510,6 +510,36 @@ enum class VirtualTextureState : std::uint8_t
     TAIL_FAILED, ///< Its tail tile could not be read (VIRTUAL_TEXTURE_MAXIMUM_FAILURES times): it stays unusable.
 };
 
+/// @brief The attributes a virtualized geometry's vertices hold after their position (docs/asset-formats.md "Virtualized
+///        geometry"), one word each, in this order. Bitmask; stored: never renumbered.
+enum class GeometryAttribute : std::uint8_t
+{
+    NONE = 0,         ///< Positions only.
+    NORMAL = 1U << 0, ///< Octahedral snorm16 × 2.
+    UV0 = 1U << 1,    ///< float16 × 2.
+};
+
+/// @brief The sections of a virtualized geometry's head (docs/asset-formats.md "Virtualized geometry"). The values are stored:
+///        never renumbered.
+enum class GeometrySection : std::uint8_t
+{
+    MESHES = 0,            ///< A record per mesh (one material each): its hierarchy's root, its counts, its box.
+    NODES = 1,             ///< The hierarchies' nodes: a frame, then a child record per slot (quantized sphere, error, pointer).
+    GROUPS = 2,            ///< A record per cluster group: the sphere and error of its simplified version, its clusters, its page.
+    CLUSTERS = 3,          ///< A record per cluster: its culling sphere, the group it refines, its group, its counts.
+    PAGES = 4,             ///< A record per page: where its bytes are, its sizes and checksum, its groups, clusters, dependencies.
+    PAGE_DEPENDENCIES = 5, ///< Page indices: the pages each page needs resident first.
+    ROOT_PAGES = 6,        ///< The stored bytes of the root pages (every terminal group): a coarse mesh in one read.
+};
+
+/// @brief What a child record of a virtualized geometry's hierarchy node points to. The values are stored: never renumbered.
+enum class GeometryChildKind : std::uint8_t
+{
+    EMPTY = 0, ///< Nothing (a node with fewer children than its width).
+    NODE = 1,  ///< A node (its index).
+    GROUP = 2, ///< Cluster groups (the first's index and their count).
+};
+
 // =================================================================================================
 // Constants
 // =================================================================================================
@@ -893,6 +923,123 @@ inline constexpr std::uint32_t VIRTUAL_TEXTURE_MAXIMUM_READ_ALIGNMENT = 4096;
 
 /// @brief Buckets of a VirtualTextureProvider's frames-to-resolve histogram (the last counts that many frames and more).
 inline constexpr std::uint32_t VIRTUAL_TEXTURE_RESOLVE_BUCKETS = 64;
+
+/// @brief Magic of a virtualized geometry's head ("GGEO"; docs/asset-formats.md "Virtualized geometry").
+inline constexpr std::array<char, 4> GEOMETRY_MAGIC{'G', 'G', 'E', 'O'};
+
+/// @brief Magic of the trailer ending a virtualized geometry's page data ("GGEF": its footer, a copy of the head, before it).
+inline constexpr std::array<char, 4> GEOMETRY_FOOTER_MAGIC{'G', 'G', 'E', 'F'};
+
+/// @brief Version of the virtualized-geometry format.
+inline constexpr std::uint16_t GEOMETRY_FORMAT_VERSION = 1;
+
+/// @brief Bytes of a virtualized geometry's header.
+inline constexpr std::uint32_t GEOMETRY_HEADER_BYTES = 128;
+
+/// @brief Bytes of an entry of a virtualized geometry's section table.
+inline constexpr std::uint32_t GEOMETRY_SECTION_ENTRY_BYTES = 16;
+
+/// @brief Alignment of each section of a virtualized geometry's head (any range of them can be bound as a storage buffer).
+inline constexpr std::uint32_t GEOMETRY_SECTION_ALIGNMENT = 256;
+
+/// @brief Bytes of a mesh record.
+inline constexpr std::uint32_t GEOMETRY_MESH_BYTES = 64;
+
+/// @brief Bytes of a hierarchy node's frame and of each of its child records (read as uvec4).
+inline constexpr std::uint32_t GEOMETRY_NODE_ENTRY_BYTES = 16;
+
+/// @brief Bytes of a cluster group's record.
+inline constexpr std::uint32_t GEOMETRY_GROUP_BYTES = 32;
+
+/// @brief Bytes of a cluster's record.
+inline constexpr std::uint32_t GEOMETRY_CLUSTER_BYTES = 32;
+
+/// @brief Bytes of a page's record.
+inline constexpr std::uint32_t GEOMETRY_PAGE_RECORD_BYTES = 48;
+
+/// @brief Bytes of the trailer ending a virtualized geometry's page data.
+inline constexpr std::uint32_t GEOMETRY_TRAILER_BYTES = 24;
+
+/// @brief The bytes a decoded page takes at most by default (the size of a slot of a GPU page pool).
+inline constexpr std::uint32_t GEOMETRY_PAGE_BYTES = 128U * 1024U;
+
+/// @brief The smallest decoded page a virtualized geometry may have.
+inline constexpr std::uint32_t MINIMUM_GEOMETRY_PAGE_BYTES = 16U * 1024U;
+
+/// @brief The largest decoded page a virtualized geometry may have.
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_PAGE_BYTES = 1024U * 1024U;
+
+/// @brief Triangles a cluster holds at most by default (as many vertices).
+inline constexpr std::uint32_t GEOMETRY_CLUSTER_TRIANGLES = 128;
+
+/// @brief The fewest triangles a cluster may be configured to hold at most.
+inline constexpr std::uint32_t MINIMUM_GEOMETRY_CLUSTER_TRIANGLES = 16;
+
+/// @brief The most triangles (and vertices) a cluster may hold (8-bit vertex indices within a cluster).
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_CLUSTER_TRIANGLES = 256;
+
+/// @brief Bits of each axis of a quantized position by default (positions on a grid over the geometry's box: shared
+///        vertices decode to the same float in every cluster and level).
+inline constexpr std::uint32_t GEOMETRY_POSITION_BITS = 18;
+
+/// @brief The fewest bits a quantized position axis may have.
+inline constexpr std::uint32_t MINIMUM_GEOMETRY_POSITION_BITS = 8;
+
+/// @brief The most bits a quantized position axis may have.
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_POSITION_BITS = 24;
+
+/// @brief Children of a hierarchy node by default (4: a frame and four child records, 80 bytes).
+inline constexpr std::uint32_t GEOMETRY_HIERARCHY_WIDTH = 4;
+
+/// @brief The most children a hierarchy node may have.
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_HIERARCHY_WIDTH = 8;
+
+/// @brief The deepest a mesh's hierarchy may be (traversals keep a fixed stack of this many levels).
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_HIERARCHY_DEPTH = 32;
+
+/// @brief Meshes a virtualized geometry holds at most (a group stores its mesh in 16 bits).
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_MESHES = 65535;
+
+/// @brief Levels a mesh's cluster graph has at most (a group stores its level in 8 bits).
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_LEVELS = 255;
+
+/// @brief Clusters a group holds at most (a group stores its count in 8 bits).
+inline constexpr std::uint32_t MAXIMUM_GEOMETRY_GROUP_CLUSTERS = 255;
+
+/// @brief No group: what an original cluster (one no simplification made) refines.
+inline constexpr std::uint32_t GEOMETRY_NO_GROUP = 0xFFFFFFFFU;
+
+/// @brief Codes of a hierarchy error per octave (a 16-bit logarithmic scale: 2^(code / steps - offset), rounded up).
+inline constexpr std::uint32_t GEOMETRY_ERROR_STEPS = 256;
+
+/// @brief Octaves below 1 a hierarchy error code reaches (code 1 is 2^-128).
+inline constexpr std::uint32_t GEOMETRY_ERROR_OFFSET = 128;
+
+/// @brief The hierarchy error code of an infinite error (a terminal group: never replaced by a coarser one).
+inline constexpr std::uint32_t GEOMETRY_ERROR_INFINITE = 65535;
+
+/// @brief How much larger than its children's a group's radius is made, at least (relative): the decisions stay monotonic
+///        whatever the rounding of the distances.
+inline constexpr double GEOMETRY_RADIUS_MARGIN = 1.0 / 4096.0;
+
+/// @brief How much larger than its children's a group's error is made, at least (relative).
+inline constexpr double GEOMETRY_ERROR_MARGIN = 1.0 / 1024.0;
+
+/// @brief The default compression level of virtualized-geometry pages (zstd; LZ4 high compression takes 1 to 12).
+inline constexpr int GEOMETRY_COMPRESSION_LEVEL = 9;
+
+/// @brief Triangles a scene's mesh has at least to be cooked as virtualized geometry by default (smaller ones stay meshes).
+inline constexpr std::uint32_t GEOMETRY_SCENE_MINIMUM_TRIANGLES = 4096;
+
+/// @brief The runtime type of a virtualized geometry's head (GeometryAsset).
+inline constexpr std::string_view GEOMETRY_ASSET_TYPE_NAME = "Geometry";
+
+/// @brief The type of a virtualized geometry's page data in a pack (read by ranges, never loaded whole as an asset).
+inline constexpr std::string_view GEOMETRY_PAGES_TYPE_NAME = "GeometryPages";
+
+/// @brief The key a virtualized geometry's page data derives its GUID from (derive_asset_guid(head's GUID, this)); a scene's
+///        meshes use "geometry/<index>/pages" under the scene's GUID.
+inline constexpr std::string_view GEOMETRY_PAGES_KEY = "geometry/pages";
 
 /// @brief The Opus bit rate the cooker uses per channel by default.
 inline constexpr std::uint32_t DEFAULT_OPUS_BITRATE_PER_CHANNEL = 64000;
@@ -1520,6 +1667,42 @@ struct EnumerationTraits<assets::VirtualTextureState>
     };
 };
 
+template<>
+struct EnumerationTraits<assets::GeometryAttribute>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometryAttribute::NORMAL, "NORMAL"},
+        EnumeratorName{assets::GeometryAttribute::UV0, "UV0"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::GeometrySection>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometrySection::MESHES, "MESHES"},
+        EnumeratorName{assets::GeometrySection::NODES, "NODES"},
+        EnumeratorName{assets::GeometrySection::GROUPS, "GROUPS"},
+        EnumeratorName{assets::GeometrySection::CLUSTERS, "CLUSTERS"},
+        EnumeratorName{assets::GeometrySection::PAGES, "PAGES"},
+        EnumeratorName{assets::GeometrySection::PAGE_DEPENDENCIES, "PAGE_DEPENDENCIES"},
+        EnumeratorName{assets::GeometrySection::ROOT_PAGES, "ROOT_PAGES"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::GeometryChildKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::GeometryChildKind::EMPTY, "EMPTY"},
+        EnumeratorName{assets::GeometryChildKind::NODE, "NODE"},
+        EnumeratorName{assets::GeometryChildKind::GROUP, "GROUP"},
+    };
+};
+
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -1570,4 +1753,7 @@ static_assert(verify<assets::AudioEncoding>(), "EnumerationTraits<assets::AudioE
 static_assert(verify<assets::AudioStreamState>(), "EnumerationTraits<assets::AudioStreamState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::VirtualTextureAddress>(), "EnumerationTraits<assets::VirtualTextureAddress>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::VirtualTextureState>(), "EnumerationTraits<assets::VirtualTextureState>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

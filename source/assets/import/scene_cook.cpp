@@ -375,50 +375,113 @@ cook_scene(const ImportedScene& scene,
     }
     std::optional<std::uint32_t> default_material;
 
-    // Meshes: their material slots as their dependencies.
+    // The cooked material a mesh's primitive is drawn with (the default one, made once, for primitives without one).
+    const auto material_asset = [&](std::uint32_t material,
+                                    std::string_view mesh_name) -> std::expected<std::uint32_t, ImportError> {
+        if (material == NO_IMPORTED_INDEX)
+        {
+            if (!default_material)
+            {
+                default_material = static_cast<std::uint32_t>(cooked.assets.size());
+                cooked.assets.push_back(CookedSceneAsset{.key = "material/default", .type = asset_type_id<MaterialAsset>(), .bytes = write_material(MaterialAsset{})});
+            }
+            return *default_material;
+        }
+        if (material < materials.size())
+        {
+            return materials[material];
+        }
+        return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("mesh '{}' names material {} of {}", mesh_name, material, materials.size()));
+    };
+
+    // Meshes: their material slots as their dependencies; large ones as virtualized geometry.
     for (std::size_t index = 0; index < scene.meshes.size(); ++index)
     {
         if (context.cancelled())
         {
             return import_failure(ImportErrorCode::CANCELLED, "cancelled");
         }
-        std::vector<std::uint32_t> slots;
-        std::expected<MeshAsset, ImportError> mesh = build_mesh(scene.meshes[index], settings, slots);
-        if (!mesh)
+        const ImportedMeshData& source_mesh = scene.meshes[index];
+        std::uint64_t triangles = 0;
+        for (const ImportedPrimitive& primitive : source_mesh.primitives)
         {
-            return std::unexpected(mesh.error());
+            triangles += primitive.indices.size() / 3;
         }
-        std::vector<std::uint32_t> dependencies;
-        for (const std::uint32_t material : slots)
+        if (settings.geometry && triangles > 0 && triangles >= settings.geometry->minimum_triangles)
         {
-            if (material == NO_IMPORTED_INDEX)
+            // A geometry mesh per primitive with triangles, its material a slot of the geometry's dependencies (each once).
+            std::vector<GeometryMeshSource> sources;
+            std::vector<std::uint32_t> dependencies;
+            for (const ImportedPrimitive& primitive : source_mesh.primitives)
             {
-                if (!default_material)
+                if (primitive.indices.empty())
                 {
-                    default_material = static_cast<std::uint32_t>(cooked.assets.size());
-                    cooked.assets.push_back(CookedSceneAsset{.key = "material/default", .type = asset_type_id<MaterialAsset>(), .bytes = write_material(MaterialAsset{})});
+                    continue;
                 }
-                dependencies.push_back(*default_material);
+                const std::expected<std::uint32_t, ImportError> material = material_asset(primitive.material, source_mesh.name);
+                if (!material)
+                {
+                    return std::unexpected(material.error());
+                }
+                const auto found = std::ranges::find(dependencies, *material);
+                sources.push_back(GeometryMeshSource{.positions = primitive.positions,
+                                                     .normals = primitive.normals,
+                                                     .uvs = primitive.uv0,
+                                                     .indices = primitive.indices,
+                                                     .material = static_cast<std::uint32_t>(found - dependencies.begin())});
+                if (found == dependencies.end())
+                {
+                    dependencies.push_back(*material);
+                }
             }
-            else if (material < materials.size())
+            const std::string pages_key = std::format("geometry/{}/pages", index);
+            std::expected<CookedGeometry, ImportError> geometry =
+                cook_geometry(sources, settings.geometry->cook, AssetKey{.guid = derive_asset_guid(settings.guid, pages_key), .variant = 0}, scheduler);
+            if (!geometry)
             {
-                dependencies.push_back(materials[material]);
+                ImportError error = geometry.error();
+                error.message = std::format("mesh '{}' as virtualized geometry: {}", source_mesh.name, error.message);
+                return std::unexpected(std::move(error));
             }
-            else
-            {
-                return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("mesh '{}' names material {} of {}", scene.meshes[index].name, material, materials.size()));
-            }
+            cooked.assets.push_back(CookedSceneAsset{.key = std::format("geometry/{}", index),
+                                                     .name = source_mesh.name,
+                                                     .type = asset_type_id<GeometryAsset>(),
+                                                     .bytes = std::move(geometry->head),
+                                                     .dependencies = std::move(dependencies)});
+            cooked.assets.push_back(CookedSceneAsset{.key = pages_key,
+                                                     .name = source_mesh.name,
+                                                     .type = AssetTypeId::from_name(GEOMETRY_PAGES_TYPE_NAME),
+                                                     .bytes = std::move(geometry->pages)});
         }
-        std::expected<std::vector<std::byte>, AssetError> bytes = write_mesh(*mesh);
-        if (!bytes)
+        else
         {
-            return import_failure(ImportErrorCode::INTERNAL, std::format("mesh '{}': {}", scene.meshes[index].name, bytes.error().message));
+            std::vector<std::uint32_t> slots;
+            std::expected<MeshAsset, ImportError> mesh = build_mesh(source_mesh, settings, slots);
+            if (!mesh)
+            {
+                return std::unexpected(mesh.error());
+            }
+            std::vector<std::uint32_t> dependencies;
+            for (const std::uint32_t material : slots)
+            {
+                const std::expected<std::uint32_t, ImportError> asset = material_asset(material, source_mesh.name);
+                if (!asset)
+                {
+                    return std::unexpected(asset.error());
+                }
+                dependencies.push_back(*asset);
+            }
+            std::expected<std::vector<std::byte>, AssetError> bytes = write_mesh(*mesh);
+            if (!bytes)
+            {
+                return import_failure(ImportErrorCode::INTERNAL, std::format("mesh '{}': {}", source_mesh.name, bytes.error().message));
+            }
+            cooked.assets.push_back(CookedSceneAsset{.key = std::format("mesh/{}", index),
+                                                     .name = source_mesh.name,
+                                                     .type = asset_type_id<MeshAsset>(),
+                                                     .bytes = std::move(*bytes),
+                                                     .dependencies = std::move(dependencies)});
         }
-        cooked.assets.push_back(CookedSceneAsset{.key = std::format("mesh/{}", index),
-                                                 .name = scene.meshes[index].name,
-                                                 .type = asset_type_id<MeshAsset>(),
-                                                 .bytes = std::move(*bytes),
-                                                 .dependencies = std::move(dependencies)});
         if (settings.collision)
         {
             // Its collision shape: every primitive's triangles as one mesh, or the hull of every position.

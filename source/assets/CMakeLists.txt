@@ -63,6 +63,7 @@ target_sources(gfx_assets
             types/audio_stream.cppm
             types/physics_data.cppm
             types/virtual_texture.cppm
+            types/geometry.cppm
             virtual_texture/provider.cppm
     PRIVATE
         errors.cpp
@@ -84,6 +85,7 @@ target_sources(gfx_assets
         types/audio_stream.cpp
         types/physics_data.cpp
         types/virtual_texture.cpp
+        types/geometry.cpp
         virtual_texture/provider.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
@@ -139,6 +141,7 @@ if(GFX_BUILD_ASSET_IMPORT)
                 import/watcher.cppm
                 import/hot_reload.cppm
                 import/virtual_texture.cppm
+                import/geometry.cppm
         PRIVATE
             import/import.cpp
             import/stb_image_importer.cpp
@@ -159,6 +162,7 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/watcher.cpp
             import/hot_reload.cpp
             import/virtual_texture_cook.cpp
+            import/geometry_cook.cpp
             import/stb_image_codec.cpp   # plain translation unit: stb_image (static implementation)
             import/directxtex_codec.cpp  # plain translation unit: DirectXTex (<windows.h>)
             import/openexr_codec.cpp     # plain translation unit: OpenEXR
@@ -167,7 +171,8 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/opus_encode.cpp       # plain translation unit: libopus, libogg
             import/shader_compiler.cpp   # plain translation unit: glslang and SPIRV-Cross
             import/json_canonical.cpp    # plain translation unit: nlohmann/json
-            import/directory_watch.cpp)  # plain translation unit: ReadDirectoryChangesW
+            import/directory_watch.cpp   # plain translation unit: ReadDirectoryChangesW
+            import/cluster_lod.cpp)      # plain translation unit: meshoptimizer's clusterlod.h
     target_compile_features(gfx_asset_import PUBLIC cxx_std_23)
     target_link_libraries(gfx_asset_import
         PUBLIC gfx::assets

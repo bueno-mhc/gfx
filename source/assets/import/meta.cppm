@@ -12,7 +12,7 @@
 ///   "cook": {"encoding": "BC5", "content": "NORMAL_MAP", "filter": "CUBIC", "quality": "FAST", "supercompression_level": 19},
 ///   "shader": {"stage": "FRAGMENT", "language": "HLSL", "entry_point": "main", "definitions": {"QUALITY": "2"}, "debug_information": false},
 ///   "blob": {"schema": "level"},
-///   "scene": {"scale": 0.01},
+///   "scene": {"scale": 0.01, "geometry": {"minimum_triangles": 20000, "position_bits": 16}},
 ///   "virtual_texture": {"tile_size": 128, "address": "WRAP", "compression": "ZSTD", "compression_level": 9,
 ///                       "layers": [{"source": "rock_normal.png", "encoding": "BC5", "content": "NORMAL_MAP", "quality": "FAST"}]},
 ///   "variants": [{"variant": 1, "drop_mip_levels": 1}, {"variant": 2, "source": "albedo_fr.png"}]
@@ -25,6 +25,10 @@
 /// `virtual_texture` (even empty: `{}`) cooks a texture source as a virtual texture (docs/asset-formats.md "Virtual
 /// textures"): its first layer is the source cooked with `cook`, the others (`layers`, each needing its `source`) with their
 /// own encoding, content and quality; they are imported linear unless their content is COLOR.
+///
+/// `scene`'s `geometry` (even empty: `{}`) cooks the scene's meshes of at least `minimum_triangles` triangles as virtualized
+/// geometry (docs/asset-formats.md "Virtualized geometry") instead of MeshAssets: `cluster_triangles`, `position_bits`,
+/// `page_bytes`, `hierarchy_width`, `compression`, `compression_level`, `normal_weight`, `uv_weight` (GeometryCookSettings).
 export module gfx.assets.import:meta;
 
 import std;
@@ -77,6 +81,7 @@ struct AssetMeta
     AudioCookSettings audio_cook{};            ///< How a sound is cooked (the sidecar's "audio" object holds both).
     PhysicsImportSettings physics{};           ///< How physics data is imported.
     std::optional<PhysicsShapeKind> scene_collision{}; ///< A scene's collision shapes ("scene": {"collision": ...}).
+    std::optional<SceneGeometrySettings> scene_geometry{}; ///< A scene's large meshes as virtualized geometry ("scene": {"geometry": {...}}).
     std::optional<VirtualTextureMeta> virtual_texture{}; ///< A texture cooked as a virtual texture.
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 

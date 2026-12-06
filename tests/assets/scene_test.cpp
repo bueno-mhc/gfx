@@ -751,4 +751,170 @@ TEST(SceneCookTest, CookedScenesLoadThroughAPackAndTheManager)
     EXPECT_EQ(manager.get(texture).format, TextureFormat::BC5_UNORM_BLOCK);
 }
 
+/// A torus of @p around × @p tube quads around Y at @p x, as a primitive (positions, normals, texture coordinates, 32-bit
+/// indices) of @p builder; the primitive's JSON (with @p material, or none).
+auto
+torus_primitive(GltfBuilder& builder,
+                std::uint32_t around,
+                std::uint32_t tube,
+                float x,
+                std::string_view material) -> std::string
+{
+    std::vector<float> positions;
+    std::vector<float> normals;
+    std::vector<float> uvs;
+    std::vector<std::uint32_t> indices;
+    constexpr float TAU = 6.283185307179586F;
+    for (std::uint32_t i = 0; i <= around; ++i)
+    {
+        const float u = static_cast<float>(i % around) / static_cast<float>(around) * TAU;
+        for (std::uint32_t j = 0; j <= tube; ++j)
+        {
+            const float v = static_cast<float>(j % tube) / static_cast<float>(tube) * TAU;
+            const std::array<float, 3> normal{std::cos(u) * std::cos(v), std::sin(v), std::sin(u) * std::cos(v)};
+            positions.insert(positions.end(), {x + std::cos(u) + normal[0] * 0.3F, normal[1] * 0.3F, std::sin(u) + normal[2] * 0.3F});
+            normals.insert(normals.end(), normal.begin(), normal.end());
+            uvs.insert(uvs.end(), {static_cast<float>(i) / static_cast<float>(around), static_cast<float>(j) / static_cast<float>(tube)});
+        }
+    }
+    for (std::uint32_t i = 0; i < around; ++i)
+    {
+        for (std::uint32_t j = 0; j < tube; ++j)
+        {
+            const std::uint32_t a = i * (tube + 1) + j;
+            const std::uint32_t b = (i + 1) * (tube + 1) + j;
+            indices.insert(indices.end(), {a, a + 1, b, b, a + 1, b + 1});
+        }
+    }
+    std::array<float, 3> minimum{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    std::array<float, 3> maximum{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    for (std::size_t at = 0; at < positions.size(); ++at)
+    {
+        minimum[at % 3] = std::min(minimum[at % 3], positions[at]);
+        maximum[at % 3] = std::max(maximum[at % 3], positions[at]);
+    }
+    const std::size_t count = positions.size() / 3;
+    const std::size_t position = builder.accessor(static_cast<int>(builder.view(bytes_of(positions))), FLOAT, count, "VEC3",
+                                                  std::format(R"(,"min":[{},{},{}],"max":[{},{},{}])", minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]));
+    const std::size_t normal = builder.accessor(static_cast<int>(builder.view(bytes_of(normals))), FLOAT, count, "VEC3");
+    const std::size_t uv = builder.accessor(static_cast<int>(builder.view(bytes_of(uvs))), FLOAT, count, "VEC2");
+    const std::size_t index = builder.accessor(static_cast<int>(builder.view(bytes_of(indices))), UNSIGNED_INT, indices.size(), "SCALAR");
+    return std::format(R"({{"attributes":{{"POSITION":{},"NORMAL":{},"TEXCOORD_0":{}}},"indices":{}{}}})", position, normal, uv, index, material);
+}
+
+TEST(SceneCookTest, LargeMeshesCookAsVirtualizedGeometryLoadedThroughAPack)
+{
+    // A mesh of two toruses (one with the scene's material, one without) and a quad: with "scene": {"geometry": ...} the
+    // toruses become a virtualized geometry (a mesh per primitive), the quad stays a MeshAsset.
+    const ScratchDirectory directory{test_name()};
+    GltfBuilder builder;
+    build_scene(builder);
+    const std::string first = torus_primitive(builder, 64, 32, 0.0F, R"(,"material":0)");
+    const std::string second = torus_primitive(builder, 48, 24, 3.0F, "");
+    builder.meshes[1] = std::format(R"({{"name":"toruses","primitives":[{},{}]}})", first, second);
+    gfx::tests::write_file(directory.file("scene.glb"), builder.glb());
+    AssetMeta meta{.guid = generate_asset_guid()};
+    meta.cook.quality = BlockCompressionQuality::FAST;
+    meta.scene_geometry = SceneGeometrySettings{.minimum_triangles = 1000, .cook = {.cluster_triangles = 64, .page_bytes = 16U * 1024U}};
+    const std::string sidecar = format_meta(meta);
+    gfx::tests::write_file(directory.file("scene.glb.meta"), text_bytes(sidecar));
+
+    // The sidecar round trips, writes only what differs, keeps {} for the defaults, refuses what is wrong; the settings text
+    // names the GUID (the heads name their page data by GUIDs derived from it).
+    EXPECT_TRUE(sidecar.contains(R"("geometry": {"minimum_triangles": 1000, "cluster_triangles": 64, "page_bytes": 16384})")) << sidecar;
+    EXPECT_EQ(parse_meta(sidecar), meta);
+    AssetMeta plain{.guid = meta.guid, .scene_geometry = SceneGeometrySettings{}};
+    EXPECT_TRUE(format_meta(plain).contains(R"("geometry": {})"));
+    EXPECT_EQ(parse_meta(format_meta(plain)), plain);
+    EXPECT_TRUE(settings_text(meta, ImportKind::SCENE).contains(std::format("guid={}", meta.guid)));
+    AssetMeta other_guid = meta;
+    other_guid.guid = generate_asset_guid();
+    EXPECT_NE(settings_text(meta, ImportKind::SCENE), settings_text(other_guid, ImportKind::SCENE));
+    for (const std::string_view wrong : {R"("geometry": {"position_bits": 30})", R"("geometry": {"compression": "BROTLI"})", R"("geometry": {"lod": 1})",
+                                         R"("geometry": 5)", R"("geometry": {"uv_weight": -1})"})
+    {
+        const std::expected<AssetMeta, ImportError> refused =
+            parse_meta(std::format(R"({{"format": "gfx.asset.meta", "version": 1, "guid": "{}", "scene": {{{}}}}})", meta.guid, wrong));
+        ASSERT_FALSE(refused) << wrong;
+        EXPECT_EQ(refused.error().code, ImportErrorCode::INVALID_CONTENT) << wrong;
+    }
+
+    // Cooked: the head under "geometry/1" naming its materials, its page data under "geometry/1/pages".
+    DerivedDataCache cache{directory.file("cache")};
+    AssetCooker cooker{CookerDescription{.cache = &cache, .root = directory.file("")}};
+    const std::expected<std::vector<CookedAsset>, ImportError> cooked = cooker.cook(directory.file("scene.glb"));
+    ASSERT_TRUE(cooked) << cooked.error().message;
+    const auto find = [](const std::vector<CookedAsset>& assets, AssetGuid guid) {
+        return std::ranges::find(assets, guid, &CookedAsset::guid);
+    };
+    const AssetGuid head_guid = derive_asset_guid(meta.guid, "geometry/1");
+    const AssetGuid pages_guid = derive_asset_guid(meta.guid, "geometry/1/pages");
+    const auto head = find(*cooked, head_guid);
+    const auto pages = find(*cooked, pages_guid);
+    ASSERT_NE(head, cooked->end());
+    ASSERT_NE(pages, cooked->end());
+    EXPECT_NE(find(*cooked, derive_asset_guid(meta.guid, "mesh/0")), cooked->end()) << "the quad stays a mesh";
+    EXPECT_EQ(find(*cooked, derive_asset_guid(meta.guid, "mesh/1")), cooked->end()) << "the toruses are no mesh";
+    EXPECT_EQ(head->type, asset_type_id<GeometryAsset>());
+    EXPECT_EQ(pages->type, AssetTypeId::from_name(GEOMETRY_PAGES_TYPE_NAME));
+    ASSERT_EQ(head->dependencies.size(), 2U) << "the scene's material and the default one";
+    EXPECT_EQ(head->dependencies[0].guid, derive_asset_guid(meta.guid, "material/0"));
+    EXPECT_EQ(head->dependencies[1].guid, derive_asset_guid(meta.guid, "material/default"));
+    EXPECT_TRUE(pages->dependencies.empty());
+    const std::expected<GeometryView, AssetError> view = GeometryView::parse(head->bytes);
+    ASSERT_TRUE(view) << view.error().message;
+    EXPECT_EQ(view->pages(), (AssetKey{.guid = pages_guid}));
+    EXPECT_EQ(view->mesh_count(), 2U);
+    EXPECT_EQ(view->mesh(0).triangles, 64U * 32U * 2U);
+    EXPECT_EQ(view->mesh(1).material, 1U);
+    MemoryGeometryPageReader memory{pages->bytes};
+    EXPECT_EQ(validate_geometry(*view, memory), std::vector<std::string>{});
+
+    // The same source under another GUID, with the same cache: cooked again (not the first's entry), naming its own page data.
+    gfx::tests::write_file(directory.file("copy.glb"), builder.glb());
+    gfx::tests::write_file(directory.file("copy.glb.meta"), text_bytes(format_meta(other_guid)));
+    const std::expected<std::vector<CookedAsset>, ImportError> copy = cooker.cook(directory.file("copy.glb"));
+    ASSERT_TRUE(copy) << copy.error().message;
+    EXPECT_FALSE(copy->front().cached);
+    const auto copy_head = find(*copy, derive_asset_guid(other_guid.guid, "geometry/1"));
+    ASSERT_NE(copy_head, copy->end());
+    EXPECT_EQ(GeometryView::parse(copy_head->bytes)->pages().guid, derive_asset_guid(other_guid.guid, "geometry/1/pages"));
+    const std::expected<std::vector<CookedAsset>, ImportError> again = cooker.cook(directory.file("scene.glb"));
+    ASSERT_TRUE(again);
+    EXPECT_TRUE(again->front().cached);
+    EXPECT_EQ(find(*again, head_guid)->bytes, head->bytes);
+
+    // Packed (the page data stored as it is), mounted and loaded: the head through the AssetManager with its materials, the
+    // pages validated from the pack's mapped range.
+    ASSERT_TRUE(write_asset_pack(*cooked, directory.file("scene.gfxpack")));
+    ThreadPoolIoBackend io{2};
+    VirtualFilesystem filesystem{io};
+    ASSERT_TRUE(filesystem.mount({.path = directory.file("scene.gfxpack"), .access = MountAccess::MAPPED}));
+    PackAssetSource packs{filesystem};
+    AssetManager manager{AssetManagerDescription{.source = &packs}};
+    manager.register_type<GeometryAsset>();
+    manager.register_type<MaterialAsset>();
+    manager.register_type<TextureAsset>();
+    AssetReference<GeometryAsset> geometry = manager.request<GeometryAsset>(head_guid);
+    std::uint64_t frame = 0;
+    while (manager.state(geometry) != AssetState::READY && manager.state(geometry) != AssetState::LOAD_FAILED && frame < 100000)
+    {
+        manager.pump(++frame);
+    }
+    ASSERT_EQ(manager.state(geometry), AssetState::READY) << manager.error(geometry).message;
+    const GeometryAsset& loaded = manager.get(geometry);
+    ASSERT_TRUE(loaded.view.valid());
+    ASSERT_EQ(loaded.materials.size(), 2U);
+    EXPECT_TRUE(manager.handle_as<MaterialAsset>(loaded.materials[0]));
+    const std::optional<VirtualEntry> entry = filesystem.find(loaded.view.pages());
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(entry->size, loaded.view.pages_bytes());
+    EXPECT_TRUE(filesystem.stored_uncompressed(*entry));
+    const std::optional<StoredRange> range = filesystem.stored_range(*entry);
+    ASSERT_TRUE(range);
+    ASSERT_FALSE(range->mapped.empty());
+    MemoryGeometryPageReader ranges{range->mapped.subspan(static_cast<std::size_t>(range->first), static_cast<std::size_t>(range->end - range->first))};
+    EXPECT_EQ(validate_geometry(loaded.view, ranges), std::vector<std::string>{});
+}
+
 } // namespace

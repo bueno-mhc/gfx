@@ -43,10 +43,11 @@ export namespace gfx::assets
 /// @brief One asset a scene cooks into.
 struct CookedSceneAsset
 {
-    std::string key{};                        ///< What it is within the scene: "mesh/<index>", "material/<index>",
-                                              ///< "material/default", "texture/<image>/<COLOR|NORMAL|DATA>" (its GUID derives from it).
+    std::string key{};                        ///< What it is within the scene: "mesh/<index>", "geometry/<index>",
+                                              ///< "geometry/<index>/pages", "collision/<index>", "material/<index>", "material/default",
+                                              ///< "texture/<image>/<COLOR|NORMAL|DATA>" (its GUID derives from it).
     std::string name{};                       ///< The source's name for it (may be empty).
-    AssetTypeId type{};                       ///< MeshAsset, MaterialAsset or TextureAsset.
+    AssetTypeId type{};                       ///< MeshAsset, GeometryAsset, its page data, PhysicsAsset, MaterialAsset or TextureAsset.
     std::vector<std::byte> bytes{};           ///< Its cooked bytes.
     std::vector<std::uint32_t> dependencies{}; ///< The scene's assets it needs (hard), in its slot order.
 
@@ -65,8 +66,10 @@ struct CookedScene
 /// @brief @p scene cooked with @p settings: images through @p registry's texture importers and the texture cooker (base color
 ///        and emissive as sRGB color, normal maps as NORMAL_MAP, metallic-roughness and occlusion as linear DATA); each mesh's
 ///        primitives as submeshes of one MeshAsset (attributes the union of theirs, missing ones defaulted; vertices
-///        deduplicated, quantized, optimized; 16-bit indices when they fit); materials as MaterialAssets (primitives without one
-///        share "material/default"). Deterministic.
+///        deduplicated, quantized, optimized; 16-bit indices when they fit) — or, with SceneCookSettings::geometry, meshes of at
+///        least its minimum_triangles as virtualized geometry (cook_geometry(): a geometry mesh per primitive, its page data
+///        "geometry/<index>/pages" named by derive_asset_guid(settings.guid, that key)); materials as MaterialAssets (primitives
+///        without one share "material/default"). Deterministic.
 [[nodiscard]] auto cook_scene(const ImportedScene& scene,
                               const SceneCookSettings& settings,
                               const ImporterRegistry& registry,

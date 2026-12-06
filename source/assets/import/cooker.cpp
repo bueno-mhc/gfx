@@ -232,6 +232,8 @@ tile_data_asset(const CookedAsset& head,
 type_name(AssetTypeId type) -> std::string_view
 {
     return type == asset_type_id<MeshAsset>()                       ? MeshAsset::ASSET_TYPE_NAME
+           : type == asset_type_id<GeometryAsset>()                  ? GeometryAsset::ASSET_TYPE_NAME
+           : type == AssetTypeId::from_name(GEOMETRY_PAGES_TYPE_NAME) ? GEOMETRY_PAGES_TYPE_NAME
            : type == asset_type_id<MaterialAsset>()                 ? MaterialAsset::ASSET_TYPE_NAME
            : type == AssetTypeId::from_name(PHYSICS_ASSET_TYPE_NAME) ? PHYSICS_ASSET_TYPE_NAME
                                                                     : TextureAsset::ASSET_TYPE_NAME;
@@ -607,7 +609,8 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                     return std::unexpected(scene.error());
                 }
                 std::expected<CookedScene, ImportError> parts =
-                    cook_scene(*scene, SceneCookSettings{.textures = meta.cook, .collision = meta.scene_collision}, registry, context, m_description.scheduler);
+                    cook_scene(*scene, SceneCookSettings{.textures = meta.cook, .collision = meta.scene_collision, .geometry = meta.scene_geometry, .guid = asset.guid},
+                               registry, context, m_description.scheduler);
                 if (!parts)
                 {
                     ImportError error = parts.error();
@@ -734,11 +737,12 @@ write_asset_pack(std::span<const CookedAsset> assets,
         PackWriter writer{path_of(path)};
         for (const CookedAsset* asset : sorted)
         {
-            // Textures (supercompressed already), Opus or Vorbis sounds and virtual textures' tile data (read by ranges, its tiles
-            // compressed one by one) are stored as they are; the rest with zstd.
+            // Textures (supercompressed already), Opus or Vorbis sounds, virtual textures' tile data and virtualized geometry's page
+            // data (read by ranges, their tiles and pages compressed one by one) are stored as they are; the rest with zstd.
             const bool texture = asset->type == asset_type_id<TextureAsset>();
             const bool encoded_sound = asset->type == asset_type_id<AudioAsset>() && asset->bytes.size() > 6 && asset->bytes[6] != std::byte{0};
-            const bool tile_data = asset->type == AssetTypeId::from_name(VIRTUAL_TEXTURE_TILES_TYPE_NAME);
+            const bool tile_data = asset->type == AssetTypeId::from_name(VIRTUAL_TEXTURE_TILES_TYPE_NAME)
+                                   || asset->type == AssetTypeId::from_name(GEOMETRY_PAGES_TYPE_NAME);
             const bool stored = texture || encoded_sound || tile_data;
             writer.add(PackEntryDescription{.guid = asset->guid,
                                             .variant = asset->variant,

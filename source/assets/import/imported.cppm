@@ -6,6 +6,7 @@ export module gfx.assets.import:imported;
 
 import std;
 import gfx.assets.enums;
+import gfx.assets.handles;
 import gfx.assets.core;
 import gfx.assets.types;
 
@@ -91,6 +92,30 @@ struct VirtualTextureCookSettings
     int compression_level = VIRTUAL_TEXTURE_COMPRESSION_LEVEL;     ///< zstd 1–22; LZ4 0 fast or 1–12 high compression.
 
     [[nodiscard]] auto operator==(const VirtualTextureCookSettings&) const -> bool = default;
+};
+
+/// @brief How virtualized geometry is cooked (docs/asset-formats.md "Virtualized geometry").
+struct GeometryCookSettings
+{
+    std::uint32_t cluster_triangles = GEOMETRY_CLUSTER_TRIANGLES; ///< Triangles (and vertices) of a cluster at most (16 to 256).
+    std::uint32_t position_bits = GEOMETRY_POSITION_BITS;         ///< Bits of each axis of the position grid over the box (8 to 24).
+    std::uint32_t page_bytes = GEOMETRY_PAGE_BYTES;               ///< The most bytes a decoded page takes (a GPU pool's slot).
+    std::uint32_t hierarchy_width = GEOMETRY_HIERARCHY_WIDTH;     ///< Children of a hierarchy node (2 to 8).
+    CompressionKind compression = CompressionKind::ZSTD;          ///< How each page is compressed (stored when it does not shrink).
+    int compression_level = GEOMETRY_COMPRESSION_LEVEL;           ///< zstd 1–22; LZ4 0 fast or 1–12 high compression.
+    float normal_weight = 0.5F;                                   ///< How much normals count against positions when simplifying.
+    float uv_weight = 0.5F;                                       ///< How much texture coordinates count (their seams are kept).
+
+    [[nodiscard]] auto operator==(const GeometryCookSettings&) const -> bool = default;
+};
+
+/// @brief Which of a scene's meshes become virtualized geometry, and how (smaller ones stay MeshAssets).
+struct SceneGeometrySettings
+{
+    std::uint32_t minimum_triangles = GEOMETRY_SCENE_MINIMUM_TRIANGLES; ///< Meshes with at least this many triangles.
+    GeometryCookSettings cook{};                                        ///< How they are cooked.
+
+    [[nodiscard]] auto operator==(const SceneGeometrySettings&) const -> bool = default;
 };
 
 /// @brief No index (a node without a parent or mesh, a primitive without a material, a slot without an image).
@@ -200,6 +225,9 @@ struct SceneCookSettings
     float overdraw_threshold = 1.05F;                                ///< How much vertex cache efficiency overdraw may cost.
     TextureCookSettings textures{};                                  ///< How its images are cooked (content set by their use).
     std::optional<PhysicsShapeKind> collision{};                     ///< TRIANGLE_MESH or CONVEX_HULL: a collision shape per mesh too.
+    std::optional<SceneGeometrySettings> geometry{};                 ///< Large meshes cooked as virtualized geometry.
+    AssetGuid guid{};                                                ///< The scene's GUID: virtualized geometry names its page data
+                                                                     ///< by the GUID derived from it ("geometry/<mesh>/pages").
 
     [[nodiscard]] auto operator==(const SceneCookSettings&) const -> bool = default;
 };

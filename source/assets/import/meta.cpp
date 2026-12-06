@@ -154,6 +154,15 @@ apply(AssetMeta& meta,
             return wrong(leaf, "a value");
         }
     }
+    else if (leaf.kind == GFX_JSON_EMPTY && parts.size() == 2 && head == "scene" && parts[1] == "geometry")
+    {
+        // {} cooks the scene's large meshes as virtualized geometry with the defaults.
+        if (!meta.scene_geometry)
+        {
+            meta.scene_geometry.emplace();
+        }
+        return {};
+    }
     else if (leaf.kind == GFX_JSON_EMPTY)
     {
         const bool container = parts.size() == 1 ? (head == "texture" || head == "cook" || head == "shader" || head == "blob" || head == "scene" || head == "audio" || head == "physics" || head == "variants")
@@ -308,6 +317,74 @@ apply(AssetMeta& meta,
             }
             return std::optional{*kind};
         });
+    }
+    else if (parts.size() == 3 && head == "scene" && parts[1] == "geometry")
+    {
+        if (!meta.scene_geometry)
+        {
+            meta.scene_geometry.emplace();
+        }
+        SceneGeometrySettings& geometry = *meta.scene_geometry;
+        const auto integer = [&](std::uint32_t& target,
+                                 std::int64_t minimum,
+                                 std::int64_t maximum) -> std::expected<void, ImportError> {
+            const std::expected<std::int64_t, ImportError> value = read_integer(leaf, minimum, maximum);
+            if (!value)
+            {
+                return std::unexpected(value.error());
+            }
+            target = static_cast<std::uint32_t>(*value);
+            return {};
+        };
+        const auto weight = [&](float& target) -> std::expected<void, ImportError> {
+            float value = 0.0F;
+            const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), value);
+            if ((leaf.kind != GFX_JSON_NUMBER && leaf.kind != GFX_JSON_INTEGER) || problem != std::errc{} || !std::isfinite(value) || value < 0.0F)
+            {
+                return wrong(leaf, "a number, 0 or more");
+            }
+            target = value;
+            return {};
+        };
+        if (parts[2] == "minimum_triangles")
+        {
+            return integer(geometry.minimum_triangles, 0, std::numeric_limits<std::uint32_t>::max());
+        }
+        if (parts[2] == "cluster_triangles")
+        {
+            return integer(geometry.cook.cluster_triangles, MINIMUM_GEOMETRY_CLUSTER_TRIANGLES, MAXIMUM_GEOMETRY_CLUSTER_TRIANGLES);
+        }
+        if (parts[2] == "position_bits")
+        {
+            return integer(geometry.cook.position_bits, MINIMUM_GEOMETRY_POSITION_BITS, MAXIMUM_GEOMETRY_POSITION_BITS);
+        }
+        if (parts[2] == "page_bytes")
+        {
+            return integer(geometry.cook.page_bytes, MINIMUM_GEOMETRY_PAGE_BYTES, MAXIMUM_GEOMETRY_PAGE_BYTES);
+        }
+        if (parts[2] == "hierarchy_width")
+        {
+            return integer(geometry.cook.hierarchy_width, 2, MAXIMUM_GEOMETRY_HIERARCHY_WIDTH);
+        }
+        if (parts[2] == "compression")
+        {
+            return set(geometry.cook.compression, [&] { return read_enumerator<CompressionKind>(leaf); });
+        }
+        if (parts[2] == "compression_level")
+        {
+            return set(geometry.cook.compression_level, [&] -> std::expected<int, ImportError> {
+                const std::expected<std::int64_t, ImportError> level = read_integer(leaf, 0, 22);
+                return level ? std::expected<int, ImportError>{static_cast<int>(*level)} : std::unexpected(level.error());
+            });
+        }
+        if (parts[2] == "normal_weight")
+        {
+            return weight(geometry.cook.normal_weight);
+        }
+        if (parts[2] == "uv_weight")
+        {
+            return weight(geometry.cook.uv_weight);
+        }
     }
     else if (parts.size() == 2 && head == "physics" && parts[1] == "scale")
     {
@@ -637,6 +714,54 @@ format_meta(const AssetMeta& meta) -> std::string
     {
         scene.push_back(std::format("\"collision\": \"{}\"", to_string(*meta.scene_collision)));
     }
+    if (meta.scene_geometry)
+    {
+        const SceneGeometrySettings geometry_defaults{};
+        const SceneGeometrySettings& geometry = *meta.scene_geometry;
+        std::vector<std::string> fields;
+        if (geometry.minimum_triangles != geometry_defaults.minimum_triangles)
+        {
+            fields.push_back(std::format("\"minimum_triangles\": {}", geometry.minimum_triangles));
+        }
+        if (geometry.cook.cluster_triangles != geometry_defaults.cook.cluster_triangles)
+        {
+            fields.push_back(std::format("\"cluster_triangles\": {}", geometry.cook.cluster_triangles));
+        }
+        if (geometry.cook.position_bits != geometry_defaults.cook.position_bits)
+        {
+            fields.push_back(std::format("\"position_bits\": {}", geometry.cook.position_bits));
+        }
+        if (geometry.cook.page_bytes != geometry_defaults.cook.page_bytes)
+        {
+            fields.push_back(std::format("\"page_bytes\": {}", geometry.cook.page_bytes));
+        }
+        if (geometry.cook.hierarchy_width != geometry_defaults.cook.hierarchy_width)
+        {
+            fields.push_back(std::format("\"hierarchy_width\": {}", geometry.cook.hierarchy_width));
+        }
+        if (geometry.cook.compression != geometry_defaults.cook.compression)
+        {
+            fields.push_back(std::format("\"compression\": \"{}\"", to_string(geometry.cook.compression)));
+        }
+        if (geometry.cook.compression_level != geometry_defaults.cook.compression_level)
+        {
+            fields.push_back(std::format("\"compression_level\": {}", geometry.cook.compression_level));
+        }
+        if (geometry.cook.normal_weight != geometry_defaults.cook.normal_weight)
+        {
+            fields.push_back(std::format("\"normal_weight\": {}", geometry.cook.normal_weight));
+        }
+        if (geometry.cook.uv_weight != geometry_defaults.cook.uv_weight)
+        {
+            fields.push_back(std::format("\"uv_weight\": {}", geometry.cook.uv_weight));
+        }
+        std::string joined;
+        for (const std::string& field : fields)
+        {
+            joined += std::format("{}{}", joined.empty() ? "" : ", ", field);
+        }
+        scene.push_back(std::format("\"geometry\": {{{}}}", joined));
+    }
     object("scene", scene);
     std::vector<std::string> physics;
     if (meta.physics.scale != defaults.physics.scale)
@@ -796,8 +921,9 @@ settings_text(const AssetMeta& meta,
             if (meta.virtual_texture)
             {
                 const VirtualTextureCookSettings& settings = meta.virtual_texture->settings;
-                text += std::format("virtual_texture=tile_size:{},address:{},compression:{},compression_level:{};", settings.tile_size, to_string(settings.address),
-                                    to_string(settings.compression), settings.compression_level);
+                // The GUID too: the head names its tile data by a GUID derived from it, so the cooked bytes depend on it.
+                text += std::format("virtual_texture=tile_size:{},address:{},compression:{},compression_level:{};guid={};", settings.tile_size,
+                                    to_string(settings.address), to_string(settings.compression), settings.compression_level, meta.guid);
                 for (const VirtualTextureLayerMeta& layer : meta.virtual_texture->layers)
                 {
                     text += std::format("layer=source:{},encoding:{},content:{},quality:{};", layer.source, to_string(layer.cook.encoding),
@@ -826,6 +952,16 @@ settings_text(const AssetMeta& meta,
                                 to_string(meta.cook.encoding), meta.cook.generate_mipmaps, to_string(meta.cook.filter), to_string(meta.cook.quality),
                                 meta.cook.supercompression_level);
             text += std::format("collision={};", meta.scene_collision ? to_string(*meta.scene_collision) : std::string_view{"NONE"});
+            if (meta.scene_geometry)
+            {
+                // The GUID too: each virtualized geometry names its page data by a GUID derived from it.
+                const SceneGeometrySettings& geometry = *meta.scene_geometry;
+                text += std::format("geometry=minimum_triangles:{},cluster_triangles:{},position_bits:{},page_bytes:{},hierarchy_width:{},compression:{},"
+                                    "compression_level:{},normal_weight:{},uv_weight:{};guid={};",
+                                    geometry.minimum_triangles, geometry.cook.cluster_triangles, geometry.cook.position_bits, geometry.cook.page_bytes,
+                                    geometry.cook.hierarchy_width, to_string(geometry.cook.compression), geometry.cook.compression_level,
+                                    geometry.cook.normal_weight, geometry.cook.uv_weight, meta.guid);
+            }
             break;
         case ImportKind::PHYSICS:
             text += std::format("scale={};", meta.physics.scale);

@@ -17,6 +17,9 @@
 /// - VirtualTextureAsset: a virtual texture's head (header, layers, levels, tile directory), kept resident; its tiles are
 ///   read by ranges from a tile-data entry (VirtualTextureView, read_virtual_tile(), validate_virtual_texture(),
 ///   export_virtual_texture()).
+/// - GeometryAsset: a virtualized geometry's head (meshes, cluster groups and clusters at every level of detail, hierarchies,
+///   pages), kept resident; its pages are read by ranges from a page-data entry (GeometryView, read_geometry_page(),
+///   select_geometry_clusters(), validate_geometry(), export_geometry_gltf()).
 /// - TextureAsset: a texture cooked as KTX2 (libktx), with its mip levels, layers, faces or slices, uncompressed or in BC
 ///   blocks; a GPU asset (uploaded through the GpuSink in bands of block rows).
 ///
@@ -32,3 +35,4 @@ export import :audio;
 export import :audio_stream;
 export import :physics_data;
 export import :virtual_texture;
+export import :geometry;

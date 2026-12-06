@@ -1672,3 +1672,104 @@ layers check descriptors indexed at run time only with GPU-assisted validation):
    (`gfx_virtual_texture_lod(dFdx(uv), dFdy(uv))`); no windowed sample shows a virtual texture yet.
 6. **The feedback buffer of a frame is reused by frame + frames_in_flight** and read with `entries()` after the frame completed:
    the application keeps that order (as with every per-frame resource); nothing checks it.
+
+### AM7.1 as built (2026-12-06): the virtualized-geometry format, the cluster-LOD cooker, CPU cuts, the validator and the glTF export
+
+AM7 is split in three committed steps: **7.1** format, cooker, CPU traversal, validator, export, scenes (this step); **7.2** the
+`GeometryPageProvider` (GPU page pool, residency bitset, requests, retries and quarantine, eviction, governor); **7.3** the
+traversal include generated from the C++ records, GPU cut tests on both GPUs, DGF evaluated, the graph-format and codec
+benchmarks recorded in `PERFORMANCE.md`.
+
+**Built.** Runtime (`gfx.assets.types :geometry`; format in docs/asset-formats.md "Virtualized geometry"): a virtualized
+geometry is two pack entries — its **head** (`GeometryAsset`, type `Geometry`: header, section table, meshes, hierarchy nodes,
+groups, clusters, pages, page dependencies and the root pages' bytes; loaded whole and kept resident; its material slots are
+its dependencies) and its **page data** (type `GeometryPages`, stored as it is, read by ranges; the streamed pages, then a copy
+of the head — the footer — and a 24-byte trailer that finds it). `GeometryView::parse()` checks a head whole once (lookups and
+traversals need no checks after it); `read_geometry_page()` checks a page's stored bytes and decodes them without allocating
+into the layout GPU page pools will hold (cluster table, float positions + attribute words, triangles as three 8-bit indices);
+`decode_geometry_page()`, `GeometryPageReader` / `MemoryGeometryPageReader`; **`geometry_lod_ok()`** (the one decision every
+traversal makes), `geometry_lod_scale()`, `geometry_position()`, `geometry_child_sphere()`, `geometry_error_code/value()`
+(16-bit logarithmic, rounded up), `geometry_page_layout()`; **`select_geometry_clusters()`** (the CPU traversal: hierarchy from
+each mesh's root with a fixed stack, a bit per page for residency, allocation-free once its output has room) and
+`select_geometry_level()`; **`validate_geometry()`**; **`export_geometry_gltf()`** (any set of clusters as a binary glTF). The
+rule: a group is coarse enough when its simplified version's error is small enough from the view **or its page is not
+resident**; a cluster is drawn when its group is not coarse enough and the group it refines (if any) is.
+
+Cook side (`gfx.assets.import :geometry`, geometry_cook.cpp, plain TU cluster_lod.cpp over meshoptimizer's `clusterlod.h` —
+from the fetched meshoptimizer's `demo/`, behind the std-free cluster_lod.hpp): **`cook_geometry(meshes, settings, page data
+key, scheduler, statistics)`** → `CookedGeometry {head, pages}`: positions snapped to the grid (`position_bits` over the box's
+largest extent); each mesh's graph built as a job (normals and UV0 as simplification attributes, UV seams protected, degenerate
+triangles dropped, **open borders locked** — an edge of one triangle, vertices joined by position — so every level keeps them;
+`partition_size` derived from `page_bytes` so a group always fits a page); **monotonic spheres and errors** (a group's grown to
+contain, and to exceed, every group its clusters were made from, by `GEOMETRY_RADIUS_MARGIN` / `GEOMETRY_ERROR_MARGIN`; counted
+in the statistics); groups ordered terminal first, then coarse to fine, then along a 3D Hilbert curve (constexpr
+`hilbert_index_3d()`, 16 bits an axis), mesh, order built; pages of whole groups at most `page_bytes` decoded, terminal groups in
+the root pages (first); page dependencies (a page needs the pages of the groups made from its groups: coarser, earlier);
+hierarchies per mesh (a subtree over the terminal groups and one over each level, under a top tree, `hierarchy_width` children
+a node, breadth first; child spheres quantized outward to 16 bits in their node's frame and checked through
+`geometry_child_sphere()`, errors rounded up on the 16-bit scale); pages encoded (meshoptimizer's vertex and index codecs over
+grid coordinates, octahedral normals, half UVs) and compressed (zstd, LZ4 or stored when that does not shrink them) a job each
+— the same bytes on any number of threads; the head's size predicted, then the head, the footer and the trailer.
+`GeometryCookSettings` (cluster triangles 16–256, position bits 8–24, page bytes 16 KiB–1 MiB, hierarchy width 2–8, compression
+and level, normal and UV weights), `GeometryCookStatistics`. Enumerations `GeometryAttribute`, `GeometrySection`,
+`GeometryChildKind`; constants `GEOMETRY_*` / `MINIMUM_GEOMETRY_*` / `MAXIMUM_GEOMETRY_*` (magics `GGEO` and `GGEF`, record sizes,
+defaults and limits, error scale, margins, `GEOMETRY_SCENE_MINIMUM_TRIANGLES` 4096, the type names, `GEOMETRY_PAGES_KEY`).
+
+**Scenes**: the sidecar's `scene.geometry` (`SceneGeometrySettings`: `minimum_triangles` and the cook settings; `{}` for the
+defaults) cooks every mesh of at least that many triangles as `geometry/<mesh>` (its primitives as geometry meshes, their
+materials its dependencies, each once) and `geometry/<mesh>/pages` (under `derive_asset_guid(scene GUID, key)`, which the head
+names) instead of a `MeshAsset`; smaller meshes stay `mesh/<mesh>`. `SceneCookSettings::geometry` and `::guid`. The cooker
+knows the two types and `write_asset_pack()` stores page data uncompressed (its pages are compressed one by one), so
+`VirtualFilesystem::stored_range()` gives the pages' bytes at their offsets. `GeometryAsset` is registered by the runtime's
+types and loads through the AssetManager (the head; its pages are AM7.2's).
+
+**Found and fixed**: the derived-data cache key did not include the sidecar's GUID, so two sources of the same bytes and settings
+under different GUIDs shared a cache entry — harmless for assets whose bytes do not name their GUID, wrong for **AM6.1's virtual
+textures** (a head names its tile data's GUID, derived from its own) and for scenes cooking geometry: the settings text of a
+virtual texture and of a scene cooking geometry now holds `guid=` (the scene test cooks a copy under another GUID on the same
+cache and checks it is cooked again and names its own page data).
+
+Tests (gfx_asset_import_tests + 11: `GeometryCookTest` 10, `SceneCookTest` 1): the 3D Hilbert curve visits grids of 2³ to 16³ cells
+as a permutation whose consecutive cells are face neighbors; toruses (a few thousand triangles, clusters of 64 in 16 KiB pages) build
+graphs of ≥ 4 levels and several pages that pass the validator, groups coarse to fine; **cuts from 240 random views near and far,
+with every page resident, a random set closed under dependencies, or the root pages alone, are watertight** (every directed edge
+matched by its reverse, on the decoded float positions' bits), cover the surface once (area within 0.6–1.05 of the finest
+level's) and obey the drawing rule cluster by cluster, far views drawing over 8 times fewer triangles than near ones; every whole
+level is a watertight cut, levels never grow; **an open 64 × 64 terrain keeps its border exactly** — the cut's unmatched edges
+are the finest level's border edges, on the square's sides, summing to its perimeter — from 60 views with any residency;
+spheres and errors monotonic after quantization over every refinement relation (> 40), and a group whose radius or error is made
+smaller, or a hierarchy child that misses a group, is found by the validator; the same head and page data on one thread and
+eight, LZ4 and stored pages decoding to the same bytes as zstd ones; damage — truncated heads refused, a damaged page, footer or
+trailer named by the validator, 1000 random head mutations refused or walked safely by traversals, decoding and the validator
+(over 50 land where parsing cannot tell); a view's cut of a torus and a whole level of a sphere exported as one binary glTF and
+read back by the glTF importer with exactly their triangles (decoded positions), normals and texture coordinates; refusals
+(no mesh, settings out of range — clusters of 8 and 300, 30 position bits, 1 KiB pages, widths 1 and 9, a negative weight —,
+indices not a multiple of 3 or out of range, a normal missing, a NaN position, only degenerate triangles; 65 536 meshes:
+LIMIT_EXCEEDED) while clusters of 256 triangles in 16 KiB pages cook (groups made small enough). `SceneCookTest.
+LargeMeshesCookAsVirtualizedGeometryLoadedThroughAPack`: sidecars round trip (only what differs, `{}` for defaults, wrong values
+refused) and their settings text names the GUID; a glTF mesh of two toruses (one with the scene's material, one without) cooks
+into a geometry of two meshes depending on that material and the default one, and its page data (derived GUID, named by the
+head, no dependency), while the quad of another mesh stays a `MeshAsset`; the copy under another GUID on the same cache is
+cooked again and names its own page data, a second cook comes from the cache; a pack mounted mapped, the geometry loaded by the AssetManager with its two materials, the
+page data stored uncompressed and validated from the pack's mapped range. Mutation-checked: monotonic enforcement removed (the
+monotonic test and the watertight cuts fail), page dependencies removed (cuts with random residency leave holes), open borders
+not locked (the terrain's border test fails — a first version of that test, counting unmatched edges on the sides only, passed:
+strengthened to compare the edges themselves).
+
+**Deviations, for validation.**
+
+1. **Two pack entries instead of one `GeometryPack` file** with the graph first: the head (graph + root pages: one read gives a
+   coarse mesh) is an ordinary asset, the page data is read by ranges like a virtual texture's tiles; the footer (a copy of the
+   head) and the trailer end the page data, so the head can be recovered from it.
+2. **One graph per geometry, loaded whole** — no graph chunks, no BVH over chunks, no plan-ahead tables (error threshold →
+   cumulative bytes; computable from the head). Chunking is decided by AM7.3's measurement ("chunked vs single graph").
+3. **The hierarchy is per mesh, a subtree a level** (terminal groups, then each level's groups, under a top tree), and each
+   `GROUP` child holds one group (the format allows a run); width 4 by default, 2 to 8 (not yet chosen by benchmark).
+4. **Open borders locked and partition size from the page size**: additions to clusterlod.h's defaults — without the locks an
+   open mesh's border moved between levels (tiles would not meet); without the partition size groups did not fit 16 KiB pages.
+5. **Large scene meshes become geometry by a triangle threshold** of the sidecar's `scene.geometry`, not a cooked flag per mesh;
+   skinned meshes are not excluded yet (they have no joints in geometry: the sidecar decides).
+6. **meshoptimizer's codecs only**; DGF, the GLSL records generated from the C++ ones and the traversal include are AM7.3's,
+   the provider AM7.2's; the validator is a library function (no `gfx_asset_inspector` tool).
+7. **The cache key now includes the sidecar's GUID** for virtual textures and scenes cooking geometry (a fix to AM6.1 found
+   here): an existing derived-data cache cooks those assets again once.

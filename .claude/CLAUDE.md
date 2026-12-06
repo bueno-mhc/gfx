@@ -1941,6 +1941,40 @@ Original hard requirements (from the user's initial specification):
   not observable (robust access drops writes past the buffer). Findings: **Intel reports compressed sparse granularity in blocks**
   (64 × 64 BC7 blocks = 64 KiB; NVIDIA texels) — SparseImageRequirements passes it through (backend follow-up); a 2D view sampled as
   `texture2DArray` through bindless draws no validation message (check the view type directly); `buffer` is a GLSL keyword (again).
+- **Asset manager AM7.1 as built (2026-12-06)** — docs/asset-manager-design.md "AM7.1 as built" (7 deviations), docs/asset-formats.md
+  "Virtualized geometry". AM7 split: **7.1** format/cooker/CPU cuts/validator/export/scenes; **7.2** GeometryPageProvider (pool,
+  residency bitset, requests, retries, quarantine, eviction); **7.3** traversal include + GLSL from the C++ records, GPU cut tests,
+  DGF evaluation, benchmarks in PERFORMANCE.md. Runtime `gfx.assets.types :geometry` (types/geometry.cppm/.cpp): two pack entries —
+  head `GeometryAsset` (`GGEO`: 128-byte header, 16-byte section table, sections 256-aligned MESHES 64 B / NODES (16-byte frame
+  {origin, scale} + width × 16-byte children: x|y<<16, z|r<<16 (16-bit quantized sphere), error code u16 | count<<16 | kind<<24,
+  index; GROUP children hold one group) / GROUPS 32 B (sphere + error of the simplified version, +inf terminal; counts u8 | level u8
+  << 8 | mesh u16 << 16) / CLUSTERS 32 B (sphere, refined group or GEOMETRY_NO_GROUP, group, triangles u16, vertices u16) / PAGES
+  48 B / PAGE_DEPENDENCIES / ROOT_PAGES (root pages' stored bytes: a coarse mesh in one read); material slots = dependencies) and
+  page data (type `GeometryPages`, `derive_asset_guid(guid, "geometry/<mesh>/pages")` in scenes, GEOMETRY_PAGES_KEY alone; pages,
+  then a footer = head copy, then a 24-byte trailer `GGEF`); packs store it uncompressed. **Rule**: group coarse enough =
+  `geometry_lod_ok()` (e × lod_scale ≤ max(|cam − c| − r, near)) || page not resident; cluster drawn iff its group is not and its
+  refined group (if any) is; spheres/errors monotonic (margins 2^-12 / 2^-10), a page depends on the pages of the groups made from
+  its groups (coarser, smaller numbers) → any view × any residency closed under dependencies is watertight. Positions on a grid
+  (`position_bits` 18, `geometry_position()` fma once); errors on a 16-bit log scale (2^(c/256 − 128), rounded up a step more);
+  decoded page = GPU layout {header, uvec4 per cluster, f32 positions + attribute words (octahedral snorm16 normal, half UV),
+  triangles as 3 × u8 a word}. `GeometryView::parse()` once, `read_geometry_page()` (no allocation), `select_geometry_clusters()`
+  (CPU traversal, fixed stack, bitset), `select_geometry_level()`, `validate_geometry()`, `export_geometry_gltf()`. Cook side
+  `gfx.assets.import :geometry` (geometry_cook.cpp + plain TU cluster_lod.cpp/.hpp over meshoptimizer's demo/clusterlod.h — include
+  dir `${gfx_meshoptimizer_SOURCE_DIR}/demo` added in GfxDependencies): `cook_geometry(meshes, settings, pages key, scheduler,
+  statistics)`: snap, graph a job per mesh (normal/UV attributes, UV seams protected, degenerate triangles dropped, **open borders
+  locked via vertex_lock**, **partition_size from page_bytes** so groups fit pages), monotonic enforcement, order (terminal, coarse to
+  fine, `hilbert_index_3d()` 16 bits, mesh), pages of whole groups (terminal → root pages first), dependencies, hierarchy per mesh
+  (subtree per level under a top tree, breadth first, quantized outward and checked via `geometry_child_sphere()`), pages encoded with
+  meshopt codecs + zstd/LZ4/stored a job each (same bytes on any thread count), head size predicted, footer + trailer.
+  `GeometryCookSettings` / `SceneGeometrySettings` (sidecar `scene.geometry`, even `{}`: meshes ≥ minimum_triangles 4096 become
+  `geometry/<i>` + `geometry/<i>/pages` instead of `mesh/<i>`; `SceneCookSettings::geometry/guid`). **Fixed**: derived-data cache key
+  lacked the sidecar's GUID → settings_text has `guid=` for virtual textures (AM6.1 bug: heads name derived GUIDs) and scenes with
+  geometry. Tests GeometryCookTest (10: Hilbert, validator, 240 random views × residency watertight (directed-edge balance on float
+  bits) + area 0.6–1.05, whole levels, open terrain border exact, monotonic + violations found, 1 vs 8 threads, damage, glTF export
+  read back, refusals) + SceneCookTest.LargeMeshesCookAsVirtualizedGeometryLoadedThroughAPack; mutation-checked (scratchpad
+  am71_mutate.py: monotonic, dependencies, borders). Found: clusterlod.h's default partition (16 clusters) did not fit 16 KiB pages
+  (LIMIT_EXCEEDED); a validator DFS sharing one path array reported uncovered groups; AssetReloadTest.ReadersOnOtherThreadsSeeOne
+  VersionOrAnother failed once under the full gfx_assets_tests load (20/20 alone).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2527,12 +2561,14 @@ the profiler plan is built and accepted. |
 flight, atlas pools, feedback → demand, coarse-to-fine loads on jobs, LRU leaf eviction with quarantine, retries, prefetch, mip bias
 under governor pressure; GpuSink::submitted() for shared sinks) committed (8df9c2d)**; **AM6.3 (GLSL include
 gfx/assets/virtual_texture.glsl, VirtualTextureFeedbackReadback, GpuSink::shader_index() in 16-word pool records,
-GpuTextureFlag::ARRAY, GPU sampling tests on both GPUs, sparse pools measured and not built) committed** — AM6 complete; AM7
-(virtualized geometry) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+GpuTextureFlag::ARRAY, GPU sampling tests on both GPUs, sparse pools measured and not built) committed** — AM6 complete; **AM7.1 (virtualized geometry: GGEO heads + page data with footer, clusterlod.h graphs with monotonic spheres/errors, locked open
+borders, Hilbert-ordered pages with dependencies, per-mesh hierarchies, CPU cuts, validator, glTF export, scene.geometry in
+sidecars; cache key now names the GUID) committed**; AM7.2 (geometry page provider) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2035**, 2026-12-05 (asset manager AM6.3: + 9 gfx_virtual_texture_gpu_tests (3 × 2 GPUs, sparse
+Test count at last report: **2046**, 2026-12-06 (asset manager AM7.1: + 10 GeometryCookTest, + 1 SceneCookTest; Debug 2046/2046 (664 s), Release 2046/2046 (743 s).
+Before: **2035**, 2026-12-05 (asset manager AM6.3: + 9 gfx_virtual_texture_gpu_tests (3 × 2 GPUs, sparse
 measurement × 2, the include's constants); Debug 2035/2035 (658 s), Release 2035/2035 (618 s)).
 Before: **2026**, 2026-12-05 (asset manager AM6.2: + 9 VirtualTextureProviderTest, + 1 allocation test;
 Debug 2026/2026 (662 s), Release 2026/2026 (614 s)). Before: **2016**, 2026-12-05 (asset manager AM6.1: + 8 VirtualTextureTest; Debug

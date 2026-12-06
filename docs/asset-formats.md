@@ -326,6 +326,124 @@ Shaders add `GFX_ASSETS_SHADER_INCLUDE_DIRECTORY` to their include directories a
 The sampler filters linearly with CLAMP_TO_EDGE addressing and no mip levels: filtering never leaves a slot (the border holds
 what it reads past the core). No anisotropic filtering.
 
+## Virtualized geometry (`GeometryAsset` and its page data)
+
+A virtualized geometry is a set of meshes (one material each) stored as graphs of clusters at every level of detail, streamed
+in pages. Two pack entries: its **head** (type `Geometry`, small, loaded whole as a `GeometryAsset` and kept resident while the
+geometry is used: every record a traversal reads, and the root pages' bytes — a coarse mesh in one read) and its **page data**
+(type `GeometryPages`, stored as it is and read by ranges, page by page, never loaded whole). The head names its page data; the
+pack lists no dependency between them. A scene's mesh cooked as geometry is `geometry/<mesh>` (the head, depending on the
+materials of its primitives, each once, in its material slots' order) and `geometry/<mesh>/pages` (under
+`derive_asset_guid(scene GUID, "geometry/<mesh>/pages")`); a geometry cooked alone names `GEOMETRY_PAGES_KEY`
+(`"geometry/pages"`).
+
+**Clusters and groups.** Each mesh's triangles are cut into clusters of at most `cluster triangles` triangles and as many
+vertices (16 to 256; 128 by default); clusters are grouped (about 16 a group, fewer when pages are small), each group
+simplified to about half its triangles and cut into the clusters of the next level, whose groups are simplified in turn, until
+a group cannot be simplified further (a **terminal** group). meshoptimizer's `clusterlod.h` builds the graph; group borders keep
+their vertices (no cracks between groups), open borders of the source (an edge of one triangle) are locked at every level, and
+texture seams are protected. A group's record holds the sphere and error of **its simplified version** (+infinity for a
+terminal group); a cluster's names the group it was made by simplifying (`GEOMETRY_NO_GROUP` at the finest level).
+
+**Decisions.** For a view (`GeometryLodView`: camera, `lod_scale` = cotangent × height / 2 / threshold pixels, near distance),
+a group is **coarse enough** when `geometry_lod_ok(sphere, error, view)` — error × lod_scale ≤ max(|camera − center| − radius,
+near distance) — or when its page is not resident. A cluster is drawn when its group is not coarse enough and the group it
+refines (if any) is. The cooker makes spheres and errors grow monotonically from a group to the groups made of its
+simplification (each contains, and is above, every group it was made from, with relative margins `GEOMETRY_RADIUS_MARGIN`
+2^-12 and `GEOMETRY_ERROR_MARGIN` 2^-10 against rounding), and a page needs the pages of the groups made from its groups (the
+coarser ones: smaller indices) resident first, so any view and any set of resident pages closed under dependencies draws each
+part of every surface exactly once, at one level: no holes, cracks or overlaps. Terminal groups are in the **root pages**,
+which every resident set includes.
+
+**Positions** are on a grid over the geometry's box (`position bits` per axis, 18 by default; `origin + q × step`, decoded with
+one rounding by `geometry_position()`), so a vertex shared by clusters of several levels decodes to the same float everywhere.
+
+**Order.** Groups are ordered terminal first, then level from coarse to fine, then along a 3D Hilbert curve (16 bits an axis)
+over their centers, then mesh; pages hold whole groups in that order, at most `page bytes` decoded each (128 KiB by default,
+16 KiB to 1 MiB: the slot of a GPU page pool), terminal groups in pages of their own (the root pages, the first pages).
+Page numbers are topological: a page's dependencies have smaller numbers.
+
+**Hierarchy.** Per mesh, a tree over its groups: a subtree over its terminal groups and one over each level's groups (in
+order, `hierarchy width` children a node, 4 by default, 2 to 8), joined under a top tree; nodes laid out breadth first, mesh
+after mesh (`MAXIMUM_GEOMETRY_HIERARCHY_DEPTH` 32). A child's sphere contains, and its error is at least, every group's below
+it: a traversal skips a child that is coarse enough (no group below it draws a cluster).
+
+The head, little-endian. A 128-byte header:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GGEO` |
+| 4 | u16 | version (1) |
+| 6 | u8 | hierarchy width (2 to 8) |
+| 7 | u8 | compression (`CompressionKind`: `NONE` 0, `ZSTD` 1, `LZ4` 2) |
+| 8 | u8 | attributes (`GeometryAttribute`: `NORMAL` 1, `UV0` 2) |
+| 9 | u8 | hierarchy depth (the deepest mesh's levels, 1 to 32) |
+| 10 | u16 | triangles of a cluster at most |
+| 12 | u32 | entries of the section table (7) |
+| 16 | u32 × 7 | meshes, nodes, groups, clusters, pages, root pages, dependency entries |
+| 44 | u32 | bytes a decoded page takes at most |
+| 48 | f32 × 3 | the position grid's origin |
+| 60 | f32 | the position grid's step |
+| 64 | u64 × 2 | the page data's GUID (high, low) |
+| 80 | u32 | the page data's variant |
+| 84 | u32 | reserved (0) |
+| 88 | u64 | bytes of page data (the footer and trailer included) |
+| 96 | u64 | where the footer starts in the page data |
+| 104 | 24 bytes | reserved (0) |
+
+then the section table, 16 bytes an entry — kind (u32, `GeometrySection`), flags (u32: bit 0 required; a required kind this
+build does not know is refused), offset in the head (u32), bytes (u32) — and the sections, each on a
+`GEOMETRY_SECTION_ALIGNMENT` (256-byte) boundary, in this order (any range can be bound as a storage buffer as it is):
+
+- `MESHES` (0), 64 bytes a mesh: root node, material slot, triangles of its finest level, clusters of its finest level, groups,
+  clusters, levels (u32 each), reserved (u32), its box's minimum and maximum (f32 × 3 each), reserved (8 bytes).
+- `NODES` (1), 16 × (1 + width) bytes a node: a frame — origin (f32 × 3), scale (f32) — then a child record per slot, as four
+  u32: x | y << 16, z | radius << 16 (the sphere quantized to 16 bits an axis in the frame: center = origin + q × scale, radius
+  = q × scale; centers rounded to nearest, radii rounded up until the decoded sphere contains what is below, checked with
+  `geometry_child_sphere()`), error code | count << 16 | kind << 24 (`GeometryChildKind`: `EMPTY` 0, `NODE` 1, `GROUP` 2; the
+  error on a 16-bit logarithmic scale: code c stands for 2^(c / 256 − 128), rounded up a step more, 65 535 infinite), index (a
+  node, or a group; a `GROUP` child holds one group).
+- `GROUPS` (2), 32 bytes a group: center (f32 × 3), radius (f32), error (f32, +infinity terminal), first cluster (u32), page
+  (u32), cluster count (u8) | level (u8, 0 finest) << 8 | mesh (u16) << 16.
+- `CLUSTERS` (3), 32 bytes a cluster, group after group: its culling sphere's center (f32 × 3) and radius (f32), the group it
+  refines (u32, `0xFFFFFFFF` none), its group (u32), triangles (u16), vertices (u16), reserved (u32).
+- `PAGES` (4), 48 bytes a page: offset of its stored bytes (u64: within the `ROOT_PAGES` section for a root page, within the
+  page data otherwise), bytes stored (u32), bytes encoded (u32: once decompressed), bytes decoded (u32: the GPU layout),
+  checksum (u32: low 32 bits of the XXH3-64 of the stored bytes), first group, groups, first cluster, clusters, first
+  dependency entry, dependency entries (u32 each).
+- `PAGE_DEPENDENCIES` (5): u32 page numbers, each page's after the other.
+- `ROOT_PAGES` (6): the root pages' stored bytes, one after the other.
+
+**A page as stored**: its encoded bytes, compressed alone with the head's compression, or as they are when that does not
+shrink them (stored = encoded). **Encoded**: clusters, vertices, triangles, bytes of the vertex stream (u32 each), a {vertices
+u16, triangles u16} per cluster, meshoptimizer's vertex codec over the page's vertices (stride = 12 + 4 per attribute:
+positions as u32 grid coordinates, a normal as octahedral snorm16 × 2, a texture coordinate as float16 × 2), meshoptimizer's
+index codec over the page's 32-bit indices (three a triangle, into the page's vertices). **Decoded** (`read_geometry_page()`,
+the layout GPU page pools hold; `geometry_page_layout()`): a 16-byte header {clusters, vertices, triangles, stride}, a uvec4 per
+cluster {first vertex, vertices, first triangle, triangles}, the vertices (positions as f32 × 3, then the attribute words), and
+from the next 16-byte boundary a word per triangle (three 8-bit indices into its cluster's vertices, the fourth byte 0).
+
+**The page data**: the pages that are not root pages, in page order, then the **footer** (a copy of the head) and a 24-byte
+trailer: the footer's offset (u64), its bytes (u32), the low 32 bits of its XXH3-64 (u32), magic `GGEF`, reserved (u32, 0) —
+the head can be recovered from the page data alone.
+
+`GeometryView::parse()` checks a head whole once: magic, version (0 is damage, a newer one refused as such), ranges of every
+header field, reserved fields, the section table (known sections once each, aligned, in order, within the head), counts against
+section sizes, every record's ranges (meshes' roots, nodes' children, groups' clusters and pages, clusters' groups, pages'
+groups/clusters/dependencies — dependencies before the page, listed once —, each page holding the next groups, root pages
+within their section and the others before the footer, sizes consistent and decoded sizes within the page size), the
+hierarchy a tree in breadth-first order and finite; lookups and traversals need no checks after that. `read_geometry_page()` checks a page's stored bytes (size, checksum)
+and its counts against the cluster records before decoding, without allocating. `select_geometry_clusters()` is the CPU's
+traversal (a bit per page for residency); `select_geometry_level()` the cut a whole level makes. `validate_geometry()` decodes
+every page and checks clusters' spheres against their vertices, monotonic spheres and errors after quantization (a group
+against every group it was made from, hierarchy children against what is below them, every group reached once), dependencies
+(complete and before), root pages, and the footer. `export_geometry_gltf()` writes any set of clusters as a binary glTF.
+
+**Cooking** (`cook_geometry()`, gfx::asset_import): positions snapped to the grid; each mesh's graph built on the application's
+jobs (a job a mesh), then monotonic; groups ordered and packed into pages; pages encoded and compressed a job each (the same
+bytes on any number of threads); hierarchies built and quantized; the head's size predicted (the page data's length is in it),
+the head written and copied after the pages. Packs store the page data uncompressed (its pages are compressed one by one).
+
 ## Cooked meshes (`MeshAsset`)
 
 A mesh is a 64-byte header, its submeshes, then two meshoptimizer streams (meshoptimizer 1.1: its vertex codec over the
@@ -395,7 +513,9 @@ A scene source (glTF 2.0: `.gltf`, `.glb`) cooks into several assets, all from i
 - **Its parts**, each under a GUID derived from the sidecar's: `derive_asset_guid(guid, key)` = the XXH3-128 of
   `"<guid>|<key>"` with the version bits set to 8 (RFC 9562's custom version) and the variant bits to RFC 4122's. Keys:
   `texture/<image>/<COLOR|NORMAL|DATA>` (an image once per use: color textures sRGB, normal maps BC5, the rest linear),
-  `material/<index>`, `material/default` (for primitives without one), `mesh/<index>` (its primitives as submeshes). A
+  `material/<index>`, `material/default` (for primitives without one), `mesh/<index>` (its primitives as submeshes), and for
+  meshes of at least `scene.geometry.minimum_triangles` triangles (when the sidecar asks for geometry) `geometry/<index>` and
+  `geometry/<index>/pages` instead of `mesh/<index>` (see "Virtualized geometry"), `collision/<mesh>` (collision shapes). A
   part's path in the pack is `<source path>/<key>`; its dependencies are written with it (a mesh's materials, a material's
   textures; all hard).
 - **Its contents**, under the sidecar's GUID: a `BlobAsset` of schema `blob_schema("gfx.scene.contents")`, canonical JSON
@@ -485,7 +605,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
-| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`), `geometry` (even `{}`: meshes of at least `minimum_triangles` triangles (4096) cooked as virtualized geometry, with `cluster_triangles` (16–256; 128), `position_bits` (8–24; 18), `page_bytes` (16 KiB–1 MiB; 128 KiB), `hierarchy_width` (2–8; 4), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (9), `normal_weight` and `uv_weight` (how much normals and texture coordinates count against positions when simplifying: 0 or more; 0.5)); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
 | `physics` | `scale` (multiplies a TetGen mesh's positions; 1 by default) |
 | `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
 | `virtual_texture` | a texture source cooked as a virtual texture (even `{}`): `tile_size` (64, 128 or 256; 128), `address` (`CLAMP`, `WRAP`), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (0–22; 9), `layers` (up to three `{"source": "file beside this one", "encoding", "content", "quality"}` after the source's own layer, which `cook` describes; imported linear unless their `content` is `COLOR`). Virtual textures have no variants yet (skipped with a warning) |
@@ -495,7 +615,8 @@ are required; enumerations by their enumerators' names; unknown fields are error
 
 The key is the XXH3-128 of `gfx-derived-data-1|` + the source's own XXH3-128 + the length-prefixed fingerprint of the
 importers of its kind (identifier, version, library and library version of each, in the order tried), the settings text of
-its kind (every setting, defaults included) and the variant (number, levels dropped). The entry:
+its kind (every setting, defaults included; for virtual textures and scenes cooking geometry also the sidecar's GUID, which
+the cooked heads embed through their derived GUIDs) and the variant (number, levels dropped). The entry:
 
 | Offset | Type | Field |
 |---|---|---|
