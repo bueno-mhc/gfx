@@ -91,6 +91,11 @@ if(TARGET gfx_asset_import AND (TARGET gfx_assets_physics OR TARGET gfx_assets_a
     if(TARGET gfx_assets_physics)
         list(APPEND _gfx_bridge_sources physics_bridge_test.cpp)
         list(APPEND _gfx_bridge_libraries gfx::assets_physics)
+        # World streaming's physics activator (AM8.3) in worlds the physics factory makes.
+        if(TARGET gfx_physics)
+            list(APPEND _gfx_bridge_sources world_physics_test.cpp)
+            list(APPEND _gfx_bridge_libraries gfx::physics)
+        endif()
     endif()
     if(TARGET gfx_assets_animation)
         list(APPEND _gfx_bridge_sources animation_bridge_test.cpp)

@@ -2111,6 +2111,24 @@ Original hard requirements (from the user's initial specification):
   copying a struct holding optional<struct with std::string> (make it anew). Fixed by its Release run: tests/assets/geometry_gpu_test.cpp
   waits for pages and page-table copies by time (`update_until()`, `update_until_every_copy_holds()`, UPDATE_TIME_LIMIT 60 s) — counted
   updates ran out on Intel under the full parallel suite.
+- **Asset manager AM8.3 as built (2026-12-06)** — docs/asset-manager-design.md "AM8.3 as built" (6 deviations), PERFORMANCE.md **§10**.
+  gfx.assets.physics (now `export import gfx.physics.interface`) + physics/world_activator.cpp: **`PhysicsCellActivator`**
+  (CellActivator: STATIC body per cell at `relative_position(corner, origin)`, user data = cell index; a collider per instance with
+  a PhysicsAsset shape, one an activation unit, user data `world_instance_user_data(cell, instance)` = cell << 32 | instance;
+  scaled instances (≠ 1) and missing shapes skipped + counted; deactivation one collider a unit, last first, then the body;
+  `origin` WorldPosition + `rebase()` moves the bodies; **`instance_of(body, collider)` → optional<CellInstance>** (no collider →
+  user data lookup in the physics interface; `body_cells` map); `cell_body()`, `statistics()`). **`gfx_world_simulation`**
+  (benchmarks/assets/world_simulation.cpp; `GFX_WORLD_SIMULATION_PHYSICS` when gfx::assets_physics + gfx::physics exist): seeded
+  world written straight into a pack (Hilbert order, shared assets after), ThreadPoolIoBackend + unbuffered VFS + PackAssetSource +
+  ThreadJobScheduler manager + WorldStreamer; DrawingStandIn (µs per instance) + `--physics` (reference world stepped each frame);
+  walks at `--speeds` 2/6/30/120 + `--fast-travels`, 60 Hz real time, fresh manager per scenario after an unpaced loading screen;
+  Markdown report; exit 1 on any entry into a cell not ACTIVE; **`--pumps 2`** (pump, update, pump). CTest
+  **WorldSimulation.Smoke** (label example). Measured: 0 entries at every speed, no hitch, worst frame ≤ 1 ms; **a cell = four
+  pumps** (manifest filed at a pump, published at the next; assets the same) = 66 ms at 60 Hz; two pumps a frame → 33 ms, fast
+  travel 84 → 51 ms; loading screen 49 cells in 12–35 ms; examples should pump twice. Tests PhysicsCellActivatorTest (4, in
+  gfx_assets_bridge_tests, which links gfx::physics: same hit points to the bit near the origin and a million cells away,
+  instance_of, rebase, 1 ns budget slicing, refusals); mutation-checked (scratchpad am83/mutate.py, 8). Gotcha: a mutation that
+  leaves a parameter or helper unused fails to build under -Werror (keep it used: `false && budget.expired()`).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2708,13 +2726,16 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 **AM8.1 (WorldPosition, the GWLD world and GCEL cell formats, scenes cooked into worlds with cells along a Hilbert curve and each cell's
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
-memory guard, retries, metrics) committed**; AM8.3 (physics activator + gfx_world_simulation) next; **AM9 extended by the user
+memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
+committed** — AM8 complete; AM9 next; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2093**, 2026-12-06 (asset manager AM8.2: + 15 WorldStreamerTest; Debug 2093/2093 (802 s), Release
+Test count at last report: **2098**, 2026-12-06 (asset manager AM8.3: + 4 PhysicsCellActivatorTest, + 1 WorldSimulation.Smoke;
+Debug 2098/2098 (763 s), Release 2098/2098 (754 s)).
+Before: **2093**, 2026-12-06 (asset manager AM8.2: + 15 WorldStreamerTest; Debug 2093/2093 (802 s), Release
 2091/2093 (801 s): two GPU geometry tests on Intel waited for pages by counted updates under the full load — now by time (60 s),
 then 107 × 3 under load and Debug pass).
 Before: **2078**, 2026-12-06 (asset manager AM8.1: + 4 world tests (WorldPositionTest, WorldFormatTest,

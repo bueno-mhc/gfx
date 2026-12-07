@@ -1,7 +1,7 @@
-# Performance of the physics backends (and of virtualized geometry)
+# Performance of the physics backends (and of the asset manager's streaming)
 
 [§9](#9-virtualized-geometry-asset-manager-am74-2026-12-06) records the asset manager's virtualized geometry: its formats,
-codecs, loading and traversals. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
+codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
 steps worlds against Box3D, where a step's time goes, and the optimizations that changed it. The decisions and each phase's
 full record are in [profiler-performance-design.md](profiler-performance-design.md) (phases PF0–PF6); the profiler that
 measured everything is described in the [README](../README.md#profiler) and in [architecture.md](architecture.md#10-the-profiler-and-the-physics-benchmark).
@@ -622,3 +622,42 @@ everywhere (15–25 % on the GPU).
 Reproducing: `build/release/benchmarks/assets/gfx_geometry_benchmark.exe --triangles 1000000` (about a minute; `--repetitions`,
 `--threads`, `--directory` for the pack's place), and `GFX_TEST_VALIDATION=0 build/release/tests/assets/gfx_geometry_gpu_tests.exe
 --gtest_filter=*Measured*`. CTest runs `AssetBenchmark.GeometrySmoke` (20 000 triangles).
+
+## 10. World streaming (asset manager AM8.3, 2026-12-06)
+
+`gfx_world_simulation` (benchmarks/assets) streams a seeded world from a pack on disk — 48 × 48 cells of 64 m (2 304 cells,
+14 112 assets, 73 728 instances, 348 MB cooked), load/unload radius 256/320 m, prediction 2 s, activation budget 1 ms, a drawing
+stand-in of 4 µs per instance, 4 decoding threads, unbuffered reads on the NVMe SSD — while a source walks a closed path at
+2, 6, 30 and 120 m/s and then fast-travels four times, 15 s a scenario at 60 frames a second in real time (Release, one run each;
+latencies include the loading screen's unpaced loads).
+
+**With the reference physics world** (`--physics`: every cell's collision boxes as colliders of a static body, the world stepped
+every frame), one pump a frame (pump, then the streamer's update):
+
+| Scenario | Entered not ready | Hitches (> 4 ms) | Worst frame | Update p50 / p99 | Request → ACTIVE p50 / p99 | Cells/s | MB/s | Prefetch hits | Physics step p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| walk 2 m/s | 0 | 0 | 0.16 ms | 0.006 / 0.039 ms | 8.0 / 66 ms | 0.2 | 0.0 | 3 of 3 | 0.19 ms |
+| walk 6 m/s | 0 | 0 | 0.17 ms | 0.006 / 0.151 ms | 6.2 / 89 ms | 0.9 | 0.1 | 11 of 13 | 0.18 ms |
+| walk 30 m/s | 0 | 0 | 0.82 ms | 0.008 / 0.177 ms | 66 / 69 ms | 4.7 | 0.7 | 63 of 71 | 0.25 ms |
+| walk 120 m/s | 0 | 0 | 1.00 ms | 0.020 / 0.355 ms | 66 / 99 ms | 18.9 | 2.9 | 252 of 285 | 0.42 ms |
+| 4 fast travels | 0 | 0 | 0.95 ms | 0.006 / 0.842 ms | 66 / 99 ms | 19.1 | 3.0 | 8 of 15 | 0.29 ms |
+
+Fast travel to the minimal set ACTIVE: 84 ms (4 travels). Without physics the same within noise (worst frame 0.84 ms at 120 m/s).
+
+**A cell takes four pumps.** Its manifest is filed at a pump (requests made after a pump wait for the next) and published at the
+next; its assets the same: request → ACTIVE is four frames, 66 ms at 60 Hz, whatever the IO (the loading screen, pumping without
+waiting, loads its 49 cells in 12–35 ms; the walks read 3 MB/s at most). **Pump, update, pump** (`--pumps 2`) starts the update's
+requests in the same frame: two frames.
+
+| one pump → two pumps a frame | Request → ACTIVE p50 / p99 | Fast travel | Worst frame |
+|---|---:|---:|---:|
+| walk 30 m/s | 66 / 69 → 33 / 49 ms | | 0.82 → 0.81 ms |
+| walk 120 m/s | 66 / 99 → 33 / 66 ms | | 1.00 → 0.95 ms |
+| 4 fast travels | 66 / 99 → 49 / 82 ms | 84 → 51 ms | 0.95 → 1.38 ms |
+
+At these speeds the prediction (2 s ahead) hides either: no entry into a cell not ACTIVE with one pump. A faster source, a
+shorter prediction or larger cells shorten the margin, and the second pump doubles it; the examples (AM9) pump twice.
+
+Reproducing: `build/release/benchmarks/assets/gfx_world_simulation.exe [--physics] [--pumps 2] [--report <file.md>]` (about
+80 s; `--cells`, `--cell-size`, `--speeds`, `--seconds`, `--fast-travels`, `--load-radius`, `--unload-radius`, `--budget-ms`,
+`--instance-us`, `--threads`, `--hitch-ms`, `--seed`, `--directory` for the pack's place). CTest runs `WorldSimulation.Smoke`.

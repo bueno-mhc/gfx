@@ -23,6 +23,18 @@ if(TARGET gfx_asset_import)
     gfx_deploy_runtime_dependencies(gfx_geometry_benchmark)
 endif()
 
+# World streaming end to end (AM8.3): a seeded world written into a pack on disk, streamed back by an AssetManager and a
+# WorldStreamer while a source walks at each speed and fast-travels, 60 frames a second in real time (world_simulation.cpp
+# lists its options); exit 1 when a source entered a cell before it was ACTIVE. With the physics bridge, --physics adds the
+# PhysicsCellActivator over a reference physics world (results in PERFORMANCE.md).
+add_executable(gfx_world_simulation world_simulation.cpp)
+target_link_libraries(gfx_world_simulation PRIVATE gfx::assets gfx::project_options)
+if(TARGET gfx_assets_physics AND TARGET gfx_physics)
+    target_link_libraries(gfx_world_simulation PRIVATE gfx::assets_physics gfx::physics)
+    target_compile_definitions(gfx_world_simulation PRIVATE GFX_WORLD_SIMULATION_PHYSICS)
+endif()
+gfx_deploy_runtime_dependencies(gfx_world_simulation)
+
 if(GFX_BUILD_TESTS)
     # Every benchmark, briefly: the harnesses run (any build; no timing is judged).
     add_test(NAME AssetBenchmark.Smoke
@@ -36,4 +48,13 @@ if(GFX_BUILD_TESTS)
                          --directory ${CMAKE_CURRENT_BINARY_DIR}/geometry_benchmark_data)
         set_tests_properties(AssetBenchmark.GeometrySmoke PROPERTIES LABELS example)
     endif()
+    # A small world streamed at a walk and a run, and two fast travels: no cell entered before it is ACTIVE.
+    set(_gfx_world_simulation_arguments --cells 24 --cell-size 32 --seconds 2 --speeds 6,60 --fast-travels 2
+        --load-radius 96 --unload-radius 128 --directory ${CMAKE_CURRENT_BINARY_DIR}/world_simulation_data)
+    if(TARGET gfx_assets_physics AND TARGET gfx_physics)
+        list(APPEND _gfx_world_simulation_arguments --physics)
+    endif()
+    add_test(NAME WorldSimulation.Smoke
+             COMMAND gfx_world_simulation ${_gfx_world_simulation_arguments})
+    set_tests_properties(WorldSimulation.Smoke PROPERTIES LABELS example)
 endif()

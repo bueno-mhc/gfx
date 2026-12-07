@@ -268,7 +268,7 @@ if(TARGET gfx_physics_components)
     add_library(gfx::assets_physics ALIAS gfx_assets_physics)
     target_sources(gfx_assets_physics
         PUBLIC FILE_SET public_modules TYPE CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} FILES physics/physics.cppm
-        PRIVATE physics/physics.cpp)
+        PRIVATE physics/physics.cpp physics/world_activator.cpp)
     target_compile_features(gfx_assets_physics PUBLIC cxx_std_23)
     target_link_libraries(gfx_assets_physics PUBLIC gfx::assets gfx::physics_components PRIVATE gfx::project_options)
     gfx_require_decoupled(gfx_assets_physics FORBIDDEN gfx gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools

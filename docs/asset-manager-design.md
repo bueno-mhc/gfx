@@ -2187,3 +2187,61 @@ Release) and in Debug.
    are the application's), no "frames with a cell not ready" but the count of entries into cells not ACTIVE.
 6. **Partly activated cells**: the activator contract gained "a cell dropped during its activation is deactivated by the
    activators called so far" (not in §9).
+
+### AM8.3 as built (2026-12-06): the physics activator and the world simulation
+
+**Built.** `gfx.assets.physics` (gfx::assets_physics, now also `export import gfx.physics.interface`) gained
+**`PhysicsCellActivator`** (physics/world_activator.cpp), a WorldStreamer `CellActivator`: an activated cell gets a STATIC rigid
+body at `relative_position(cell corner, origin)` (user data = the cell's index) and, one instance a unit of work within the
+activation budget, a collider per instance whose collision asset is a PhysicsAsset with a shape — pose = the instance's
+translation and rotation from the corner, material, filter and contact events from the description, user data =
+`world_instance_user_data(cell, instance)` (cell << 32 | instance). Deactivation destroys the colliders one a unit of work, last
+first, then the body. **`origin`** is a WorldPosition (physics worlds have no origin shift): positions are exact wherever the world
+is and precise near the origin; **`rebase(origin)`** moves every cell's body. **`instance_of(body, collider)`** →
+`std::optional<CellInstance>` {cell, instance} answers which instance a query's or contact's hit stands for (the physics interface
+has no lookup from a collider handle to its user data): constant time to the cell (`body_cells` map), linear in its colliders.
+`cell_body(index)`, `statistics()` {cells, colliders, created, destroyed, missing_shapes, scaled}. Refusals name every problem
+(no manager, no world, a cell size not positive and finite).
+
+**`gfx_world_simulation`** (benchmarks/assets/world_simulation.cpp; links gfx::assets, plus gfx::assets_physics and gfx::physics
+when built → `GFX_WORLD_SIMULATION_PHYSICS`): a seeded world (48 × 48 cells of 64 m by default; each cell's manifest lists 6 own
+assets, 2 shared with its 4 × 4 block and one collision box; 4 instances an asset, one of them with the collision shape) written
+straight into a pack on disk in the cooker's order — the world, each cell's manifest and own assets along a Hilbert curve, the
+shared assets after — and streamed back through `ThreadPoolIoBackend` + `VirtualFilesystem` (unbuffered) + `PackAssetSource`, an
+AssetManager on a `ThreadJobScheduler` and a WorldStreamer. Activators: `DrawingStandIn` (a few µs of work per instance) and, with
+`--physics`, the PhysicsCellActivator over a reference physics world stepped every frame. Scenarios: a closed path walked at each
+`--speeds` (2, 6, 30, 120 m/s), then `--fast-travels` blocking fast travels with a 6 m/s walk between them; each on a fresh
+manager and streamer after a loading screen (fast travel to the start, pumped without pacing), 60 frames a second in real time.
+Report (Markdown, `--report`): entries into cells not ACTIVE (the gate: exit 1 above zero), initial load, late frames, hitches (a
+frame's pump + update above `--hitch-ms` 4), worst frame, update p50/p99, activation maximum, request → LOADED and → ACTIVE p50/p99,
+cells and MB a second, prefetch hits, colliders, physics step p99, fast travels' times. **`--pumps 2`** pumps the manager again
+after the streamer's update. CTest **`WorldSimulation.Smoke`** (label example: 24 × 24 cells of 32 m, 2 s, 6 and 60 m/s, two fast
+travels, `--physics` when built).
+
+**Measured** (docs/PERFORMANCE.md §10, Release): no entry into a cell not ACTIVE at 2–120 m/s nor after fast travels, no hitch,
+worst frame ≤ 1 ms with physics; a cell takes **four pumps** from its request to ACTIVE (its manifest filed at a pump, published at
+the next; its assets the same), 66 ms at 60 Hz; pump, update, pump makes it two (33 ms) and fast travel 84 → 51 ms. The loading
+screen (unpaced) loads its ~49 cells in 12–35 ms: IO is far from the limit (3 MB/s at 120 m/s).
+
+**Tests.** `PhysicsCellActivatorTest` (4, in gfx_assets_bridge_tests, which links gfx::physics when built: reference physics
+worlds): colliders at their instances relative to the origin — the same world near the origin and a million cells away gives the
+same hit points to the bit, the rotated box's corner hit, drawn-only / scaled / missing-shape instances skipped and counted,
+`instance_of()` for every hit, everything removed when the source leaves; rebase moves every cell's body; a 1 ns budget makes one
+collider an update while activating and destroys one an update while deactivating; refusals (3 problems at once).
+**Mutation-checked** (scratchpad am83/mutate.py): activation budget ignored, absolute positions, scaled instances kept, rebase
+ignored, deactivation doing nothing, rotation ignored, instances recorded wrong, deactivation not sliced — each caught.
+
+**Deviations** (for validation):
+
+1. **Instances with a scale other than 1 get no collider** (counted in `statistics().scaled`): the physics library's shapes are
+   not scaled; cooking scaled shapes per instance would be a cooker change (a shape per scale) left for when a scene needs it.
+2. **The physics world is not shifted**: `rebase()` moves the activator's static bodies; dynamic bodies, joints and the rest of
+   the application's physics are the application's to move (the physics interface has no origin shift).
+3. **`instance_of()` added** (not in §9): without it a hit's instance can only be found through `Collider::description()`, which
+   needs the Collider object only the activator holds.
+4. **The simulation writes its world straight into a pack** (WorldDescription/WorldCellDescription and PackWriter) instead of
+   cooking a scene: the cook path is AM8.1's (tested there); a seeded generator scales to thousands of cells in a second.
+5. **The simulation's physics is the reference backend** on the frame's thread (the project's default, GPU XPBD, needs a device:
+   the windowed combined example of AM9 runs it); its drawing activator is a stand-in (no renderer: AM9's examples draw).
+6. **No baseline gate yet**: the per-machine baseline with the 5 % median gate (§11) comes with AM10's profiling; the report and
+   the zero-entries gate exist.
