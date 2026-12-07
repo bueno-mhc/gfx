@@ -134,6 +134,30 @@ TEST_P(FileWatcherTest, ChangesAreReportedOnceTheySettle)
     }
 }
 
+TEST_P(FileWatcherTest, QuickEditsOfTheSameSizeAreEachReported)
+{
+    // Edits of one size within a second (an example's script, an editor saving twice): each reported once it settled. With
+    // std::filesystem::last_write_time (whole seconds on MinGW) the second and third looked like the first and were missed.
+    const ScratchDirectory directory{scratch_name()};
+    const std::filesystem::path root = directory.path();
+    write_text(root / "settings.json", "0.6");
+    FileWatcher watcher{{.directories = {utf8(root)}, .settle = 50ms, .scan_interval = 20ms, .native = GetParam()}};
+    std::vector<std::string> changed;
+    for (const std::string_view text : {"2.5", "0.6", "2.5"})
+    {
+        write_text(root / "settings.json", text);
+        const std::size_t before = changed.size();
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (changed.size() == before && std::chrono::steady_clock::now() < deadline)
+        {
+            watcher.poll(changed);
+            std::this_thread::sleep_for(5ms);
+        }
+        ASSERT_EQ(changed.size(), before + 1) << "the edit to '" << text << "' was not reported";
+    }
+    EXPECT_EQ(changed, std::vector<std::string>(3, watched_path(root / "settings.json")));
+}
+
 TEST(FileWatcherTest, DirectoriesThatDoNotExistAreRefused)
 {
     const ScratchDirectory directory{scratch_name()};

@@ -34,8 +34,11 @@ target_sources(gfx_core
             binary.cppm
             # A small process-wide log (severity, origin, text) with replaceable sinks; imported on its own.
             log.cppm
+            # A file's last write time (finest unit) and size, for the hot reloads' watchers; imported on its own.
+            file_stamp.cppm
     PRIVATE
         errors.cpp
+        file_stamp_native.cpp   # plain translation unit: <windows.h> cannot share one with modules
         jobs.cpp
         log.cpp
         math_kernels.cpp        # plain translation unit: SIMDe's headers cannot share one with import std

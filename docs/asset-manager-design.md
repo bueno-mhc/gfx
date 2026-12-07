@@ -2245,3 +2245,84 @@ ignored, deactivation doing nothing, rotation ignored, instances recorded wrong,
    the windowed combined example of AM9 runs it); its drawing activator is a stand-in (no renderer: AM9's examples draw).
 6. **No baseline gate yet**: the per-machine baseline with the 5 % median gate (§11) comes with AM10's profiling; the report and
    the zero-entries gate exist.
+
+### AM9 plan (2026-12-06): six committed sub-steps
+
+AM9 grew with the user's request (§15: an example per technique and one combining them with physics), so it is built and
+committed in six sub-steps. Every example is a windowed program in `examples/assets/` with a metrics HUD (gfx::ui), launch.json
+configurations (Debug, and Release without a debugger), a scripted run under CTest with the validation layers on each GPU
+(`--device`), and frames that pump the manager twice (pump, update, pump: PERFORMANCE.md §10). Their content is **generated
+and cooked by the example on its first run** — sources and sidecars written into `<build>/examples/assets/<example>_content/`,
+cooked by `AssetCooker` through a derived-data cache into a pack beside them (later runs find everything cached) — so no large
+binary file enters the repository, and the cooker, the sidecars and the packs are part of what each example shows.
+
+1. **AM9.1 The examples' framework and the asset manager's basics**: `examples/assets/common/` — options, platform window,
+   instance and device (graphics, compute and transfer queues), swapchain, depth, frame pacing, UI and HUD, a camera rig,
+   scripted frames, captures, validation messages failing the run; content helpers (generated sources, sidecars, cooking into a
+   pack, mounting); a mesh renderer drawing cooked meshes, materials and textures from the asset manager's GPU buffers by
+   vertex pulling. **`gfx_asset_basics_example`**: typed loads of a cooked scene's meshes, materials and textures uploaded through
+   `GraphicsGpuSink`; a bundle loaded with a progress bar; hot reload (`AssetHotReloader`) of a source the script edits while
+   the example runs, the new version drawn behind the same handles.
+2. **AM9.2 `gfx_virtual_texture_example`**: a terrain sampled from a large virtual texture cooked from a procedural tiled
+   source; feedback read back, page-table copies, residency and mip bias under memory pressure in the HUD.
+3. **AM9.3 `gfx_virtual_geometry_example`**: a large cluster-LOD mesh streamed into the geometry pool and drawn from it; the
+   LOD cut, pages and residency in the HUD.
+4. **AM9.4 `gfx_world_streaming_example`**: a cooked world of cells streamed around a moving camera; cell states, fast
+   travel and the memory guard in the HUD.
+5. **AM9.5 `gfx_asset_world_example`**: the three combined, with physics and collisions on the project's default physics
+   backend (GPU XPBD on the example's device): streamed cells' collision shapes through `PhysicsCellActivator`, dynamic bodies
+   falling onto and colliding with the streamed world.
+6. **AM9.6 Migration**: §10's loaders moved to the asset manager, the lint, `docs/asset-migration.md`.
+
+### AM9.1 as built (2026-12-06)
+
+**The examples' framework** (`examples/assets/common/`, compiled into each program as the sandbox's modules are):
+`asset_examples.application` — `ExampleOptions` (`--backend`, `--device`, `--frames`, `--validation`, `--script`, `--capture`,
+`--capture-frame`, `--content`, `--regenerate`; the rest left to the example), `ExampleApplication` (platform window, Vulkan
+device with a graphics and a transfer queue — a compute queue on request —, `WindowSwapchain`, `FrameTimeline` and
+`FrameCommandPools` for two frames in flight, a reversed-depth D32 buffer, the UI over the scene in a second pass, an orbit
+camera and a fly camera on F, captures to PPM, validation messages counted, `ScriptChecks`) driving an example's callbacks
+(update with the UI frame, prepare, draw in the scene pass, finish, synchronize: the submission's timeline waits and signals);
+`ExampleSkipped` → exit 77 for a GPU index the machine does not have. `asset_examples.content` — `encode_png()` (stored
+deflate), `write_file()`, `write_sidecar()` (format_meta), generated meshes (box, plane, sphere, torus) and materials,
+`gltf_text()` (one buffer as a base64 data URI, images by URI beside the scene), `cook_pack()` (AssetCooker through a
+DerivedDataCache, then write_asset_pack) and `MountedPack` (ThreadPoolIoBackend, VirtualFilesystem with the pack mounted
+unbuffered, PackAssetSource). `asset_examples.mesh_renderer` — `MeshRenderer` draws a cooked `MeshAsset` from the buffers the
+manager uploaded: the vertex shader pulls the interleaved cooked vertices from the vertex buffer's bindless index
+(`GpuSink::shader_index()`), whatever attributes the cooker kept (a layout word: stride, normal and UV0 offsets; octahedral
+normals, half UVs), the index buffer bound from `GraphicsGpuSink::buffer()`, one draw per submesh with its material's factor
+and base color texture (`drawn_material()`/`drawn_materials()` resolve READY materials and textures through the manager);
+push constants 128 bytes.
+
+**`gfx_asset_basics_example`** (`examples/assets/basics/`): on its first run (or `--regenerate`, or another content version)
+it writes `source/` — `scene.gltf` (ground, crate, ball, ring; four materials, two textured by `textures/checker.png` and
+`textures/crate.png`), `textures/logo.png` and `settings.json`, each with its sidecar (fixed GUIDs; textures BC7 FAST) — and
+cooks them into `basics.gfxpack` through `cache/` (13 assets, 125 KiB; 1.4 s cold in Debug, 10 ms from the cache). An
+AssetManager on a ThreadJobScheduler with a GraphicsGpuSink on the transfer queue loads typed requests (the meshes by
+`derive_asset_guid(scene, "mesh/<i>")`, their materials and textures following as dependencies; the standalone texture; the
+crate's texture; the settings blob) and a bundle of all thirteen, whose progress the HUD shows; the logo texture is drawn on
+a second crate with a material made in code; the ring spins at the settings' `spin`. An `AssetHotReloader` watches `source/`
+(patch packs in `patches/`): an edited file is cooked again and its new version replaces the old one behind the same handles.
+Frames: pump, the reloader's poll, pump; the submission waits for `uploads_wait()`. `--script`: everything READY (24–550 ms),
+the bundle without failures, the meshes' buffers, then repaints the crate's PNG and changes the settings' spin from the
+example — each reload event with the same handle, new texels / the new spin — and puts both back (15 checks). CTest
+`AssetBasicsExample.Device{0,1}` (`--script --validation`, content per GPU in `basics_content_test_device<N>`, exit 77
+without that GPU); launch configurations "gfx: Asset basics example" (Debug, validation) and "(Release, no debugger)".
+
+Deviations and findings:
+1. **The file watcher missed quick edits — fixed in core**: on MinGW `std::filesystem::last_write_time` has whole seconds
+   (libstdc++ reads `_wstat64`), so the second of two same-size edits within a second looked unchanged; the script's second
+   settings edit was missed on the Intel GPU (frames fast enough to edit within a second). New module **`gfx.core.file_stamp`**
+   (`FileStamp {time, size}`, `file_stamp(path)`: `GetFileAttributesExW` 100 ns, `stat` nanoseconds elsewhere) used by the
+   asset FileWatcher, the animation library's hot reload and the Vulkan shader hot reload (all three compared whole seconds).
+   Tests FileStampTest, FileWatcherTest/{NATIVE,SCANS}.QuickEditsOfTheSameSizeAreEachReported; detector
+   `StandardLibraryDefect.LastWriteTimeHasWholeSeconds` (CLAUDE.md §6 defect 19).
+2. **Reclamation counts pumps**: an application pumping twice a frame sets `reclamation_frames` to twice the frames it keeps
+   in flight plus one (the example: 6), or a replaced version's GPU objects could be released while a frame still draws them.
+3. **Scene nodes place nothing** outside world cooking (AM5.1 cooks meshes, not node transforms): the example places its
+   meshes itself.
+4. **Frame rates not measured**: the workstation was locked during the session (presentations stall at ~3 a second for every
+   windowed example, the existing ones included); the scripted runs pass at any rate.
+5. **A storage test waited by a count of pumps**: `AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks` ran
+   out of its 100 000 pumps once in the full Release suite (its reads run on the IO backend's threads); it now waits by time
+   (`pump_until_time()`, 60 s, in the tests' support module).

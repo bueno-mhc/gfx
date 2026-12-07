@@ -9,6 +9,7 @@ module;
 module gfx.animation.system;
 
 import std;
+import gfx.core.file_stamp;
 import gfx.core.handles;
 import gfx.core.jobs;
 import gfx.core.log;
@@ -76,7 +77,7 @@ struct AnimationLibrary::Storage
     struct WatchedFile
     {
         std::filesystem::path path{};
-        std::filesystem::file_time_type written{};
+        std::optional<FileStamp> written{};
         AssetContents contents{};
     };
     std::vector<WatchedFile> watched{};
@@ -159,9 +160,7 @@ AnimationLibrary::add_asset_file(const std::filesystem::path& path) -> AssetCont
     // Read, added, remembered with its time of writing.
     const std::vector<std::byte> bytes = load_asset_file(path);
     AssetContents contents = add_asset(bytes);
-    std::error_code error;
-    const std::filesystem::file_time_type written = std::filesystem::last_write_time(path, error);
-    m_storage->watched.push_back({.path = path, .written = error ? std::filesystem::file_time_type{} : written, .contents = contents});
+    m_storage->watched.push_back({.path = path, .written = file_stamp(path), .contents = contents});
     return contents;
 }
 
@@ -177,9 +176,8 @@ AnimationLibrary::poll_changes() -> std::vector<AssetReload>
     for (Storage::WatchedFile& file : storage.watched)
     {
         // Only files written since they were read.
-        std::error_code error;
-        const std::filesystem::file_time_type written = std::filesystem::last_write_time(file.path, error);
-        if (error || written == file.written)
+        const std::optional<FileStamp> written = file_stamp(file.path);
+        if (!written || written == file.written)
         {
             continue;
         }

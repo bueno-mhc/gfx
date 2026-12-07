@@ -769,7 +769,8 @@ TEST(AssetPackSourceTest, TheManagerLoadsFromMountedPacksAndFailsDamagedChunks)
     AssetReference<TestNumber> broken = manager.request<TestNumber>(guid(900));
     AssetReference<TestNumber> missing = manager.request<TestNumber>(guid(901));
     std::uint64_t frame = 0;
-    gfx::tests::pump_until(manager, frame, [&] { return manager.statistics().ready + manager.statistics().failed == 502; }, 100000);
+    // Waited for by time: the reads run on the IO backend's threads (100 000 pumps ran out once under a full parallel suite).
+    gfx::tests::pump_until_time(manager, frame, [&] { return manager.statistics().ready + manager.statistics().failed == 502; });
     for (std::uint64_t number = 0; number < 500; ++number)
     {
         ASSERT_EQ(manager.get(references[number]).value, 1000 + number);

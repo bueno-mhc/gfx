@@ -360,6 +360,29 @@ pump_until(gfx::assets::AssetManager& manager,
     return pumped;
 }
 
+/// @brief Pumps @p manager until @p done() or @p limit of wall time passed; returns the frames pumped. For waits on real IO
+///        and jobs (asynchronous sources, thread pools): a count of pumps runs out sooner when the machine is loaded.
+template<class Done>
+auto
+pump_until_time(gfx::assets::AssetManager& manager,
+                std::uint64_t& frame,
+                Done&& done,
+                std::chrono::milliseconds limit = std::chrono::seconds{60}) -> std::uint32_t
+{
+    const auto end = std::chrono::steady_clock::now() + limit;
+    std::uint32_t pumped = 0;
+    while (!done() && std::chrono::steady_clock::now() < end)
+    {
+        manager.pump(++frame);
+        ++pumped;
+        if (!done())
+        {
+            std::this_thread::yield();
+        }
+    }
+    return pumped;
+}
+
 /// @brief The bytes of @p text.
 inline auto
 text_bytes(std::string_view text) -> std::vector<std::byte>

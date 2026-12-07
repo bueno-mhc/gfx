@@ -34,3 +34,10 @@ endif()
 if(GFX_BACKEND_VULKAN AND TARGET gfx_ui_platform AND TARGET gfx_ui_atlas_builder AND TARGET gfx_physics AND TARGET gfx_camera)
     add_subdirectory(physics_sandbox)
 endif()
+
+# The asset manager's examples: content cooked into packs on their first run, streamed through the asset manager and
+# drawn with Vulkan, with a HUD (assets + graphics + platform + UI + camera, with the asset cooker and the UI's atlas tool).
+if(GFX_BACKEND_VULKAN AND TARGET gfx_ui_platform AND TARGET gfx_ui_atlas_builder AND TARGET gfx_camera AND TARGET gfx_assets_graphics
+   AND TARGET gfx_asset_import)
+    add_subdirectory(assets)
+endif()

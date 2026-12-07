@@ -10,6 +10,7 @@ module;
 module gfx.backends.vulkan;
 
 import std;
+import gfx.core.file_stamp;
 import gfx.enums;
 import gfx.errors;
 import gfx.handles;
@@ -194,11 +195,11 @@ protected:
 // Shader modules
 // ---------------------------------------------------------------------------------------------------
 
-/// @brief A file a shader module watches, with its modification time when last read.
+/// @brief A file a shader module watches, with its stamp (write time and size) when last read.
 struct WatchedFile
 {
     std::filesystem::path path;
-    std::filesystem::file_time_type time;
+    std::optional<FileStamp> stamp;
 };
 
 /// @brief Compiled shader code with its reflected layout. In Debug builds a module with a source path
@@ -383,13 +384,12 @@ VulkanShaderModule::create_native(std::span<const std::uint32_t> spirv)
 void
 VulkanShaderModule::watch(const std::vector<std::string>& included_files)
 {
-    // The source and what it includes, with their current modification times.
+    // The source and what it includes, with their current stamps.
     m_watched.clear();
-    std::error_code error;
-    m_watched.push_back({.path = m_source_path, .time = std::filesystem::last_write_time(m_source_path, error)});
+    m_watched.push_back({.path = m_source_path, .stamp = file_stamp(m_source_path)});
     for (const std::string& file : included_files)
     {
-        m_watched.push_back({.path = file, .time = std::filesystem::last_write_time(file, error)});
+        m_watched.push_back({.path = file, .stamp = file_stamp(file)});
     }
 }
 
@@ -453,8 +453,7 @@ VulkanShaderModule::reload_if_changed() -> std::optional<ShaderReload>
             const std::vector<std::string> files = shader_dependencies(description_of(source));
             for (const std::string& file : files)
             {
-                std::error_code error;
-                m_watched.push_back({.path = file, .time = std::filesystem::last_write_time(file, error)});
+                m_watched.push_back({.path = file, .stamp = file_stamp(file)});
             }
         }
         catch (const Error&)
@@ -467,11 +466,10 @@ VulkanShaderModule::reload_if_changed() -> std::optional<ShaderReload>
     bool changed = false;
     for (WatchedFile& file : m_watched)
     {
-        std::error_code error;
-        const std::filesystem::file_time_type time = std::filesystem::last_write_time(file.path, error);
-        if (!error && time != file.time)
+        const std::optional<FileStamp> stamp = file_stamp(file.path);
+        if (stamp && stamp != file.stamp)
         {
-            file.time = time;
+            file.stamp = stamp;
             changed = true;
         }
     }

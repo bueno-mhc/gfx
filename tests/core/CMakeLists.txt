@@ -10,6 +10,7 @@ gfx_add_test(gfx_core_tests
         jobs_test.cpp
         binary_test.cpp
         log_test.cpp
+        file_stamp_test.cpp
     LIBRARIES gfx::core)
 
 add_subdirectory(slot_table)

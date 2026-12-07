@@ -1976,6 +1976,20 @@ build/release/examples/physics_sandbox/gfx_animation_example.exe --characters 20
 build/release/examples/physics_sandbox/gfx_animation_example.exe --scene street
 ```
 
+`examples/assets` holds the asset manager's examples, each a window with a HUD over content it generates and cooks on its
+first run (sources and `.meta` sidecars written into `build/<config>/examples/assets/<example>_content/source`, cooked through
+a derived-data cache into a pack beside them, the pack mounted and streamed through an `AssetManager`). The **basics example**
+(`gfx_asset_basics_example`) loads a cooked glTF scene's meshes, materials and textures, a texture and a JSON blob by GUID —
+typed requests, and a bundle whose progress the HUD shows — uploads them through a `GraphicsGpuSink` on the transfer queue and
+draws the meshes straight from the uploaded buffers (vertex pulling); an `AssetHotReloader` watches the sources: edit a PNG or
+`settings.json` while it runs and the new version replaces the old one behind the same handles. `--script` edits them itself
+and checks each reload; CTest runs it on both GPUs (`AssetBasicsExample.Device0`, `.Device1`); launch configurations "gfx:
+Asset basics example" and "gfx: Asset basics example (Release, no debugger)".
+
+```bash
+build/debug/examples/assets/gfx_asset_basics_example.exe --validation
+```
+
 ## Requirements (Windows)
 
 | Tool | Version verified | Notes |
@@ -2071,6 +2085,8 @@ gfx/
 ├── examples/physics_sandbox/  every library in one window: a physics world (Box3D, the reference or the GPU backend)
 │                              drawn with Vulkan, nine scenes, interaction, live controls, debug views, a panel; and the
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
+├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
+│                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,

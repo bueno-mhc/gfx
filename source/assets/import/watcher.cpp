@@ -7,6 +7,7 @@ module;
 module gfx.assets.import;
 
 import std;
+import gfx.core.file_stamp;
 import gfx.assets.enums;
 
 namespace gfx::assets
@@ -17,14 +18,9 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
-/// What a scan or a notification knows of a file.
-struct Known
-{
-    std::filesystem::file_time_type time{};
-    std::uintmax_t size = 0;
-
-    auto operator==(const Known&) const -> bool = default;
-};
+/// What a scan or a notification knows of a file: its write time (the platform's finest unit) and size (gfx::FileStamp;
+/// std::filesystem::last_write_time has whole seconds on MinGW, and a file written twice in a second looked unchanged).
+using Known = FileStamp;
 
 [[nodiscard]] auto
 utf8(const std::filesystem::path& path) -> std::string
@@ -104,10 +100,9 @@ struct FileWatcher::State
             {
                 continue;
             }
-            const Known file{.time = entry->last_write_time(file_error), .size = entry->file_size(file_error)};
-            if (!file_error)
+            if (const std::optional<Known> file = file_stamp(entry->path()))
             {
-                fresh.emplace(watched_path(entry->path()), file);
+                fresh.emplace(watched_path(entry->path()), *file);
             }
         }
         for (const auto& [path, file] : fresh)
@@ -161,7 +156,7 @@ struct FileWatcher::State
         }
         if (std::filesystem::is_regular_file(status))
         {
-            const Known now_known{.time = std::filesystem::last_write_time(file, error), .size = std::filesystem::file_size(file, error)};
+            const Known now_known = file_stamp(file).value_or(Known{});
             const auto found = known.find(path);
             if (found != known.end() && found->second == now_known && !unsettled.contains(path))
             {

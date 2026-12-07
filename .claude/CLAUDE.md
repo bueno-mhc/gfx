@@ -2129,6 +2129,38 @@ Original hard requirements (from the user's initial specification):
   gfx_assets_bridge_tests, which links gfx::physics: same hit points to the bit near the origin and a million cells away,
   instance_of, rebase, 1 ns budget slicing, refusals); mutation-checked (scratchpad am83/mutate.py, 8). Gotcha: a mutation that
   leaves a parameter or helper unused fails to build under -Werror (keep it used: `false && budget.expired()`).
+- **Asset manager AM9.1 as built (2026-12-06)** — docs/asset-manager-design.md "AM9 plan" + "AM9.1 as built" (4 deviations). AM9 is
+  six committed sub-steps (9.1 framework + basics, 9.2 virtual texturing, 9.3 virtual geometry, 9.4 world streaming, 9.5 all
+  combined + GPU XPBD physics + collisions, 9.6 loaders' migration). **`examples/assets/`** (examples/CMakeLists adds it when
+  gfx_ui_platform, gfx_ui_atlas_builder, gfx_camera, gfx_assets_graphics and gfx_asset_import exist; each program compiles the
+  common modules itself): `common/application.cppm/.cpp` (module asset_examples.application: ExampleOptions + parse/take_option/
+  take_flag, ScriptChecks, ExampleDescription {title, size, font, font_size, compute_queue, orbit, fly_speed, keys},
+  ExampleFrame, ExampleCallbacks {update(frame, UiFrame&) → bool, prepare, draw(RenderingCommands&), finish, synchronize(waits,
+  signals), submitted}, ExampleApplication (window, device GRAPHICS + TRANSFER (+ COMPUTE), WindowSwapchain, FrameTimeline/
+  FrameCommandPools 2 in flight, D32 reversed depth, UI pass LOADing the scene's image, orbit/fly camera (RMB turn, MMB pan,
+  wheel, F, WASD QE), capture → PPM, validation messages counted → exit 1), **ExampleSkipped** → main returns 77,
+  write_ppm), `common/content.cppm/.cpp` (asset_examples.content: encode_png (stored deflate), write_file, write_sidecar,
+  path_text, GeneratedMesh/GeneratedMaterial, box/plane/sphere/torus_mesh, gltf_text (base64 data-URI buffer, images by URI),
+  CookReport, cooker_description, cook_pack (AssetCooker + DerivedDataCache → write_asset_pack), MountedPack (ThreadPoolIoBackend
+  + VirtualFilesystem unbuffered + PackAssetSource)), `common/mesh_renderer.cppm/.cpp` + `common/shaders/mesh.vert/.frag`
+  (module asset_examples.shaders via gfx_add_shaders; MeshRenderer: vertex pulling from the MeshAsset's vertex buffer bindless
+  index (sink.shader_index), layout word = stride words | normal word << 8 | UV0 word << 16 (0xFF none), octahedral normals,
+  unpackHalf2x16 UVs, index buffer from GraphicsGpuSink::buffer(), one draw per submesh, push 128 B {mvp, orientation, color,
+  light, vertex buffer, layout, texture, sampler | 0x10000 encode sRGB}; drawn_material()/drawn_materials()), UI atlas
+  `example_font` (EMBED MODULE asset_examples.font). **`gfx_asset_basics_example`** (basics/basics_example.cpp; content in
+  `<build>/examples/assets/basics_content/{source,cache,patches,basics.gfxpack,content_version.txt}`, compile definition
+  GFX_ASSET_EXAMPLE_CONTENT): scene.gltf (ground/crate/ball/ring, checker.png + crate.png), logo.png, settings.json with fixed
+  GUIDs (5b0f3a8e-…-0a7b2c9d4e01..03), textures BC7 FAST; typed requests + bundle of 13 + AssetHotReloader on source/; frames
+  pump → poll → pump; reclamation_frames 6 (pumps, not frames); --script: READY, bundle, buffers, repaint crate.png → reload
+  event (same handle, texels changed) → restore, settings spin 2.5 → restore (15 checks). CTest `AssetBasicsExample.Device{0,1}`
+  (`--script --validation`, content per GPU, SKIP_RETURN_CODE 77, TIMEOUT 900); launch "gfx: Asset basics example" (Debug) and
+  "(Release, no debugger)" + task "gfx: Build Release (asset basics example)". **Found + fixed**: MinGW
+  `std::filesystem::last_write_time` = whole seconds → the FileWatcher (and the animation and Vulkan shader hot reloads)
+  missed a second same-size edit within a second → **`gfx.core.file_stamp`** (`FileStamp {time, size}`, `file_stamp(path)`
+  noexcept → optional; plain TU file_stamp_native.cpp: GetFileAttributesExW / stat st_mtim) used by all three (§6 defect 19).
+  Tests FileStampTest (gfx_core_tests), FileWatcherTest/{NATIVE,SCANS}.QuickEditsOfTheSameSizeAreEachReported. Gotchas: the
+  workstation was locked (LogonUI.exe): every windowed example presents ~3 frames a second (scripted runs still pass); probe
+  executables built in the scratchpad must be moved under build/ before running (never run from %TEMP%).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2520,6 +2552,13 @@ Original hard requirements (from the user's initial specification):
    `CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto` (tests/toolchain/defects/jump_threading_loop_entered_by_goto.cpp,
    built at -O2 in every configuration; exits 0 while the rows read back wrong).
 
+19. **MinGW: `std::filesystem::last_write_time` has whole seconds** (libstdc++ reads it through `_wstat64`, `st_mtime`): a file
+   written twice within a second with the same size looks unchanged — the asset FileWatcher missed the AM9.1 basics example's
+   second settings edit (found 2026-12-06), and the animation and Vulkan shader hot reloads compared the same way. Workaround:
+   `gfx::file_stamp()` (`gfx.core.file_stamp`: GetFileAttributesExW, 100 ns). Detector:
+   `StandardLibraryDefect.LastWriteTimeHasWholeSeconds` (tests/toolchain/defects/last_write_time_whole_seconds.cpp: three writes
+   20 ms apart; exits 0 while every time read is a whole second).
+
 ## 7. Repository layout (current)
 
 ```
@@ -2727,13 +2766,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; AM9 next; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed** — AM9.2 next; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2098**, 2026-12-06 (asset manager AM8.3: + 4 PhysicsCellActivatorTest, + 1 WorldSimulation.Smoke;
+Test count at last report: **2104**, 2026-12-07 (asset manager AM9.1: + 1 FileStampTest, + 2 FileWatcherTest QuickEdits, + 1 StandardLibraryDefect detector, + 2 AssetBasicsExample; Debug 2104/2104 (793 s), Release 2103/2104 (747 s): AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks ran out of its 100 000 pumps once under the full load (20/20 alone) — now waits by time (pump_until_time, 60 s), then the 370 asset tests pass in both trees).
+Before: **2098**, 2026-12-06 (asset manager AM8.3: + 4 PhysicsCellActivatorTest, + 1 WorldSimulation.Smoke;
 Debug 2098/2098 (763 s), Release 2098/2098 (754 s)).
 Before: **2093**, 2026-12-06 (asset manager AM8.2: + 15 WorldStreamerTest; Debug 2093/2093 (802 s), Release
 2091/2093 (801 s): two GPU geometry tests on Intel waited for pages by counted updates under the full load — now by time (60 s),

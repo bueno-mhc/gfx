@@ -15,6 +15,15 @@ set_target_properties(gfx_toolchain_defect_jump_threading PROPERTIES CXX_SCAN_FO
 target_compile_options(gfx_toolchain_defect_jump_threading PRIVATE -O2)
 add_test(NAME CompilerDefect.JumpThreadingMiscompilesALoopEnteredByAGoto COMMAND gfx_toolchain_defect_jump_threading)
 
+# MinGW's libstdc++ reads std::filesystem::last_write_time through _wstat64, in whole seconds: a file written twice within a
+# second with the same size looks unchanged. The program exits 0 while every write time it reads is a whole second.
+# Workaround: gfx::file_stamp (source/core/file_stamp.cppm) in the hot reloads' watchers (assets, animation, shaders).
+add_executable(gfx_toolchain_defect_last_write_time last_write_time_whole_seconds.cpp)
+target_compile_features(gfx_toolchain_defect_last_write_time PRIVATE cxx_std_23)
+set_target_properties(gfx_toolchain_defect_last_write_time PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+add_test(NAME StandardLibraryDefect.LastWriteTimeHasWholeSeconds COMMAND gfx_toolchain_defect_last_write_time
+         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
 # Workaround: -Wl,--allow-multiple-definition in cmake/GfxProjectOptions.cmake.
 gfx_add_compilation_failure_test(ImportStdDuplicatesStaticLocals
     SOURCES import_std_first_formatter.cpp import_std_second_formatter.cpp
