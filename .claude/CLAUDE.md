@@ -2048,6 +2048,35 @@ Original hard requirements (from the user's initial specification):
   2-wide 15–25 % slower (~10/30 µs a pass) → **4-wide kept**. Found: page-table copies lag RESIDENT when updates outrun the GPU (Release
   loops: writes wait for staging) — wait until every copy holds the pages. Gotchas: GNU sed and the Write tool leave LF (convert to
   CRLF); measurements' feedback marks need a frame per traversal.
+- **Asset manager AM8.1 as built (2026-12-06)** — docs/asset-manager-design.md "AM8.1 as built" (6 deviations), docs/asset-formats.md
+  "Worlds". AM8 split: **8.1** positions/formats/cooking/pack order/seeks report; **8.2** streaming runtime (sources, policy, cell
+  states, time-sliced activation, fast travel, cancel/reverse, persistence hook, memory guard); **8.3** physics activator +
+  `gfx_world_simulation`. Runtime `gfx.assets.types :world` (types/world.cppm/.cpp, **export-imports gfx.core.math** for Vector3):
+  `WorldPosition` {int64 cell × 3, float offset ∈ [0, size)} + world_position(meters | cell, local) / normalized / translated /
+  world_difference (cells in integers, offsets in doubles) / relative_position → Vector3 / constexpr world_cell(); a remainder rounding
+  to the size becomes the next cell's corner. `WorldAsset` (`GWLD`: 64-B header {version, cell size, layers, cells, name bytes, min/max
+  cell i32 = exactly the cells'}, layers 16 B {name offset/length, first cell, count; contiguous, in order}, cells 64 B {x, z, layer,
+  flags 0, manifest GUID, bounds relative to the corner, assets, instances}, names) and `WorldCellAsset` (`GCEL`: 64-B header, assets 24 B
+  {GUID, variant, WorldCellAssetFlag SHARED}, instances 48 B {asset, collision or WORLD_NO_ASSET, translation from the corner, unit
+  rotation ±1e-3, scale}); parse() checks all (newer version → **UNSUPPORTED_VERSION**; duplicates per layer via a sorted key list in
+  try/catch → OUT_OF_MEMORY); writers deterministic, refuse (DECODE_FAILED) what parse refuses; `world_cell_key()` "cell/<layer>/<x>/<z>".
+  Constants WORLD_* (type names "World"/"WorldCell", version 1, CELL_SIZE 128, DEFAULT_LAYER "default", KEY "world", NO_ASSET) and
+  MAXIMUM_WORLD_* (layers 64, name 255 B, cells 2^22, cell assets 2^16, instances 2^20, coordinate 2^30 − 1). Cooking: import/world_cook.cpp
+  **`cook_scene_world()`** (called by cook_scene() when `SceneCookSettings::world` = `SceneWorldSettings{cell_size, layer}`; sidecar
+  `scene.world` even `{}`, settings text with the GUID): node poses composed in doubles (cycle/missing parent/non-finite/zero rotation →
+  INVALID_CONTENT; non-uniform parent scale kept per axis), instance = node with a mesh, cell = floor(center of the mesh box's 8 placed
+  corners / size), draws mesh/<i> or geometry/<i>, collides with collision/<i>; cells by `hilbert_index()` over their range; manifests
+  (assets in first-use order, SHARED when listed by ≥ 2 cells, bounds rounded outward) + `world` part; **pack orders**
+  (`CookedSceneAsset::pack_order`, `CookedAsset::pack_order`): world 0, manifest of rank r `(r+1)<<32`, its own needs `| k` (DFS through
+  dependencies + geometry pages key+"/pages"), shared `(cells+1)<<32 | k`, unused max. `write_asset_pack()` checks duplicates then
+  stable-sorts by pack order (data order; entry table still by GUID; order 0 = old bytes). Scene cache entry magic **`GSC2`** (pack order
+  stored). **`inspect_world_pack(pack, merge_gap = DEFAULT_PACK_ENTRY_ALIGNMENT)`** → WorldPackLayout {cells: entries, shared_entries,
+  bytes, runs, own_runs; seeks, own_seeks} (decodes the world, manifests, geometry heads for their pages()). Manifests have **no pack
+  dependencies** (the streamer requests via request_bundle). Tests gfx_asset_import_tests + 4 (world_test.cpp: WorldPositionTest,
+  WorldFormatTest, WorldCookTest; scene_test.cpp: SceneCookTest.WorldsCookIntoPacksWhoseCellsReadTheirOwnAssetsInOneRun — 4 × 4 street:
+  own_runs 1 each, 15 seeks (the last cell abuts the shared run), GUID order scatters, cache recook = same pack, world/cell/block loaded);
+  mutation-checked (no pack order; composing without the parent's rotation). Gotcha: VS Code's CMake Tools reset build/debug again
+  (GPU_XPBD/profiler OFF, g++.exe) after the CMakeLists edits — `python build.py --configure-only` twice restored it.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2642,11 +2671,16 @@ governor pressure; GpuSink::shader_index(buffer)) committed**; **AM7.3 (records 
 gfx/assets/geometry.glsl, CPU decisions made bit-identical on the GPU, GPU traversals against the CPU on both GPUs) committed**;
 **AM7.4 (the DGF codec, lossless with meshoptimizer fallback streams; gfx_geometry_benchmark and the GPU traversal
 measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-wide kept by measurement) committed** — AM7 complete;
-AM8 (world streaming) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+**AM8.1 (WorldPosition, the GWLD world and GCEL cell formats, scenes cooked into worlds with cells along a Hilbert curve and each cell's
+own assets in one run of the pack, inspect_world_pack() seeks report) committed**; AM8.2 (streaming runtime) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2074**, 2026-12-06 (asset manager AM7.4: + 3 GeometryCodecTest, + 2 GPU traversal measurements,
+Test count at last report: **2078**, 2026-12-06 (asset manager AM8.1: + 4 world tests (WorldPositionTest, WorldFormatTest,
+WorldCookTest, SceneCookTest.Worlds…); Debug 2078/2078 (893 s), Release 2078/2078 (674 s) — the first Release build stopped on a
+GCC -O3 maybe-uninitialized false positive copying a SceneCookSettings with its optional<SceneWorldSettings> (the test now makes
+the settings anew)).
+Before: **2074**, 2026-12-06 (asset manager AM7.4: + 3 GeometryCodecTest, + 2 GPU traversal measurements,
 + 1 AssetBenchmark.GeometrySmoke; Debug 2074/2074 (716 s), Release 2074/2074 (715 s)).
 Before: **2068**, 2026-12-06 (asset manager AM7.3: + 5 gfx_assets_tests, + 8 gfx_geometry_gpu_tests;
 Debug 2068/2068 (714 s), Release 2068/2068 (683 s)).

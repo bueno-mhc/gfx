@@ -83,6 +83,7 @@ struct AssetMeta
     PhysicsImportSettings physics{};           ///< How physics data is imported.
     std::optional<PhysicsShapeKind> scene_collision{}; ///< A scene's collision shapes ("scene": {"collision": ...}).
     std::optional<SceneGeometrySettings> scene_geometry{}; ///< A scene's large meshes as virtualized geometry ("scene": {"geometry": {...}}).
+    std::optional<SceneWorldSettings> scene_world{};       ///< A scene cooked as a world streamed in cells ("scene": {"world": {...}}).
     std::optional<VirtualTextureMeta> virtual_texture{}; ///< A texture cooked as a virtual texture.
     std::vector<AssetVariantMeta> variants{};  ///< Its variants beside the base (distinct numbers, 1 and up).
 

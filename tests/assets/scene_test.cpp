@@ -917,4 +917,162 @@ TEST(SceneCookTest, LargeMeshesCookAsVirtualizedGeometryLoadedThroughAPack)
     EXPECT_EQ(validate_geometry(loaded.view, ranges), std::vector<std::string>{});
 }
 
+/// The bytes of the file @p path.
+auto
+read_whole_file(const std::string& path) -> std::vector<std::byte>
+{
+    std::ifstream file{std::filesystem::path{std::u8string{path.begin(), path.end()}}, std::ios::binary};
+    std::vector<char> characters{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    const std::span bytes = std::as_bytes(std::span{characters});
+    return {bytes.begin(), bytes.end()};
+}
+
+TEST(SceneCookTest, WorldsCookIntoPacksWhoseCellsReadTheirOwnAssetsInOneRun)
+{
+    // A street of 4 × 4 cells of 16 m: a block of its own in each (meshes 0 to 15) and a lamp in each (mesh 16, shared), cooked
+    // with "scene": {"world": {...}}: the world and a manifest per cell; a pack in which each cell's own entries make one run
+    // (in GUID order they do not); loaded through the manager, world, cell and what the cell lists.
+    const ScratchDirectory directory{test_name()};
+    GltfBuilder builder;
+    std::array<float, 24> corners{};
+    for (std::size_t corner = 0; corner < 8; ++corner)
+    {
+        corners[corner * 3] = (corner & 1U) != 0 ? 1.0F : -1.0F;
+        corners[corner * 3 + 1] = (corner & 2U) != 0 ? 1.0F : -1.0F;
+        corners[corner * 3 + 2] = (corner & 4U) != 0 ? 1.0F : -1.0F;
+    }
+    const std::array<std::uint16_t, 36> faces{0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5};
+    const std::size_t position = builder.accessor(static_cast<int>(builder.view(bytes_of(std::span{corners}))), FLOAT, 8, "VEC3", R"(,"min":[-1,-1,-1],"max":[1,1,1])");
+    const std::size_t index = builder.accessor(static_cast<int>(builder.view(bytes_of(std::span{faces}))), UNSIGNED_SHORT, 36, "SCALAR");
+    std::string children;
+    for (std::uint32_t mesh = 0; mesh <= 16; ++mesh)
+    {
+        builder.meshes.push_back(std::format(R"({{"name":"{}","primitives":[{{"attributes":{{"POSITION":{}}},"indices":{}}}]}})",
+                                             mesh == 16 ? std::string{"lamp"} : std::format("block_{}", mesh), position, index));
+    }
+    builder.nodes.emplace_back();
+    for (std::uint32_t cell = 0; cell < 16; ++cell)
+    {
+        const float x = static_cast<float>(cell % 4) * 16.0F;
+        const float z = static_cast<float>(cell / 4) * 16.0F;
+        builder.nodes.push_back(std::format(R"({{"name":"block","mesh":{},"translation":[{},1,{}]}})", cell, x + 8.0F, z + 8.0F));
+        builder.nodes.push_back(std::format(R"({{"name":"lamp","mesh":16,"translation":[{},3,{}]}})", x + 2.0F, z + 2.0F));
+        children += std::format("{}{},{}", children.empty() ? "" : ",", builder.nodes.size() - 2, builder.nodes.size() - 1);
+    }
+    builder.nodes[0] = std::format(R"({{"name":"street","children":[{}]}})", children);
+    gfx::tests::write_file(directory.file("street.glb"), builder.glb());
+
+    // The sidecar round trips, writes only what differs, keeps {} for the defaults, refuses what is wrong; the settings text
+    // names the world and the GUID (the cells' GUIDs derive from it).
+    AssetMeta meta{.guid = AssetGuid{0x5EED000000000001ULL, 0x8000000000000081ULL}};
+    meta.scene_world = SceneWorldSettings{.cell_size = 16.0F, .layer = "streets"};
+    const std::string sidecar = format_meta(meta);
+    EXPECT_TRUE(sidecar.contains(R"("world": {"cell_size": 16, "layer": "streets"})")) << sidecar;
+    EXPECT_EQ(parse_meta(sidecar), meta);
+    AssetMeta plain{.guid = meta.guid, .scene_world = SceneWorldSettings{}};
+    EXPECT_TRUE(format_meta(plain).contains(R"("world": {})"));
+    EXPECT_EQ(parse_meta(format_meta(plain)), plain);
+    EXPECT_TRUE(settings_text(meta, ImportKind::SCENE).contains(std::format(R"(world=cell_size:16,layer:"streets";guid={};)", meta.guid)));
+    EXPECT_NE(settings_text(meta, ImportKind::SCENE), settings_text(plain, ImportKind::SCENE));
+    for (const std::string_view wrong : {R"("world": {"cell_size": 0})", R"("world": {"cell_size": -4})", R"("world": {"layer": ""})",
+                                         R"("world": {"layer": 5})", R"("world": {"size": 4})", R"("world": 3)"})
+    {
+        const std::expected<AssetMeta, ImportError> refused =
+            parse_meta(std::format(R"({{"format": "gfx.asset.meta", "version": 1, "guid": "{}", "scene": {{{}}}}})", meta.guid, wrong));
+        ASSERT_FALSE(refused) << wrong;
+        EXPECT_EQ(refused.error().code, ImportErrorCode::INVALID_CONTENT) << wrong;
+    }
+    gfx::tests::write_file(directory.file("street.glb.meta"), text_bytes(sidecar));
+
+    // Cooked: the contents, 17 meshes, the default material, 16 manifests, the world.
+    DerivedDataCache cache{directory.file("cache")};
+    AssetCooker cooker{CookerDescription{.cache = &cache, .root = directory.file("")}};
+    const std::expected<std::vector<CookedAsset>, ImportError> cooked = cooker.cook(directory.file("street.glb"));
+    ASSERT_TRUE(cooked) << cooked.error().message;
+    ASSERT_EQ(cooked->size(), 1U + 17U + 1U + 16U + 1U);
+    const AssetGuid world_guid = derive_asset_guid(meta.guid, WORLD_KEY);
+    const auto world_asset = std::ranges::find(*cooked, world_guid, &CookedAsset::guid);
+    ASSERT_NE(world_asset, cooked->end());
+    EXPECT_EQ(world_asset->type, asset_type_id<WorldAsset>());
+    EXPECT_TRUE(world_asset->dependencies.empty()) << "a streamer requests the cells";
+    ASSERT_TRUE(write_asset_pack(*cooked, directory.file("street.gfxpack")));
+    const std::vector<std::byte> pack = read_whole_file(directory.file("street.gfxpack"));
+
+    // Each cell needs its manifest, its block, the lamp and the default material: its own two in one run, the shared two in
+    // another (the last cell along the curve lies just before them: one run); in GUID order the cells' own entries scatter.
+    const std::expected<WorldPackLayout, ImportError> layout = inspect_world_pack(pack);
+    ASSERT_TRUE(layout) << layout.error().message;
+    ASSERT_EQ(layout->cells.size(), 16U);
+    for (const WorldCellLayout& cell : layout->cells)
+    {
+        EXPECT_EQ(cell.layer, 0U);
+        EXPECT_EQ(cell.entries, 4U);
+        EXPECT_EQ(cell.shared_entries, 2U);
+        EXPECT_EQ(cell.own_runs, 1U) << cell.coordinates.x << ", " << cell.coordinates.z;
+        EXPECT_EQ(cell.runs, &cell == &layout->cells.back() ? 1U : 2U);
+        EXPECT_GT(cell.bytes, 0U);
+    }
+    EXPECT_EQ(layout->own_seeks, 0U);
+    EXPECT_EQ(layout->seeks, 15U);
+    std::vector<CookedAsset> unordered = *cooked;
+    for (CookedAsset& asset : unordered)
+    {
+        asset.pack_order = 0;
+    }
+    ASSERT_TRUE(write_asset_pack(unordered, directory.file("unordered.gfxpack")));
+    const std::expected<WorldPackLayout, ImportError> scattered = inspect_world_pack(read_whole_file(directory.file("unordered.gfxpack")));
+    ASSERT_TRUE(scattered) << scattered.error().message;
+    EXPECT_GT(scattered->own_seeks, 4U) << "GUID order puts few manifests beside their blocks";
+    ASSERT_TRUE(write_asset_pack(std::span{*cooked}.first(1), directory.file("contents.gfxpack")));
+    const std::expected<WorldPackLayout, ImportError> no_world = inspect_world_pack(read_whole_file(directory.file("contents.gfxpack")));
+    ASSERT_FALSE(no_world);
+    EXPECT_EQ(no_world.error().code, ImportErrorCode::INVALID_CONTENT);
+
+    // Cooked again: every part from the cache, the same pack.
+    AssetCooker again{CookerDescription{.cache = &cache, .root = directory.file("")}};
+    const std::expected<std::vector<CookedAsset>, ImportError> cached = again.cook(directory.file("street.glb"));
+    ASSERT_TRUE(cached) << cached.error().message;
+    EXPECT_TRUE(cached->front().cached);
+    ASSERT_TRUE(write_asset_pack(*cached, directory.file("again.gfxpack")));
+    EXPECT_EQ(read_whole_file(directory.file("again.gfxpack")), pack);
+
+    // Loaded: the world, a cell's manifest, the block it lists.
+    ThreadPoolIoBackend io{2};
+    VirtualFilesystem filesystem{io};
+    ASSERT_TRUE(filesystem.mount({.path = directory.file("street.gfxpack"), .unbuffered = false}));
+    PackAssetSource packs{filesystem};
+    AssetManager manager{AssetManagerDescription{.source = &packs}};
+    manager.register_type<WorldAsset>();
+    manager.register_type<WorldCellAsset>();
+    manager.register_type<MeshAsset>();
+    manager.register_type<MaterialAsset>();
+    AssetReference<WorldAsset> world = manager.request<WorldAsset>(world_guid);
+    std::uint64_t frame = 0;
+    while (manager.state(world) != AssetState::READY && manager.state(world) != AssetState::LOAD_FAILED && frame < 100000)
+    {
+        manager.pump(++frame);
+    }
+    ASSERT_EQ(manager.state(world), AssetState::READY) << manager.error(world).message;
+    const WorldView& view = manager.get(world).view;
+    ASSERT_EQ(view.cell_count(), 16U);
+    EXPECT_EQ(view.cell_size(), 16.0F);
+    EXPECT_EQ(view.layer(0).name, "streets");
+    AssetReference<WorldCellAsset> cell = manager.request<WorldCellAsset>(view.cell(0).manifest);
+    while (manager.state(cell) != AssetState::READY && manager.state(cell) != AssetState::LOAD_FAILED && frame < 200000)
+    {
+        manager.pump(++frame);
+    }
+    ASSERT_EQ(manager.state(cell), AssetState::READY) << manager.error(cell).message;
+    const WorldCellView& listing = manager.get(cell).view;
+    EXPECT_EQ(listing.coordinates(), view.cell(0).coordinates);
+    ASSERT_EQ(listing.instance_count(), 2U);
+    EXPECT_EQ(listing.instance(0).translation, (std::array{8.0F, 1.0F, 8.0F}));
+    AssetReference<MeshAsset> block = manager.request<MeshAsset>(listing.asset(listing.instance(0).asset).guid);
+    while (manager.state(block) != AssetState::READY && manager.state(block) != AssetState::LOAD_FAILED && frame < 300000)
+    {
+        manager.pump(++frame);
+    }
+    ASSERT_EQ(manager.state(block), AssetState::READY) << manager.error(block).message;
+}
+
 } // namespace

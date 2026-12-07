@@ -54,6 +54,7 @@ if(TARGET gfx_asset_import)
                 virtual_texture_test.cpp
                 geometry_test.cpp
                 geometry_provider_test.cpp
+                world_test.cpp
                 exr_writer.cpp       # plain translation unit: OpenEXR's writer
                 scene_writers.cpp    # plain translation unit: Draco's encoder, meshoptimizer's codecs
                 audio_writers.cpp    # plain translation unit: libvorbis' encoder

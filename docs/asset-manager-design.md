@@ -2022,3 +2022,73 @@ loop: page-table writes wait for staging the GPU gave back): the measurement wai
    test of gfx_geometry_gpu_tests (it prints), not a benchmark program; the graph's upload measured as the provider's add and
    first update on a simulated GPU (the CPU side; the GPU copy of a 589 KiB head is not timed).
 5. **The cache key names the codec**: a derived-data cache cooks scenes with geometry once more (their settings text changed).
+
+### AM8.1 as built (2026-12-06): worlds and their cells — positions, formats, cooking and the pack's order
+
+AM8 is split in three committed steps: **8.1** world positions, the world and cell formats, cooking scenes into worlds, the
+pack's cell-by-cell order and the seeks report (this step); **8.2** the streaming runtime (sources, policy with hysteresis and
+prediction, cell states, time-sliced activation, fast travel, cancel and reverse, persistence hook, memory guard); **8.3** the
+physics activator (gfx::assets_physics) and `gfx_world_simulation` (seeded world, scripted paths, report).
+
+**Built.** Runtime partition `gfx.assets.types:world` (types/world.cppm/.cpp; it re-exports `gfx.core.math`):
+**`WorldPosition`** {64-bit cell per axis, float offset in [0, cell size)} with `world_position(meters)` / `(cell, local)`,
+`normalized_position()`, `translated_position()`, `world_difference()` (the cells' difference in integers, the offsets' in
+doubles), `relative_position()` → core `Vector3` near an origin the application picks, constexpr `world_cell()`; a remainder
+that rounds up to the cell's size becomes the next cell's corner. **`WorldAsset`** (`GWLD`: header, data layers with names and
+contiguous cell ranges, 64-byte cell records — coordinates, layer, manifest GUID, instance bounds relative to the cell's corner,
+counts) and **`WorldCellAsset`** (`GCEL`: header, assets {GUID, variant, `WorldCellAssetFlag::SHARED`}, 48-byte instances {asset,
+collision or `WORLD_NO_ASSET`, translation from the corner, unit rotation, scale}) — docs/asset-formats.md "Worlds";
+`WorldView`/`WorldCellView::parse()` check everything (sizes, reserved bytes, versions → `UNSUPPORTED_VERSION`, counts against the
+limits, names, layer ranges, the header's cell range equal to the cells', cells unique per layer — the one allocation, a sorted
+key list, `OUT_OF_MEMORY` when it fails —, finite bounds not inverted, references in range, unit rotations within 10^-3);
+`write_world()`/`write_world_cell()` deterministic, refusing (`DECODE_FAILED`) what the readers would; `world_cell_key()`.
+Enumeration `WorldCellAssetFlag`; constants `WORLD_ASSET_TYPE_NAME` "World", `WORLD_CELL_ASSET_TYPE_NAME` "WorldCell",
+`WORLD_FORMAT_VERSION` 1, `WORLD_CELL_SIZE` 128 m, `WORLD_DEFAULT_LAYER` "default", `MAXIMUM_WORLD_LAYERS` 64,
+`MAXIMUM_WORLD_LAYER_NAME_BYTES` 255, `MAXIMUM_WORLD_CELLS` 2^22, `MAXIMUM_WORLD_CELL_ASSETS` 2^16,
+`MAXIMUM_WORLD_CELL_INSTANCES` 2^20, `MAXIMUM_WORLD_CELL_COORDINATE` 2^30 − 1, `WORLD_NO_ASSET`, `WORLD_KEY` "world".
+Cooking (`gfx.assets.import`, import/world_cook.cpp): **`SceneWorldSettings`** {cell_size, layer} in `SceneCookSettings::world`
+and the sidecar's `scene.world` (even `{}`; in `settings_text()` with the GUID); **`cook_scene_world()`** (called by
+`cook_scene()`): nodes' world poses composed parent by parent in doubles (a cycle, a missing parent, a pose that is not finite
+or a rotation without length refused), each node carrying a mesh an instance in the cell of its bounds' center (the mesh's box's
+8 corners placed), drawing `mesh/<i>` or `geometry/<i>`, colliding with `collision/<i>`; cells along a **Hilbert curve** over
+their range (`hilbert_index()` of the virtual textures); a manifest per cell `cell/<layer>/<x>/<z>` (assets in first-use order,
+SHARED when another cell lists them, bounds rounded outward) and the world `world`; **every part's pack order**
+(`CookedSceneAsset::pack_order`, `CookedAsset::pack_order`): the world 0, cell r's manifest `(r + 1) << 32` then what only that
+cell needs (depth first through dependencies and a geometry's page data) `| k`, what several cells need after every cell, what
+none needs last. `write_asset_pack()` writes the data by pack order, then GUID (the entry table stays sorted; order 0 everywhere
+gives the previous bytes). The scene's derived-data entry is now `GSC2` (pack orders stored; `GSCN` entries are misses).
+**`inspect_world_pack(pack, merge gap)`** → `WorldPackLayout` {per cell `WorldCellLayout`: entries needed (manifest, listed
+assets, their dependencies, geometry page data, transitively), shared entries, bytes, runs of all and of its own entries; seeks
+and own seeks summed}.
+
+**Tests.** gfx_asset_import_tests + 4: `WorldPositionTest.PositionsStayExactFarFromTheOrigin` (a trillion meters out: cells and
+offsets exact, a billion meters moved and back, exact differences, relative positions near an origin, carries, the rounding
+corner case, 10 000 random places), `WorldFormatTest.WorldsAndCellsRoundTripAndDamagesAreFoundOrReadSafely` (two layers and a
+manifest field by field, 17 inconsistent descriptions refused or — one place in two layers — accepted, versions, reserved
+bytes, ranges, sizes, flags; 3 000 random damages refused or read with every reference in range),
+`WorldCookTest.InstancesLandInTheCellsOfTheirCentersAndPacksOrderEachCellsAssets` (a town of 3 × 3 cells of 32 m — a building of
+its own and two shared trees each — and a tree under a turned parent: cells, Hilbert order, instance poses relative to the
+corners, SHARED flags, collision indices, pack orders; the same parts on 4 threads; without a world no pack order; cycles,
+missing parents, poses, distance, GUID, layer, no instance refused), `SceneCookTest.WorldsCookIntoPacksWhoseCellsReadTheirOwnAssetsInOneRun`
+(a .glb street of 4 × 4 cells of 16 m through a sidecar and the cooker: sidecar round trip and refusals, 36 parts, every cell's
+own entries in one run — 15 seeks in all, the last cell next to the shared ones — against scattered entries in GUID order, a
+pack without a world refused, the cache's second cook giving the same pack, the world, a cell and its block loaded through the
+manager). Mutation-checked: without the pack order the one-run test fails; composing poses without the parent's rotation the
+cooking test fails.
+
+**Deviations, for validation.**
+
+1. **AM8 split in three** (above).
+2. **A scene cooks into a world of one data layer** (its sidecar's layer); a world joining several scenes' layers is written by
+   `write_world()` (tested) but no tool merges scenes yet — sub-worlds and switched layers come with the streamer (AM8.2), and a
+   world assembled from several sources with the example (AM9).
+3. **No HLOD quadtree yet**: far cells' coarse representations (HLOD meshes, impostors) are left to virtualized geometry's
+   coarse levels; a quadtree of HLOD cells is a follow-up if the simulation shows far cells cost too much.
+4. **Shared assets in the same pack, after every cell** (the design said "in common packs"): one pack per scene keeps the
+   cooker's output one file; a cell's shared assets are then one more run (one seek) — measured by the report.
+5. **Instances placed by the center of their bounds** (an instance spanning cells belongs to one; its cell's bounds reach past
+   the cell, as recorded) and **a parent's non-uniform scale under a rotated child kept per axis** (a lossy scale: a pose cannot
+   hold a shear).
+6. **The manifests list assets without pack dependencies**: loading a manifest loads nothing else; the streamer requests what
+   it lists (`AssetManager::request_bundle`), so a cell's load can be cancelled asset by asset (a pack dependency would hold
+   them with the manifest, and `MAXIMUM_ASSET_DEPENDENCIES` is 64).

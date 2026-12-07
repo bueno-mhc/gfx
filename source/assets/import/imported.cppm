@@ -119,6 +119,16 @@ struct SceneGeometrySettings
     [[nodiscard]] auto operator==(const SceneGeometrySettings&) const -> bool = default;
 };
 
+/// @brief How a scene cooks as a world streamed in cells (the sidecar's "scene": {"world": {...}}): its instances placed in square
+///        cells over X and Z, a manifest per cell, the world listing them, the pack ordered cell by cell.
+struct SceneWorldSettings
+{
+    float cell_size = WORLD_CELL_SIZE;                ///< A cell's side in meters.
+    std::string layer{WORLD_DEFAULT_LAYER};           ///< The data layer its cells go in (1 to MAXIMUM_WORLD_LAYER_NAME_BYTES bytes).
+
+    [[nodiscard]] auto operator==(const SceneWorldSettings&) const -> bool = default;
+};
+
 /// @brief No index (a node without a parent or mesh, a primitive without a material, a slot without an image).
 inline constexpr std::uint32_t NO_IMPORTED_INDEX = 0xFFFFFFFFU;
 
@@ -227,8 +237,10 @@ struct SceneCookSettings
     TextureCookSettings textures{};                                  ///< How its images are cooked (content set by their use).
     std::optional<PhysicsShapeKind> collision{};                     ///< TRIANGLE_MESH or CONVEX_HULL: a collision shape per mesh too.
     std::optional<SceneGeometrySettings> geometry{};                 ///< Large meshes cooked as virtualized geometry.
+    std::optional<SceneWorldSettings> world{};                       ///< The scene cooked as a world streamed in cells too.
     AssetGuid guid{};                                                ///< The scene's GUID: virtualized geometry names its page data
-                                                                     ///< by the GUID derived from it ("geometry/<mesh>/pages").
+                                                                     ///< by the GUID derived from it ("geometry/<mesh>/pages"), a
+                                                                     ///< world its cells and their assets.
 
     [[nodiscard]] auto operator==(const SceneCookSettings&) const -> bool = default;
 };

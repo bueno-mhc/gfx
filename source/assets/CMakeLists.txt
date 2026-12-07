@@ -66,6 +66,7 @@ target_sources(gfx_assets
             types/physics_data.cppm
             types/virtual_texture.cppm
             types/geometry.cppm
+            types/world.cppm
             virtual_texture/provider.cppm
             geometry/provider.cppm
     PRIVATE
@@ -90,6 +91,7 @@ target_sources(gfx_assets
         types/physics_data.cpp
         types/virtual_texture.cpp
         types/geometry.cpp
+        types/world.cpp
         virtual_texture/provider.cpp
         geometry/provider.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
@@ -186,6 +188,7 @@ if(GFX_BUILD_ASSET_IMPORT)
             import/openexr_importer.cpp
             import/gltf_importer.cpp
             import/scene_cook.cpp
+            import/world_cook.cpp
             import/audio_importers.cpp
             import/audio_cook.cpp
             import/data_importers.cpp

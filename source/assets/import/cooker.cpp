@@ -65,7 +65,7 @@ drop_levels(TextureAsset& texture,
     texture.mip_levels -= dropped;
 }
 
-constexpr std::array<std::byte, 4> SCENE_MAGIC{std::byte{'G'}, std::byte{'S'}, std::byte{'C'}, std::byte{'N'}};
+constexpr std::array<std::byte, 4> SCENE_MAGIC{std::byte{'G'}, std::byte{'S'}, std::byte{'C'}, std::byte{'2'}};
 constexpr std::array<std::byte, 4> VIRTUAL_TEXTURE_ENTRY_MAGIC{std::byte{'G'}, std::byte{'V'}, std::byte{'T'}, std::byte{'C'}};
 
 /// Appends @p value little-endian to @p bytes.
@@ -105,6 +105,7 @@ serialize_scene(const CookedScene& scene) -> std::vector<std::byte>
         {
             append<std::uint32_t>(bytes, dependency);
         }
+        append<std::uint64_t>(bytes, asset.pack_order);
         append<std::uint64_t>(bytes, asset.bytes.size());
         bytes.insert(bytes.end(), asset.bytes.begin(), asset.bytes.end());
     }
@@ -166,6 +167,12 @@ deserialize_scene(std::span<const std::byte> bytes) -> std::optional<CookedScene
             }
             asset.dependencies.push_back(*dependency);
         }
+        const std::optional<std::uint64_t> pack_order = number.template operator()<std::uint64_t>();
+        if (!pack_order)
+        {
+            return std::nullopt;
+        }
+        asset.pack_order = *pack_order;
         const std::optional<std::uint64_t> size = number.template operator()<std::uint64_t>();
         const std::optional<std::span<const std::byte>> payload = size ? take(static_cast<std::size_t>(*size)) : std::nullopt;
         if (!payload)
@@ -236,6 +243,8 @@ type_name(AssetTypeId type) -> std::string_view
            : type == AssetTypeId::from_name(GEOMETRY_PAGES_TYPE_NAME) ? GEOMETRY_PAGES_TYPE_NAME
            : type == asset_type_id<MaterialAsset>()                 ? MaterialAsset::ASSET_TYPE_NAME
            : type == AssetTypeId::from_name(PHYSICS_ASSET_TYPE_NAME) ? PHYSICS_ASSET_TYPE_NAME
+           : type == asset_type_id<WorldAsset>()                    ? WorldAsset::ASSET_TYPE_NAME
+           : type == asset_type_id<WorldCellAsset>()                ? WorldCellAsset::ASSET_TYPE_NAME
                                                                     : TextureAsset::ASSET_TYPE_NAME;
 }
 
@@ -282,7 +291,7 @@ expand_scene(const CookedScene& scene,
         json += std::format("{}{{\"guid\":\"{}\",\"key\":{},\"name\":{},\"type\":\"{}\"}}", index == 0 ? "" : ",", guids[index], json_text(part.key),
                             json_text(part.name), type_name(part.type));
         CookedAsset asset{.guid = guids[index], .variant = 0, .type = part.type, .path = std::format("{}/{}", contents.path, part.key), .bytes = part.bytes,
-                          .files = contents.files, .cached = contents.cached};
+                          .files = contents.files, .pack_order = part.pack_order, .cached = contents.cached};
         for (const std::uint32_t dependency : part.dependencies)
         {
             asset.dependencies.push_back(AssetDependency{.guid = guids[dependency]});
@@ -609,7 +618,12 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                     return std::unexpected(scene.error());
                 }
                 std::expected<CookedScene, ImportError> parts =
-                    cook_scene(*scene, SceneCookSettings{.textures = meta.cook, .collision = meta.scene_collision, .geometry = meta.scene_geometry, .guid = asset.guid},
+                    cook_scene(*scene,
+                               SceneCookSettings{.textures = meta.cook,
+                                                 .collision = meta.scene_collision,
+                                                 .geometry = meta.scene_geometry,
+                                                 .world = meta.scene_world,
+                                                 .guid = asset.guid},
                                registry, context, m_description.scheduler);
                 if (!parts)
                 {
@@ -714,7 +728,7 @@ auto
 write_asset_pack(std::span<const CookedAsset> assets,
                  std::string_view path) -> std::expected<void, ImportError>
 {
-    // Sorted by key (the order streaming reads them); textures are already supercompressed, so they are stored as they are.
+    // A key given twice refused; then the data in pack order (a world's cells each in one run), then by key.
     std::vector<const CookedAsset*> sorted;
     for (const CookedAsset& asset : assets)
     {
@@ -732,6 +746,7 @@ write_asset_pack(std::span<const CookedAsset> assets,
                                               sorted[index]->variant));
         }
     }
+    std::ranges::stable_sort(sorted, {}, &CookedAsset::pack_order);
     try
     {
         PackWriter writer{path_of(path)};
@@ -761,6 +776,190 @@ write_asset_pack(std::span<const CookedAsset> assets,
     {
         return import_failure(ImportErrorCode::INPUT_OUTPUT, exception.what(), std::string{path});
     }
+}
+
+auto
+inspect_world_pack(std::span<const std::byte> pack,
+                   std::uint64_t merge_gap) -> std::expected<WorldPackLayout, ImportError>
+{
+    const std::expected<PackView, PackReadError> view = PackView::parse(pack);
+    if (!view)
+    {
+        return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("not a readable pack: {} ({})", to_string(view.error().problem), view.error().detail));
+    }
+
+    // An entry's bytes, decoded chunk by chunk.
+    const auto read = [&](std::uint32_t index) -> std::optional<std::vector<std::byte>>
+    {
+        const PackEntry entry = view->entry(index);
+        std::vector<std::byte> bytes(static_cast<std::size_t>(entry.size));
+        std::size_t written = 0;
+        for (std::uint32_t chunk_index = entry.first_chunk; chunk_index < entry.first_chunk + entry.chunk_count; ++chunk_index)
+        {
+            const PackChunk chunk = view->chunk(chunk_index);
+            if (chunk.offset > pack.size() || chunk.stored_bytes > pack.size() - chunk.offset || chunk.bytes > bytes.size() - written
+                || decode_chunk(chunk, pack.subspan(static_cast<std::size_t>(chunk.offset), chunk.stored_bytes), std::span{bytes}.subspan(written, chunk.bytes))
+                       != AssetErrorCode::NONE)
+            {
+                return std::nullopt;
+            }
+            written += chunk.bytes;
+        }
+        return written == bytes.size() ? std::optional{std::move(bytes)} : std::nullopt;
+    };
+
+    // The world.
+    std::optional<std::uint32_t> world_entry;
+    for (std::uint32_t index = 0; index < view->entry_count(); ++index)
+    {
+        if (view->entry(index).type == asset_type_id<WorldAsset>())
+        {
+            if (world_entry)
+            {
+                return import_failure(ImportErrorCode::INVALID_CONTENT, "the pack holds several worlds");
+            }
+            world_entry = index;
+        }
+    }
+    if (!world_entry)
+    {
+        return import_failure(ImportErrorCode::INVALID_CONTENT, "the pack holds no world");
+    }
+    const std::optional<std::vector<std::byte>> world_bytes = read(*world_entry);
+    const std::expected<WorldView, AssetError> world = world_bytes ? WorldView::parse(*world_bytes) : std::unexpected(AssetError{});
+    if (!world)
+    {
+        return import_failure(ImportErrorCode::INVALID_CONTENT, "the pack's world cannot be read");
+    }
+
+    // What each cell needs: its manifest, its assets, their dependencies and a geometry's page data, transitively.
+    const auto find = [&](const AssetKey& key) -> std::expected<std::uint32_t, ImportError>
+    {
+        const std::optional<std::uint32_t> found = view->find(key);
+        if (!found)
+        {
+            return import_failure(ImportErrorCode::INVALID_CONTENT, std::format("the pack lacks {} (variant {}), which a cell needs", key.guid, key.variant));
+        }
+        return *found;
+    };
+    std::vector<std::vector<std::uint32_t>> needs(world->cell_count());
+    std::vector<std::uint32_t> needing_cells(view->entry_count(), 0);
+    std::vector<AssetDependency> dependencies;
+    for (std::uint32_t cell = 0; cell < world->cell_count(); ++cell)
+    {
+        const std::expected<std::uint32_t, ImportError> manifest = find(AssetKey{.guid = world->cell(cell).manifest});
+        if (!manifest)
+        {
+            return std::unexpected(manifest.error());
+        }
+        const std::optional<std::vector<std::byte>> manifest_bytes = read(*manifest);
+        const std::expected<WorldCellView, AssetError> listing = manifest_bytes ? WorldCellView::parse(*manifest_bytes) : std::unexpected(AssetError{});
+        if (!listing)
+        {
+            return import_failure(ImportErrorCode::INVALID_CONTENT, "a cell's manifest cannot be read");
+        }
+        std::vector<std::uint32_t>& needed = needs[cell];
+        std::vector<std::uint32_t> stack{*manifest};
+        for (std::uint32_t asset = 0; asset < listing->asset_count(); ++asset)
+        {
+            const std::expected<std::uint32_t, ImportError> entry = find(AssetKey{.guid = listing->asset(asset).guid, .variant = listing->asset(asset).variant});
+            if (!entry)
+            {
+                return std::unexpected(entry.error());
+            }
+            stack.push_back(*entry);
+        }
+        while (!stack.empty())
+        {
+            const std::uint32_t entry = stack.back();
+            stack.pop_back();
+            if (std::ranges::find(needed, entry) != needed.end())
+            {
+                continue;
+            }
+            needed.push_back(entry);
+            dependencies.resize(view->dependency_count(entry));
+            view->dependencies(entry, dependencies);
+            for (const AssetDependency& dependency : dependencies)
+            {
+                const std::expected<std::uint32_t, ImportError> found = find(AssetKey{.guid = dependency.guid, .variant = dependency.variant});
+                if (!found)
+                {
+                    return std::unexpected(found.error());
+                }
+                stack.push_back(*found);
+            }
+            if (view->entry(entry).type == asset_type_id<GeometryAsset>())
+            {
+                const std::optional<std::vector<std::byte>> head = read(entry);
+                const std::expected<GeometryView, AssetError> geometry = head ? GeometryView::parse(*head) : std::unexpected(AssetError{});
+                if (!geometry)
+                {
+                    return import_failure(ImportErrorCode::INVALID_CONTENT, "a cell's virtualized geometry cannot be read");
+                }
+                const std::expected<std::uint32_t, ImportError> pages = find(geometry->pages());
+                if (!pages)
+                {
+                    return std::unexpected(pages.error());
+                }
+                stack.push_back(*pages);
+            }
+        }
+        for (const std::uint32_t entry : needed)
+        {
+            ++needing_cells[entry];
+        }
+    }
+
+    // Runs of each cell's entries (all, and only its own) in the pack.
+    const auto runs = [&](std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) -> std::uint32_t
+    {
+        std::ranges::sort(ranges);
+        std::uint32_t count = 0;
+        std::uint64_t end = 0;
+        for (const auto& [first, last] : ranges)
+        {
+            if (count == 0 || first > end + merge_gap)
+            {
+                ++count;
+                end = last;
+            }
+            else
+            {
+                end = std::max(end, last);
+            }
+        }
+        return count;
+    };
+    WorldPackLayout layout;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> all;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> own;
+    for (std::uint32_t cell = 0; cell < world->cell_count(); ++cell)
+    {
+        WorldCellLayout record{.coordinates = world->cell(cell).coordinates, .layer = world->cell(cell).layer, .entries = static_cast<std::uint32_t>(needs[cell].size())};
+        all.clear();
+        own.clear();
+        for (const std::uint32_t entry : needs[cell])
+        {
+            const std::pair<std::uint64_t, std::uint64_t> range = view->data_range(entry);
+            record.bytes += range.second - range.first;
+            all.push_back(range);
+            if (needing_cells[entry] == 1)
+            {
+                own.push_back(range);
+            }
+            else
+            {
+                ++record.shared_entries;
+            }
+        }
+        record.runs = runs(all);
+        record.own_runs = runs(own);
+        layout.seeks += record.runs - 1;
+        layout.own_seeks += record.own_runs > 0 ? record.own_runs - 1 : 0;
+        layout.cells.push_back(record);
+    }
+    return layout;
 }
 
 } // namespace gfx::assets

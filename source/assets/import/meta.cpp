@@ -154,6 +154,15 @@ apply(AssetMeta& meta,
             return wrong(leaf, "a value");
         }
     }
+    else if (leaf.kind == GFX_JSON_EMPTY && parts.size() == 2 && head == "scene" && parts[1] == "world")
+    {
+        // {} cooks the scene as a world with the defaults.
+        if (!meta.scene_world)
+        {
+            meta.scene_world.emplace();
+        }
+        return {};
+    }
     else if (leaf.kind == GFX_JSON_EMPTY && parts.size() == 2 && head == "scene" && parts[1] == "geometry")
     {
         // {} cooks the scene's large meshes as virtualized geometry with the defaults.
@@ -388,6 +397,39 @@ apply(AssetMeta& meta,
         if (parts[2] == "uv_weight")
         {
             return weight(geometry.cook.uv_weight);
+        }
+    }
+    else if (parts.size() == 3 && head == "scene" && parts[1] == "world")
+    {
+        if (!meta.scene_world)
+        {
+            meta.scene_world.emplace();
+        }
+        SceneWorldSettings& world = *meta.scene_world;
+        if (parts[2] == "cell_size")
+        {
+            float size = 0.0F;
+            const auto [end, problem] = std::from_chars(leaf.value.data(), leaf.value.data() + leaf.value.size(), size);
+            if ((leaf.kind != GFX_JSON_NUMBER && leaf.kind != GFX_JSON_INTEGER) || problem != std::errc{} || !std::isfinite(size) || size <= 0.0F)
+            {
+                return wrong(leaf, "a positive number");
+            }
+            world.cell_size = size;
+            return {};
+        }
+        if (parts[2] == "layer")
+        {
+            std::expected<std::string, ImportError> layer = read_string(leaf);
+            if (!layer)
+            {
+                return std::unexpected(layer.error());
+            }
+            if (layer->empty() || layer->size() > MAXIMUM_WORLD_LAYER_NAME_BYTES || layer->find('\0') != std::string::npos)
+            {
+                return wrong(leaf, "a name of 1 to 255 bytes");
+            }
+            world.layer = std::move(*layer);
+            return {};
         }
     }
     else if (parts.size() == 2 && head == "physics" && parts[1] == "scale")
@@ -770,6 +812,20 @@ format_meta(const AssetMeta& meta) -> std::string
         }
         scene.push_back(std::format("\"geometry\": {{{}}}", joined));
     }
+    if (meta.scene_world)
+    {
+        const SceneWorldSettings world_defaults{};
+        std::string fields;
+        if (meta.scene_world->cell_size != world_defaults.cell_size)
+        {
+            fields += std::format("\"cell_size\": {}", meta.scene_world->cell_size);
+        }
+        if (meta.scene_world->layer != world_defaults.layer)
+        {
+            fields += std::format("{}\"layer\": {}", fields.empty() ? "" : ", ", json_string(meta.scene_world->layer));
+        }
+        scene.push_back(std::format("\"world\": {{{}}}", fields));
+    }
     object("scene", scene);
     std::vector<std::string> physics;
     if (meta.physics.scale != defaults.physics.scale)
@@ -969,6 +1025,11 @@ settings_text(const AssetMeta& meta,
                                     geometry.minimum_triangles, geometry.cook.cluster_triangles, geometry.cook.position_bits, geometry.cook.page_bytes,
                                     geometry.cook.hierarchy_width, to_string(geometry.cook.compression), geometry.cook.compression_level,
                                     to_string(geometry.cook.codec), geometry.cook.normal_weight, geometry.cook.uv_weight, meta.guid);
+            }
+            if (meta.scene_world)
+            {
+                // The GUID too: the cells' and their assets' GUIDs derive from it.
+                text += std::format("world=cell_size:{},layer:{};guid={};", meta.scene_world->cell_size, json_string(meta.scene_world->layer), meta.guid);
             }
             break;
         case ImportKind::PHYSICS:

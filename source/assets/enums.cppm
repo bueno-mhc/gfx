@@ -567,6 +567,13 @@ enum class GeometryChildKind : std::uint8_t
     GROUP = 2, ///< Cluster groups (the first's index and their count).
 };
 
+/// @brief What a world cell's manifest says of an asset it lists. The values are stored: never renumbered.
+enum class WorldCellAssetFlag : std::uint32_t
+{
+    NONE = 0,        ///< Used by this cell alone (stored with it, in the cell's run of the pack).
+    SHARED = 1U << 0, ///< Used by other cells too (stored after every cell).
+};
+
 /// @brief How shaders read a field of a GPU-visible record (GpuRecordField).
 enum class GpuFieldType : std::uint8_t
 {
@@ -1159,6 +1166,46 @@ inline constexpr std::uint32_t AUDIO_STREAM_POLL_MILLISECONDS = 5;
 
 /// @brief Taps on each side of the cooker's windowed-sinc resampler (Kaiser window).
 inline constexpr std::uint32_t AUDIO_RESAMPLER_HALF_TAPS = 32;
+
+/// @brief The type name of a world (WorldAsset: its cell size, data layers and cells).
+inline constexpr std::string_view WORLD_ASSET_TYPE_NAME = "World";
+
+/// @brief The type name of a world cell's manifest (WorldCellAsset: the assets it needs and their instances).
+inline constexpr std::string_view WORLD_CELL_ASSET_TYPE_NAME = "WorldCell";
+
+/// @brief The version of the world and cell formats this build writes and reads.
+inline constexpr std::uint16_t WORLD_FORMAT_VERSION = 1;
+
+/// @brief A world cell's side in meters by default (cells are squares over X and Z, unbounded in Y).
+inline constexpr float WORLD_CELL_SIZE = 128.0F;
+
+/// @brief The data layer a world's cells go in by default.
+inline constexpr std::string_view WORLD_DEFAULT_LAYER = "default";
+
+/// @brief Data layers a world holds at most.
+inline constexpr std::uint32_t MAXIMUM_WORLD_LAYERS = 64;
+
+/// @brief Bytes of a data layer's name at most (UTF-8).
+inline constexpr std::uint32_t MAXIMUM_WORLD_LAYER_NAME_BYTES = 255;
+
+/// @brief Cells a world holds at most (every layer).
+inline constexpr std::uint32_t MAXIMUM_WORLD_CELLS = 1U << 22U;
+
+/// @brief Assets a cell lists at most.
+inline constexpr std::uint32_t MAXIMUM_WORLD_CELL_ASSETS = 1U << 16U;
+
+/// @brief Instances a cell holds at most.
+inline constexpr std::uint32_t MAXIMUM_WORLD_CELL_INSTANCES = 1U << 20U;
+
+/// @brief A cell coordinate's magnitude at most in a cooked world (its records store 32-bit coordinates; WorldPosition holds
+///        64-bit cells).
+inline constexpr std::int64_t MAXIMUM_WORLD_CELL_COORDINATE = (std::int64_t{1} << 30) - 1;
+
+/// @brief No asset (an instance without a collision shape).
+inline constexpr std::uint32_t WORLD_NO_ASSET = 0xFFFFFFFFU;
+
+/// @brief The key of a scene's world (derive_asset_guid(scene GUID, WORLD_KEY)); its cells' are "cell/<layer>/<x>/<z>".
+inline constexpr std::string_view WORLD_KEY = "world";
 
 } // namespace gfx::assets
 
@@ -1800,6 +1847,15 @@ struct EnumerationTraits<assets::GeometryAttribute>
 };
 
 template<>
+struct EnumerationTraits<assets::WorldCellAssetFlag>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::WorldCellAssetFlag::SHARED, "SHARED"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::GeometryCodec>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1900,6 +1956,7 @@ static_assert(verify<assets::GeometryState>(), "EnumerationTraits<assets::Geomet
 static_assert(verify<assets::GeometryPageState>(), "EnumerationTraits<assets::GeometryPageState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryCodec>(), "EnumerationTraits<assets::GeometryCodec>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::WorldCellAssetFlag>(), "EnumerationTraits<assets::WorldCellAssetFlag>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GpuFieldType>(), "EnumerationTraits<assets::GpuFieldType>::NAMES is out of sync with the enumeration");

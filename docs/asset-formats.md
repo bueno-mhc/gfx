@@ -611,10 +611,81 @@ A scene source (glTF 2.0: `.gltf`, `.glb`) cooks into several assets, all from i
 - **Its contents**, under the sidecar's GUID: a `BlobAsset` of schema `blob_schema("gfx.scene.contents")`, canonical JSON
   `{"assets": [{"guid": "...", "key": "...", "name": "...", "type": "MeshAsset"}, ...]}` in cooking order. It has no
   dependencies: loading it loads no part.
+- **Its world**, when the sidecar asks for one (`scene.world`): the parts `cell/<layer>/<x>/<z>` (type `WorldCell`) and `world`
+  (type `World`), and a pack order on every part (see "Worlds").
 
 Meshes are cooked from the primitives' triangles: attributes are the union of the primitives' (missing ones defaulted: normal +Z, tangent +X, UVs 0, color white, no joints), vertices
 deduplicated (`meshopt_generateVertexRemap` over the quantized vertices), each submesh's triangles reordered for the vertex
 cache and overdraw, vertices for fetch order; 16-bit indices when the vertices allow.
+
+## Worlds (`WorldAsset`) and their cells (`WorldCellAsset`)
+
+A world is a grid of square cells over X and Z (`cell size` meters a side, `WORLD_CELL_SIZE` 128 by default, unbounded in Y) in
+named **data layers**; a cell holds the instances whose bounds' centers fall in it. Positions anywhere in a world are a
+`WorldPosition`: a 64-bit cell along each axis (Y included, cells of the same size) and a float offset in [0, cell size) from
+the cell's corner — exact at any distance; `relative_position()` turns one into the floats graphics and physics use, relative
+to an origin the application picks. Two kinds of assets, little-endian, written by `write_world()` / `write_world_cell()`
+(deterministic) and read in place by `WorldView::parse()` / `WorldCellView::parse()`, which check everything before accepting
+them (`CORRUPT`; a version newer than the build's `UNSUPPORTED_VERSION`). Cell coordinates are 32-bit in the files, at most
+`MAXIMUM_WORLD_CELL_COORDINATE` (2^30 − 1) in magnitude.
+
+**The world** (`GWLD`): a 64-byte header, the layers, the cells, the layers' names.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GWLD` |
+| 4 | u16 | version (`WORLD_FORMAT_VERSION`, 1) |
+| 6 | u16 | reserved (0) |
+| 8 | f32 | cell size in meters (positive) |
+| 12 | u32 | layers (1 to `MAXIMUM_WORLD_LAYERS`, 64) |
+| 16 | u32 | cells, every layer (1 to `MAXIMUM_WORLD_CELLS`, 2^22) |
+| 20 | u32 | bytes of the names |
+| 24 | i32 × 2 | the smallest cell coordinates (x, z) — exactly the cells' |
+| 32 | i32 × 2 | the largest cell coordinates (x, z) — exactly the cells' |
+| 40 | | reserved (0) to 64 |
+| 64 | | the layers: 16 bytes each — name offset u32 (into the names), name length u32 (1 to 255 bytes, no NUL, unique), first cell u32, cells u32 (at least one; the layers' cells are contiguous and in order) |
+| then | | the cells: 64 bytes each — x i32, z i32, layer u32 (the layer whose range holds it), flags u32 (0), the manifest's GUID (high u64, low u64; not nil), its instances' bounds relative to the cell's corner (x × size, 0, z × size): minimum f32 × 3, maximum f32 × 3 (finite, not inverted; they may reach past the cell), assets u32 (1 to 2^16), instances u32 (1 to 2^20). Two cells of one layer never share coordinates |
+| then | | the names (UTF-8), the file's last bytes |
+
+**A cell's manifest** (`GCEL`): a 64-byte header, then the assets it needs, then its instances.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | char[4] | magic `GCEL` |
+| 4 | u16 | version (1) |
+| 6 | u16 | reserved (0) |
+| 8 | i32 × 2 | the cell's coordinates (x, z) |
+| 16 | u32 | its layer (below `MAXIMUM_WORLD_LAYERS`) |
+| 20 | u32 | assets (1 to `MAXIMUM_WORLD_CELL_ASSETS`, 2^16) |
+| 24 | u32 | instances (1 to `MAXIMUM_WORLD_CELL_INSTANCES`, 2^20) |
+| 28 | f32 | the world's cell size |
+| 32 | f32 × 6 | the instances' bounds relative to the cell's corner (minimum, maximum) |
+| 56 | u64 | reserved (0) |
+| 64 | | the assets: 24 bytes each — GUID (high u64, low u64; not nil), variant u32, flags u32 (`WorldCellAssetFlag`: bit 0 `SHARED`, other cells list it too) |
+| then | | the instances: 48 bytes each — asset u32 (an index into the assets: what it draws), collision u32 (an index into the assets, or `WORLD_NO_ASSET` 0xFFFFFFFF), translation f32 × 3 (meters from the cell's corner), rotation f32 × 4 (x, y, z, w; unit within 10^-3), scale f32 × 3 (finite) |
+
+A manifest names its assets but does not depend on them in the pack: loading a manifest loads nothing else; a streamer requests
+the assets it lists (their own dependencies — a mesh's materials, a material's textures — come with them).
+
+**Cooking.** A scene whose sidecar has `"scene": {"world": {...}}` (see "Sidecars") cooks into a world of one data layer as
+well as its parts: every node carrying a mesh is an instance, in the cell holding the center of its bounds (the mesh's box
+placed by the node's world pose, composed parent by parent — a parent's non-uniform scale under a rotated child is kept per
+axis, a lossy scale); it draws its mesh's part (`mesh/<index>` or `geometry/<index>`) and collides with `collision/<index>`
+when collision shapes are cooked. The parts gain two kinds: `cell/<layer>/<x>/<z>` (a manifest; its assets in the order its
+instances first use them, `SHARED` when another cell lists them too; bounds rounded outward to floats) and `world`
+(`WORLD_KEY`: the world, its cells along a Hilbert curve over their range). Both under GUIDs derived from the sidecar's as
+every part.
+
+**Pack order.** Every cooked asset has a pack order; `write_asset_pack()` writes the entries' data by pack order, then GUID and
+variant (the entry table stays sorted by GUID). Assets of no world have order 0 (the order of earlier versions: by GUID). A
+world's parts: the world 0 (with the scene's contents); the cell of rank r along the curve `(r + 1) << 32` for its manifest,
+then `(r + 1) << 32 | k` for the k-th asset only it needs (its listed assets, their dependencies, a virtualized geometry's page
+data, depth first in listing order); after every cell `(cells + 1) << 32 | k` for the assets several cells need, in the order
+the cells first need them; assets no cell needs last. A cell's own entries are then one contiguous run of the pack (entries
+are aligned to the pack's entry alignment: a reader merging gaps below it reads them in one request), and the cells a streamer
+loads one after another as it moves lie near each other. `inspect_world_pack(pack, merge gap)` reports, per cell, the entries
+it needs, how many other cells need too, their bytes, and the runs they make (all and its own); the sums of runs beyond the
+first are the seeks.
 
 ## Cooked sounds (`AudioAsset`)
 
@@ -695,7 +766,7 @@ are required; enumerations by their enumerators' names; unknown fields are error
 | `cook` | textures: `encoding` (`KEEP`, `AUTOMATIC`, `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`), `content` (`COLOR`, `NORMAL_MAP`, `DATA`), `generate_mipmaps` (boolean), `filter` (`BOX`, `LINEAR`, `CUBIC`), `quality` (`FAST`, `HIGH`), `supercompression_level` (0–22) |
 | `shader` | `stage` (`VERTEX`, `FRAGMENT`, ...; else from the extension), `language` (`GLSL`, `HLSL`), `entry_point`, `definitions` (an object of macro names to values), `debug_information` (boolean) |
 | `blob` | `schema` (the name whose `blob_schema()` is stored) |
-| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`), `geometry` (even `{}`: meshes of at least `minimum_triangles` triangles (4096) cooked as virtualized geometry, with `cluster_triangles` (16–256; 128), `position_bits` (8–24; 18), `page_bytes` (16 KiB–1 MiB; 128 KiB), `hierarchy_width` (2–8; 4), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (9), `codec` (`MESHOPTIMIZER` or `DGF`; `MESHOPTIMIZER`), `normal_weight` and `uv_weight` (how much normals and texture coordinates count against positions when simplifying: 0 or more; 0.5)); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
+| `scene` | `scale` (multiplies positions and translations; 1 by default), `collision` (`TRIANGLE_MESH` or `CONVEX_HULL`: a collision shape per mesh too, part `collision/<mesh>`), `geometry` (even `{}`: meshes of at least `minimum_triangles` triangles (4096) cooked as virtualized geometry, with `cluster_triangles` (16–256; 128), `position_bits` (8–24; 18), `page_bytes` (16 KiB–1 MiB; 128 KiB), `hierarchy_width` (2–8; 4), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (9), `codec` (`MESHOPTIMIZER` or `DGF`; `MESHOPTIMIZER`), `normal_weight` and `uv_weight` (how much normals and texture coordinates count against positions when simplifying: 0 or more; 0.5)), `world` (even `{}`: the scene also cooked as a world streamed in cells (see "Worlds"), with `cell_size` (meters, positive; 128) and `layer` (its cells' data layer, 1 to 255 bytes; `"default"`)); a scene's textures are cooked with `cook` (its `content` set by each image's use) |
 | `physics` | `scale` (multiplies a TetGen mesh's positions; 1 by default) |
 | `audio` | `downmix` (boolean: one channel), `encoding` (`AUTOMATIC`, `PCM16`, `OPUS`, `KEEP`), `bitrate` (Opus bits a second; 0: 64 000 a channel), `complexity` (0–10), `streaming_seconds` (AUTOMATIC streams sounds at least this long; 5) |
 | `virtual_texture` | a texture source cooked as a virtual texture (even `{}`): `tile_size` (64, 128 or 256; 128), `address` (`CLAMP`, `WRAP`), `compression` (`NONE`, `ZSTD`, `LZ4`), `compression_level` (0–22; 9), `layers` (up to three `{"source": "file beside this one", "encoding", "content", "quality"}` after the source's own layer, which `cook` describes; imported linear unless their `content` is `COLOR`). Virtual textures have no variants yet (skipped with a warning) |
@@ -705,8 +776,9 @@ are required; enumerations by their enumerators' names; unknown fields are error
 
 The key is the XXH3-128 of `gfx-derived-data-1|` + the source's own XXH3-128 + the length-prefixed fingerprint of the
 importers of its kind (identifier, version, library and library version of each, in the order tried), the settings text of
-its kind (every setting, defaults included; for virtual textures and scenes cooking geometry also the sidecar's GUID, which
-the cooked heads embed through their derived GUIDs) and the variant (number, levels dropped). The entry:
+its kind (every setting, defaults included; for virtual textures and scenes cooking geometry or a world also the sidecar's
+GUID, which the cooked heads and manifests embed through their derived GUIDs) and the variant (number, levels dropped). The
+entry:
 
 | Offset | Type | Field |
 |---|---|---|
@@ -718,6 +790,7 @@ the cooked heads embed through their derived GUIDs) and the variant (number, lev
 | 24 | u64 × 2 | XXH3-128 of the payload (high, low) |
 | 40 | | the payload: each dependency (path length u32, UTF-8 path, its contents' XXH3-128 as high u64 then low u64), then the cooked bytes |
 
-A scene's cooked bytes are all its parts (magic `GSCN`); a virtual texture's are its head and tile data: magic `GVTC`, the
+A scene's cooked bytes are all its parts (magic `GSC2`: each part's key, name, type, dependencies, pack order and bytes; entries
+of the earlier `GSCN` layout, without pack orders, are misses and are cooked again); a virtual texture's are its head and tile data: magic `GVTC`, the
 head's bytes (u64), the head, the tile data. Entries are written to a temporary file in the same directory and renamed into
 place; a damaged entry is a miss and is removed. A hit is used only while every dependency's contents still hash the same.

@@ -20,6 +20,9 @@
 /// - GeometryAsset: a virtualized geometry's head (meshes, cluster groups and clusters at every level of detail, hierarchies,
 ///   pages), kept resident; its pages are read by ranges from a page-data entry (GeometryView, read_geometry_page(),
 ///   select_geometry_clusters(), validate_geometry(), export_geometry_gltf()).
+/// - WorldAsset and WorldCellAsset: a world streamed in cells (its data layers, its cells' coordinates, bounds and manifests) and
+///   each cell's manifest (the assets it needs, its instances relative to its corner); WorldPosition places anything exactly
+///   at any distance from the origin (a 64-bit cell and a float offset).
 /// - TextureAsset: a texture cooked as KTX2 (libktx), with its mip levels, layers, faces or slices, uncompressed or in BC
 ///   blocks; a GPU asset (uploaded through the GpuSink in bands of block rows).
 ///
@@ -36,3 +39,4 @@ export import :audio_stream;
 export import :physics_data;
 export import :virtual_texture;
 export import :geometry;
+export import :world;

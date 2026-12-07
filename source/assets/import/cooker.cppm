@@ -7,6 +7,10 @@
 /// (derive_asset_guid() of their keys) and their dependencies (a mesh needs its materials, a material its textures), and a
 /// BlobAsset under the sidecar's GUID (schema "gfx.scene.contents"): canonical JSON listing each part's key, name, type and GUID.
 ///
+/// A scene whose sidecar has "scene": {"world": {...}} also cooks into a world (cook_scene_world()): a WorldAsset and a
+/// WorldCellAsset per cell, every part with a pack order so write_asset_pack() stores each cell's assets together after its
+/// manifest, cells along a Hilbert curve; inspect_world_pack() reports how many reads each cell then takes.
+///
 /// A texture whose sidecar has "virtual_texture" cooks into two: its head (a VirtualTextureAsset, under the sidecar's GUID) and
 /// its tile data (type VIRTUAL_TEXTURE_TILES_TYPE_NAME, under derive_asset_guid(GUID, VIRTUAL_TEXTURE_TILES_KEY), which the
 /// head names; no dependency: the tile data is read by ranges, never loaded whole). Packs store tile data as it is.
@@ -50,6 +54,7 @@ struct CookedAsset
     std::vector<std::byte> bytes{};  ///< Its cooked bytes.
     std::vector<std::string> files{};///< Every file it depends on: its source, the sidecar, the files read while importing.
     std::vector<AssetDependency> dependencies{}; ///< The assets it needs (a scene's mesh its materials, a material its textures).
+    std::uint64_t pack_order = 0;    ///< Where write_asset_pack() stores it: by this, then by GUID (a world's parts: see cook_scene_world()).
     bool cached = false;             ///< Found in the derived-data cache.
 };
 
@@ -90,9 +95,37 @@ private:
     CookerStatistics m_statistics{};
 };
 
-/// @brief Writes @p assets as a pack at @p path, sorted by GUID and variant (the same bytes for the same assets); INVALID_CONTENT
-///        for two assets of one GUID and variant, INPUT_OUTPUT when the file cannot be written.
+/// @brief Writes @p assets as a pack at @p path, their data in pack order, then GUID and variant (the same bytes for the same
+///        assets); INVALID_CONTENT for two assets of one GUID and variant, INPUT_OUTPUT when the file cannot be written.
 [[nodiscard]] auto write_asset_pack(std::span<const CookedAsset> assets,
                                     std::string_view path) -> std::expected<void, ImportError>;
+
+/// @brief How one cell of a world is laid out in a pack.
+struct WorldCellLayout
+{
+    WorldCellCoordinates coordinates{}; ///< The cell.
+    std::uint32_t layer = 0;            ///< Its data layer.
+    std::uint32_t entries = 0;          ///< Entries it needs: its manifest, its assets, their dependencies (transitively).
+    std::uint32_t shared_entries = 0;   ///< Of those, the ones other cells need too.
+    std::uint64_t bytes = 0;            ///< Their stored bytes.
+    std::uint32_t runs = 0;             ///< Contiguous runs they make in the pack (1: one read).
+    std::uint32_t own_runs = 0;         ///< Runs of the entries only it needs (1 when the cooker ordered the pack).
+};
+
+/// @brief How a world is laid out in a pack (see inspect_world_pack()).
+struct WorldPackLayout
+{
+    std::vector<WorldCellLayout> cells{}; ///< Its cells, in the world's order.
+    std::uint64_t seeks = 0;              ///< Every cell's runs beyond its first, summed.
+    std::uint64_t own_seeks = 0;          ///< Every cell's own runs beyond its first, summed.
+};
+
+/// @brief The layout of the world in @p pack (its one WorldAsset): for each cell, the entries it needs and the contiguous runs
+///        they make — entries closer than @p merge_gap bytes count as one run (an entry starts at the pack's entry alignment;
+///        the default joins entries an aligned writer placed back to back); a virtualized geometry's page data counts as a
+///        dependency of its head (which names it). INVALID_CONTENT when the pack
+///        holds no world or several, a cell's manifest is missing, or an entry cannot be read.
+[[nodiscard]] auto inspect_world_pack(std::span<const std::byte> pack,
+                                      std::uint64_t merge_gap = DEFAULT_PACK_ENTRY_ALIGNMENT) -> std::expected<WorldPackLayout, ImportError>;
 
 } // namespace gfx::assets

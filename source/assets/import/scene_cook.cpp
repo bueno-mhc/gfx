@@ -506,6 +506,10 @@ cook_scene(const ImportedScene& scene,
                                                      .bytes = std::move(*collision)});
         }
     }
+    if (std::expected<void, ImportError> world = cook_scene_world(scene, settings, cooked); !world)
+    {
+        return std::unexpected(world.error());
+    }
     return cooked;
 }
 
