@@ -574,6 +574,17 @@ enum class WorldCellAssetFlag : std::uint32_t
     SHARED = 1U << 0, ///< Used by other cells too (stored after every cell).
 };
 
+/// @brief Where a cell of a world streamed by a WorldStreamer stands.
+enum class WorldCellState : std::uint8_t
+{
+    UNLOADED,     ///< Not held (its assets may still be cached by the manager).
+    REQUESTED,    ///< Its manifest is requested.
+    LOADING,      ///< Its manifest is READY; the assets it lists are requested.
+    LOADED,       ///< Every asset it lists is READY or LOAD_FAILED: waiting for (or in) its activation.
+    ACTIVE,       ///< Every activator activated it.
+    DEACTIVATING, ///< No source wants it within its unload radius: its activators deactivate it, a slice at a time.
+};
+
 /// @brief How shaders read a field of a GPU-visible record (GpuRecordField).
 enum class GpuFieldType : std::uint8_t
 {
@@ -1206,6 +1217,45 @@ inline constexpr std::uint32_t WORLD_NO_ASSET = 0xFFFFFFFFU;
 
 /// @brief The key of a scene's world (derive_asset_guid(scene GUID, WORLD_KEY)); its cells' are "cell/<layer>/<x>/<z>".
 inline constexpr std::string_view WORLD_KEY = "world";
+
+/// @brief Meters around a streaming source within which cells are wanted (WorldStreamerDescription::load_radius).
+inline constexpr float WORLD_LOAD_RADIUS = 256.0F;
+
+/// @brief Meters around a streaming source beyond which cells are released (larger than the load radius: hysteresis).
+inline constexpr float WORLD_UNLOAD_RADIUS = 320.0F;
+
+/// @brief Seconds of a source's velocity the streaming policy follows ahead (cells along that path are wanted too).
+inline constexpr float WORLD_PREDICTION_SECONDS = 2.0F;
+
+/// @brief Cells a streamer holds REQUESTED or LOADING at once.
+inline constexpr std::uint32_t WORLD_MAXIMUM_LOADING_CELLS = 16;
+
+/// @brief Time an update of a streamer gives cell activations and deactivations.
+inline constexpr std::chrono::nanoseconds WORLD_ACTIVATION_BUDGET{1'000'000};
+
+/// @brief Share of the path to a cell reached by prediction alone added to its key (it comes after the cells the source is near).
+inline constexpr double WORLD_PREDICTION_KEY_SHARE = 0.5;
+
+/// @brief Cells added to the key of a cell behind a source's view direction.
+inline constexpr double WORLD_BEHIND_VIEW_PENALTY = 0.5;
+
+/// @brief The memory guard's lowest factor on a streamer's radii.
+inline constexpr float WORLD_MINIMUM_RADIUS_FACTOR = 0.5F;
+
+/// @brief The factor the memory guard multiplies a streamer's radii by under HIGH pressure.
+inline constexpr float WORLD_RADIUS_SHRINK_HIGH = 0.85F;
+
+/// @brief The factor the memory guard multiplies a streamer's radii by under CRITICAL pressure.
+inline constexpr float WORLD_RADIUS_SHRINK_CRITICAL = 0.7F;
+
+/// @brief What the memory guard adds back to a streamer's radius factor after WORLD_RELAX_UPDATES quiet updates (up to 1).
+inline constexpr float WORLD_RADIUS_RELAX_STEP = 0.1F;
+
+/// @brief Quiet updates (no shrink) before the memory guard raises a streamer's radius factor again.
+inline constexpr std::uint32_t WORLD_RELAX_UPDATES = 120;
+
+/// @brief Updates before a cell whose manifest failed is requested again (reloaded).
+inline constexpr std::uint32_t WORLD_RETRY_UPDATES = 60;
 
 } // namespace gfx::assets
 
@@ -1856,6 +1906,20 @@ struct EnumerationTraits<assets::WorldCellAssetFlag>
 };
 
 template<>
+struct EnumerationTraits<assets::WorldCellState>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::WorldCellState::UNLOADED, "UNLOADED"},
+        EnumeratorName{assets::WorldCellState::REQUESTED, "REQUESTED"},
+        EnumeratorName{assets::WorldCellState::LOADING, "LOADING"},
+        EnumeratorName{assets::WorldCellState::LOADED, "LOADED"},
+        EnumeratorName{assets::WorldCellState::ACTIVE, "ACTIVE"},
+        EnumeratorName{assets::WorldCellState::DEACTIVATING, "DEACTIVATING"},
+    };
+};
+
+template<>
 struct EnumerationTraits<assets::GeometryCodec>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1957,6 +2021,7 @@ static_assert(verify<assets::GeometryPageState>(), "EnumerationTraits<assets::Ge
 static_assert(verify<assets::GeometryAttribute>(), "EnumerationTraits<assets::GeometryAttribute>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryCodec>(), "EnumerationTraits<assets::GeometryCodec>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::WorldCellAssetFlag>(), "EnumerationTraits<assets::WorldCellAssetFlag>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::WorldCellState>(), "EnumerationTraits<assets::WorldCellState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GpuFieldType>(), "EnumerationTraits<assets::GpuFieldType>::NAMES is out of sync with the enumeration");

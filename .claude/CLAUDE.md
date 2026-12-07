@@ -2077,6 +2077,40 @@ Original hard requirements (from the user's initial specification):
   own_runs 1 each, 15 seeks (the last cell abuts the shared run), GUID order scatters, cache recook = same pack, world/cell/block loaded);
   mutation-checked (no pack order; composing without the parent's rotation). Gotcha: VS Code's CMake Tools reset build/debug again
   (GPU_XPBD/profiler OFF, g++.exe) after the CMakeLists edits — `python build.py --configure-only` twice restored it.
+- **Asset manager AM8.2 as built (2026-12-06)** — docs/asset-manager-design.md "AM8.2 as built" (6 deviations). Module
+  `gfx.assets.world` (source/assets/world/streamer.cppm/.cpp, in gfx::assets, re-exported by gfx.assets): **`WorldStreamer`**
+  (ResidencyProvider, private HandleIssuer; WorldStreamerDescription {manager, world READY, activators, state provider, layers,
+  load/unload radii, prediction seconds, maximum_loading_cells, activation_budget, fast_travel_radius, blocking_fast_travel,
+  minimum_radius_factor, relax_updates, retry_updates}; the constructor names every problem incl. WorldCellAsset unregistered and an
+  unknown layer; the world's bytes copied, cells found in a sorted (layer, x, z, cell) table). Sources (`StreamingSource` {position,
+  velocity, view_direction, radius_scale, importance}, `StreamingSourceHandle` slot + generation; update/remove refuse others').
+  Policy per update: per source, cells of enabled layers within the unload radius of its position or of its predicted segment
+  (velocity × prediction) — wanted within the load radius, kept within the unload radius, critical where it stands (or within
+  fast_travel_radius of a fast travel's destination); key = distance (prediction-only cells + WORLD_PREDICTION_KEY_SHARE × along ×
+  travel, + WORLD_BEHIND_VIEW_PENALTY cell behind the view) ÷ importance, smallest of any source; priority CRITICAL/HIGH (< a
+  cell)/NORMAL/LOW (prediction only). States `WorldCellState` UNLOADED → REQUESTED (manifest; ≤ maximum_loading_cells REQUESTED +
+  LOADING, critical then key first) → LOADING (one Bundle per variant, references copied in manifest order; a more urgent priority asks
+  again) → LOADED (bundles complete) → ACTIVE (every CellActivator, time-sliced: `ActivationBudget` expired()/remaining(), LOADED
+  critical then nearest first, then DEACTIVATING farthest first; one call per kind per update at least) → DEACTIVATING → UNLOADED
+  (references released). **Cancel**: REQUESTED/LOADING not kept → released; a LOADED cell dropped mid-activation → DEACTIVATING by the
+  activators called (`CellRecord::partial`: the one in the middle too). **Reverse**: DEACTIVATING kept → `reactivate` → LOADED after its
+  deactivation, no load. Fast travel: minimal set = cells within fast_travel_radius, critical, blocking = no budget, ends when ACTIVE;
+  not counted as entries. WorldStateProvider cell_activated after / cell_deactivating before the activators. Memory guard: shrink() ×
+  WORLD_RADIUS_SHRINK_HIGH 0.85 / _CRITICAL 0.7 (≥ minimum_radius_factor), returns bytes_ready of the cells beyond the new unload
+  radius; + WORLD_RADIUS_RELAX_STEP every relax_updates quiet updates; usage() 0. **Retries**: the manager caches LOAD_FAILED (a new
+  request returns the failure) → the failed reference kept in `Retry` for retry_updates, then `AssetManager::reload()` and the cell
+  waits while `information()->reloading`. Statistics: cells per state, requested/loaded/activated/deactivated, cancelled, reversed,
+  failed_manifests, prefetched/prefetch_hits, **entered_not_ready** (a source's cell changed to an existing cell not ACTIVE),
+  activation time, radius factor, to_loaded/to_active latencies. Tests world_streaming_test.cpp (gfx_assets_tests, 15
+  WorldStreamerTest; synthetic world: cells of 32 m with two own numbers + one shared per 2 × 2 block; RecordingActivator with slices,
+  spins, checks of what it gets; Walker): walks at 3/12/48/150 m/s with 0 early entries, async source + 4 ms frames, order by key, time
+  slicing, cancel, reverse, partial undo, fast travel, layers, guard, state provider, failed manifest reloaded, a million cells away
+  (same order), several sources, refusals. Mutation-checked (scratchpad am82/mutate.py: 9 mutations). Gotchas: an asynchronous
+  source's world load must be waited for by time (100 pumps finish before a 300 µs read); a walking source keeps its velocity at the end
+  of a path (its predicted segment keeps cells: stand it still before checking hysteresis); GCC -O3 maybe-uninitialized false positive
+  copying a struct holding optional<struct with std::string> (make it anew). Fixed by its Release run: tests/assets/geometry_gpu_test.cpp
+  waits for pages and page-table copies by time (`update_until()`, `update_until_every_copy_holds()`, UPDATE_TIME_LIMIT 60 s) — counted
+  updates ran out on Intel under the full parallel suite.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2672,11 +2706,18 @@ gfx/assets/geometry.glsl, CPU decisions made bit-identical on the GPU, GPU trave
 **AM7.4 (the DGF codec, lossless with meshoptimizer fallback streams; gfx_geometry_benchmark and the GPU traversal
 measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-wide kept by measurement) committed** — AM7 complete;
 **AM8.1 (WorldPosition, the GWLD world and GCEL cell formats, scenes cooked into worlds with cells along a Hilbert curve and each cell's
-own assets in one run of the pack, inspect_world_pack() seeks report) committed**; AM8.2 (streaming runtime) next; AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
+own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
+policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
+memory guard, retries, metrics) committed**; AM8.3 (physics activator + gfx_world_simulation) next; **AM9 extended by the user
+(2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
+physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2078**, 2026-12-06 (asset manager AM8.1: + 4 world tests (WorldPositionTest, WorldFormatTest,
+Test count at last report: **2093**, 2026-12-06 (asset manager AM8.2: + 15 WorldStreamerTest; Debug 2093/2093 (802 s), Release
+2091/2093 (801 s): two GPU geometry tests on Intel waited for pages by counted updates under the full load — now by time (60 s),
+then 107 × 3 under load and Debug pass).
+Before: **2078**, 2026-12-06 (asset manager AM8.1: + 4 world tests (WorldPositionTest, WorldFormatTest,
 WorldCookTest, SceneCookTest.Worlds…); Debug 2078/2078 (893 s), Release 2078/2078 (674 s) — the first Release build stopped on a
 GCC -O3 maybe-uninitialized false positive copying a SceneCookSettings with its optional<SceneWorldSettings> (the test now makes
 the settings anew)).

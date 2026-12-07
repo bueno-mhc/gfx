@@ -709,7 +709,7 @@ is reported and validated before the next. The user commits.
 | **AM6 Virtual textures** (phase 5) | tiled sources, streamed tile cooking, `.gfxvt` + KTX2 exporter, provider (page table, pool, cache, feedback, scoring, bias, fallback chain), GLSL include + readback, validator, metrics | validator, "no missing tile" checked on the CPU every frame and by GPU sampling on both GPUs, frames-to-resolve |
 | **AM7 Virtualized geometry** (phase 6) | cluster LOD builder, monotonic enforcement, `GeometryPack` writer/reader (graph first, chunks, footer), quantization, codecs (meshopt, DGF if possible), provider (pool, bitset, requests, failure states, retries, quarantine), traversal include, validator, glTF exporter | validator, no holes/cracks (cut validity on CPU and GPU), chaos (failed pages keep the previous LOD), page latency, graph-format and codec benchmarks recorded |
 | **AM8 World streaming and the simulation** (phase 7) | cells, manifests, `WorldPosition`, sources, policy, cell states, time-sliced activation, fast travel, cancel/reverse, persistence hook, memory guard, Hilbert layout + seeks report; `gfx_world_simulation` (seeded world, scripted paths, report) | zero cell-not-ready-on-entry at every speed, hitch report, latencies |
-| **AM9 Example and migration** | `examples/assets`: typed load, bundle with progress, a virtual-texture terrain, geometry streaming of a large mesh, world streaming with a metrics HUD (gfx::ui), launch.json entries, scripted CTest run; migration of §10's loaders; the lint; docs/asset-migration.md | scripted run with validation on both GPUs, lint green |
+| **AM9 Examples and migration** | **separate examples** (user, 2026-12-06), each windowed with a metrics HUD (gfx::ui), launch.json entries (Debug and Release) and a scripted CTest run: the asset manager's basics (typed load, bundle with progress, hot reload); **virtual texturing** (a virtual-texture terrain: feedback, residency, page-table copies, mip bias under pressure); **virtual geometry** (a large cluster-LOD mesh streamed into the geometry pool and drawn from it: LOD cut, pages, residency); **world streaming** (a cooked world of cells streamed around a moving camera: cell states, fast travel, the memory guard); and **one combining all of them with physics and collisions** (streamed cells' collision shapes through the physics activator on the project's default physics backend, dynamic bodies falling onto and colliding with the streamed world, the virtual-texture terrain and virtual geometry drawn in it); migration of §10's loaders; the lint; docs/asset-migration.md | scripted runs with validation on both GPUs, lint green |
 | **AM10 Profiling, optimization, gates, documentation** (phase 8) | baseline, traces, top bottlenecks fixed with before/after, gates, allocation test on the macro run, simulated soak, `PERFORMANCE.md` section, README section, architecture.md section with diagrams, formats complete, the acceptance list checked item by item | every §12 target met or explained with profile evidence |
 
 ### AM0 as built (2026-11-30)
@@ -2092,3 +2092,98 @@ cooking test fails.
 6. **The manifests list assets without pack dependencies**: loading a manifest loads nothing else; the streamer requests what
    it lists (`AssetManager::request_bundle`), so a cell's load can be cancelled asset by asset (a pack dependency would hold
    them with the manifest, and `MAXIMUM_ASSET_DEPENDENCIES` is 64).
+
+### AM8.2 as built (2026-12-06): the world streamer
+
+**Built.** Module `gfx.assets.world` (source/assets/world/streamer.cppm/.cpp, in gfx::assets, re-exported by `gfx.assets`):
+
+- **`WorldStreamer`** (ResidencyProvider; description `WorldStreamerDescription` {manager, world (a READY `WorldAsset`), activators,
+  state provider, layers enabled at first, load and unload radii, prediction seconds, maximum loading cells, activation budget,
+  fast-travel radius, blocking fast travel, minimum radius factor, relax updates, retry updates}). The world's bytes are copied
+  (a reload of the asset does not pull the view from under it); cells are found through a sorted (layer, x, z) table.
+- **Sources** (`StreamingSource` {WorldPosition, velocity, view direction, radius scale, importance}; `add_source()` →
+  `StreamingSourceHandle` with a generation, `update_source()`, `remove_source()` refusing handles it did not give or removed).
+  Any number: split screen, AI or physics focus, a fast-travel target.
+- **Policy**, each update: for each source the cells of enabled layers within the unload radius (× radius scale × the guard's
+  factor) of its position or of the segment its velocity covers in the prediction time; a cell is **wanted** within the load
+  radius of either, **kept** within the unload radius (hysteresis), **critical** when a source stands in it (or, fast-travelling,
+  within the fast-travel radius of the destination). Its **key**: meters from the source, cells reached by prediction alone
+  `WORLD_PREDICTION_KEY_SHARE` of the way further, `WORLD_BEHIND_VIEW_PENALTY` cell more behind the view direction, divided by the
+  source's importance; the smallest of any source. Priority from the key: CRITICAL (critical), HIGH (nearer than a cell),
+  NORMAL, LOW (prediction alone). All positions are taken relative to each source's cell: exact at any distance from the origin.
+- **Cell states** (`WorldCellState`): REQUESTED (the manifest requested; at most `maximum_loading_cells` REQUESTED or LOADING,
+  critical then smallest keys first) → LOADING (the manifest READY: its assets requested as one `Bundle` per variant, references
+  kept in the manifest's order; a more urgent priority asks again) → LOADED (every member READY or LOAD_FAILED) → ACTIVE (every
+  `CellActivator` done) → DEACTIVATING (no source keeps it) → UNLOADED (references released: the assets join the manager's
+  unreferenced LRU, found again if the cell comes back before they are evicted).
+- **Activation in time slices** on the update's thread: LOADED cells critical then nearest first, then DEACTIVATING cells farthest
+  first, under one `ActivationBudget` per update (`expired()`, `remaining()`); activators are called in order (deactivated in
+  reverse), each returning true once done; each kind makes one call per update even when the budget is spent (never stuck).
+- **Cancel and reverse**: REQUESTED or LOADING cells no source keeps are dropped (the manager cancels loads not started); a LOADED
+  cell dropped during its activation is deactivated by the activators already called (the one it was in the middle of too); a
+  DEACTIVATING cell wanted again finishes its deactivation and is activated again without loading anything.
+- **Fast travel**: `fast_travel(source, destination)` moves the source (velocity cleared), takes the cells within
+  `fast_travel_radius` of the destination as the minimal set (critical: requested and activated first), activates without a budget
+  while blocking, and ends once the minimal set is ACTIVE (`fast_travel_progress()`); the old place's cells leave by the policy.
+- **Persistence hook**: `WorldStateProvider::cell_activated()` after every activator, `cell_deactivating()` before the first.
+- **Memory guard**: `shrink()` multiplies the radii by `WORLD_RADIUS_SHRINK_HIGH`/`_CRITICAL` (not below
+  `minimum_radius_factor`) and returns what the cells beyond the new unload radius hold (released at the next update); every
+  `relax_updates` quiet updates the factor rises by `WORLD_RADIUS_RELAX_STEP`. `usage()` is 0: the manager accounts the bytes.
+- **Retries**: a cell whose manifest failed keeps the failed reference for `retry_updates` updates; wanted after that, the manifest
+  is reloaded (`AssetManager::reload()`: requesting it again would give the cached failure back) and the cell waits while the
+  reload runs. Failed manifests no source keeps are let go.
+- **Metrics** (`WorldStreamerStatistics`): cells per state, requested/loaded/activated/deactivated, cancelled, reversed, failed
+  manifests, prefetched (requested for a predicted path alone) and prefetch hits (a source then came within its load radius),
+  **entered_not_ready** (a source's cell changed to one of an enabled layer that is not ACTIVE; not counted for a source's first
+  cell nor during its fast travel), activation time of the last update and the most of any, radius factor, latencies request →
+  LOADED and → ACTIVE (`LatencySummary`). `deactivate_all()` releases everything through the activators; the destructor releases
+  references without calling them.
+- Enumeration `WorldCellState`; constants WORLD_LOAD_RADIUS 256, WORLD_UNLOAD_RADIUS 320, WORLD_PREDICTION_SECONDS 2,
+  WORLD_MAXIMUM_LOADING_CELLS 16, WORLD_ACTIVATION_BUDGET 1 ms, WORLD_PREDICTION_KEY_SHARE 0.5, WORLD_BEHIND_VIEW_PENALTY 0.5,
+  WORLD_MINIMUM_RADIUS_FACTOR 0.5, WORLD_RADIUS_SHRINK_HIGH 0.85, WORLD_RADIUS_SHRINK_CRITICAL 0.7, WORLD_RADIUS_RELAX_STEP 0.1,
+  WORLD_RELAX_UPDATES 120, WORLD_RETRY_UPDATES 60.
+
+**Tests** (tests/assets/world_streaming_test.cpp, in gfx_assets_tests; a synthetic world in a MemoryAssetSource — cells of 32 m,
+each listing two numbers of its own and one shared by its 2 x 2 block — and an activator checking that every cell it gets has its
+manifest and every asset READY or LOAD_FAILED): + 15 `WorldStreamerTest`:
+sources walking two sides of a square at 3, 12, 48 and 150 m/s (60 frames a second) never enter a cell before it is ACTIVE, never
+hold more than the loading limit, keep only cells within the unload radius plus the prediction's reach, and at 150 m/s prefetch
+cells that are then reached; reads taking 300 µs on the manager's IO thread keep up with frames of 4 ms (and, standing at the end,
+the cells loaded on the way stay within the unload radius: hysteresis); one cell loading at a time, cells come in the order of their
+keys (own cell first, those behind the view later); activation of ten 200 µs units a cell under 1 ms: at most 6 units an update,
+every cell over several updates, an update with a LOADED cell never without a call, a budget of 1 ns one call an update; cells piled
+up REQUESTED and LOADING (one load started a pump) dropped when the source leaves, their loads cancelled, and a move without fast
+travel into a cell not loaded counted once; DEACTIVATING cells wanted again finish and come back without any load; cells dropped
+half activated undone by the activators called, by the policy and by deactivate_all(); a fast travel's 3 x 3 minimal set loaded
+first and activated in three updates, the rest after, walking on without an early entry; data layers enabled and disabled; the
+memory guard under CRITICAL and HIGH pressure (factor 0.7, floor 0.5, relaxed back to 1 and every cell back); the state provider's
+restore after the activators and save before them, per cell `A R S D` repeated; a manifest failing once reloaded after the retry
+updates; the same walk a million cells from the origin activating the same cells in the same order; two sources streaming their own
+surroundings, one removed, stale and null handles refused; descriptions refused with every problem named (6 at once, a manager
+without WorldCellAsset). **Mutation-checked** (scratchpad am82/mutate.py): no prediction, the budget ignored between cells, no
+reversal, partial activations released, entries never counted, no hysteresis, no retry reload, a guard that never relaxes, keys
+ignored — each caught.
+
+**Found by the full Release run**: two of AM7.3/AM7.4's GPU geometry tests on Intel
+(`DecisionsMatchTheCpuBitForBitEvenOnDecisionBoundaries`, `TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured`) waited for
+every page — and every page-table copy — by counting updates (200, 4000): under the full parallel suite the sink's staging came back
+from a busy GPU too late (7 of 30 pages resident). The fixture's `update_until()` and `update_until_every_copy_holds()` now wait up to
+`UPDATE_TIME_LIMIT` (60 s) by time, every such loop of that file uses them, and the decisions test waits for complete copies instead
+of four more updates. Checked: the geometry GPU tests 3 times beside the rigid GPU XPBD and geometry provider tests (107 × 3, -j 16,
+Release) and in Debug.
+
+**Deviations** (for validation):
+
+1. **No HLOD quadtree, no distance LOD set by the streamer**: a cell is loaded whole; coarse versions are the pillars' own (virtual
+   textures' tails, geometry's root pages — their providers stream finer data on demand). HLOD cells come with a format that has
+   them (AM8.1 deviation 3).
+2. **Sub-worlds are streamers**: one WorldStreamer per world (several on one manager), not sub-worlds inside one streamer; data
+   layers are switched with `set_layer_enabled()`, without a priority per layer.
+3. **The memory guard is a ResidencyProvider**: it shrinks when the governor (or the application) asks, and does not query the
+   governor itself.
+4. **Blocking fast travel activates every LOADED cell without a budget**, not only the minimal set (a loading screen); the travel
+   ends once the minimal set is ACTIVE.
+5. **Metrics**: no IO bytes a second nor cells a second in the streamer's statistics (the manager's statistics count bytes; rates
+   are the application's), no "frames with a cell not ready" but the count of entries into cells not ACTIVE.
+6. **Partly activated cells**: the activator contract gained "a cell dropped during its activation is deactivated by the
+   activators called so far" (not in §9).

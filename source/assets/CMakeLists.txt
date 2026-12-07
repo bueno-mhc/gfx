@@ -69,6 +69,7 @@ target_sources(gfx_assets
             types/world.cppm
             virtual_texture/provider.cppm
             geometry/provider.cppm
+            world/streamer.cppm
     PRIVATE
         errors.cpp
         foundation/counters.cpp
@@ -94,6 +95,7 @@ target_sources(gfx_assets
         types/world.cpp
         virtual_texture/provider.cpp
         geometry/provider.cpp
+        world/streamer.cpp
         types/ktx_codec.cpp        # plain translation unit: libktx
         types/mesh_codec.cpp       # plain translation unit: meshoptimizer
         types/dgf_codec.cpp        # plain translation unit: AMD's DGFLib

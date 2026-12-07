@@ -93,6 +93,9 @@ constexpr GeometryCookSettings SMALL{.cluster_triangles = 64, .page_bytes = 16U 
 /// Bytes of the tests' pool slots.
 constexpr std::uint32_t SLOT_BYTES = 16U * 1024U;
 
+/// How long the tests update the provider while waiting for pages and page-table copies (see update_until()).
+constexpr std::chrono::seconds UPDATE_TIME_LIMIT{60};
+
 /// A geometry of the tests: cooked, its pages decoded (what slots must hold), its index in the page table.
 struct Streamed
 {
@@ -409,6 +412,60 @@ protected:
         m_provider->update(++m_frame);
     }
 
+    /// Updates (with @p feedback) until @p done holds or UPDATE_TIME_LIMIT has passed: the updates made. Uploads and page-table
+    /// writes wait for staging the GPU gave back, which a loaded machine delays — a count of updates ran out on Intel in a full
+    /// parallel Release run of the suite.
+    template<class Done>
+    auto update_until(const Done& done,
+                      std::span<const GeometryFeedback> feedback = {}) -> std::uint32_t
+    {
+        const auto deadline = std::chrono::steady_clock::now() + UPDATE_TIME_LIMIT;
+        std::uint32_t updates = 0;
+        while (!done() && std::chrono::steady_clock::now() < deadline)
+        {
+            update(feedback);
+            ++updates;
+            std::this_thread::yield();
+        }
+        return updates;
+    }
+
+    /// Updates (with @p feedback) until every page of @p geometries is valid in the copies of as many updates in a row as there
+    /// are copies, or UPDATE_TIME_LIMIT has passed: whether they are.
+    auto update_until_every_copy_holds(std::span<const Streamed* const> geometries,
+                                       std::span<const GeometryFeedback> feedback) -> bool
+    {
+        const auto copy_complete = [&]
+        {
+            for (const Streamed* streamed : geometries)
+            {
+                std::vector<std::uint64_t> resident((streamed->view.page_count() + 63) / 64);
+                std::uint32_t valid = 0;
+                if (geometry_page_residency(copy_words(), streamed->index, resident))
+                {
+                    for (const std::uint64_t word : resident)
+                    {
+                        valid += static_cast<std::uint32_t>(std::popcount(word));
+                    }
+                }
+                if (valid != streamed->view.page_count())
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + UPDATE_TIME_LIMIT;
+        std::uint32_t complete = 0;
+        while (complete < m_provider->copies() && std::chrono::steady_clock::now() < deadline)
+        {
+            update(feedback);
+            complete = copy_complete() ? complete + 1 : 0;
+            std::this_thread::yield();
+        }
+        return complete == m_provider->copies();
+    }
+
     /// The words of the page-table copy the provider's last update wrote (what the GPU reads once the uploads completed).
     [[nodiscard]] auto copy_words() const -> std::span<const std::uint32_t>
     {
@@ -722,10 +779,7 @@ TEST_P(GeometryGpuTest, GpuFeedbackStreamsTheViewInAndTheBiasIsFollowed)
     pack(scratch.path() / "geometry.gfxpack", geometries, filesystem);
     make(filesystem, streamed->view.page_count() + 8);
     add(*streamed);
-    for (std::uint32_t step = 0; step < 30 && m_provider->state(streamed->handle) != GeometryState::READY; ++step)
-    {
-        update();
-    }
+    update_until([&] { return m_provider->state(streamed->handle) == GeometryState::READY; });
     ASSERT_EQ(m_provider->state(streamed->handle), GeometryState::READY);
 
     const GeometryLodView lod = view_at({0.0F, 0.5F, 1.6F}, 0.5F);
@@ -812,10 +866,7 @@ TEST_P(GeometryGpuTest, ErrorCodesAndHierarchyChildrenDecodeAsOnTheCpu)
     pack(scratch.path() / "geometry.gfxpack", geometries, filesystem);
     make(filesystem, streamed->view.page_count() + 8);
     add(*streamed);
-    for (std::uint32_t step = 0; step < 30 && m_provider->state(streamed->handle) != GeometryState::READY; ++step)
-    {
-        update();
-    }
+    update_until([&] { return m_provider->state(streamed->handle) == GeometryState::READY; });
     ASSERT_EQ(m_provider->state(streamed->handle), GeometryState::READY);
 
     const std::vector<std::uint32_t> errors = decode(5, GEOMETRY_ERROR_INFINITE + 1, streamed->index, GEOMETRY_ERROR_INFINITE + 1);
@@ -868,15 +919,9 @@ TEST_P(GeometryGpuTest, DecisionsMatchTheCpuBitForBitEvenOnDecisionBoundaries)
     {
         all.push_back({.geometry = streamed->index, .page = page});
     }
-    for (std::uint32_t step = 0; step < 200 && m_provider->information(streamed->handle)->resident_pages < streamed->view.page_count(); ++step)
-    {
-        update(all);
-    }
-    for (std::uint32_t step = 0; step < 4; ++step)
-    {
-        update(all); // every copy written with every page
-    }
+    update_until([&] { return m_provider->information(streamed->handle)->resident_pages == streamed->view.page_count(); }, all);
     ASSERT_EQ(m_provider->information(streamed->handle)->resident_pages, streamed->view.page_count());
+    ASSERT_TRUE(update_until_every_copy_holds(geometries, all)) << "every page valid in every copy";
 
     std::mt19937 random{static_cast<std::uint32_t>(GetParam()) * 7919U + 17U};
     std::uniform_real_distribution<float> unit{-1.0F, 1.0F};
@@ -975,40 +1020,9 @@ TEST_P(GeometryGpuTest, TraversalsOfTwoFourAndEightWideHierarchiesAreMeasured)
         }
         return true;
     };
-    std::uint32_t updates = 0;
-    while (!all_resident() && updates < 4000)
-    {
-        update(every);
-        ++updates;
-    }
+    const std::uint32_t updates = update_until(all_resident, every);
     ASSERT_TRUE(all_resident()) << "after " << updates << " updates";
-    const auto copy_complete = [&]
-    {
-        for (const Streamed* streamed : geometries)
-        {
-            std::vector<std::uint64_t> resident((streamed->view.page_count() + 63) / 64);
-            std::uint32_t valid = 0;
-            if (geometry_page_residency(copy_words(), streamed->index, resident))
-            {
-                for (const std::uint64_t word : resident)
-                {
-                    valid += static_cast<std::uint32_t>(std::popcount(word));
-                }
-            }
-            if (valid != streamed->view.page_count())
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-    std::uint32_t complete = 0;
-    for (std::uint32_t extra = 0; extra < 4000 && complete < m_provider->copies(); ++extra)
-    {
-        update(every);
-        complete = copy_complete() ? complete + 1 : 0;
-    }
-    ASSERT_EQ(complete, m_provider->copies()) << "every page valid in every copy";
+    ASSERT_TRUE(update_until_every_copy_holds(geometries, every)) << "every page valid in every copy";
 
     const std::string device_name{physical_device().properties().name};
     for (const Streamed* streamed : geometries)

@@ -10,6 +10,7 @@ gfx_add_test(gfx_assets_tests
         reload_test.cpp
         virtual_texture_provider_test.cpp
         gpu_records_test.cpp
+        world_streaming_test.cpp
     MODULES assets_test_support.cppm
     LIBRARIES gfx::assets)
 # The generated GLSL of the geometry's records, compared with the library's text (AM7.3).
