@@ -730,6 +730,13 @@ GraphicsGpuSink::uploads_wait(PipelineStage stages) const noexcept -> TimelineSe
 }
 
 auto
+GraphicsGpuSink::submissions_wait(PipelineStage stages) const noexcept -> TimelineSemaphoreWait
+{
+    // The last submission's value: every submission signals the next one (a failed one is signaled from the CPU).
+    return TimelineSemaphoreWait{.semaphore = m_state->timeline->handle(), .value = m_state->submitted, .stages = stages};
+}
+
+auto
 GraphicsGpuSink::queue() const noexcept -> Queue&
 {
     return *m_state->queue;

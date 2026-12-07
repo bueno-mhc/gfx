@@ -1984,7 +1984,13 @@ typed requests, and a bundle whose progress the HUD shows — uploads them throu
 draws the meshes straight from the uploaded buffers (vertex pulling); an `AssetHotReloader` watches the sources: edit a PNG or
 `settings.json` while it runs and the new version replaces the old one behind the same handles. `--script` edits them itself
 and checks each reload; CTest runs it on both GPUs (`AssetBasicsExample.Device0`, `.Device1`); launch configurations "gfx:
-Asset basics example" and "gfx: Asset basics example (Release, no debugger)".
+Asset basics example" and "gfx: Asset basics example (Release, no debugger)". The **virtual texture example**
+(`gfx_virtual_texture_example`) colors a terrain 2 km across with one virtual texture (8192² texels by default,
+`--texture-size`) cooked on its first run from a procedural tiled source: a `VirtualTextureProvider` streams the tiles the
+terrain's fragment shader asks for (one pixel of each 8 × 8 square writes feedback, read back two frames later) into a pool
+it samples through `gfx/assets/virtual_texture.glsl`, falling back to the finest resident ancestor; the HUD shows the
+residency, the feedback's hits and misses, the page table's copies, the mip bias, and a GPU budget whose pressure evicts
+tiles and raises the bias. `--script` flies over it and checks the streaming (`VirtualTextureExample.Device0`, `.Device1`).
 
 ```bash
 build/debug/examples/assets/gfx_asset_basics_example.exe --validation
@@ -2086,7 +2092,8 @@ gfx/
 │                              drawn with Vulkan, nine scenes, interaction, live controls, debug views, a panel; and the
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
-│                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/
+│                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
+│                         virtual_texture/
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,

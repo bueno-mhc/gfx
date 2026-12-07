@@ -2161,6 +2161,23 @@ Original hard requirements (from the user's initial specification):
   Tests FileStampTest (gfx_core_tests), FileWatcherTest/{NATIVE,SCANS}.QuickEditsOfTheSameSizeAreEachReported. Gotchas: the
   workstation was locked (LogonUI.exe): every windowed example presents ~3 frames a second (scripted runs still pass); probe
   executables built in the scratchpad must be moved under build/ before running (never run from %TEMP%).
+- **Asset manager AM9.2 as built (2026-12-07)** — docs/asset-manager-design.md "AM9.2 as built" (3 deviations).
+  **`gfx_virtual_texture_example`** (examples/assets/virtual_texture/: virtual_texture_example.cpp, shaders/terrain.glsl
+  (push 128 B: view_projection, camera (eye, terrain size), fog, table, texture, sampler, feedback, frame, flags bit 0 sRGB /
+  bits 1-2 view / bit 3 feedback, grid, water level; `terrain_height()` five waves), terrain.vert (grid from gl_VertexIndex, 6
+  per cell), terrain.frag (lod + trilinear sample + feedback turn 8)): TERRAIN_GUID 7d4c2b1a-…-2e1f0a9b8c01, 2048 m, water −28 m;
+  `TerrainSource : TiledImageSource` (R8G8B8A8_SRGB rows on a second ThreadJobScheduler) → `cook_virtual_texture()` + PackWriter
+  (head compressed by default, tiles NONE) into `terrain.gfxpack`, stamp = version + size + encoding; options --texture-size (1024..32768, 8192),
+  --grid (512), --encoding bc1|bc7. Manager (no GPU sink) loads the head → VirtualTextureProvider (pool of the head's tile
+  size/format) + GraphicsGpuSink TRANSFER + ResidencyGovernor + VirtualTextureFeedbackReadback (65 536 entries, read frame − 2);
+  prepare: feedback → submit_feedback, governor.update, provider.update(gpu_frame), record_reset; finish: record_readback;
+  synchronize: **`sink.submissions_wait()`**. Script 13 checks (overview, low flight, hover at level 0, budget = usage/3 → bias 1 +
+  evictions, relax → bias 0). CTest `VirtualTextureExample.Device{0,1}` (`--texture-size 4096`); launch "gfx: Virtual texture
+  example" + "(Release, no debugger)" + task. examples/assets/CMakeLists: `_gfx_shaders_<program>`, `_gfx_test_arguments_<program>`,
+  gfx_add_shaders with GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES/DEPENDENCIES. **Fixed**: `GraphicsGpuSink::uploads_wait()` = completed
+  value → a frame could read a provider's page-table copy being written → new **`GraphicsGpuSink::submissions_wait(stages)`**
+  (submitted value); providers' docs + their GPU tests use it; test AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait
+  (×4). Measured: 4096² BC1 2.2 s Debug (1365 tiles), 8192² 3.3 s Release (5461 tiles, 20 MiB); READY 11–41 ms.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2766,13 +2783,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed** — AM9.2 next; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed** — AM9.3 next; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2104**, 2026-12-07 (asset manager AM9.1: + 1 FileStampTest, + 2 FileWatcherTest QuickEdits, + 1 StandardLibraryDefect detector, + 2 AssetBasicsExample; Debug 2104/2104 (793 s), Release 2103/2104 (747 s): AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks ran out of its 100 000 pumps once under the full load (20/20 alone) — now waits by time (pump_until_time, 60 s), then the 370 asset tests pass in both trees).
+Test count at last report: **2110**, 2026-12-07 (asset manager AM9.2: + 2 VirtualTextureExample, + 4 AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait; Debug 2110/2110 (837 s), Release 2110/2110 (997 s)).
+Before: **2104**, 2026-12-07 (asset manager AM9.1: + 1 FileStampTest, + 2 FileWatcherTest QuickEdits, + 1 StandardLibraryDefect detector, + 2 AssetBasicsExample; Debug 2104/2104 (793 s), Release 2103/2104 (747 s): AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks ran out of its 100 000 pumps once under the full load (20/20 alone) — now waits by time (pump_until_time, 60 s), then the 370 asset tests pass in both trees).
 Before: **2098**, 2026-12-06 (asset manager AM8.3: + 4 PhysicsCellActivatorTest, + 1 WorldSimulation.Smoke;
 Debug 2098/2098 (763 s), Release 2098/2098 (754 s)).
 Before: **2093**, 2026-12-06 (asset manager AM8.2: + 15 WorldStreamerTest; Debug 2093/2093 (802 s), Release

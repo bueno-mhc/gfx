@@ -199,9 +199,10 @@ protected:
         return done();
     }
 
-    /// @p size bytes of @p buffer, read on the graphics queue after waiting for the sink's uploads.
+    /// @p size bytes of @p buffer, read on the graphics queue after waiting for the sink's uploads (or @p wait).
     auto read_bytes(const Buffer& buffer,
-                    std::uint64_t size) -> std::vector<std::byte>
+                    std::uint64_t size,
+                    std::optional<TimelineSemaphoreWait> wait = {}) -> std::vector<std::byte>
     {
         std::unique_ptr<Buffer> readback =
             m_device->create_buffer({.size = size, .usage = BufferUsage::TRANSFER_DESTINATION, .location = MemoryLocation::HOST_READBACK, .bindless = false});
@@ -211,7 +212,7 @@ protected:
             recorder.copy_buffer(buffer.handle(), readback->handle(), regions);
             const std::array after{buffer_barrier(readback->handle(), ResourceState::TRANSFER_DESTINATION, ResourceState::HOST_READ)};
             recorder.barrier({.buffer_barriers = after});
-        });
+        }, wait);
         readback->invalidate_mapped_range();
         const std::span<std::byte> bytes = readback->mapped_memory();
         return {bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size)};
@@ -274,9 +275,10 @@ protected:
         return {bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size)};
     }
 
-    /// Records @p recording on the graphics queue, submits it waiting for the sink's uploads, waits for it.
+    /// Records @p recording on the graphics queue, submits it waiting for the sink's uploads (or @p wait), waits for it.
     template<class Recording>
-    void submit_after_uploads(Recording&& recording)
+    void submit_after_uploads(Recording&& recording,
+                              std::optional<TimelineSemaphoreWait> wait = {})
     {
         std::unique_ptr<CommandPool> pool = m_device->create_command_pool({.queue_type = QueueType::GRAPHICS, .debug_name = "readback pool"});
         std::unique_ptr<CommandBuffer> command_buffer = pool->allocate(CommandBufferLevel::PRIMARY, "readback");
@@ -286,7 +288,7 @@ protected:
         }
         std::unique_ptr<Fence> fence = m_device->create_fence({.debug_name = "readback fence"});
         const std::array command_buffers{command_buffer->handle()};
-        const std::array waits{m_sink->uploads_wait()};
+        const std::array waits{wait.value_or(m_sink->uploads_wait())};
         const std::array batches{SubmitDescription{.command_buffers = command_buffers, .timeline_waits = waits}};
         m_device->queue(QueueType::GRAPHICS).submit(batches, fence->handle());
         ASSERT_EQ(fence->wait(tests::GPU_WORK_TIMEOUT), WaitStatus::SIGNALED);
@@ -544,6 +546,43 @@ TEST_P(AssetGraphicsTest, CookedMeshesAreUploadedByteForByte)
     }
     EXPECT_EQ(m_sink->statistics().buffers_created, 2 * meshes.size());
     EXPECT_EQ(m_sink->statistics().misuses, 0U);
+}
+
+TEST_P(AssetGraphicsTest, CopiesJustSubmittedAreReadThroughTheSubmissionsWait)
+{
+    // What the providers do each frame: copies recorded and submitted, then read at once by a submission of the graphics
+    // queue waiting on submissions_wait() — the sink's last submission, done or not — which sees every byte of each round.
+    // uploads_wait() names only what was seen completed.
+    MemoryAssetSource source;
+    make(source, 1U << 20U);
+    constexpr std::uint64_t SIZE = 512 * 1024;
+    const std::expected<GpuBufferHandle, AssetError> buffer = m_sink->create_buffer({.size = SIZE, .usage = GpuBufferUsage::STORAGE, .name = "rewritten"});
+    ASSERT_TRUE(buffer);
+    for (std::uint32_t round = 0; round < 6; ++round)
+    {
+        m_sink->begin_frame(++m_frame);
+        const std::optional<StagingAllocation> staging = m_sink->allocate_staging(SIZE, 16);
+        ASSERT_TRUE(staging.has_value());
+        for (std::size_t index = 0; index < SIZE; ++index)
+        {
+            staging->bytes[index] = static_cast<std::byte>((index * 7 + round * 31) & 0xFFU);
+        }
+        m_sink->copy_to_buffer(*staging, *buffer, 0);
+        const GpuFence fence = m_sink->submit();
+        const TimelineSemaphoreWait wait = m_sink->submissions_wait(PipelineStage::TRANSFER);
+        EXPECT_EQ(wait.value, fence.value);
+        EXPECT_EQ(wait.value, m_sink->submitted().value);
+        EXPECT_EQ(wait.stages, PipelineStage::TRANSFER);
+        EXPECT_LE(m_sink->uploads_wait().value, m_sink->completed().value);
+        const std::vector<std::byte> bytes = read_bytes(*m_sink->buffer(*buffer), SIZE, wait);
+        std::size_t wrong = 0;
+        for (std::size_t index = 0; index < SIZE; ++index)
+        {
+            wrong += bytes[index] != static_cast<std::byte>((index * 7 + round * 31) & 0xFFU) ? 1U : 0U;
+        }
+        EXPECT_EQ(wrong, 0U) << "round " << round;
+    }
+    m_sink->destroy(*buffer);
 }
 
 TEST_P(AssetGraphicsTest, EvictedAssetsReleaseTheirObjectsOnceTheGpuIsDone)

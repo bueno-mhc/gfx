@@ -26,7 +26,8 @@
 /// submitted. Each submission signals the sink's timeline semaphore with the next fence value; completed() is that
 /// semaphore's value. Objects destroyed wait for the submissions made before (then the device's deleter waits for the GPU's
 /// other uses). The application's submissions that use uploaded objects wait on uploads_wait(): the asset manager publishes
-/// an asset only once its copies completed, and that wait gives the memory dependency to the application's queue.
+/// an asset only once its copies completed, and that wait gives the memory dependency to the application's queue; those that
+/// read what was submitted this frame (the providers' page-table copies) wait on submissions_wait().
 ///
 /// **Threading.** As every GpuSink: one thread (the asset manager's owning thread). Not built here: sparse page commits
 /// (virtual textures, AM6) and GPU timestamps of the uploads (AM10).
@@ -104,6 +105,13 @@ public:
     /// @brief The wait an application's submission adds before it uses uploaded objects: the sink's timeline at the last
     ///        value seen completed (already reached: the wait costs nothing and orders the copies' writes before @p stages).
     [[nodiscard]] auto uploads_wait(PipelineStage stages = PipelineStage::ALL_COMMANDS) const noexcept -> TimelineSemaphoreWait;
+
+    /// @brief The wait a submission adds before it reads what the sink's submissions made so far write, done or not: the
+    ///        sink's timeline at submitted(). A VirtualTextureProvider or GeometryPageProvider writes the page-table copy a
+    ///        frame reads in its update() of that frame: the frame's submission waits with this (uploads_wait() orders only
+    ///        copies seen completed — what the asset manager's published assets need — and would let the frame read the
+    ///        copy while the transfer queue writes it).
+    [[nodiscard]] auto submissions_wait(PipelineStage stages = PipelineStage::ALL_COMMANDS) const noexcept -> TimelineSemaphoreWait;
 
     /// @brief The queue copies run on.
     [[nodiscard]] auto queue() const noexcept -> Queue&;

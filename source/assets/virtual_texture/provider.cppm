@@ -17,7 +17,7 @@
 /// ago finished reading. Eviction remaps and texture records are written into every copy at its turn; a freed pool slot is
 /// reused, and a texture becomes READY, only once every copy holds the change. Other entries are written within
 /// page_table_bytes_per_frame. Call update() once a frame, after waiting for the frame copies() frames ago (FrameTimeline),
-/// and make the frame's rendering wait for the sink's submissions (GraphicsGpuSink::uploads_wait()).
+/// and make the frame's rendering wait for the sink's submissions, this update's included (GraphicsGpuSink::submissions_wait()).
 ///
 /// **Residency.** Tiles are resident only while their parent is (coarse to fine), the tail of each texture always: a missing
 /// tile falls back to its finest resident ancestor, `virtual_tile_ancestor()` of its coordinates, as the shaders compute it.

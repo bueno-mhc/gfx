@@ -383,6 +383,40 @@
             "cwd": "${workspaceFolder}/build/release",
             "command": "& '${workspaceFolder}/build/release/examples/assets/gfx_asset_basics_example.exe' --backend ${input:platformBackend} --device ${input:physicalDevice}",
             "preLaunchTask": "gfx: Build Release (asset basics example)"
+        },
+        {
+            // A terrain colored by one virtual texture streamed tile by tile (cooked on the first run into build/debug).
+            "name": "gfx: Virtual texture example",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/debug/examples/assets/gfx_virtual_texture_example.exe",
+            "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
+            "cwd": "${workspaceFolder}/build/debug",
+            "environment": [
+                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "_NO_DEBUG_HEAP", "value": "1" }
+            ],
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ],
+            "preLaunchTask": "gfx: Build Debug"
+        },
+        {
+            // The virtual-texture terrain in Release, without a debugger or validation layers (its content in build/release).
+            "name": "gfx: Virtual texture example (Release, no debugger)",
+            "type": "node-terminal",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/build/release",
+            "command": "& '${workspaceFolder}/build/release/examples/assets/gfx_virtual_texture_example.exe' --backend ${input:platformBackend} --device ${input:physicalDevice}",
+            "preLaunchTask": "gfx: Build Release (virtual texture example)"
         }
     ],
     "inputs": [

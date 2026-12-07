@@ -2326,3 +2326,49 @@ Deviations and findings:
 5. **A storage test waited by a count of pumps**: `AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks` ran
    out of its 100 000 pumps once in the full Release suite (its reads run on the IO backend's threads); it now waits by time
    (`pump_until_time()`, 60 s, in the tests' support module).
+
+### AM9.2 as built (2026-12-07): the virtual-texture example
+
+**`gfx_virtual_texture_example`** (`examples/assets/virtual_texture/`): a terrain 2 km across (a height field of five
+waves, evaluated with its slopes on the CPU and again in `terrain.glsl`) colored by one virtual texture. On its first run (or
+`--regenerate`, or another size or encoding) a `TiledImageSource` makes the terrain's colors row by row on jobs — water, sand,
+grass, rock by slope, snow by height, paths, a survey grid every 256 m, the hills' shading baked in — and
+`cook_virtual_texture()` turns them into the head and the tile data, written into `terrain.gfxpack` (the tile data stored as
+it is, each tile compressed alone); the cooker holds a few tile rows of each level, never the image. Options `--texture-size`
+(a power of two, 1024 to 32768; 8192 by default: a quarter meter a texel), `--grid` (the terrain's cells, 512 by default),
+`--encoding bc1|bc7` (BC1 FAST by default). The AssetManager loads the head; once it is READY a `VirtualTextureProvider` (one
+pool of the head's tile size and format, `page_table_entries` the texture's tiles) streams the tiles on the manager's jobs into
+a pool the terrain's fragment shader samples through `gfx/assets/virtual_texture.glsl` (`gfx_virtual_texture_lod()` from the
+UV's derivatives, `gfx_virtual_texture_sample()` trilinear with the finest resident ancestor's tile as the fallback); one
+pixel of each 8 × 8 square a frame (`gfx_virtual_texture_feedback_turn(pixel, frame, 8)`) appends the tile it wanted to a
+feedback buffer of 65 536 entries, read back two frames later (`VirtualTextureFeedbackReadback`) and given to the provider
+before its update. A `ResidencyGovernor` with a GPU budget (the HUD's slider) puts the provider under pressure. The HUD shows
+the residency (slots, bytes, uploads, evictions, page-table copies and bytes written, mip bias, a plot of resident tiles), the
+feedback (entries, distinct tiles, hits and misses, the run's hit rate, the finest level wanted, tiles resident within two
+updates of their first request, a plot of tiles missing), views (texture; the level each pixel reads; where it falls back) and
+the controls (feedback on or off, the budget). `--script`: READY (its tail in every page-table copy), the head's levels and
+tiles, the overview settled at a coarse finest level, a low flight streaming tiles in, a hover settled at level 0, a budget a
+third of what is resident (the mip bias goes up, tiles are evicted, the pool holds less), the budget lifted (the bias back to
+0, every tile wanted resident again), no tile failed, no frame overflowed the feedback buffer (13 checks). CTest
+`VirtualTextureExample.Device{0,1}` (`--script --validation --texture-size 4096`); launch configurations "gfx: Virtual texture
+example" (Debug, validation) and "(Release, no debugger)" with the task "gfx: Build Release (virtual texture example)". The
+CMake of the examples compiles each program's own shaders with the asset library's include directories
+(`GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES`, `GFX_ASSETS_SHADER_DEPENDENCIES`) and passes each program's CTest arguments.
+
+Measured: 4096² BC1 cooked in 2.2 s in Debug (1365 tiles, 6.6 MiB of tile data, at most 16.7 MiB of rows held); 8192² in
+3.3 s in Release (5461 tiles, 20.0 MiB, at most 33.7 MiB of rows held); READY 11–41 ms after the first frame; the scripted run
+on each GPU with the validation layers: 540 frames, 0 validation messages.
+
+Deviations and findings:
+1. **The graphics sink's wait for this frame's copies — fixed**: `GraphicsGpuSink::uploads_wait()` names the timeline value
+   the sink last saw completed: right for the manager's assets (published only once their copies completed), wrong for the
+   page-table copies a `VirtualTextureProvider` or `GeometryPageProvider` writes in its update() and the same frame's shaders
+   read (the frame could read a copy while the transfer queue writes it; AM6.3's and AM7.3's GPU tests waited the same way and
+   passed by timing). New **`GraphicsGpuSink::submissions_wait(stages)`**: the value of the sink's last submission, done or not.
+   The providers' documentation and their GPU tests now name it; test
+   `AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait` (both GPUs, transfer and graphics queues: a copy
+   read at once through the wait, every byte, six rounds).
+2. **Cooked straight from the procedural source**, not through the cooker and a sidecar: a source image of 8192² texels would
+   be a 256 MiB file the cooker reads whole; the example's own `TiledImageSource` is what the cooker's tiled path takes
+   (`virtual_texture` sidecars are AM6.1's and the cooker's tests'). The content's stamp names the size and encoding.
+3. **Frame rates not measured**: the workstation was locked (LogonUI.exe); the scripted runs pass at any rate.

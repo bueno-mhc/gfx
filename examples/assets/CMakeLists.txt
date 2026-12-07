@@ -2,6 +2,8 @@
 #   gfx_asset_basics_example [--backend sdl3|glfw] [--device <index>] [--frames <count>] [--script] [--validation]
 #                            [--capture <file.ppm>] [--capture-frame <index>] [--content <directory>] [--regenerate]
 #     (typed loads, a bundle, uploads through the graphics sink, hot reload of the sources)
+#   gfx_virtual_texture_example [common options] [--texture-size <texels>] [--grid <cells>] [--encoding bc1|bc7]
+#     (a terrain colored by a virtual texture cooked from a procedural source: feedback, residency, page tables, mip bias)
 #
 # Each example writes its sources on its first run into <build>/examples/assets/<example>_content/source (with their sidecars),
 # cooks them through a derived-data cache there into a pack, and mounts the pack: no binary content in the repository, and
@@ -12,9 +14,12 @@
 # BMIs compiled with and without their flags: "import 'std' has CRC mismatch").
 set(_gfx_asset_example_shared_sources common/application.cpp common/content.cpp common/mesh_renderer.cpp)
 set(_gfx_asset_example_shared_modules common/application.cppm common/content.cppm common/mesh_renderer.cppm)
-set(_gfx_asset_example_programs gfx_asset_basics_example)
+set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example)
 set(_gfx_sources_gfx_asset_basics_example basics/basics_example.cpp)
 set(_gfx_content_gfx_asset_basics_example basics_content)
+set(_gfx_sources_gfx_virtual_texture_example virtual_texture/virtual_texture_example.cpp)
+set(_gfx_shaders_gfx_virtual_texture_example virtual_texture/shaders/terrain.vert virtual_texture/shaders/terrain.frag)
+set(_gfx_content_gfx_virtual_texture_example virtual_texture_content)
 
 include(GfxDependencies)
 include(GfxUiAtlas)
@@ -36,11 +41,14 @@ foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
     target_compile_definitions(${_gfx_program} PRIVATE
         GFX_ASSET_EXAMPLE_CONTENT="${CMAKE_CURRENT_BINARY_DIR}/${_gfx_content_${_gfx_program}}")
 
-    # The mesh renderer's shaders, compiled at build time into the module asset_examples.shaders.
+    # The mesh renderer's shaders and the program's own, compiled at build time into the module asset_examples.shaders (the
+    # asset library's GLSL includes reachable: gfx/assets/virtual_texture.glsl, gfx/assets/geometry.glsl).
     gfx_add_shaders(${_gfx_program}
         MODULE asset_examples.shaders
         NAMESPACE asset_examples::shaders
-        SHADERS common/shaders/mesh.vert common/shaders/mesh.frag)
+        INCLUDE_DIRECTORIES ${GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES}
+        DEPENDS ${GFX_ASSETS_SHADER_DEPENDENCIES}
+        SHADERS common/shaders/mesh.vert common/shaders/mesh.frag ${_gfx_shaders_${_gfx_program}})
 
     # The HUD's font: an atlas built here from a fetched OFL font (Noto Sans), embedded into the module asset_examples.font.
     gfx_add_ui_atlas(${_gfx_program}
@@ -63,11 +71,14 @@ if(GFX_BUILD_TESTS)
         set(_gfx_asset_example_environment "VK_ADD_LAYER_PATH=${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
     endif()
     set(_gfx_test_name_gfx_asset_basics_example AssetBasicsExample)
+    set(_gfx_test_name_gfx_virtual_texture_example VirtualTextureExample)
+    # A texture of 4096 x 4096 texels under CTest: cooked in seconds in Debug, still five levels to stream.
+    set(_gfx_test_arguments_gfx_virtual_texture_example --texture-size 4096)
     foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         foreach(_gfx_device IN ITEMS 0 1)
             set(_gfx_test ${_gfx_test_name_${_gfx_program}}.Device${_gfx_device})
             add_test(NAME ${_gfx_test}
-                     COMMAND ${_gfx_program} --device ${_gfx_device} ${_gfx_asset_example_arguments}
+                     COMMAND ${_gfx_program} --device ${_gfx_device} ${_gfx_asset_example_arguments} ${_gfx_test_arguments_${_gfx_program}}
                              --content ${CMAKE_CURRENT_BINARY_DIR}/${_gfx_content_${_gfx_program}}_test_device${_gfx_device})
             # Paced by the window's presentation (an unfocused window's presents may be throttled), as the sandbox's runs.
             set_tests_properties(${_gfx_test} PROPERTIES

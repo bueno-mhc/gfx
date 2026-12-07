@@ -582,7 +582,7 @@ protected:
         }
         std::unique_ptr<Fence> fence = m_device->create_fence({.debug_name = "traversal fence"});
         const std::array command_buffers{command_buffer->handle()};
-        const std::array waits{m_sink->uploads_wait()};
+        const std::array waits{m_sink->submissions_wait()};
         const std::array batches{SubmitDescription{.command_buffers = command_buffers, .timeline_waits = waits}};
         m_device->queue(QueueType::GRAPHICS).submit(batches, fence->handle());
         EXPECT_EQ(fence->wait(tests::GPU_WORK_TIMEOUT), WaitStatus::SIGNALED);
@@ -648,7 +648,7 @@ protected:
         }
         std::unique_ptr<Fence> fence = m_device->create_fence({.debug_name = "decode fence"});
         const std::array command_buffers{command_buffer->handle()};
-        const std::array waits{m_sink->uploads_wait()};
+        const std::array waits{m_sink->submissions_wait()};
         const std::array batches{SubmitDescription{.command_buffers = command_buffers, .timeline_waits = waits}};
         m_device->queue(QueueType::GRAPHICS).submit(batches, fence->handle());
         EXPECT_EQ(fence->wait(tests::GPU_WORK_TIMEOUT), WaitStatus::SIGNALED);

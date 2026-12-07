@@ -22,7 +22,7 @@
 /// **Copies.** The page table is a storage buffer of 32-bit words (a header, a record per geometry, an entry per page), one
 /// copy per frame in flight: update() writes the copy (update count modulo copies()), which the frame that many frames ago
 /// finished reading. Call update() once a frame, after waiting for the frame copies() frames ago (FrameTimeline), and make the
-/// frame's rendering wait for the sink's submissions (GraphicsGpuSink::uploads_wait()). As a ResidencyProvider it gives back
+/// frame's rendering wait for the sink's submissions, this update's included (GraphicsGpuSink::submissions_wait()). As a ResidencyProvider it gives back
 /// resident pages (GPU tier) and raises the level-of-detail bias under pressure (the header's scale factor halves: coarser
 /// cuts), and grows back when the pressure is gone.
 ///
