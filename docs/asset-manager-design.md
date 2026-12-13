@@ -2372,3 +2372,54 @@ Deviations and findings:
    be a 256 MiB file the cooker reads whole; the example's own `TiledImageSource` is what the cooker's tiled path takes
    (`virtual_texture` sidecars are AM6.1's and the cooker's tests'). The content's stamp names the size and encoding.
 3. **Frame rates not measured**: the workstation was locked (LogonUI.exe); the scripted runs pass at any rate.
+
+### AM9.3 as built (2026-12-07): the virtual-geometry example
+
+**`gfx_virtual_geometry_example`** (`examples/assets/virtual_geometry/`): a field of 9 × 9 instances 14 m apart, rocks and
+knots in turn, each scaled, turned and shaded at random, drawn from virtualized geometry chosen on the GPU each frame. On its
+first run (or another `--detail`) it makes two meshes — a rock (a sphere displaced by noise: 1 046 528 triangles at the
+default detail 9) and a knot (a bumpy tube along a torus knot: 524 288 triangles) —, cooks each with `cook_geometry()` and
+writes the heads (compressed) and page data (stored as they are) into `geometry.gfxpack`; `--detail 4..9` sets the meshes'
+rings (triangles × 4 a step). The AssetManager loads the heads; once both are READY a `GeometryPageProvider` (slots as large as
+the largest decoded page, 2048 of them, 32 loads a frame on the manager's jobs) takes both geometries. Each frame a compute
+traversal (`shaders/traversal.comp` over `gfx/assets/geometry.glsl`, the CPU's decisions operation for operation) runs in
+passes over lists in a scratch buffer, the passes over lists dispatched indirectly: START puts each request's (instance, mesh)
+root node in a list; NODES walks a level of the hierarchies from the camera brought into each instance's coordinates, keeps
+the children with something to draw and inside the frustum (the node's sphere placed in the world, tested against the view's six planes); GROUPS reports each
+wanted page once a frame as feedback (a mark word per page-table word) and appends the clusters drawn — from resident pages
+only, a missing page's group drawn from its coarser version — counting their triangles per level; ARGUMENTS writes one
+indirect draw (an instance per cluster, three vertices per triangle of the largest cluster: the vertex shader pulls positions
+and normals from the pool, extra corners collapse). The feedback is read back two frames later
+(`VirtualTextureFeedbackReadback::geometry_entries()`) and given to the provider before its update; the frame waits for the
+sink's submissions (`GraphicsGpuSink::submissions_wait()`, AM9.2) before reading the page table. Pixel error 1.5 by default
+(`--pixel-error`). The HUD shows the meshes, the pack, the time to READY, the clusters and triangles drawn against the
+field's, nodes and groups visited, triangles per level (a histogram, finest first) and over time, the residency (slots, bytes,
+uploads, evictions, failures, reads, waiting pages, the level-of-detail bias), the feedback (pages wanted, resident, missing),
+views (shaded; clusters, levels or pages colored), the pixel error, frustum culling, freezing the level of detail and culling
+(to look at a cut from elsewhere), and a GPU budget through a `ResidencyGovernor`. `--script`: READY (root pages in every
+copy), the field from afar (pages settled, triangles drawn a small share of the field's, most from coarser levels), close to
+the middle rock (pages settled, a mean level more than one finer than from afar), a budget half of what is resident (the bias
+goes up, pages are evicted, the pool holds less, the cut's mean level coarser), the budget lifted (the bias back to 0, every
+page wanted resident again), no page failed (12 checks). CTest `VirtualGeometryExample.Device{0,1}` (`--script --validation
+--detail 6`); launch configurations "gfx: Virtual geometry example" (Debug, validation) and "(Release, no debugger)" with the
+task "gfx: Build Release (virtual geometry example)".
+
+Measured (cooking on the example's job scheduler): detail 9 cooked in 17.0 s in Debug, 3.1 s in Release (rock 17 082
+clusters in 14 levels, 331 pages; knot 8 538 clusters in 13 levels, 167 pages; 22.9 MiB); detail 6 in 0.16–0.19 s in Debug
+(rock 262 clusters in 8 levels, 6 pages; knot 129 clusters in 7 levels, 4 pages). READY 24–81 ms after the first frame on the
+RTX 5060, 139–246 ms on the Intel GPU. From afar at detail 9: 4 328 clusters, 502 974 triangles of the field's 63 879 168
+(0.8 %), mean level 6.0; close up mean level 3.7; under the budget 6.0 again with 63 pages evicted (14.2 → 6.3 MiB). The
+scripted runs (540 frames, Debug, validation layers) took 4–5 s on the RTX 5060 and 6–9 s on the Intel GPU, 0 validation
+messages.
+
+Deviations and findings:
+1. **Levels compared by their mean, not by the finest level**: at the default detail the finest clusters of a million-triangle
+   rock are far below a pixel three of its scales away, so the close-up cut never reaches level 0 at 1.5 pixels (its mean level
+   is 3.7 against 6.0 from afar); the checks compare the triangle-weighted mean level (close up more than one level finer than
+   from afar; coarser again under the budget).
+2. **The budget check asks for less, not for the budget**: the pinned root pages and the heads of a small field (detail 6:
+   0.77 MiB held under a budget of 0.63 MiB, the bias at its maximum of 4) can hold more than half of what was resident; the
+   check is that pages were evicted and the pool holds less than before the budget.
+3. **One indirect draw of vertex-pulled clusters, not mesh shaders**: the Intel GPU has no mesh shaders (AM6.3's finding);
+   each cluster is an instance of three vertices per triangle of the largest cluster, the corners past a cluster's own
+   triangles collapsed to a point.

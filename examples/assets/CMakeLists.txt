@@ -4,6 +4,8 @@
 #     (typed loads, a bundle, uploads through the graphics sink, hot reload of the sources)
 #   gfx_virtual_texture_example [common options] [--texture-size <texels>] [--grid <cells>] [--encoding bc1|bc7]
 #     (a terrain colored by a virtual texture cooked from a procedural source: feedback, residency, page tables, mip bias)
+#   gfx_virtual_geometry_example [common options] [--detail 4..9] [--pixel-error <pixels>]
+#     (a field of instanced meshes cooked into cluster hierarchies, traversed on the GPU each frame: cuts, pages, budget)
 #
 # Each example writes its sources on its first run into <build>/examples/assets/<example>_content/source (with their sidecars),
 # cooks them through a derived-data cache there into a pack, and mounts the pack: no binary content in the repository, and
@@ -14,12 +16,16 @@
 # BMIs compiled with and without their flags: "import 'std' has CRC mismatch").
 set(_gfx_asset_example_shared_sources common/application.cpp common/content.cpp common/mesh_renderer.cpp)
 set(_gfx_asset_example_shared_modules common/application.cppm common/content.cppm common/mesh_renderer.cppm)
-set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example)
+set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example gfx_virtual_geometry_example)
 set(_gfx_sources_gfx_asset_basics_example basics/basics_example.cpp)
 set(_gfx_content_gfx_asset_basics_example basics_content)
 set(_gfx_sources_gfx_virtual_texture_example virtual_texture/virtual_texture_example.cpp)
 set(_gfx_shaders_gfx_virtual_texture_example virtual_texture/shaders/terrain.vert virtual_texture/shaders/terrain.frag)
 set(_gfx_content_gfx_virtual_texture_example virtual_texture_content)
+set(_gfx_sources_gfx_virtual_geometry_example virtual_geometry/virtual_geometry_example.cpp)
+set(_gfx_shaders_gfx_virtual_geometry_example
+    virtual_geometry/shaders/traversal.comp virtual_geometry/shaders/cluster.vert virtual_geometry/shaders/cluster.frag)
+set(_gfx_content_gfx_virtual_geometry_example virtual_geometry_content)
 
 include(GfxDependencies)
 include(GfxUiAtlas)
@@ -74,6 +80,9 @@ if(GFX_BUILD_TESTS)
     set(_gfx_test_name_gfx_virtual_texture_example VirtualTextureExample)
     # A texture of 4096 x 4096 texels under CTest: cooked in seconds in Debug, still five levels to stream.
     set(_gfx_test_arguments_gfx_virtual_texture_example --texture-size 4096)
+    set(_gfx_test_name_gfx_virtual_geometry_example VirtualGeometryExample)
+    # Meshes of 2^6 rings under CTest: cooked in seconds in Debug, still several levels of clusters.
+    set(_gfx_test_arguments_gfx_virtual_geometry_example --detail 6)
     foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         foreach(_gfx_device IN ITEMS 0 1)
             set(_gfx_test ${_gfx_test_name_${_gfx_program}}.Device${_gfx_device})

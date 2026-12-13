@@ -69,6 +69,13 @@
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
+            "label": "gfx: Build Release (virtual geometry example)",
+            "type": "process",
+            "command": "python",
+            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_virtual_geometry_example"],
+            "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
+        },
+        {
             "label": "gfx: Rebuild Debug (clean first)",
             "type": "process",
             "command": "cmake",

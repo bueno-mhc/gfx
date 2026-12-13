@@ -2178,6 +2178,18 @@ Original hard requirements (from the user's initial specification):
   value → a frame could read a provider's page-table copy being written → new **`GraphicsGpuSink::submissions_wait(stages)`**
   (submitted value); providers' docs + their GPU tests use it; test AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait
   (×4). Measured: 4096² BC1 2.2 s Debug (1365 tiles), 8192² 3.3 s Release (5461 tiles, 20 MiB); READY 11–41 ms.
+- **Asset manager AM9.3 as built (2026-12-07)** — docs/asset-manager-design.md "AM9.3 as built" (3 deviations).
+  **`gfx_virtual_geometry_example`** (examples/assets/virtual_geometry/: virtual_geometry_example.cpp, shaders/clusters.glsl
+  (scratch words: counts 0–6, level triangles 8–15, dispatch arguments from 16, draw arguments 112, four lists of two words from
+  128, LIST_CAPACITY 2^18), traversal.comp (modes START/COUNT/NODES/GROUPS/ARGUMENTS), cluster.vert (vertex pulling from the pool,
+  instance = cluster), cluster.frag (views shaded/clusters/levels/pages)): ROCK_GUID/KNOT_GUID 4e2a9c71-…-5f01/02; field 9 × 9,
+  14 m; `--detail 4..9` (9: rock 1 046 528, knot 524 288 triangles), `--pixel-error` 1.5; pack geometry.gfxpack (heads compressed,
+  pages NONE); provider slots 2048 of the largest page, 32 loads a frame; feedback through `VirtualTextureFeedbackReadback::
+  geometry_entries()`, synchronize `sink.submissions_wait()`. Script 12 checks: levels compared by the **triangle-weighted mean
+  level** (`TraversalCounts::mean_level()`: close up > 1 finer than afar; coarser under the budget), budget = usage/2 → evictions
+  and the pool holds less (pinned roots + heads exceed half a small field). CTest `VirtualGeometryExample.Device{0,1}` (`--detail
+  6`); launch "gfx: Virtual geometry example" + "(Release, no debugger)" + task. Measured: detail 9 cooked 17.0 s Debug /
+  3.1 s Release (22.9 MiB), detail 6 0.16–0.19 s; afar 0.8 % of the field's triangles drawn.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2783,13 +2795,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed** — AM9.3 next; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed** — AM9.4 next; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2110**, 2026-12-07 (asset manager AM9.2: + 2 VirtualTextureExample, + 4 AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait; Debug 2110/2110 (837 s), Release 2110/2110 (997 s)).
+Test count at last report: **2112**, 2026-12-07 (asset manager AM9.3: + 2 VirtualGeometryExample; its suites ran with AM9.4 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed after AM9.4 —, Release 2114/2114 (855 s)).
+Before: **2110**, 2026-12-07 (asset manager AM9.2: + 2 VirtualTextureExample, + 4 AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait; Debug 2110/2110 (837 s), Release 2110/2110 (997 s)).
 Before: **2104**, 2026-12-07 (asset manager AM9.1: + 1 FileStampTest, + 2 FileWatcherTest QuickEdits, + 1 StandardLibraryDefect detector, + 2 AssetBasicsExample; Debug 2104/2104 (793 s), Release 2103/2104 (747 s): AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks ran out of its 100 000 pumps once under the full load (20/20 alone) — now waits by time (pump_until_time, 60 s), then the 370 asset tests pass in both trees).
 Before: **2098**, 2026-12-06 (asset manager AM8.3: + 4 PhysicsCellActivatorTest, + 1 WorldSimulation.Smoke;
 Debug 2098/2098 (763 s), Release 2098/2098 (754 s)).

@@ -1991,6 +1991,13 @@ terrain's fragment shader asks for (one pixel of each 8 × 8 square writes feedb
 it samples through `gfx/assets/virtual_texture.glsl`, falling back to the finest resident ancestor; the HUD shows the
 residency, the feedback's hits and misses, the page table's copies, the mip bias, and a GPU budget whose pressure evicts
 tiles and raises the bias. `--script` flies over it and checks the streaming (`VirtualTextureExample.Device0`, `.Device1`).
+The **virtual geometry example** (`gfx_virtual_geometry_example`) draws a field of 81 rocks and knots of up to a million
+triangles each, cooked on its first run into cluster hierarchies (`--detail`): each frame a compute traversal over
+`gfx/assets/geometry.glsl` chooses the clusters to draw from each instance's view and the frustum, from resident pages only,
+reports the pages it wants, and fills one indirect draw; a `GeometryPageProvider` streams the pages. The HUD shows the
+triangles drawn per level, the residency and the feedback, colors clusters, levels or pages, freezes the cut to look at it
+from elsewhere, and puts the provider under a GPU budget. `--script` checks the cuts and the streaming
+(`VirtualGeometryExample.Device0`, `.Device1`).
 
 ```bash
 build/debug/examples/assets/gfx_asset_basics_example.exe --validation
@@ -2093,7 +2100,7 @@ gfx/
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
-│                         virtual_texture/
+│                         virtual_texture/, virtual_geometry/
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,
