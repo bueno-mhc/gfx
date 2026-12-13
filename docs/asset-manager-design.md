@@ -2423,3 +2423,48 @@ Deviations and findings:
 3. **One indirect draw of vertex-pulled clusters, not mesh shaders**: the Intel GPU has no mesh shaders (AM6.3's finding);
    each cluster is an instance of three vertices per triangle of the largest cluster, the corners past a cluster's own
    triangles collapsed to a point.
+
+### AM9.4 as built (2026-12-07): the world-streaming example
+
+**`gfx_world_streaming_example`** (`examples/assets/world_streaming/`): a city of `--cells` × `--cells` cells of 64 m (24 by
+default, 4 to 64) streamed around a camera flying a loop over it. On its first run (or another size) it writes a glTF city —
+per cell a ground tile (one mesh shared by every cell) and either four buildings, each a box mesh of its own, taller toward the
+middle, plus two bushes (one sphere mesh shared by every cell), or, in a park, seven bushes; a facade texture per district of
+4 × 4 cells — with a sidecar asking for a world (`"scene": {"world": {"cell_size": 64}}`, textures BC7 FAST), and cooks it
+through the cooker and a derived-data cache into `city.gfxpack`: a WorldAsset, a manifest per cell, each cell's own assets in
+one run of the pack; `inspect_world_pack()` reports the layout (entries and KiB per cell, cells reading their own entries in one
+run, seeks). The content helpers gained `GeneratedNode` (a mesh placed: translation, rotation, uniform scale) and a
+`gltf_text(meshes, materials, nodes)` overload (the two-argument form places each mesh once at the origin). The AssetManager
+loads the world; a `WorldStreamer` (load radius 176 m, unload radius 240 m, fast travel radius one cell, relax after 30 quiet
+updates) with one streaming source — the camera's position, velocity and view direction — loads and activates the cells
+through the example's `CellActivator`, which turns a cell's instances into draws (`handle_as<MeshAsset>()` on the cell's
+references, placed from the cell's corner) a few at a time within the update's activation budget, standing in for a
+renderer's work per instance (20 µs by default, a slider), and drops them when the cell is deactivated. Each frame: the
+flight, a pump, the streamer's update, a pump, the governor (the streamer and the manager under a GPU budget); the active
+cells are culled whole against the frustum by their bounds, their instances drawn by the MeshRenderer. The HUD maps the cells
+by state around the camera (the load and unload radii as circles, scaled by the memory guard), plots the active cells, shows
+the streamer's transitions, cancellations, reversals, prefetches, entries before ACTIVE, request-to-ACTIVE latencies,
+activation time and slices, the radii, what was drawn and culled, the manager's memory, and the controls (fly the loop, its
+speed, the work per instance, a fast travel elsewhere, a GPU budget). `--script` (frames of 1/60 s: the flight and the phases'
+limits count frames, so a window presented slowly gets as many): a fast travel to the loop's start (its cells ACTIVE), one lap
+at `--speed` (no cell entered before it was ACTIVE, cells behind released, the active cells bounded by the unload radius'
+area, latencies), a fast travel to the far corner, a GPU budget half of what the manager holds (the radii shrink, fewer cells
+ACTIVE, the memory comes down), the budget lifted (the radii whole, as many cells ACTIVE as before), nothing failed, and
+activations sliced (15 checks). CTest `WorldStreamingExample.Device{0,1}` (`--script --validation --cells 12 --speed 120`);
+launch configurations "gfx: World streaming example" (Debug, validation) and "(Release, no debugger)" with the task "gfx:
+Build Release (world streaming example)".
+
+Measured (Debug, Intel UHD unless noted, 12 × 12 cells): the city cooked into 677 assets, 2.96 MB, in 2.6 s; `inspect_world_pack()`: every one of the 144 cells reads its own entries in one run, 372 seeks in all. The world READY 117 ms after start; one lap at 120 m/s took 984 frames, 173 cells activated and 135 deactivated, at most 58 ACTIVE at once (the unload radius' area bounds it to 86), no cell entered before it was ACTIVE; request-to-ACTIVE latency p50 60 ms, p99 394 ms; a fast travel's cells ACTIVE in 50–92 ms; under the half budget the manager's memory 0.53 → 0.29 MiB with the radii at their floor (factor 0.5); 182 activations sliced. A scripted run takes 18–19 s on either GPU, with no validation message. The cells' buildings are plain meshes, drawn whole at any distance, and the far edge of the load radius pops: the examples that follow replace the meshes by virtualized geometry (AM9.5).
+
+Deviations and findings:
+1. **The budget check asks for less, not for the budget**: the shared assets (the ground and bush meshes, the facade textures
+   of the districts in reach) and the cells within half the radii — the memory guard's floor, `WORLD_MINIMUM_RADIUS_FACTOR` —
+   can hold more than half of what the manager held (0.29 MiB under a budget of 0.27 MiB at 12 × 12 cells); the check is that
+   the memory came down, to the budget or as far as the radii at their floor allow, once no cell is requested, loading or
+   deactivating.
+2. **Slicing forced under the script**: at 20 µs an instance a cell's activation (seven or eight instances) fits the update's
+   activation budget of 1 ms many times over, so whether an activation was sliced depended on how many cells became LOADED in
+   one update; under `--script` the work per instance is 200 µs (a cell takes longer than the budget), so every activation
+   outside a fast travel is sliced.
+3. **The script's limits count frames**: with the workstation locked the window was presented at about three frames a second
+   and the lap's 300-second limit (real time) ran out before the lap ended; the phases' limits now count the script's frames.

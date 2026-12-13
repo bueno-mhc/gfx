@@ -402,6 +402,21 @@ auto
 gltf_text(std::span<const GeneratedMesh> meshes,
           std::span<const GeneratedMaterial> materials) -> std::string
 {
+    // A node per mesh at the origin.
+    std::vector<GeneratedNode> nodes;
+    nodes.reserve(meshes.size());
+    for (std::size_t index = 0; index < meshes.size(); ++index)
+    {
+        nodes.push_back({.name = meshes[index].name, .mesh = static_cast<std::uint32_t>(index)});
+    }
+    return gltf_text(meshes, materials, nodes);
+}
+
+auto
+gltf_text(std::span<const GeneratedMesh> meshes,
+          std::span<const GeneratedMaterial> materials,
+          std::span<const GeneratedNode> placed) -> std::string
+{
     // One buffer holding every mesh's attributes and indices; an accessor and a buffer view each.
     std::vector<std::byte> buffer{};
     std::string views{};
@@ -447,7 +462,28 @@ gltf_text(std::span<const GeneratedMesh> meshes,
                                     "\"TEXCOORD_0\":{}}},\"indices\":{}{}}}]}}",
                                     index == 0 ? "" : ",", mesh.name, position_accessor, normal_accessor, uv_accessor, index_accessor,
                                     mesh.material >= 0 ? std::format(",\"material\":{}", mesh.material) : std::string{});
-        nodes += std::format("{}{{\"name\":\"{}\",\"mesh\":{}}}", index == 0 ? "" : ",", mesh.name, index);
+    }
+
+    // The nodes: translation, rotation and scale written when they are not the identity's.
+    for (std::size_t index = 0; index < placed.size(); ++index)
+    {
+        const GeneratedNode& node = placed[index];
+        std::string transform{};
+        if (node.translation != std::array{0.0F, 0.0F, 0.0F})
+        {
+            transform += std::format(",\"translation\":[{},{},{}]", json_number(node.translation[0]), json_number(node.translation[1]),
+                                     json_number(node.translation[2]));
+        }
+        if (node.rotation != std::array{0.0F, 0.0F, 0.0F, 1.0F})
+        {
+            transform += std::format(",\"rotation\":[{},{},{},{}]", json_number(node.rotation[0]), json_number(node.rotation[1]),
+                                     json_number(node.rotation[2]), json_number(node.rotation[3]));
+        }
+        if (node.scale != 1.0F)
+        {
+            transform += std::format(",\"scale\":[{0},{0},{0}]", json_number(node.scale));
+        }
+        nodes += std::format("{}{{\"name\":\"{}\",\"mesh\":{}{}}}", index == 0 ? "" : ",", node.name, node.mesh, transform);
         node_list += std::format("{}{}", index == 0 ? "" : ",", index);
     }
 

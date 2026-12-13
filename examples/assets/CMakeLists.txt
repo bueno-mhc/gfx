@@ -6,6 +6,8 @@
 #     (a terrain colored by a virtual texture cooked from a procedural source: feedback, residency, page tables, mip bias)
 #   gfx_virtual_geometry_example [common options] [--detail 4..9] [--pixel-error <pixels>]
 #     (a field of instanced meshes cooked into cluster hierarchies, traversed on the GPU each frame: cuts, pages, budget)
+#   gfx_world_streaming_example [common options] [--cells 4..64] [--speed <m/s>]
+#     (a city cooked into a world of cells streamed around a flying camera: cell states, fast travel, the memory guard)
 #
 # Each example writes its sources on its first run into <build>/examples/assets/<example>_content/source (with their sidecars),
 # cooks them through a derived-data cache there into a pack, and mounts the pack: no binary content in the repository, and
@@ -16,7 +18,8 @@
 # BMIs compiled with and without their flags: "import 'std' has CRC mismatch").
 set(_gfx_asset_example_shared_sources common/application.cpp common/content.cpp common/mesh_renderer.cpp)
 set(_gfx_asset_example_shared_modules common/application.cppm common/content.cppm common/mesh_renderer.cppm)
-set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example gfx_virtual_geometry_example)
+set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example gfx_virtual_geometry_example
+    gfx_world_streaming_example)
 set(_gfx_sources_gfx_asset_basics_example basics/basics_example.cpp)
 set(_gfx_content_gfx_asset_basics_example basics_content)
 set(_gfx_sources_gfx_virtual_texture_example virtual_texture/virtual_texture_example.cpp)
@@ -26,6 +29,8 @@ set(_gfx_sources_gfx_virtual_geometry_example virtual_geometry/virtual_geometry_
 set(_gfx_shaders_gfx_virtual_geometry_example
     virtual_geometry/shaders/traversal.comp virtual_geometry/shaders/cluster.vert virtual_geometry/shaders/cluster.frag)
 set(_gfx_content_gfx_virtual_geometry_example virtual_geometry_content)
+set(_gfx_sources_gfx_world_streaming_example world_streaming/world_streaming_example.cpp)
+set(_gfx_content_gfx_world_streaming_example world_streaming_content)
 
 include(GfxDependencies)
 include(GfxUiAtlas)
@@ -83,6 +88,9 @@ if(GFX_BUILD_TESTS)
     set(_gfx_test_name_gfx_virtual_geometry_example VirtualGeometryExample)
     # Meshes of 2^6 rings under CTest: cooked in seconds in Debug, still several levels of clusters.
     set(_gfx_test_arguments_gfx_virtual_geometry_example --detail 6)
+    set(_gfx_test_name_gfx_world_streaming_example WorldStreamingExample)
+    # A city of 12 x 12 cells under CTest, flown fast: a lap in about a thousand frames.
+    set(_gfx_test_arguments_gfx_world_streaming_example --cells 12 --speed 120)
     foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         foreach(_gfx_device IN ITEMS 0 1)
             set(_gfx_test ${_gfx_test_name_${_gfx_program}}.Device${_gfx_device})

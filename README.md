@@ -1997,7 +1997,13 @@ triangles each, cooked on its first run into cluster hierarchies (`--detail`): e
 reports the pages it wants, and fills one indirect draw; a `GeometryPageProvider` streams the pages. The HUD shows the
 triangles drawn per level, the residency and the feedback, colors clusters, levels or pages, freezes the cut to look at it
 from elsewhere, and puts the provider under a GPU budget. `--script` checks the cuts and the streaming
-(`VirtualGeometryExample.Device0`, `.Device1`).
+(`VirtualGeometryExample.Device0`, `.Device1`). The **world streaming example** (`gfx_world_streaming_example`) cooks a city
+of 24 × 24 cells (`--cells`) into a world whose cells each read their own assets in one run of the pack, and streams it
+around a camera flying a loop: a `WorldStreamer` loads and activates the cells ahead (its source's velocity and view
+direction), the example's cell activator turns their instances into draws within a time budget per update, and cells behind
+are released. The HUD maps the cells by state, shows latencies and activation time, fast travels, and sets a GPU budget whose
+pressure shrinks the radii. `--script` flies a lap and checks that no cell is entered before it is active
+(`WorldStreamingExample.Device0`, `.Device1`).
 
 ```bash
 build/debug/examples/assets/gfx_asset_basics_example.exe --validation
@@ -2100,7 +2106,7 @@ gfx/
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
-│                         virtual_texture/, virtual_geometry/
+│                         virtual_texture/, virtual_geometry/, world_streaming/
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,

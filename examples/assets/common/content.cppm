@@ -82,10 +82,25 @@ struct GeneratedMaterial
                               std::uint32_t segments,
                               std::uint32_t sides) -> GeneratedMesh;
 
+/// @brief A node of a scene: one of its meshes placed.
+struct GeneratedNode
+{
+    std::string name{};
+    std::uint32_t mesh = 0;                                ///< Its mesh (an index into the scene's meshes).
+    std::array<float, 3> translation{};                    ///< Where it is.
+    std::array<float, 4> rotation{0.0F, 0.0F, 0.0F, 1.0F}; ///< A unit quaternion (x, y, z, w).
+    float scale = 1.0F;                                    ///< Its uniform scale.
+};
+
 /// @brief A glTF 2.0 scene as text, its buffer a base64 data URI: a mesh of one primitive per GeneratedMesh, the materials
 ///        (images by URI, beside the scene), a node per mesh at the origin.
 [[nodiscard]] auto gltf_text(std::span<const GeneratedMesh> meshes,
                              std::span<const GeneratedMaterial> materials) -> std::string;
+
+/// @brief The same scene with @p nodes placing its meshes (a mesh placed by several nodes, or by none): the scene's root nodes.
+[[nodiscard]] auto gltf_text(std::span<const GeneratedMesh> meshes,
+                             std::span<const GeneratedMaterial> materials,
+                             std::span<const GeneratedNode> nodes) -> std::string;
 
 /// @brief What cook_pack() did.
 struct CookReport

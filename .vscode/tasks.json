@@ -76,6 +76,13 @@
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
+            "label": "gfx: Build Release (world streaming example)",
+            "type": "process",
+            "command": "python",
+            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_world_streaming_example"],
+            "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
+        },
+        {
             "label": "gfx: Rebuild Debug (clean first)",
             "type": "process",
             "command": "cmake",
