@@ -82,6 +82,18 @@ struct GeneratedMaterial
                               std::uint32_t segments,
                               std::uint32_t sides) -> GeneratedMesh;
 
+/// @brief Unit normals of @p mesh's vertices: its triangles' normals weighted by their areas.
+void compute_normals(GeneratedMesh& mesh);
+
+/// @brief A rock: a sphere of @p segments around and @p rings down (one vertex per pole, the seam's vertices shared: closed),
+///        displaced by fractal noise — about @p radius across its middle, flattened to 0.8 of that in height — its shape
+///        chosen by @p seed; normals computed, texture coordinates by latitude and longitude, no material.
+[[nodiscard]] auto rock_mesh(std::string name,
+                             std::uint32_t segments,
+                             std::uint32_t rings,
+                             float radius = 1.0F,
+                             std::uint32_t seed = 0) -> GeneratedMesh;
+
 /// @brief A node of a scene: one of its meshes placed.
 struct GeneratedNode
 {
@@ -136,6 +148,10 @@ public:
 
     MountedPack(const MountedPack&) = delete;
     auto operator=(const MountedPack&) -> MountedPack& = delete;
+
+    /// @brief Mounts another pack beside the first (the manager reads both through one source).
+    /// @throws std::runtime_error when the pack cannot be mounted.
+    void mount(const std::filesystem::path& pack);
 
     /// @brief The virtual filesystem (hot reload mounts its patch packs there).
     [[nodiscard]] auto filesystem() noexcept -> gfx::assets::VirtualFilesystem&

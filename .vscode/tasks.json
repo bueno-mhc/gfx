@@ -1,7 +1,8 @@
 {
-    // Build and test tasks for gfx. They use the "debug" presets of CMakePresets.json, so every task
-    // works on the same build tree (build/debug) as CMake Tools and the debug configurations. The
-    // presets put MSYS2's toolchain on PATH themselves.
+    // Build and test tasks for gfx. They use the presets of CMakePresets.json ("debug" for the tests and the debug
+    // configurations, on the same build tree (build/debug) as CMake Tools; "release" and "profile" for the launch
+    // configurations without a debugger), and need nothing but CMake: the presets put MSYS2's toolchain on PATH
+    // themselves. (No task runs build.py: `python` may be the Microsoft Store's alias in VS Code's terminal.)
     "version": "2.0.0",
     "presentation": {
         "echo": true,
@@ -20,6 +21,24 @@
             "problemMatcher": []
         },
         {
+            // Needed once, before the first Release build (build/release; `python build.py --build-type Release` also
+            // configures it).
+            "label": "gfx: Configure Release",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--preset", "release"],
+            "problemMatcher": []
+        },
+        {
+            // Needed once, before the first Profile build (build/profile: Release with the profiler; `python build.py
+            // --profile` also configures it).
+            "label": "gfx: Configure Profile",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--preset", "profile"],
+            "problemMatcher": []
+        },
+        {
             // Builds without reconfiguring explicitly (CMake reconfigures by itself when a CMakeLists
             // changes), so it never disturbs CMake Tools while it uses the same build tree.
             "label": "gfx: Build Debug",
@@ -30,12 +49,12 @@
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
-            // The physics comparison in the optimized build with the profiler (build/profile; configured by build.py
-            // when it does not exist yet).
+            // The physics comparison in the optimized build with the profiler (build/profile; "gfx: Configure Profile"
+            // first when it does not exist yet).
             "label": "gfx: Build Profile (physics comparison)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--profile", "--target", "gfx_physics_comparison"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "profile", "--target", "gfx_physics_comparison"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
@@ -43,43 +62,50 @@
             // debugger: "gfx: Large scale at 60 FPS (Release, no debugger)" in launch.json.
             "label": "gfx: Build Release (physics comparison)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_physics_comparison"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_physics_comparison"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
             "label": "gfx: Build Release (animation example)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_animation_example"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_animation_example"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
             "label": "gfx: Build Release (asset basics example)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_asset_basics_example"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_asset_basics_example"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
             "label": "gfx: Build Release (virtual texture example)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_virtual_texture_example"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_virtual_texture_example"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
             "label": "gfx: Build Release (virtual geometry example)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_virtual_geometry_example"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_virtual_geometry_example"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
             "label": "gfx: Build Release (world streaming example)",
             "type": "process",
-            "command": "python",
-            "args": ["${workspaceFolder}/build.py", "--build-type", "Release", "--target", "gfx_world_streaming_example"],
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_world_streaming_example"],
+            "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
+        },
+        {
+            "label": "gfx: Build Release (virtual world example)",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_virtual_world_example"],
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {

@@ -709,7 +709,7 @@ is reported and validated before the next. The user commits.
 | **AM6 Virtual textures** (phase 5) | tiled sources, streamed tile cooking, `.gfxvt` + KTX2 exporter, provider (page table, pool, cache, feedback, scoring, bias, fallback chain), GLSL include + readback, validator, metrics | validator, "no missing tile" checked on the CPU every frame and by GPU sampling on both GPUs, frames-to-resolve |
 | **AM7 Virtualized geometry** (phase 6) | cluster LOD builder, monotonic enforcement, `GeometryPack` writer/reader (graph first, chunks, footer), quantization, codecs (meshopt, DGF if possible), provider (pool, bitset, requests, failure states, retries, quarantine), traversal include, validator, glTF exporter | validator, no holes/cracks (cut validity on CPU and GPU), chaos (failed pages keep the previous LOD), page latency, graph-format and codec benchmarks recorded |
 | **AM8 World streaming and the simulation** (phase 7) | cells, manifests, `WorldPosition`, sources, policy, cell states, time-sliced activation, fast travel, cancel/reverse, persistence hook, memory guard, Hilbert layout + seeks report; `gfx_world_simulation` (seeded world, scripted paths, report) | zero cell-not-ready-on-entry at every speed, hitch report, latencies |
-| **AM9 Examples and migration** | **separate examples** (user, 2026-12-06), each windowed with a metrics HUD (gfx::ui), launch.json entries (Debug and Release) and a scripted CTest run: the asset manager's basics (typed load, bundle with progress, hot reload); **virtual texturing** (a virtual-texture terrain: feedback, residency, page-table copies, mip bias under pressure); **virtual geometry** (a large cluster-LOD mesh streamed into the geometry pool and drawn from it: LOD cut, pages, residency); **world streaming** (a cooked world of cells streamed around a moving camera: cell states, fast travel, the memory guard); and **one combining all of them with physics and collisions** (streamed cells' collision shapes through the physics activator on the project's default physics backend, dynamic bodies falling onto and colliding with the streamed world, the virtual-texture terrain and virtual geometry drawn in it); migration of §10's loaders; the lint; docs/asset-migration.md | scripted runs with validation on both GPUs, lint green |
+| **AM9 Examples and migration** | **separate examples** (user, 2026-12-06), each windowed with a metrics HUD (gfx::ui), launch.json entries (Debug and Release) and a scripted CTest run: the asset manager's basics (typed load, bundle with progress, hot reload); **virtual texturing** (a virtual-texture terrain: feedback, residency, page-table copies, mip bias under pressure); **virtual geometry** (a large cluster-LOD mesh streamed into the geometry pool and drawn from it: LOD cut, pages, residency); **world streaming** (a cooked world of cells streamed around a moving camera: cell states, fast travel, the memory guard); a **virtualized world** (user, 2026-12-13: cells streamed on virtualized geometry and virtual texturing, every mesh — the terrain too — drawn from the cut, no level-of-detail system of its own); and **a final open world combining all of them with physics on the GPU (GPU XPBD) and animation** (user, 2026-12-13: streamed cells' collision shapes through the physics activator, characters with IK and active ragdolls, balls colliding with the streamed world); migration of §10's loaders; the lint; docs/asset-migration.md | scripted runs with validation on both GPUs, lint green |
 | **AM10 Profiling, optimization, gates, documentation** (phase 8) | baseline, traces, top bottlenecks fixed with before/after, gates, allocation test on the macro run, simulated soak, `PERFORMANCE.md` section, README section, architecture.md section with diagrams, formats complete, the acceptance list checked item by item | every §12 target met or explained with profile evidence |
 
 ### AM0 as built (2026-11-30)
@@ -2491,3 +2491,100 @@ known one was taken for a change already seen).
   without the hashing — checked).
 - Not changed: the animation library's and the Vulkan backend's shader hot reloads compare stamps alone (an edit within the tick
   of the poll that saw the previous one can still be missed there).
+
+### AM9 plan revised (2026-12-13): seven sub-steps
+
+The user, after AM9.4: the world-streaming example "should use the virtualized geometry to completely remove the LOD system,
+as is done in the most modern, production ready engines" — a world streamed on virtualized geometry and virtual texturing —, and
+a final example combining world streaming, virtual geometry, virtual texturing, physics on the GPU (GPU XPBD) and animation (IK,
+active ragdolls), with Debug and Release launch configurations. AM9.5 is now that virtualized world, AM9.6 the final example,
+and the loaders' migration moves to AM9.7:
+
+5. **AM9.5 `gfx_virtual_world_example`**: cells streamed by a `WorldStreamer` whose every mesh — each cell's terrain patch
+   included — is virtualized geometry drawn from the clusters a GPU traversal chooses, the ground colored by a virtual texture;
+   no level-of-detail system of its own.
+6. **AM9.6 `gfx_open_world_example`**: AM9.5's world with GPU XPBD physics colliding with the cells as they stream
+   (`PhysicsCellActivator` on a second streamer), and animated characters in its village: feet on the ground by the adaptive
+   layers' IK, hands on the walls, balls knocking them into passive or active ragdolls.
+7. **AM9.7 Migration**: §10's loaders moved to the asset manager, the lint, `docs/asset-migration.md`.
+
+### AM9.5 as built (2026-12-13): the virtualized world
+
+**`gfx_virtual_world_example`** (`examples/assets/virtual_world/`): a world of `--cells` × `--cells` cells of 64 m (16 by
+default, 4 to 32) whose every piece of geometry is virtualized geometry and whose ground is colored by a virtual texture. There
+is no level-of-detail system: each cell's terrain is a patch of a meter's grid (65 × 65 vertices, 8 192 triangles), each rock,
+trunk, crown and wall the full-detail mesh it was modeled as (`--detail` 5–9: the rocks from 8 k to 1 M triangles); the clusters
+the GPU traversal chooses each frame — under 1.5 pixels of error, from the pages resident — are the level of detail, and the
+pages streamed are what that cut needs. A far cell costs a few clusters and its root pages; a near one the detail the screen
+shows.
+
+The pieces shared with the other examples moved into `examples/assets/common/` (each program still compiles the modules it
+uses):
+- **`asset_examples.terrain`** (`common/terrain.cppm/.cpp`): the procedural terrain — its height function, the colors by
+  height, slope and paths — as a `TiledImageSource` cooked into a virtual texture, and the terrain pass of the virtual-texture
+  example (its shaders `common/shaders/terrain.*`).
+- **`asset_examples.clusters`** (`common/clusters.cppm/.cpp`): the virtual-geometry example's traversal and cluster drawing as
+  a `ClusterRenderer` over many instances (an instance = a geometry index, a transform, a material word: bits 0–7 the material
+  — 1 the terrain's virtual texture —, the rest a seed), its four lists, indirect arguments, feedback through
+  `VirtualTextureFeedbackReadback::geometry_entries()` and the per-level counts; `cluster.frag` samples the virtual texture
+  through `gfx/assets/virtual_texture.glsl`, writes its feedback (one pixel in 8 a frame, in turn), shades, fogs (squared
+  exponential of the horizontal distance: clear nearby, thick at the streaming edge) and shows the views (clusters, levels,
+  pages). The push constants (80 bytes) are declared once in `cluster_push.glsl`.
+- **`asset_examples.virtual_world`** (`common/virtual_world.cppm/.cpp`): the world. On a first run (or when its settings
+  change: `content_version.txt`) it writes one glTF scene — a terrain patch per cell, three rocks, a tree (trunk and crown),
+  a stone wall, each mesh shared by its instances; a village on the flattest place between the water and the snow near the
+  middle (a plateau, an alley between two rows of five walls, a plaza with three ruined walls) — with a sidecar asking for a
+  world of 64 m cells (`"scene": {"world": ...}`) and every mesh as virtualized geometry in pages of 16 KiB
+  (`"geometry": {"minimum_triangles": 1}`), and cooks it into `world.gfxpack`; the terrain's virtual texture
+  (`--texture-size`, BC1) into `terrain.gfxpack`. The patches share their border vertices exactly with their neighbors', and
+  the cooker locks open borders (AM7.1), so neighboring patches meet without cracks at every level. At run time
+  `VirtualWorld` owns the AssetManager over both packs, a GraphicsGpuSink, the VirtualTextureProvider, the
+  GeometryPageProvider (8 192 slots of 16 KiB), the ClusterRenderer, a WorldStreamer (load 320 m, unload 400 m) with the
+  camera as its source, and a cell activator that adds each geometry to the provider when a cell first uses it and removes it
+  with the last cell using it (refcounted by GUID), the cell ACTIVE once its geometries are drawable (READY, or ROOT_FAILED —
+  counted); a ResidencyGovernor holds the geometry provider, the texture provider, the streamer and the manager, in that
+  order, under one GPU budget.
+- The virtual-texture and virtual-geometry examples now use these modules (each about 400 lines shorter); their behavior and
+  scripts are unchanged.
+
+Each frame: pump, the streamer's update, pump, the governor, the providers' updates with last frames' feedback; the
+traversal and the clusters drawn; the HUD maps the cells by state (load and unload radii), the instances and triangles drawn
+against the instances' full detail, the mean level, a plot of the triangles, the providers' residency, misses and biases,
+the controls (views, pixel error, freezing the cut, a GPU budget). `--script` (frames of 1/60 s): loads around the village
+(the cells ACTIVE, the geometries streamed), looks at the alley's walls from close up (level-0 clusters drawn) and at the
+valley from high above (a coarser mean level; far fewer triangles drawn than the instances hold), flies a lap (no cell
+entered before it was ACTIVE; cells and geometries came and went), puts the GPU under half of what is held (the biases rise,
+the memory comes down) and lifts the budget (the biases back to 0), and checks that nothing failed to load (11 checks).
+CTest `VirtualWorldExample.Device{0,1}` (`--script --validation --cells 8 --detail 5 --texture-size 2048`); launch
+configurations "gfx: Virtual world example" (Debug, validation) and "(Release, no debugger)" with the task "gfx: Build Release
+(virtual world example)".
+
+Measured (Release, RTX 5060, defaults: 16 × 16 cells, detail 7, an 8192² texture): the terrain texture cooked into 5 461
+BC1 tiles (20.0 MiB) in 2.74 s, holding at most 33.7 MiB of rows; the world's 4 894 instances (27.5 million triangles at full
+detail) into 787 assets, 37.2 MiB, in 3.96 s. The world ACTIVE around the village in 31 frames (99 cells, 105 geometries); over the
+valley 258 442 triangles drawn for the 2 399 instances in view, which hold 14.0 million at full detail (1.8 %); close to the walls
+46 789 of 408 665 triangles drawn are level 0 (mean level 2.13; 3.47 from above); one lap activated 302 cells and deactivated 335,
+added 303 geometries and removed 337, no cell entered before it was ACTIVE; under a budget of half the 32.0 MiB held, the providers
+came down to 13.2 MiB (geometry and texture biases 1), back to bias 0 65 frames after the budget was lifted. The workstation was
+locked during that run, which stalls presentation (0.25–1 s at times): the frames' median was 4.3 ms, their 95th percentile not
+measurable. Debug with validation, 8 × 8 cells, detail 5: a scripted run takes 46 s on the RTX 5060 and 59 s on the Intel UHD
+(cooking included), no validation message. The frame loop of every asset example now prints its frame times at the end (after 60
+warm-up frames: mean, median, 95th percentile, slowest; storage reserved before the first frame).
+
+Deviations and findings:
+1. **The terrain is virtualized geometry too**, one patch per cell, not a heightfield drawn apart: the cut is the level of
+   detail for everything (the plan said "the three combined"; the user asked for no LOD system).
+2. **The physics moved to AM9.6** with the animation (the user's final example).
+3. **Fog over the horizontal distance**: the cells stream within a radius on the ground, so a camera high above saw the fog
+   swallow everything below it; squared exponential so nearby stays clear.
+4. **The Release build tasks no longer run build.py** (the user, launching an example: VS Code's terminal found the Microsoft
+   Store's `python` alias, exit 9009): `.vscode/tasks.json` builds through the CMake build presets (`cmake --build --preset
+   release|profile --target ...`, as "gfx: Build Debug" did), with "gfx: Configure Release" / "gfx: Configure Profile" for a build
+   directory that does not exist yet; the "(Release, no debugger)" launch configurations end their terminal's command with
+   `; exit $LASTEXITCODE`, so their session ends with the program.
+5. **Build trees reset by VS Code** (found the same day): CMake Tools configured build/debug through the debug preset, whose
+   `g++` CMake resolves to `…/g++.exe`, while build.py had cached `…/g++.EXE`; CMake compares compilers case included, deleted
+   the cache, and its automatic re-run kept none of the other options — the GPU physics backend and the profiler went off, and
+   in that configuration the animation example did not compile (`joint_mesh()` unused without GPU animation: now guarded like
+   its use). build.py now writes the compilers' extension as CMake does, so build.py and the presets configure the same tree
+   in turn without a reset (checked both ways); the whole tree also builds with the GPU backend off.

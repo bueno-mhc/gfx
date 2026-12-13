@@ -539,6 +539,7 @@ write_capture(const std::string& path,
     }
 }
 
+#if GFX_SANDBOX_GPU_ANIMATION
 /// --animation gpu: the mesh the GPU resolver evaluates characters for — one vertex at each joint's rest place, weighted to it
 /// alone (never skinned: GPU_VERTEX characters' palettes are read by the bones' pass).
 auto
@@ -560,6 +561,7 @@ joint_mesh(const animation::SkeletonView& skeleton) -> animation::SkinnedMesh
     return animation::SkinnedMesh{{.name = "joints", .influences = 4, .palette_size = skeleton.joint_count(), .positions = positions, .normals = normals,
                                    .tangents = tangents, .joints = joints, .weights = weights}};
 }
+#endif
 
 /// The rotation turning +y onto the unit @p direction.
 auto

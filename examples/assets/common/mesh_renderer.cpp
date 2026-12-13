@@ -148,6 +148,17 @@ MeshRenderer::draw(gfx::RenderingCommands& commands,
                    float scale,
                    std::array<float, 4> tint)
 {
+    draw(commands, mesh, materials, pose, std::array{scale, scale, scale}, tint);
+}
+
+void
+MeshRenderer::draw(gfx::RenderingCommands& commands,
+                   const gfx::assets::MeshAsset& mesh,
+                   std::span<const DrawnMaterial> materials,
+                   const gfx::Transform& pose,
+                   std::array<float, 3> scale,
+                   std::array<float, 4> tint)
+{
     // Skipped until both buffers are uploaded; the pipeline bound once a frame, the index buffer once a mesh.
     State& state = *m_state;
     gfx::Buffer* indices = mesh.index_buffer.is_valid() ? state.sink.buffer(mesh.index_buffer) : nullptr;
@@ -164,7 +175,7 @@ MeshRenderer::draw(gfx::RenderingCommands& commands,
     commands.bind_index_buffer(indices->handle(), 0,
                                mesh.index_bytes == 2 ? gfx::IndexType::UNSIGNED_INTEGER_16 : gfx::IndexType::UNSIGNED_INTEGER_32);
     MeshPush push{.model_view_projection = state.view_projection * gfx::Matrix4::from_transform(pose) *
-                                           gfx::Matrix4::scaling({.x = scale, .y = scale, .z = scale}),
+                                           gfx::Matrix4::scaling({.x = scale[0], .y = scale[1], .z = scale[2]}),
                   .orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
                   .light = {state.light.x, state.light.y, state.light.z, 0.0F},
                   .vertex_buffer = state.sink.shader_index(mesh.vertex_buffer),

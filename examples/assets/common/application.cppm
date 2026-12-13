@@ -98,6 +98,7 @@ struct ExampleDescription
     gfx::camera::OrbitControllerDescription orbit{.distance = 12.0F}; ///< Where the camera orbits at first.
     float fly_speed = 8.0F;                                           ///< Meters a second when flying.
     std::span<const gfx::platform::Key> keys{};                       ///< Keys the example asks ExampleFrame::pressed() about.
+    std::array<float, 4> background{0.05F, 0.06F, 0.08F, 1.0F};       ///< The scene's clear color (linear).
 };
 
 /// @brief One frame, as the callbacks see it.

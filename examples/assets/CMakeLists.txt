@@ -8,29 +8,45 @@
 #     (a field of instanced meshes cooked into cluster hierarchies, traversed on the GPU each frame: cuts, pages, budget)
 #   gfx_world_streaming_example [common options] [--cells 4..64] [--speed <m/s>]
 #     (a city cooked into a world of cells streamed around a flying camera: cell states, fast travel, the memory guard)
+#   gfx_virtual_world_example [common options] [--cells 4..32] [--detail 5..9] [--texture-size <texels>] [--speed <m/s>]
+#     (a world streamed in cells whose every piece of geometry is virtualized, the ground too, and whose ground is colored by
+#      a virtual texture: the clusters' cut is the level of detail everywhere, no meshes of other levels)
 #
 # Each example writes its sources on its first run into <build>/examples/assets/<example>_content/source (with their sidecars),
 # cooks them through a derived-data cache there into a pack, and mounts the pack: no binary content in the repository, and
 # the cooker, the sidecars and the packs are part of what each example shows.
 
 # The modules every example uses (the window and frame loop, the content helpers, the mesh renderer), then each program's
-# own. Each program compiles the modules itself, as the sandbox's programs do (a static library of modules gave the programs
+# own: the terrain (common/terrain: its program compiles terrain.vert/.frag) and the cluster renderer (common/clusters:
+# traversal.comp, cluster.vert/.frag) are shared by the programs that list them. Each program compiles the modules itself, as the sandbox's programs do (a static library of modules gave the programs
 # BMIs compiled with and without their flags: "import 'std' has CRC mismatch").
 set(_gfx_asset_example_shared_sources common/application.cpp common/content.cpp common/mesh_renderer.cpp)
 set(_gfx_asset_example_shared_modules common/application.cppm common/content.cppm common/mesh_renderer.cppm)
 set(_gfx_asset_example_programs gfx_asset_basics_example gfx_virtual_texture_example gfx_virtual_geometry_example
     gfx_world_streaming_example)
+set(_gfx_terrain_shaders common/shaders/terrain.vert common/shaders/terrain.frag)
+set(_gfx_cluster_shaders common/shaders/traversal.comp common/shaders/cluster.vert common/shaders/cluster.frag)
 set(_gfx_sources_gfx_asset_basics_example basics/basics_example.cpp)
 set(_gfx_content_gfx_asset_basics_example basics_content)
-set(_gfx_sources_gfx_virtual_texture_example virtual_texture/virtual_texture_example.cpp)
-set(_gfx_shaders_gfx_virtual_texture_example virtual_texture/shaders/terrain.vert virtual_texture/shaders/terrain.frag)
+set(_gfx_sources_gfx_virtual_texture_example virtual_texture/virtual_texture_example.cpp common/terrain.cpp)
+set(_gfx_modules_gfx_virtual_texture_example common/terrain.cppm)
+set(_gfx_shaders_gfx_virtual_texture_example ${_gfx_terrain_shaders})
 set(_gfx_content_gfx_virtual_texture_example virtual_texture_content)
-set(_gfx_sources_gfx_virtual_geometry_example virtual_geometry/virtual_geometry_example.cpp)
-set(_gfx_shaders_gfx_virtual_geometry_example
-    virtual_geometry/shaders/traversal.comp virtual_geometry/shaders/cluster.vert virtual_geometry/shaders/cluster.frag)
+set(_gfx_sources_gfx_virtual_geometry_example virtual_geometry/virtual_geometry_example.cpp common/clusters.cpp)
+set(_gfx_modules_gfx_virtual_geometry_example common/clusters.cppm)
+set(_gfx_shaders_gfx_virtual_geometry_example ${_gfx_cluster_shaders})
 set(_gfx_content_gfx_virtual_geometry_example virtual_geometry_content)
 set(_gfx_sources_gfx_world_streaming_example world_streaming/world_streaming_example.cpp)
 set(_gfx_content_gfx_world_streaming_example world_streaming_content)
+# The virtualized world (common/virtual_world: cooking, streaming and drawing it; the terrain module for its heights and
+# texture, the clusters for drawing).
+list(APPEND _gfx_asset_example_programs gfx_virtual_world_example)
+set(_gfx_virtual_world_sources common/terrain.cpp common/clusters.cpp common/virtual_world.cpp)
+set(_gfx_virtual_world_modules common/terrain.cppm common/clusters.cppm common/virtual_world.cppm)
+set(_gfx_sources_gfx_virtual_world_example virtual_world/virtual_world_example.cpp ${_gfx_virtual_world_sources})
+set(_gfx_modules_gfx_virtual_world_example ${_gfx_virtual_world_modules})
+set(_gfx_shaders_gfx_virtual_world_example ${_gfx_terrain_shaders} ${_gfx_cluster_shaders})
+set(_gfx_content_gfx_virtual_world_example virtual_world_content)
 
 include(GfxDependencies)
 include(GfxUiAtlas)
@@ -45,7 +61,8 @@ foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         PRIVATE
             FILE_SET CXX_MODULES
             FILES
-                ${_gfx_asset_example_shared_modules})
+                ${_gfx_asset_example_shared_modules}
+                ${_gfx_modules_${_gfx_program}})
     target_link_libraries(${_gfx_program} PRIVATE
         gfx::platform_graphics gfx::ui gfx::ui_platform gfx::camera gfx::assets_graphics gfx::asset_import gfx::project_options)
     # Where the example writes its content when --content does not say.
@@ -91,6 +108,9 @@ if(GFX_BUILD_TESTS)
     set(_gfx_test_name_gfx_world_streaming_example WorldStreamingExample)
     # A city of 12 x 12 cells under CTest, flown fast: a lap in about a thousand frames.
     set(_gfx_test_arguments_gfx_world_streaming_example --cells 12 --speed 120)
+    set(_gfx_test_name_gfx_virtual_world_example VirtualWorldExample)
+    # A world of 8 x 8 cells under CTest, rocks of 2^5 rings, a texture of 2048 texels: cooked in seconds in Debug.
+    set(_gfx_test_arguments_gfx_virtual_world_example --cells 8 --detail 5 --texture-size 2048)
     foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         foreach(_gfx_device IN ITEMS 0 1)
             set(_gfx_test ${_gfx_test_name_${_gfx_program}}.Device${_gfx_device})

@@ -73,6 +73,15 @@ public:
               float scale = 1.0F,
               std::array<float, 4> tint = {1.0F, 1.0F, 1.0F, 1.0F});
 
+    /// @brief draw() with a scale per axis of the mesh (before @p pose): normals are only rotated, so the scale should keep
+    ///        them (a cylinder along Y scaled along Y and alike along X and Z, a box).
+    void draw(gfx::RenderingCommands& commands,
+              const gfx::assets::MeshAsset& mesh,
+              std::span<const DrawnMaterial> materials,
+              const gfx::Transform& pose,
+              std::array<float, 3> scale,
+              std::array<float, 4> tint = {1.0F, 1.0F, 1.0F, 1.0F});
+
     /// @brief What the frame drew so far.
     [[nodiscard]] auto statistics() const noexcept -> MeshRendererStatistics;
 

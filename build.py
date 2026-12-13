@@ -95,10 +95,16 @@ class CMakeBuilder:
         """Returns the absolute path of @p compiler found on the build PATH (or @p compiler itself).
 
         CMake deletes the cache when a compiler differs from the cached one, and the configure step that
-        follows loses every other -D option (the build type among them); absolute paths compare exactly.
+        follows loses every other -D option (the build type among them). The comparison is exact, case included:
+        the extension is written as CMake writes it when it finds a compiler named without a path (the presets'
+        "gcc" and "g++", which IDEs such as VS Code's CMake Tools configure with), not as shutil.which() spells it
+        (".EXE", from PATHEXT), so that build.py and the presets can configure the same build directory in turn.
         """
         found = shutil.which(compiler, path=self.environment.get("PATH"))
-        return Path(found).as_posix() if found else compiler
+        if not found:
+            return compiler
+        path = Path(found)
+        return path.with_suffix(path.suffix.lower()).as_posix()
 
     def _check_build_type(self) -> bool:
         """Fails when the cache does not hold the requested build type (e.g. after CMake reset it)."""

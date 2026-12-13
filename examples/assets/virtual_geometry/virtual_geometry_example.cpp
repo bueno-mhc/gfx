@@ -23,7 +23,7 @@ import std;
 import asset_examples.application;
 import asset_examples.content;
 import asset_examples.font;
-import asset_examples.shaders;
+import asset_examples.clusters;
 import gfx.core.jobs;
 
 namespace
@@ -45,170 +45,14 @@ constexpr std::array<std::string_view, 2> GEOMETRY_NAMES{"rock", "knot"};
 constexpr std::uint32_t FIELD_SIDE = 9;
 constexpr float FIELD_SPACING = 14.0F;
 
-/// Entries of each traversal list.
-constexpr std::uint32_t LIST_CAPACITY = 1U << 18U;
-
-/// Scratch words (clusters.glsl): counts, dispatch arguments, the draw's arguments, then four lists of two words an entry.
-constexpr std::uint32_t COUNT_NODES_0 = 0;
-constexpr std::uint32_t COUNT_NODES_1 = 1;
-constexpr std::uint32_t COUNT_GROUPS = 2;
-constexpr std::uint32_t COUNT_CLUSTERS = 3;
-constexpr std::uint32_t COUNT_TRIANGLES = 4;
-constexpr std::uint32_t COUNT_NODES_VISITED = 5;
-constexpr std::uint32_t COUNT_GROUPS_VISITED = 6;
-constexpr std::uint32_t LEVEL_TRIANGLES = 8;
-constexpr std::uint32_t COUNTED_LEVELS = 8;
-constexpr std::uint32_t STATISTICS_WORDS = 16;
-constexpr std::uint32_t ARGUMENTS = 16;
-constexpr std::uint32_t DRAW_ARGUMENTS = 112;
-constexpr std::uint32_t LISTS = 128;
-constexpr std::uint64_t SCRATCH_WORDS = LISTS + 4ULL * LIST_CAPACITY * 2;
-
 /// Feedback entries a frame's traversal writes at most (each page once a frame).
 constexpr std::uint32_t FEEDBACK_CAPACITY = 1U << 16U;
 
 // ================================================================================================= The meshes
 
 /// A mesh to cook.
-struct SourceMesh
-{
-    std::vector<std::array<float, 3>> positions{};
-    std::vector<std::array<float, 3>> normals{};
-    std::vector<std::array<float, 2>> uvs{};
-    std::vector<std::uint32_t> indices{};
-};
-
-/// A value of [0, 1] at each integer point of space.
-auto
-lattice(std::int32_t x,
-        std::int32_t y,
-        std::int32_t z) noexcept -> float
-{
-    std::uint32_t hash = static_cast<std::uint32_t>(x) * 374761393U + static_cast<std::uint32_t>(y) * 668265263U + static_cast<std::uint32_t>(z) * 2147483647U;
-    hash = (hash ^ (hash >> 13U)) * 1274126177U;
-    return static_cast<float>((hash ^ (hash >> 16U)) & 0xFFFFFFU) / 16777215.0F;
-}
-
-/// Value noise in space: the lattice interpolated smoothly.
-auto
-value_noise(float x,
-            float y,
-            float z) noexcept -> float
-{
-    const std::array<float, 3> floors{std::floor(x), std::floor(y), std::floor(z)};
-    const std::array<std::int32_t, 3> cell{static_cast<std::int32_t>(floors[0]), static_cast<std::int32_t>(floors[1]), static_cast<std::int32_t>(floors[2])};
-    std::array<float, 3> t{x - floors[0], y - floors[1], z - floors[2]};
-    for (float& value : t)
-    {
-        value = value * value * (3.0F - 2.0F * value);
-    }
-    const auto at = [&](std::int32_t dx, std::int32_t dy, std::int32_t dz) { return lattice(cell[0] + dx, cell[1] + dy, cell[2] + dz); };
-    const float x00 = std::lerp(at(0, 0, 0), at(1, 0, 0), t[0]);
-    const float x10 = std::lerp(at(0, 1, 0), at(1, 1, 0), t[0]);
-    const float x01 = std::lerp(at(0, 0, 1), at(1, 0, 1), t[0]);
-    const float x11 = std::lerp(at(0, 1, 1), at(1, 1, 1), t[0]);
-    return std::lerp(std::lerp(x00, x10, t[1]), std::lerp(x01, x11, t[1]), t[2]);
-}
-
-/// Octaves of value noise (about 0 to 1).
-auto
-fractal_noise(float x,
-              float y,
-              float z,
-              std::uint32_t octaves) noexcept -> float
-{
-    float sum = 0.0F;
-    float amplitude = 0.5F;
-    for (std::uint32_t octave = 0; octave < octaves; ++octave)
-    {
-        sum += amplitude * value_noise(x, y, z);
-        x = x * 2.03F + 17.0F;
-        y = y * 2.03F + 31.0F;
-        z = z * 2.03F + 47.0F;
-        amplitude *= 0.5F;
-    }
-    return sum;
-}
-
-/// Unit normals of @p mesh's vertices: its triangles' normals weighted by their areas.
-void
-compute_normals(SourceMesh& mesh)
-{
-    std::vector<std::array<double, 3>> sums(mesh.positions.size(), {0.0, 0.0, 0.0});
-    for (std::size_t triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3)
-    {
-        const auto& a = mesh.positions[mesh.indices[triangle]];
-        const auto& b = mesh.positions[mesh.indices[triangle + 1]];
-        const auto& c = mesh.positions[mesh.indices[triangle + 2]];
-        const std::array<double, 3> u{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-        const std::array<double, 3> v{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-        const std::array<double, 3> n{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
-        for (std::size_t corner = 0; corner < 3; ++corner)
-        {
-            for (std::size_t axis = 0; axis < 3; ++axis)
-            {
-                sums[mesh.indices[triangle + corner]][axis] += n[axis];
-            }
-        }
-    }
-    mesh.normals.resize(mesh.positions.size());
-    for (std::size_t vertex = 0; vertex < sums.size(); ++vertex)
-    {
-        const auto& s = sums[vertex];
-        const double length = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-        mesh.normals[vertex] = length > 0.0 ? std::array{static_cast<float>(s[0] / length), static_cast<float>(s[1] / length), static_cast<float>(s[2] / length)}
-                                            : std::array{0.0F, 1.0F, 0.0F};
-    }
-}
-
-/// A rock: a sphere of @p segments around and @p rings down (one vertex per pole, the seam's vertices shared: closed),
-/// displaced by noise.
-auto
-rock_mesh(std::uint32_t segments,
-          std::uint32_t rings) -> SourceMesh
-{
-    SourceMesh mesh;
-    const auto displaced = [](float x, float y, float z) {
-        const float bumps = fractal_noise(x * 1.6F + 3.0F, y * 1.6F + 5.0F, z * 1.6F + 7.0F, 7);
-        const float ridges = 1.0F - std::abs(2.0F * value_noise(x * 5.0F, y * 5.0F, z * 5.0F) - 1.0F);
-        const float radius = 0.72F + 0.55F * bumps + 0.05F * ridges;
-        return std::array{x * radius, y * radius * 0.8F, z * radius};
-    };
-    mesh.positions.push_back(displaced(0.0F, 1.0F, 0.0F));
-    mesh.uvs.push_back({0.5F, 0.0F});
-    for (std::uint32_t ring = 1; ring < rings; ++ring)
-    {
-        const float theta = std::numbers::pi_v<float> * static_cast<float>(ring) / static_cast<float>(rings);
-        for (std::uint32_t segment = 0; segment < segments; ++segment)
-        {
-            const float phi = 2.0F * std::numbers::pi_v<float> * static_cast<float>(segment) / static_cast<float>(segments);
-            mesh.positions.push_back(displaced(std::sin(theta) * std::cos(phi), std::cos(theta), std::sin(theta) * std::sin(phi)));
-            mesh.uvs.push_back({static_cast<float>(segment) / static_cast<float>(segments), static_cast<float>(ring) / static_cast<float>(rings)});
-        }
-    }
-    mesh.positions.push_back(displaced(0.0F, -1.0F, 0.0F));
-    mesh.uvs.push_back({0.5F, 1.0F});
-    const auto ring_vertex = [segments](std::uint32_t ring, std::uint32_t segment) { return 1 + (ring - 1) * segments + segment % segments; };
-    const std::uint32_t south = static_cast<std::uint32_t>(mesh.positions.size() - 1);
-    for (std::uint32_t segment = 0; segment < segments; ++segment)
-    {
-        mesh.indices.insert(mesh.indices.end(), {0U, ring_vertex(1, segment + 1), ring_vertex(1, segment)});
-        mesh.indices.insert(mesh.indices.end(), {south, ring_vertex(rings - 1, segment), ring_vertex(rings - 1, segment + 1)});
-    }
-    for (std::uint32_t ring = 1; ring + 1 < rings; ++ring)
-    {
-        for (std::uint32_t segment = 0; segment < segments; ++segment)
-        {
-            const std::uint32_t a = ring_vertex(ring, segment);
-            const std::uint32_t b = ring_vertex(ring, segment + 1);
-            const std::uint32_t c = ring_vertex(ring + 1, segment);
-            const std::uint32_t d = ring_vertex(ring + 1, segment + 1);
-            mesh.indices.insert(mesh.indices.end(), {a, b, c, c, b, d});
-        }
-    }
-    compute_normals(mesh);
-    return mesh;
-}
+using SourceMesh = asset_examples::GeneratedMesh;
+using asset_examples::compute_normals;
 
 /// A knot: a bumpy tube of @p around segments along a (2, 3) torus knot, @p sides around the tube (closed both ways).
 auto
@@ -290,7 +134,7 @@ content_key(const GeometryContent& content) -> std::string
 auto
 make_meshes(std::uint32_t detail) -> std::array<SourceMesh, 2>
 {
-    return {rock_mesh(2U << detail, 1U << detail), knot_mesh(2U << detail, 1U << (detail - 1))};
+    return {asset_examples::rock_mesh("rock", 2U << detail, 1U << detail), knot_mesh(2U << detail, 1U << (detail - 1))};
 }
 
 /// The pack of the two geometries, cooked when missing or of another detail (or when asked).
@@ -356,102 +200,6 @@ prepare_content(const std::filesystem::path& root,
     return content;
 }
 
-// ================================================================================================= The GPU side
-
-/// The frame's view (clusters.glsl's ViewData).
-struct ViewData
-{
-    gfx::Matrix4 view_projection{};
-    std::array<float, 4> camera{};
-    std::array<float, 4> lod_camera{};
-    std::array<std::array<float, 4>, 6> planes{};
-    std::array<float, 4> light{};
-};
-
-/// An instance (clusters.glsl's Instance).
-struct InstanceData
-{
-    std::array<float, 4> position_scale{};
-    std::array<float, 4> rotation{};
-    std::array<std::uint32_t, 4> geometry{};
-};
-static_assert(sizeof(InstanceData) == 48);
-
-/// traversal.comp's push constants.
-struct TraversalPush
-{
-    std::uint32_t table = 0;
-    std::uint32_t scratch = 0;
-    std::uint32_t instances = 0;
-    std::uint32_t requests = 0;
-    std::uint32_t view = 0;
-    std::uint32_t feedback = 0;
-    std::uint32_t marks = 0;
-    std::uint32_t frame = 0;
-    std::uint32_t mode = 0;
-    std::uint32_t request_count = 0;
-    std::uint32_t source = 0;
-    std::uint32_t destination = 0;
-    std::uint32_t arguments = 0;
-    std::uint32_t list_capacity = LIST_CAPACITY;
-    std::uint32_t cluster_triangles = 0;
-};
-
-/// cluster.vert's and cluster.frag's push constants.
-struct ClusterPush
-{
-    std::uint32_t table = 0;
-    std::uint32_t scratch = 0;
-    std::uint32_t instances = 0;
-    std::uint32_t view = 0;
-    std::uint32_t list_capacity = LIST_CAPACITY;
-    std::uint32_t mode = 0;
-    std::uint32_t flags = 0;
-};
-
-/// What the clusters show.
-constexpr std::array<std::string_view, 4> VIEW_NAMES{"Shaded", "Clusters", "Levels", "Pages"};
-
-/// The traversal's counts of a frame, read back.
-struct TraversalCounts
-{
-    std::uint32_t clusters = 0;
-    std::uint64_t triangles = 0;
-    std::uint32_t nodes = 0;
-    std::uint32_t groups = 0;
-    std::array<std::uint32_t, COUNTED_LEVELS> level_triangles{}; ///< Triangles drawn per level (the last: that level or coarser).
-    bool overflowed = false;
-
-    /// @brief The share of the triangles drawn from the finest level.
-    [[nodiscard]] auto finest_share() const noexcept -> double
-    {
-        return triangles == 0 ? 0.0 : static_cast<double>(level_triangles[0]) / static_cast<double>(triangles);
-    }
-
-    /// @brief The level of the triangles drawn, on average (0 = the finest; the last counted level stands for the coarser ones).
-    [[nodiscard]] auto mean_level() const noexcept -> double
-    {
-        double sum = 0.0;
-        double total = 0.0;
-        for (std::size_t level = 0; level < level_triangles.size(); ++level)
-        {
-            sum += static_cast<double>(level) * static_cast<double>(level_triangles[level]);
-            total += static_cast<double>(level_triangles[level]);
-        }
-        return total == 0.0 ? 0.0 : sum / total;
-    }
-};
-
-/// Buffers of one frame in flight.
-struct FrameBuffers
-{
-    std::unique_ptr<gfx::Buffer> scratch{};
-    std::unique_ptr<gfx::Buffer> view{};
-    std::unique_ptr<gfx::Buffer> marks{};
-    std::unique_ptr<gfx::Buffer> counts{};
-    bool recorded = false;
-};
-
 // ================================================================================================= The example
 
 enum class Phase : std::uint8_t
@@ -480,24 +228,12 @@ struct Example
     std::array<assets::AssetReference<assets::GeometryAsset>, 2> heads{};
     std::array<assets::GeometryHandle, 2> geometries{};
     std::array<std::uint32_t, 2> geometry_indices{};
-    std::uint32_t cluster_triangles = 0;
-
-    std::unique_ptr<gfx::ShaderModule> traversal_module{};
-    std::unique_ptr<gfx::ComputePipeline> traversal{};
-    std::unique_ptr<gfx::ShaderModule> vertex_module{};
-    std::unique_ptr<gfx::ShaderModule> fragment_module{};
-    std::unique_ptr<gfx::GraphicsPipeline> clusters_pipeline{};
-    std::unique_ptr<gfx::Buffer> instances{};
-    std::unique_ptr<gfx::Buffer> requests{};
-    std::uint32_t request_count = 0;
-    std::uint32_t hierarchy_depth = 0;
-    std::array<FrameBuffers, asset_examples::FRAMES_IN_FLIGHT> frames{};
-    bool encode_srgb = false;
+    asset_examples::ClusterRenderer renderer;
 
     std::uint64_t pumps = 0;
     std::optional<std::uint64_t> first_frame{};
     double ready_at = -1.0;
-    TraversalCounts counts{};
+    asset_examples::TraversalCounts counts{};
     std::uint64_t source_triangles = 0;
     std::deque<float> triangles_history{};
 
@@ -505,8 +241,6 @@ struct Example
     std::size_t view_mode = 0;
     bool cull = true;
     bool frozen = false;
-    gfx::Vector3 frozen_camera{};
-    std::array<std::array<float, 4>, 6> frozen_planes{};
     bool budgeted = false;
     float budget_mebibytes = 8.0F;
 
@@ -535,39 +269,13 @@ struct Example
         , sink{{.device = &application.device(), .queue_type = gfx::QueueType::TRANSFER, .frames_in_flight = asset_examples::FRAMES_IN_FLIGHT, .debug_name = "virtual geometry"}}
         , governor{assets::ResidencyGovernorDescription{}}
         , feedback{{.device = &application.device(), .capacity = FEEDBACK_CAPACITY, .frames_in_flight = asset_examples::FRAMES_IN_FLIGHT, .debug_name = "geometry feedback"}}
-        , encode_srgb{gfx::format_properties(application.color_format()).numeric_type != gfx::FormatNumericType::SRGB}
+        , renderer{application.device(), application.color_format()}
     {
         source_triangles = 0;
         manager.register_type<assets::GeometryAsset>();
         for (std::size_t index = 0; index < heads.size(); ++index)
         {
             heads[index] = manager.request<assets::GeometryAsset>(GEOMETRY_GUIDS[index], {.priority = assets::RequestPriority::HIGH});
-        }
-
-        // The pipelines: the traversal, the clusters (no vertex buffer, culled from behind? no: both sides lit).
-        gfx::Device& device = application.device();
-        traversal_module = device.create_shader_module(asset_examples::shaders::traversal_comp);
-        traversal = device.create_compute_pipeline({.shader = traversal_module->handle(), .debug_name = "geometry traversal"});
-        vertex_module = device.create_shader_module(asset_examples::shaders::cluster_vert);
-        fragment_module = device.create_shader_module(asset_examples::shaders::cluster_frag);
-        const std::array formats{application.color_format()};
-        clusters_pipeline = device.create_graphics_pipeline(
-            {.vertex_shader = vertex_module->handle(),
-             .fragment_shader = fragment_module->handle(),
-             .color_formats = formats,
-             .depth_format = asset_examples::DEPTH_FORMAT,
-             .state = {.rasterization = {.cull_mode = gfx::CullMode::NONE},
-                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = gfx::CompareOperation::GREATER_OR_EQUAL},
-                       .debug_name = "geometry clusters"}});
-        for (FrameBuffers& frame : frames)
-        {
-            frame.scratch = device.create_buffer({.size = SCRATCH_WORDS * 4,
-                                                  .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::INDIRECT | gfx::BufferUsage::TRANSFER_DESTINATION |
-                                                           gfx::BufferUsage::TRANSFER_SOURCE,
-                                                  .debug_name = "traversal lists"});
-            frame.view = device.create_buffer({.size = sizeof(ViewData), .usage = gfx::BufferUsage::STORAGE, .location = gfx::MemoryLocation::HOST_UPLOAD, .debug_name = "view"});
-            frame.counts = device.create_buffer({.size = STATISTICS_WORDS * 4, .usage = gfx::BufferUsage::TRANSFER_DESTINATION, .location = gfx::MemoryLocation::HOST_READBACK,
-                                                 .bindless = false, .debug_name = "traversal counts"});
         }
     }
 
@@ -577,6 +285,8 @@ struct Example
     {
         std::uint32_t slot_bytes = 0;
         std::uint32_t pages = 0;
+        std::uint32_t hierarchy_depth = 0;
+        std::uint32_t cluster_triangles = 0;
         for (const auto& head : heads)
         {
             const assets::GeometryView& view = manager.get(head).view;
@@ -608,8 +318,8 @@ struct Example
         // The field: rocks and knots in turn, turned, scaled and colored by a seeded generator.
         std::mt19937 generator{20261206};
         std::uniform_real_distribution<float> unit{0.0F, 1.0F};
-        std::vector<InstanceData> field;
-        std::vector<std::array<std::uint32_t, 2>> mesh_requests;
+        std::vector<asset_examples::ClusterInstance> field;
+        std::vector<asset_examples::ClusterRequest> mesh_requests;
         constexpr std::array<std::array<float, 3>, 2> COLORS{std::array{0.55F, 0.50F, 0.44F}, std::array{0.80F, 0.45F, 0.20F}};
         for (std::uint32_t z = 0; z < FIELD_SIDE; ++z)
         {
@@ -639,22 +349,8 @@ struct Example
                 source_triangles += content.triangles[kind];
             }
         }
-        request_count = static_cast<std::uint32_t>(mesh_requests.size());
-        gfx::Device& device = app.device();
-        const auto upload = [&](std::span<const std::byte> bytes, std::string_view name) {
-            std::unique_ptr<gfx::Buffer> buffer =
-                device.create_buffer({.size = bytes.size(), .usage = gfx::BufferUsage::STORAGE, .location = gfx::MemoryLocation::HOST_UPLOAD, .debug_name = name});
-            std::ranges::copy(bytes, buffer->mapped_memory().begin());
-            buffer->flush_mapped_range();
-            return buffer;
-        };
-        instances = upload(std::as_bytes(std::span{field}), "instances");
-        requests = upload(std::as_bytes(std::span{mesh_requests}), "traversal requests");
-        const std::uint64_t mark_bytes = std::uint64_t{provider->page_table_words().size()} * 4;
-        for (FrameBuffers& frame : frames)
-        {
-            frame.marks = device.create_buffer({.size = mark_bytes, .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::TRANSFER_DESTINATION, .debug_name = "feedback marks"});
-        }
+        renderer.set_provider(*provider);
+        renderer.set_instances(field, mesh_requests, hierarchy_depth, cluster_triangles);
     }
 
     /// Whether both geometries are READY.
@@ -684,39 +380,8 @@ struct Example
         return phase != Phase::DONE || done_frames++ < 30;
     }
 
-    /// The camera the traversal uses (frozen or the view's) and its frustum's planes (inside: dot(n, p) + w ≥ 0).
-    void write_view(FrameBuffers& buffers,
-                    const gfx::Extent& extent)
-    {
-        const gfx::camera::Camera& camera = app.camera();
-        const gfx::Vector3 eye = camera.position();
-        std::array<std::array<float, 4>, 6> planes{};
-        const gfx::physics::Frustum frustum = camera.frustum();
-        for (std::size_t index = 0; index < 6; ++index)
-        {
-            const gfx::physics::Plane& plane = frustum.planes[index];
-            planes[index] = {plane.normal.x, plane.normal.y, plane.normal.z, -plane.distance};
-        }
-        planes[5] = {0.0F, 0.0F, 0.0F, 1.0F}; // no far plane
-        if (!frozen)
-        {
-            frozen_camera = eye;
-            frozen_planes = planes;
-        }
-        const float height = static_cast<float>(std::max(extent.height, 1U));
-        const float lod_scale = assets::geometry_lod_scale(std::abs(camera.projection_matrix().element(1, 1)), height, pixel_error);
-        const gfx::Vector3 light = gfx::normalized(gfx::Vector3{.x = -0.45F, .y = 0.80F, .z = -0.40F});
-        const ViewData data{.view_projection = camera.view_projection(),
-                            .camera = {eye.x, eye.y, eye.z, 0.05F},
-                            .lod_camera = {frozen_camera.x, frozen_camera.y, frozen_camera.z, lod_scale},
-                            .planes = frozen_planes,
-                            .light = {light.x, light.y, light.z, cull ? 1.0F : 0.0F}};
-        std::memcpy(buffers.view->mapped_memory().data(), &data, sizeof(ViewData));
-        buffers.view->flush_mapped_range();
-    }
-
-    /// Before the scene's pass: the counts and feedback of the frame FRAMES_IN_FLIGHT ago, the provider's update, the view,
-    /// then the traversal's passes.
+    /// Before the scene's pass: the counts and feedback of the frame FRAMES_IN_FLIGHT ago, the provider's update, then the
+    /// traversal's passes.
     void prepare(gfx::GraphicsRecorder& recorder,
                  const ExampleFrame& frame)
     {
@@ -724,19 +389,10 @@ struct Example
         {
             return;
         }
-        FrameBuffers& buffers = frames[frame.gpu_frame % frames.size()];
-        if (buffers.recorded)
+        if (renderer.read_counts(frame.gpu_frame))
         {
-            const std::uint64_t read = frame.gpu_frame - frames.size();
-            buffers.counts->invalidate_mapped_range();
-            const std::span<const std::uint32_t> words = buffers.counts->mapped_elements<std::uint32_t>();
-            counts = {.clusters = words[COUNT_CLUSTERS],
-                      .triangles = words[COUNT_TRIANGLES],
-                      .nodes = words[COUNT_NODES_VISITED],
-                      .groups = words[COUNT_GROUPS_VISITED],
-                      .overflowed = std::max({words[COUNT_NODES_0], words[COUNT_NODES_1], words[COUNT_GROUPS], words[COUNT_CLUSTERS]}) > LIST_CAPACITY};
-            std::ranges::copy(words.subspan(LEVEL_TRIANGLES, COUNTED_LEVELS), counts.level_triangles.begin());
-            provider->submit_feedback(feedback.geometry_entries(read));
+            counts = renderer.counts();
+            provider->submit_feedback(feedback.geometry_entries(frame.gpu_frame - asset_examples::FRAMES_IN_FLIGHT));
             triangles_history.push_back(static_cast<float>(counts.triangles));
             if (triangles_history.size() > 240)
             {
@@ -745,113 +401,28 @@ struct Example
         }
         static_cast<void>(governor.update());
         provider->update(frame.gpu_frame);
-        write_view(buffers, frame.extent);
-
-        // The passes: lists cleared, START, per hierarchy level COUNT + NODES, COUNT + GROUPS, ARGUMENTS.
-        TraversalPush push{.table = sink.shader_index(provider->current_page_table()),
-                           .scratch = buffers.scratch->bindless_index().value(),
-                           .instances = instances->bindless_index().value(),
-                           .requests = requests->bindless_index().value(),
-                           .view = buffers.view->bindless_index().value(),
-                           .feedback = feedback.shader_index(frame.gpu_frame),
-                           .marks = buffers.marks->bindless_index().value(),
-                           .frame = static_cast<std::uint32_t>(frame.gpu_frame),
-                           .request_count = request_count,
-                           .cluster_triangles = cluster_triangles};
-        constexpr gfx::GlobalMemoryBarrier BEFORE{.source_stages = gfx::PipelineStage::TRANSFER,
-                                                  .source_access = gfx::MemoryAccess::TRANSFER_WRITE,
-                                                  .destination_stages = gfx::PipelineStage::COMPUTE_SHADER,
-                                                  .destination_access = gfx::MemoryAccess::SHADER_STORAGE_READ | gfx::MemoryAccess::SHADER_STORAGE_WRITE};
-        constexpr gfx::GlobalMemoryBarrier BETWEEN{.source_stages = gfx::PipelineStage::COMPUTE_SHADER,
-                                                   .source_access = gfx::MemoryAccess::SHADER_STORAGE_WRITE,
-                                                   .destination_stages = gfx::PipelineStage::DRAW_INDIRECT | gfx::PipelineStage::COMPUTE_SHADER,
-                                                   .destination_access = gfx::MemoryAccess::INDIRECT_COMMAND_READ | gfx::MemoryAccess::SHADER_STORAGE_READ |
-                                                                         gfx::MemoryAccess::SHADER_STORAGE_WRITE};
-        constexpr gfx::GlobalMemoryBarrier TO_DRAW{.source_stages = gfx::PipelineStage::COMPUTE_SHADER,
-                                                   .source_access = gfx::MemoryAccess::SHADER_STORAGE_WRITE,
-                                                   .destination_stages = gfx::PipelineStage::DRAW_INDIRECT | gfx::PipelineStage::VERTEX_SHADER,
-                                                   .destination_access = gfx::MemoryAccess::INDIRECT_COMMAND_READ | gfx::MemoryAccess::SHADER_STORAGE_READ};
-        const auto barrier = [&recorder](const gfx::GlobalMemoryBarrier& memory) { recorder.barrier({.memory_barriers = std::span{&memory, 1}}); };
-        std::uint32_t argument_set = 0;
-        const auto pass = [&](std::uint32_t mode, std::uint32_t source, std::uint32_t destination, bool indirect, std::uint32_t groups) {
-            if (mode == 1)
-            {
-                ++argument_set;
-            }
-            push.mode = mode;
-            push.source = source;
-            push.destination = destination;
-            push.arguments = ARGUMENTS + 3 * argument_set;
-            recorder.push_constants(push);
-            if (indirect)
-            {
-                recorder.dispatch_indirect(buffers.scratch->handle(), std::uint64_t{push.arguments} * 4);
-            }
-            else
-            {
-                recorder.dispatch(groups);
-            }
-            barrier(BETWEEN);
-        };
         feedback.record_reset(recorder, frame.gpu_frame);
-        if (!buffers.recorded)
-        {
-            // The marks start at 0: no frame has reported a page.
-            recorder.fill_buffer(buffers.marks->handle(), 0, buffers.marks->size(), 0);
-        }
-        recorder.fill_buffer(buffers.scratch->handle(), 0, LISTS * 4, 0);
-        barrier(BEFORE);
-        recorder.bind_pipeline(traversal->handle());
-        pass(0, 0, 0, false, (request_count + 63) / 64);
-        std::uint32_t source = COUNT_NODES_0;
-        std::uint32_t destination = COUNT_NODES_1;
-        for (std::uint32_t level = 0; level < hierarchy_depth; ++level)
-        {
-            pass(1, source, destination, false, 1);
-            pass(2, source, destination, true, 0);
-            std::swap(source, destination);
-        }
-        pass(1, COUNT_GROUPS, COUNT_CLUSTERS, false, 1);
-        pass(3, 0, 0, true, 0);
-        pass(4, 0, 0, false, 1);
-        barrier(TO_DRAW);
+        renderer.record_traversal(recorder, frame.gpu_frame, sink.shader_index(provider->current_page_table()), feedback.shader_index(frame.gpu_frame),
+                                  app.camera(), frame.extent, {.pixel_error = pixel_error, .cull = cull, .frozen = frozen});
     }
 
     void draw(gfx::RenderingCommands& commands,
               const ExampleFrame& frame)
     {
-        if (!provider)
+        if (provider)
         {
-            return;
+            renderer.draw(commands, frame.gpu_frame, sink.shader_index(provider->current_page_table()), static_cast<asset_examples::ClusterView>(view_mode));
         }
-        FrameBuffers& buffers = frames[frame.gpu_frame % frames.size()];
-        const ClusterPush push{.table = sink.shader_index(provider->current_page_table()),
-                               .scratch = buffers.scratch->bindless_index().value(),
-                               .instances = instances->bindless_index().value(),
-                               .view = buffers.view->bindless_index().value(),
-                               .mode = static_cast<std::uint32_t>(view_mode),
-                               .flags = encode_srgb ? 1U : 0U};
-        commands.bind_pipeline(clusters_pipeline->handle());
-        commands.push_constants(push);
-        commands.draw_indirect({.buffer = buffers.scratch->handle(), .offset = std::uint64_t{DRAW_ARGUMENTS} * 4});
     }
 
     void finish(gfx::GraphicsRecorder& recorder,
                 const ExampleFrame& frame)
     {
-        if (!provider)
+        if (provider)
         {
-            return;
+            feedback.record_readback(recorder, frame.gpu_frame);
+            renderer.record_counts(recorder, frame.gpu_frame);
         }
-        FrameBuffers& buffers = frames[frame.gpu_frame % frames.size()];
-        feedback.record_readback(recorder, frame.gpu_frame);
-        const std::array regions{gfx::BufferCopyRegion{.size = STATISTICS_WORDS * 4}};
-        const std::array before{gfx::buffer_barrier(buffers.scratch->handle(), gfx::ResourceState::COMPUTE_SHADER_STORAGE_WRITE, gfx::ResourceState::TRANSFER_SOURCE)};
-        recorder.barrier({.buffer_barriers = before});
-        recorder.copy_buffer(buffers.scratch->handle(), buffers.counts->handle(), regions);
-        const std::array after{gfx::buffer_barrier(buffers.counts->handle(), gfx::ResourceState::TRANSFER_DESTINATION, gfx::ResourceState::HOST_READ)};
-        recorder.barrier({.buffer_barriers = after});
-        buffers.recorded = true;
     }
 
     void advance_script(const ExampleFrame& frame);
@@ -977,7 +548,7 @@ Example::interface(gfx::ui::UiFrame& ui)
                 ui.text("{} clusters, {} triangles ({:.3f} % of the field's {})", counts.clusters, counts.triangles,
                         100.0 * static_cast<double>(counts.triangles) / static_cast<double>(std::max<std::uint64_t>(source_triangles, 1)), source_triangles);
                 ui.text("Visited: {} nodes, {} groups{}", counts.nodes, counts.groups, counts.overflowed ? " (a list overflowed)" : "");
-                std::array<float, COUNTED_LEVELS> levels{};
+                std::array<float, asset_examples::CLUSTER_COUNTED_LEVELS> levels{};
                 std::ranges::transform(counts.level_triangles, levels.begin(), [](std::uint32_t value) { return static_cast<float>(value); });
                 ui.plot_histogram("triangles per level (finest first)", levels, {.minimum = 0.0F});
                 const std::vector<float> triangles{triangles_history.begin(), triangles_history.end()};
@@ -996,7 +567,7 @@ Example::interface(gfx::ui::UiFrame& ui)
             }
             if (ui.collapsing_header("Controls", gfx::ui::TreeNodeFlag::DEFAULT_OPEN))
             {
-                ui.combo("View", view_mode, VIEW_NAMES);
+                ui.combo("View", view_mode, asset_examples::CLUSTER_VIEW_NAMES);
                 ui.slider("Pixel error", pixel_error, 0.5F, 16.0F, "{:.1f}");
                 ui.checkbox("Frustum culling", cull);
                 ui.checkbox("Freeze the level of detail and culling", frozen);

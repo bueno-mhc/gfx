@@ -519,6 +519,10 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
     bool keyboard_free = true;
     bool running = true;
     std::uint64_t presented = 0;
+    // Frame times after a warm-up (pipelines made, first loads), summarized at the end; reserved here, so frames allocate nothing.
+    constexpr std::uint64_t TIMED_AFTER_FRAMES = 60;
+    std::vector<float> frame_times;
+    frame_times.reserve(1U << 17U);
     const auto start = std::chrono::steady_clock::now();
     auto previous = start;
     const bool blue_first = presentation.format() == gfx::Format::B8G8R8A8_SRGB || presentation.format() == gfx::Format::B8G8R8A8_UNORM;
@@ -540,6 +544,10 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
         const auto now = std::chrono::steady_clock::now();
         const float seconds = std::chrono::duration<float>(now - previous).count();
         previous = now;
+        if (presented > TIMED_AFTER_FRAMES && frame_times.size() < frame_times.capacity())
+        {
+            frame_times.push_back(seconds);
+        }
         pressed.clear();
         for (std::size_t index = 0; index < state.description.keys.size(); ++index)
         {
@@ -611,7 +619,7 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
             recorder.barrier({.image_barriers = to_attachments});
             const gfx::Rectangle area{.width = frame.extent.width, .height = frame.extent.height};
             {
-                const std::array color{gfx::ColorAttachment{.view = image->image.view, .clear_color = {0.05F, 0.06F, 0.08F, 1.0F}}};
+                const std::array color{gfx::ColorAttachment{.view = image->image.view, .clear_color = state.description.background}};
                 gfx::RenderingScope scope = recorder.begin_rendering({
                     .area = area,
                     .color_attachments = color,
@@ -696,6 +704,18 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
 
     // The GPU finishes before the example destroys what it drew.
     device.wait_idle();
+    if (!frame_times.empty())
+    {
+        // Each time is from one frame's start to the next's: the frame rate a user sees (presentation pacing included).
+        const double mean = std::accumulate(frame_times.begin(), frame_times.end(), 0.0) / static_cast<double>(frame_times.size());
+        std::ranges::sort(frame_times);
+        const auto at = [&frame_times](double fraction) {
+            return 1000.0 * frame_times[std::min(frame_times.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(frame_times.size())))];
+        };
+        std::println("frame times over {} frames after the first {}: mean {:.2f} ms ({:.0f} a second), median {:.2f}, 95th percentile {:.2f}, "
+                     "slowest {:.2f}",
+                     frame_times.size(), TIMED_AFTER_FRAMES, 1000.0 * mean, 1.0 / mean, at(0.5), at(0.95), 1000.0 * frame_times.back());
+    }
     std::println("{} frames presented, {} validation errors, {} of {} checks failed", presented, state.validation.count(), state.checks.failures(),
                  state.checks.count());
     return state.validation.count() == 0 && state.checks.failures() == 0 ? 0 : 1;

@@ -10,6 +10,63 @@ namespace asset_examples
 namespace
 {
 
+/// A value of [0, 1] at each integer point of space.
+auto
+lattice(std::int32_t x,
+        std::int32_t y,
+        std::int32_t z) noexcept -> float
+{
+    std::uint32_t hash = static_cast<std::uint32_t>(x) * 374761393U + static_cast<std::uint32_t>(y) * 668265263U + static_cast<std::uint32_t>(z) * 2147483647U;
+    hash = (hash ^ (hash >> 13U)) * 1274126177U;
+    return static_cast<float>((hash ^ (hash >> 16U)) & 0xFFFFFFU) / 16777215.0F;
+}
+
+/// Value noise in space: the lattice interpolated smoothly.
+auto
+value_noise(float x,
+            float y,
+            float z) noexcept -> float
+{
+    const std::array<float, 3> floors{std::floor(x), std::floor(y), std::floor(z)};
+    const std::array<std::int32_t, 3> cell{static_cast<std::int32_t>(floors[0]), static_cast<std::int32_t>(floors[1]), static_cast<std::int32_t>(floors[2])};
+    std::array<float, 3> t{x - floors[0], y - floors[1], z - floors[2]};
+    for (float& value : t)
+    {
+        value = value * value * (3.0F - 2.0F * value);
+    }
+    const auto at = [&](std::int32_t dx, std::int32_t dy, std::int32_t dz) { return lattice(cell[0] + dx, cell[1] + dy, cell[2] + dz); };
+    const float x00 = std::lerp(at(0, 0, 0), at(1, 0, 0), t[0]);
+    const float x10 = std::lerp(at(0, 1, 0), at(1, 1, 0), t[0]);
+    const float x01 = std::lerp(at(0, 0, 1), at(1, 0, 1), t[0]);
+    const float x11 = std::lerp(at(0, 1, 1), at(1, 1, 1), t[0]);
+    return std::lerp(std::lerp(x00, x10, t[1]), std::lerp(x01, x11, t[1]), t[2]);
+}
+
+/// Octaves of value noise (about 0 to 1).
+auto
+fractal_noise(float x,
+              float y,
+              float z,
+              std::uint32_t octaves) noexcept -> float
+{
+    float sum = 0.0F;
+    float amplitude = 0.5F;
+    for (std::uint32_t octave = 0; octave < octaves; ++octave)
+    {
+        sum += amplitude * value_noise(x, y, z);
+        x = x * 2.03F + 17.0F;
+        y = y * 2.03F + 31.0F;
+        z = z * 2.03F + 47.0F;
+        amplitude *= 0.5F;
+    }
+    return sum;
+}
+
+} // namespace
+
+namespace
+{
+
 using gfx::assets::AssetCooker;
 using gfx::assets::CookedAsset;
 using gfx::assets::DerivedDataCache;
@@ -585,6 +642,12 @@ MountedPack::MountedPack(const std::filesystem::path& pack,
     , m_filesystem{m_io}
     , m_source{m_filesystem}
 {
+    mount(pack);
+}
+
+void
+MountedPack::mount(const std::filesystem::path& pack)
+{
     // The pack read around the operating system's cache, as games ship them.
     const auto mounted = m_filesystem.mount({.path = path_text(pack), .access = gfx::assets::MountAccess::READ, .unbuffered = true});
     if (!mounted)
@@ -592,6 +655,88 @@ MountedPack::MountedPack(const std::filesystem::path& pack,
         throw std::runtime_error{std::format("cannot mount '{}': {} {}", path_text(pack), gfx::to_string(mounted.error().code),
                                              mounted.error().detail)};
     }
+}
+
+void
+compute_normals(GeneratedMesh& mesh)
+{
+    std::vector<std::array<double, 3>> sums(mesh.positions.size(), {0.0, 0.0, 0.0});
+    for (std::size_t triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3)
+    {
+        const auto& a = mesh.positions[mesh.indices[triangle]];
+        const auto& b = mesh.positions[mesh.indices[triangle + 1]];
+        const auto& c = mesh.positions[mesh.indices[triangle + 2]];
+        const std::array<double, 3> u{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const std::array<double, 3> v{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        const std::array<double, 3> n{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+        for (std::size_t corner = 0; corner < 3; ++corner)
+        {
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                sums[mesh.indices[triangle + corner]][axis] += n[axis];
+            }
+        }
+    }
+    mesh.normals.resize(mesh.positions.size());
+    for (std::size_t vertex = 0; vertex < sums.size(); ++vertex)
+    {
+        const auto& s = sums[vertex];
+        const double length = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+        mesh.normals[vertex] = length > 0.0 ? std::array{static_cast<float>(s[0] / length), static_cast<float>(s[1] / length), static_cast<float>(s[2] / length)}
+                                            : std::array{0.0F, 1.0F, 0.0F};
+    }
+}
+
+auto
+rock_mesh(std::string name,
+          std::uint32_t segments,
+          std::uint32_t rings,
+          float radius,
+          std::uint32_t seed) -> GeneratedMesh
+{
+    GeneratedMesh mesh{.name = std::move(name)};
+    // Each seed reads the noise elsewhere (seed 0: where the first rock was made).
+    const float offset = 37.0F * static_cast<float>(seed);
+    const auto displaced = [offset, radius](float x, float y, float z) {
+        const float bumps = fractal_noise(x * 1.6F + 3.0F + offset, y * 1.6F + 5.0F, z * 1.6F + 7.0F, 7);
+        const float ridges = 1.0F - std::abs(2.0F * value_noise(x * 5.0F + offset, y * 5.0F, z * 5.0F) - 1.0F);
+        const float scale = (0.72F + 0.55F * bumps + 0.05F * ridges) * radius;
+        return std::array{x * scale, y * scale * 0.8F, z * scale};
+    };
+    mesh.positions.push_back(displaced(0.0F, 1.0F, 0.0F));
+    mesh.uvs.push_back({0.5F, 0.0F});
+    for (std::uint32_t ring = 1; ring < rings; ++ring)
+    {
+        const float theta = std::numbers::pi_v<float> * static_cast<float>(ring) / static_cast<float>(rings);
+        for (std::uint32_t segment = 0; segment < segments; ++segment)
+        {
+            const float phi = 2.0F * std::numbers::pi_v<float> * static_cast<float>(segment) / static_cast<float>(segments);
+            mesh.positions.push_back(displaced(std::sin(theta) * std::cos(phi), std::cos(theta), std::sin(theta) * std::sin(phi)));
+            mesh.uvs.push_back({static_cast<float>(segment) / static_cast<float>(segments), static_cast<float>(ring) / static_cast<float>(rings)});
+        }
+    }
+    mesh.positions.push_back(displaced(0.0F, -1.0F, 0.0F));
+    mesh.uvs.push_back({0.5F, 1.0F});
+    const auto ring_vertex = [segments](std::uint32_t ring, std::uint32_t segment) { return 1 + (ring - 1) * segments + segment % segments; };
+    const std::uint32_t south = static_cast<std::uint32_t>(mesh.positions.size() - 1);
+    for (std::uint32_t segment = 0; segment < segments; ++segment)
+    {
+        mesh.indices.insert(mesh.indices.end(), {0U, ring_vertex(1, segment + 1), ring_vertex(1, segment)});
+        mesh.indices.insert(mesh.indices.end(), {south, ring_vertex(rings - 1, segment), ring_vertex(rings - 1, segment + 1)});
+    }
+    for (std::uint32_t ring = 1; ring + 1 < rings; ++ring)
+    {
+        for (std::uint32_t segment = 0; segment < segments; ++segment)
+        {
+            const std::uint32_t a = ring_vertex(ring, segment);
+            const std::uint32_t b = ring_vertex(ring, segment + 1);
+            const std::uint32_t c = ring_vertex(ring + 1, segment);
+            const std::uint32_t d = ring_vertex(ring + 1, segment + 1);
+            mesh.indices.insert(mesh.indices.end(), {a, b, c, c, b, d});
+        }
+    }
+    compute_normals(mesh);
+    return mesh;
 }
 
 } // namespace asset_examples

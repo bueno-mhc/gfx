@@ -2003,7 +2003,13 @@ around a camera flying a loop: a `WorldStreamer` loads and activates the cells a
 direction), the example's cell activator turns their instances into draws within a time budget per update, and cells behind
 are released. The HUD maps the cells by state, shows latencies and activation time, fast travels, and sets a GPU budget whose
 pressure shrinks the radii. `--script` flies a lap and checks that no cell is entered before it is active
-(`WorldStreamingExample.Device0`, `.Device1`).
+(`WorldStreamingExample.Device0`, `.Device1`). The **virtual world example** (`gfx_virtual_world_example`) streams a world of
+16 × 16 cells (`--cells`) whose every mesh — each cell's terrain patch, rocks, trees, the village's walls — is virtualized
+geometry, the ground colored by a virtual texture: no level-of-detail system of its own, the clusters the GPU traversal
+chooses are the level of detail, and the pages streamed are what that cut needs (27.5 million triangles at full detail, about
+a quarter of a million drawn). A cell's activation adds its geometries to the geometry provider; one GPU budget holds the
+streamer and both providers. `--script` checks the cuts close up and from above, a lap, and the budget
+(`VirtualWorldExample.Device0`, `.Device1`).
 
 ```bash
 build/debug/examples/assets/gfx_asset_basics_example.exe --validation
@@ -2106,7 +2112,8 @@ gfx/
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
-│                         virtual_texture/, virtual_geometry/, world_streaming/
+│                         virtual_texture/, virtual_geometry/, world_streaming/, virtual_world/ (common/ also holds
+│                         the terrain, the cluster renderer and the virtualized world they share)
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,

@@ -2209,6 +2209,32 @@ Original hard requirements (from the user's initial specification):
   hashes differ; `FileWatcherStatistics::hashed`. Tests FileStampTest.StampsAreRacyForAWhileAfterTheirWrite,
   FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy (same time set with last_write_time; fail without
   the hashing). Animation and Vulkan shader hot reloads still compare stamps alone.
+- **Asset manager AM9.5 as built (2026-12-13)** — docs/asset-manager-design.md "AM9 plan revised" + "AM9.5 as built" (5 deviations).
+  **User 2026-12-13**: the world-streaming example "should use the virtualized geometry to completely remove the LOD system";
+  add an example streaming on virtualized geometry + virtual texturing; then a **final example combining world streaming, virtual
+  geometry, virtual texturing, GPU XPBD physics and animation (IK, active ragdolls)** with Debug + Release launch entries; then
+  **stop the debugger when the window closes** (every launch.json configuration); then **explain/improve why Debug + GPU XPBD is so
+  slow** (validation?). AM9 is now 9.5 virtual world, 9.6 open world (final), 9.7 migration. **`gfx_virtual_world_example`**
+  (examples/assets/virtual_world/): every mesh virtualized (a 65 × 65 terrain patch per 64 m cell, rocks `--detail` 5–9, trunk +
+  crown trees, the village's walls), ground colored by the VT, no LOD system. Shared modules moved to examples/assets/common:
+  **asset_examples.terrain** (terrain.cppm/.cpp: height function + TiledImageSource + the VT example's terrain pass),
+  **asset_examples.clusters** (clusters.cppm/.cpp: ClusterRenderer over many instances; instance `geometry.w` = material bits 0–7
+  (1 = terrain VT) | seed << 8; push block 80 B in shaders/cluster_push.glsl; cluster.frag samples the VT + feedback turn 8, fog =
+  squared exponential of the HORIZONTAL distance), **asset_examples.virtual_world** (virtual_world.cppm/.cpp: content (glTF + sidecar
+  `scene.world` + `geometry {minimum_triangles 1}` + collision TRIANGLE_MESH for AM9.6; village on the flattest place between water
+  and 50 m (snow from 68 m)), VirtualWorld: manager, sink, VT provider, GeometryPageProvider 8192 slots of 16 KiB, ClusterRenderer,
+  WorldStreamer load 320 / unload 400 m, DrawingActivator refcounting geometries by GUID (cell ACTIVE once READY or ROOT_FAILED,
+  `geometries_refused`), governor order geometry, texture, streamer, manager; props scene (cylinder/sphere/box) for AM9.6). The VT and
+  VG examples use these modules. Frame loop of every asset example prints **frame times** at the end (after 60 frames; mean, median,
+  p95, slowest). Script 11 checks. CTest `VirtualWorldExample.Device{0,1}` (`--cells 8 --detail 5 --texture-size 2048`); launch
+  "gfx: Virtual world example" + "(Release, no debugger)" + task. Measured Release defaults (16², detail 7, 8192²): 787 assets 37 MiB
+  cooked in 3.96 s + VT 5461 tiles 2.74 s; 27.5 M triangles at full detail, ~258 k drawn (1.8 % of those in view). **Launch fixes**:
+  `.vscode/tasks.json` Release/Profile tasks now `cmake --build --preset release|profile --target X` (+ "gfx: Configure Release/
+  Profile") — **VS Code's terminal resolves `python` to the Microsoft Store alias (exit 9009)**: never call `python` from tasks; the
+  real interpreter is C:\Users\mathe\AppData\Local\Python\bin\python.exe (also C:\msys64\ucrt64\bin\python.exe); node-terminal
+  launch commands end with `; exit $LASTEXITCODE` (their session lasts as long as the shell). Programs and gdb exit within 0.3–3 s
+  of WM_CLOSE (also under gdb MI): why cppdbg sessions do not end is still open (DAP replay script dap_close.py in the session
+  scratchpad). Gotcha: the shared option parser takes the whole argv (it skips argv[0] itself).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2748,15 +2774,17 @@ gfx/
   GTEST_BREAK_ON_FAILURE=1 stops gdb at the failing assertion (select the test frame in the call stack).
   The executable list in launch.json must be updated when a test executable is added.
 - PowerShell splits `-DNAME=a.b` arguments at the dot: quote `-D` arguments.
-- build.py passes the compilers as `shutil.which` spells them (`C:/msys64/ucrt64/bin/g++.EXE`): a build directory
-  configured by hand with `g++.exe` (e.g. to add `FETCHCONTENT_SOURCE_DIR_*` overrides) counts as a compiler change at
-  the next `python build.py`, which deletes the cache and loses the overrides. Seed it with `gcc.EXE`/`g++.EXE`.
-  Seen again 2026-10-24 on build/release (cached `g++.exe`): the reset configure fell back to Debug and build.py stopped
-  ("configured as 'Debug'"); simply running `python build.py --build-type Release` again fixed it (the cache then holds `.EXE`).
-  **`cmake --preset debug` does the same** (the presets name the compilers `gcc`/`g++`): seen 2026-11-08 — the next
-  `python build.py` deleted the cache, and CMake's re-run configure **dropped `-DGFX_PHYSICS_BACKEND_GPU_XPBD=ON`**, so the
-  Debug suite silently ran without the GPU backend (1039 tests instead of 1453; check `ctest -N` against the expected count).
-  Configure build/debug and build/release with build.py only; after a preset configure, run build.py twice.
+- **Compiler spelling and cache resets (fixed 2026-12-13)**: CMake deletes the cache when the compiler given differs from
+  the cached one **case included**, and its automatic re-run keeps only the compilers: every other -D option is lost (the GPU
+  backend, the profiler, FETCHCONTENT_SOURCE_DIR_*). `g++` (the presets) and `C:/msys64/ucrt64/bin/g++.exe` are equal for CMake
+  (it resolves names to `.exe`); `…/g++.EXE` (how build.py spelled them until 2026-12-13, from shutil.which's PATHEXT) is not —
+  so every switch between build.py and a preset configure (VS Code's CMake Tools configures build/debug through the debug preset
+  on its own) reset the tree: 2026-11-08 (the Debug suite ran without the GPU backend: 1039 tests instead of 1453), 2026-11-25,
+  2026-12-13 (build/debug without GPU XPBD and the profiler; the animation example then failed to compile: an unused function
+  guarded since). build.py now lowercases the extension: build.py and presets configure the same tree in turn without a reset
+  (checked both ways). The `.vscode/tasks.json` builds use build presets (`cmake --build --preset ...`, no configure, no Python).
+  build/profile still holds `.EXE` (one reset at its next configure: run build.py --profile twice then). Still check `ctest -N`
+  against the expected count after any configure you did not run.
 - POST_BUILD test discovery runs `--gtest_list_tests`, so static initialization, under **`DISCOVERY_TIMEOUT 60`**
   (`gfx_add_test`; gtest's default is 5 s, and a timed-out discovery fails the build: "Process terminated due to
   timeout"). Executables whose suites enumerate GPUs at static initialization (gfx_ui_draw_tests, gfx_ui_context_tests,
@@ -2814,13 +2842,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed**; **fix after AM9.4 (the FileWatcher hashes files whose stamps are racy) committed** — AM9.5 next; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed**; **fix after AM9.4 (the FileWatcher hashes files whose stamps are racy) committed**; **AM9.5 (gfx_virtual_world_example: a world of cells whose every mesh, terrain included, is virtualized geometry colored by a virtual texture; no LOD system; build tasks without Python) committed** — AM9.6 (final open world: + GPU XPBD physics + animation with IK and active ragdolls) next, then the debugger ending with the window, then the Debug + GPU XPBD slowness, then AM9.7 migration; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2117**, 2026-12-13 (fix after AM9.4, racy file stamps: + 1 FileStampTest, + 2 FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy; Debug 2117/2117 (1127 s); Release with AM9.5's run).
+Test count at last report: **2119**, 2026-12-13 (asset manager AM9.5: + 2 VirtualWorldExample; Debug 2119/2119, Release 2119/2119).
+Before: **2117**, 2026-12-13 (fix after AM9.4, racy file stamps: + 1 FileStampTest, + 2 FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy; Debug 2117/2117 (1127 s); Release with AM9.5's run).
 Before: **2114**, 2026-12-07 (asset manager AM9.4: + 2 WorldStreamingExample; suites run with AM9.3 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed next —, Release 2114/2114 (855 s)).
 Before: **2112**, 2026-12-07 (asset manager AM9.3: + 2 VirtualGeometryExample; its suites ran with AM9.4 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed after AM9.4 —, Release 2114/2114 (855 s)).
 Before: **2110**, 2026-12-07 (asset manager AM9.2: + 2 VirtualTextureExample, + 4 AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait; Debug 2110/2110 (837 s), Release 2110/2110 (997 s)).
