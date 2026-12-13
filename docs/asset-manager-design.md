@@ -2468,3 +2468,26 @@ Deviations and findings:
    outside a fast travel is sliced.
 3. **The script's limits count frames**: with the workstation locked the window was presented at about three frames a second
    and the lap's 300-second limit (real time) ran out before the lap ended; the phases' limits now count the script's frames.
+
+### Fix after AM9.4: racy file stamps (2026-12-13)
+
+Found by the full Debug run of AM9.3 and AM9.4: `FileWatcherTest.QuickEditsOfTheSameSizeAreEachReported/SCANS` reported
+nothing for the first edit within its 10 s. The test writes `settings.json`, starts a watcher (whose first scan records the
+file's stamp) and rewrites the file at once with as many bytes: both writes fell in one tick of the file system's clock, so the
+edit kept the whole stamp — time and size — and looked unchanged. File systems take write times from a coarse clock (15.6 ms
+on Windows unless a process raised the timer's resolution — which made the test pass most of the time —, a jiffy on Linux, 2 s
+on FAT): Git calls such files "racily clean". Native notifications had the same hole (a notification whose stamp equals the
+known one was taken for a change already seen).
+
+- `gfx.core.file_stamp`: `file_stamp_now()` (the platform's clock in the stamps' unit: GetSystemTimePreciseAsFileTime,
+  clock_gettime(CLOCK_REALTIME)) and `is_racy(stamp, now)` — written within `FILE_STAMP_RACY_WINDOW` (2 s, core enums) of now,
+  or in its future.
+- `FileWatcher`: what it knows of a file is its stamp and, while that stamp is racy, the XXH3 of its contents; a scan or a
+  notification hashes a file whose stamp is racy now or was racy when last seen (a write after that look may have kept the
+  stamp), and a change is a moved stamp or two hashes that differ. The hash is dropped once the stamp is not racy (any later
+  write moves it). `FileWatcherStatistics::hashed`.
+- Tests: `FileStampTest.StampsAreRacyForAWhileAfterTheirWrite`; `FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy`
+  (both writes given one time with `last_write_time()`, so the edit keeps the stamp deterministically; fails in both modes
+  without the hashing — checked).
+- Not changed: the animation library's and the Vulkan backend's shader hot reloads compare stamps alone (an edit within the tick
+  of the poll that saw the previous one can still be missed there).

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 import std;
+import gfx.core.file_stamp;
 import gfx.assets.import;
 import gfx.tests.assets_support;
 
@@ -156,6 +157,44 @@ TEST_P(FileWatcherTest, QuickEditsOfTheSameSizeAreEachReported)
         ASSERT_EQ(changed.size(), before + 1) << "the edit to '" << text << "' was not reported";
     }
     EXPECT_EQ(changed, std::vector<std::string>(3, watched_path(root / "settings.json")));
+}
+
+TEST_P(FileWatcherTest, EditsThatKeepTheStampAreReportedWhileItIsRacy)
+{
+    // A file rewritten within the same tick of the file system's clock, with the same size, keeps its whole stamp (seen in a
+    // full parallel test run: the edit after the watcher's first scan was never reported). Made deterministic by giving both
+    // writes one time: while that time is recent (racy) the watcher hashes the file, and the edit is reported.
+    const ScratchDirectory directory{scratch_name()};
+    const std::filesystem::path root = directory.path();
+    const std::filesystem::path file = root / "settings.json";
+    const std::filesystem::path old_file = root / "old.json";
+    write_text(old_file, "kept");
+    std::filesystem::last_write_time(old_file, std::filesystem::file_time_type::clock::now() - 60s);
+    const std::filesystem::file_time_type time = std::filesystem::file_time_type::clock::now();
+    write_text(file, "0.6");
+    std::filesystem::last_write_time(file, time);
+    const std::optional<FileStamp> first = file_stamp(file);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(is_racy(*first, file_stamp_now()));
+
+    FileWatcher watcher{{.directories = {utf8(root)}, .settle = 50ms, .scan_interval = 20ms, .native = GetParam()}};
+    EXPECT_EQ(watcher.statistics().hashed, 1U) << "the racy file only (old.json is not)";
+    write_text(file, "2.5");
+    std::filesystem::last_write_time(file, time);
+    ASSERT_EQ(file_stamp(file), first) << "the edit must keep the stamp for this test";
+    std::vector<std::string> changed;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (changed.empty() && std::chrono::steady_clock::now() < deadline)
+    {
+        watcher.poll(changed);
+        std::this_thread::sleep_for(5ms);
+    }
+    for (int round = 0; round < 20; ++round)
+    {
+        watcher.poll(changed);
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(changed, std::vector<std::string>{watched_path(file)}) << "the edit, reported once";
 }
 
 TEST(FileWatcherTest, DirectoriesThatDoNotExistAreRefused)

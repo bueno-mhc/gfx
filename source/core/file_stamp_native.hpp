@@ -20,4 +20,7 @@ namespace gfx::file_stamp_native
                         unsigned long long* size) noexcept;
 #endif
 
+/// The clock now, in the unit of read()'s times (Windows: FILETIME, 100 ns since 1601; elsewhere: nanoseconds since 1970).
+[[nodiscard]] unsigned long long now() noexcept;
+
 } // namespace gfx::file_stamp_native

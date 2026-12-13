@@ -2201,6 +2201,14 @@ Original hard requirements (from the user's initial specification):
   pump, governor (streamer + manager); cells culled whole by bounds. Script (frames of 1/60 s, limits in frames) 15 checks:
   memory check = came down (to the budget or the radii's floor 0.5). CTest `WorldStreamingExample.Device{0,1}` (`--cells 12
   --speed 120`); launch "gfx: World streaming example" + "(Release, no debugger)" + task.
+- **Fix after AM9.4: racy file stamps (2026-12-07)** — docs/asset-manager-design.md "Fix after AM9.4: racy file stamps". A
+  write within the file system's clock tick of the previous one, with the same size, keeps the whole FileStamp (Git's "racily
+  clean"): the watcher's scan missed the edit right after its first scan (full Debug run). `gfx.core.file_stamp`:
+  `file_stamp_now()`, `is_racy(stamp, now)` (within **`FILE_STAMP_RACY_WINDOW`** 2 s, core enums, or in the future). FileWatcher
+  `Known {stamp, content}`: XXH3 of the contents while the stamp is racy or was racy at the last look; change = stamp moved or
+  hashes differ; `FileWatcherStatistics::hashed`. Tests FileStampTest.StampsAreRacyForAWhileAfterTheirWrite,
+  FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy (same time set with last_write_time; fail without
+  the hashing). Animation and Vulkan shader hot reloads still compare stamps alone.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2806,13 +2814,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed** — AM9.5 next; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed**; **fix after AM9.4 (the FileWatcher hashes files whose stamps are racy) committed** — AM9.5 next; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2114**, 2026-12-07 (asset manager AM9.4: + 2 WorldStreamingExample; suites run with AM9.3 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed next —, Release 2114/2114 (855 s)).
+Test count at last report: **2117**, 2026-12-13 (fix after AM9.4, racy file stamps: + 1 FileStampTest, + 2 FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy; Debug 2117/2117 (1127 s); Release with AM9.5's run).
+Before: **2114**, 2026-12-07 (asset manager AM9.4: + 2 WorldStreamingExample; suites run with AM9.3 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed next —, Release 2114/2114 (855 s)).
 Before: **2112**, 2026-12-07 (asset manager AM9.3: + 2 VirtualGeometryExample; its suites ran with AM9.4 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed after AM9.4 —, Release 2114/2114 (855 s)).
 Before: **2110**, 2026-12-07 (asset manager AM9.2: + 2 VirtualTextureExample, + 4 AssetGraphicsTest.CopiesJustSubmittedAreReadThroughTheSubmissionsWait; Debug 2110/2110 (837 s), Release 2110/2110 (997 s)).
 Before: **2104**, 2026-12-07 (asset manager AM9.1: + 1 FileStampTest, + 2 FileWatcherTest QuickEdits, + 1 StandardLibraryDefect detector, + 2 AssetBasicsExample; Debug 2104/2104 (793 s), Release 2103/2104 (747 s): AssetPackSourceTest.TheManagerLoadsFromMountedPacksAndFailsDamagedChunks ran out of its 100 000 pumps once under the full load (20/20 alone) — now waits by time (pump_until_time, 60 s), then the 370 asset tests pass in both trees).

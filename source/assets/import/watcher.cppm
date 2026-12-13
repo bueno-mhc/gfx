@@ -2,6 +2,8 @@
 /// @brief FileWatcher: which files under some directories changed (written, created, renamed, removed), each reported once
 ///        its changes settled — native notifications where the system has them (ReadDirectoryChangesW on Windows), scans of
 ///        the files' times and sizes elsewhere, and after notifications were lost. Hot reload watches sources with it.
+///        A file whose stamp is racy (written so recently that a later write within the same tick of the file system's
+///        clock keeps it: gfx::is_racy()) is compared by the XXH3 of its contents too, until its stamp is old enough.
 ///
 /// @code
 /// FileWatcher watcher{{.directories = {"assets"}}};
@@ -32,6 +34,7 @@ struct FileWatcherStatistics
     std::uint64_t scans = 0;         ///< Scans of a directory tree.
     std::uint64_t lost = 0;          ///< Times native notifications were lost (a scan replaced them).
     std::uint64_t reported = 0;      ///< Changed files reported.
+    std::uint64_t hashed = 0;        ///< Files whose contents were hashed: their stamps were racy (gfx::is_racy()).
     std::uint32_t files = 0;         ///< Files known under the directories.
     std::uint32_t native_watches = 0; ///< Directories watched natively.
 };

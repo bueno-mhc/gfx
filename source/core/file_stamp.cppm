@@ -9,6 +9,7 @@ module;
 export module gfx.core.file_stamp;
 
 import std;
+import gfx.core.enums;
 
 export namespace gfx
 {
@@ -37,6 +38,34 @@ file_stamp(const std::filesystem::path& path) noexcept -> std::optional<FileStam
         return std::nullopt;
     }
     return FileStamp{.time = time, .size = size};
+}
+
+/// @brief The platform's clock now, in FileStamp::time's unit (to compare with file stamps: is_racy()).
+[[nodiscard]] inline auto
+file_stamp_now() noexcept -> std::uint64_t
+{
+    return file_stamp_native::now();
+}
+
+/// @brief Whether @p stamp is too recent to trust: its file was written within FILE_STAMP_RACY_WINDOW of @p now
+///        (file_stamp_now()), or its time is in the future.
+///
+/// File systems take write times from a coarse clock (a tick of 15.6 ms on Windows unless a process raised the timer's
+/// resolution, a jiffy on Linux, 2 s on FAT): a second write within the tick of the first keeps its time, and when it keeps
+/// the size too the stamps are equal although the contents are not (Git's "racily clean" files). A watcher that saw a racy
+/// stamp compares its file's contents the next time it looks (FileWatcher hashes them) — until the stamp is no longer racy,
+/// after which a write always moves it.
+[[nodiscard]] inline auto
+is_racy(const FileStamp& stamp,
+        std::uint64_t now) noexcept -> bool
+{
+#if defined(_WIN32)
+    constexpr std::uint64_t UNITS_PER_SECOND = 10'000'000; // FILETIME: 100 ns
+#else
+    constexpr std::uint64_t UNITS_PER_SECOND = 1'000'000'000;
+#endif
+    constexpr std::uint64_t WINDOW = static_cast<std::uint64_t>(FILE_STAMP_RACY_WINDOW.count()) * UNITS_PER_SECOND;
+    return stamp.time >= now || now - stamp.time <= WINDOW;
 }
 
 } // namespace gfx

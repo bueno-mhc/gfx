@@ -486,6 +486,11 @@ inline constexpr ValidationLevel DEFAULT_VALIDATION_LEVEL = DEBUG_BUILD ? Valida
 /// @brief Timeout that never expires.
 inline constexpr std::chrono::nanoseconds WAIT_INDEFINITELY = std::chrono::nanoseconds::max();
 
+/// @brief How long a file's stamp (gfx.core.file_stamp) stays "racy" after its last write: a later write within the same
+///        tick of the file system's clock (15.6 ms on Windows unless a process raised the timer's resolution, a jiffy on
+///        Linux, 2 s on FAT) keeps the time, so a watcher compares the contents of files written this recently.
+inline constexpr std::chrono::seconds FILE_STAMP_RACY_WINDOW{2};
+
 /// @brief Bytes of a log record's text (gfx.core.log): longer texts are cut there (records are formatted into fixed
 ///        storage, so logging allocates nothing).
 inline constexpr std::size_t LOG_MESSAGE_CAPACITY = 480;

@@ -25,10 +25,19 @@ read(const wchar_t* path,
     return true;
 }
 
+unsigned long long
+now() noexcept
+{
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    return (static_cast<unsigned long long>(time.dwHighDateTime) << 32U) | time.dwLowDateTime;
+}
+
 } // namespace gfx::file_stamp_native
 
 #else
 #include <sys/stat.h>
+#include <time.h>
 
 namespace gfx::file_stamp_native
 {
@@ -51,6 +60,14 @@ read(const char* path,
     *time = static_cast<unsigned long long>(written.tv_sec) * 1000000000ULL + static_cast<unsigned long long>(written.tv_nsec);
     *size = static_cast<unsigned long long>(status.st_size);
     return true;
+}
+
+unsigned long long
+now() noexcept
+{
+    struct timespec time{};
+    clock_gettime(CLOCK_REALTIME, &time);
+    return static_cast<unsigned long long>(time.tv_sec) * 1000000000ULL + static_cast<unsigned long long>(time.tv_nsec);
 }
 
 } // namespace gfx::file_stamp_native

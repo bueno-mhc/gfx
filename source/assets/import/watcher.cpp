@@ -19,8 +19,22 @@ namespace
 using Clock = std::chrono::steady_clock;
 
 /// What a scan or a notification knows of a file: its write time (the platform's finest unit) and size (gfx::FileStamp;
-/// std::filesystem::last_write_time has whole seconds on MinGW, and a file written twice in a second looked unchanged).
-using Known = FileStamp;
+/// std::filesystem::last_write_time has whole seconds on MinGW, and a file written twice in a second looked unchanged) and,
+/// while that stamp is racy (written too recently: a later write within the same tick of the file system's clock keeps it),
+/// the XXH3 of its contents.
+struct Known
+{
+    FileStamp stamp{};
+    std::optional<std::uint64_t> content{};
+};
+
+/// Whether a file seen as @p before and now as @p after changed: its stamp moved, or both were hashed and differ.
+[[nodiscard]] auto
+changed(const Known& before,
+        const Known& after) noexcept -> bool
+{
+    return before.stamp != after.stamp || (before.content && after.content && *before.content != *after.content);
+}
 
 [[nodiscard]] auto
 utf8(const std::filesystem::path& path) -> std::string
@@ -70,6 +84,7 @@ struct FileWatcher::State
     std::unordered_map<std::string, Known> known{};
     std::map<std::string, Clock::time_point> unsettled{};
     std::vector<std::string> names{};
+    std::vector<std::byte> contents{}; ///< A racy file's bytes, read to hash them (storage kept).
     FileWatcherStatistics statistics{};
 
     State() = default;
@@ -84,12 +99,41 @@ struct FileWatcher::State
         }
     }
 
+    /// What is known of @p file now, its stamp read as @p stamp, seen as @p before (nullptr: not known): the stamp, and its
+    /// contents' hash when the stamp is racy or was racy when last seen (a write after that look may have kept the stamp: the
+    /// hashes tell). A hash is kept only while the stamp is racy.
+    [[nodiscard]] auto observe(const std::filesystem::path& file,
+                               FileStamp stamp,
+                               const Known* before,
+                               std::uint64_t file_now) -> std::pair<Known, bool>
+    {
+        Known seen{.stamp = stamp};
+        const bool racy = is_racy(stamp, file_now);
+        if (racy || (before != nullptr && before->content))
+        {
+            ++statistics.hashed;
+            std::ifstream input{file, std::ios::binary};
+            contents.resize(static_cast<std::size_t>(stamp.size));
+            if (input && input.read(reinterpret_cast<char*>(contents.data()), static_cast<std::streamsize>(contents.size())))
+            {
+                seen.content = xxh3_64(contents);
+            }
+            else
+            {
+                // Unreadable now (being written, or gone): unlike any hash, so compared with one it counts as a change.
+                seen.content = ~(before != nullptr && before->content ? *before->content : 0U);
+            }
+        }
+        return {seen, racy};
+    }
+
     /// Files below @p root now, compared with what was known (changes marked unsettled when @p report).
     void scan(Root& root,
               Clock::time_point now,
               bool report)
     {
         ++statistics.scans;
+        const std::uint64_t file_now = file_stamp_now();
         std::unordered_map<std::string, Known> fresh;
         std::error_code error;
         std::filesystem::recursive_directory_iterator entry{path_of(root.path), std::filesystem::directory_options::skip_permission_denied, error};
@@ -100,17 +144,20 @@ struct FileWatcher::State
             {
                 continue;
             }
-            if (const std::optional<Known> file = file_stamp(entry->path()))
+            if (const std::optional<FileStamp> stamp = file_stamp(entry->path()))
             {
-                fresh.emplace(watched_path(entry->path()), *file);
-            }
-        }
-        for (const auto& [path, file] : fresh)
-        {
-            const auto found = known.find(path);
-            if (report && (found == known.end() || found->second != file))
-            {
-                unsettled[path] = now;
+                std::string path = watched_path(entry->path());
+                const auto found = known.find(path);
+                auto [seen, racy] = observe(entry->path(), *stamp, found != known.end() ? &found->second : nullptr, file_now);
+                if (report && (found == known.end() || changed(found->second, seen)))
+                {
+                    unsettled[path] = now;
+                }
+                if (!racy)
+                {
+                    seen.content.reset();
+                }
+                fresh.emplace(std::move(path), seen);
             }
         }
         for (auto found = known.begin(); found != known.end();)
@@ -156,13 +203,18 @@ struct FileWatcher::State
         }
         if (std::filesystem::is_regular_file(status))
         {
-            const Known now_known = file_stamp(file).value_or(Known{});
             const auto found = known.find(path);
-            if (found != known.end() && found->second == now_known && !unsettled.contains(path))
+            auto [seen, racy] = observe(file, file_stamp(file).value_or(FileStamp{}), found != known.end() ? &found->second : nullptr, file_stamp_now());
+            const bool seen_before = found != known.end() && !changed(found->second, seen) && !unsettled.contains(path);
+            if (!racy)
+            {
+                seen.content.reset();
+            }
+            known[path] = seen;
+            if (seen_before)
             {
                 return; // a notification for a change already seen
             }
-            known[path] = now_known;
             unsettled[path] = now;
             return;
         }
