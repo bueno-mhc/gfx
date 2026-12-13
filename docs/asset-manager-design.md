@@ -2588,3 +2588,76 @@ Deviations and findings:
    in that configuration the animation example did not compile (`joint_mesh()` unused without GPU animation: now guarded like
    its use). build.py now writes the compilers' extension as CMake does, so build.py and the presets configure the same tree
    in turn without a reset (checked both ways); the whole tree also builds with the GPU backend off.
+
+### AM9.6 as built (2026-12-13): the open world
+
+**`gfx_open_world_example`** (`examples/assets/open_world/`): AM9.5's virtualized world with physics on the GPU and animated
+characters — every pillar of the asset manager in one program, with the physics, animation and IK libraries. It is built when
+the physics and animation bridges are (`gfx_assets_physics`, `gfx_animation_physics`); with the GPU physics backend built
+(`GFX_OPEN_WORLD_GPU_XPBD`) the world is GPU XPBD by default on the example's own device, else Box3D (`--physics
+gpu_xpbd|box3d|reference`).
+
+- **Two streamers over one world asset**, as engines separate them: the drawing one (`asset_examples.virtual_world`, load
+  320 m, unload 400 m, the camera its source) and a physics one (load 96 m, unload 128 m) with two sources, the camera and the
+  village (importance 4: the characters' ground stays whatever the camera does). Its activator is AM8.3's
+  `PhysicsCellActivator`: a static body per cell, a triangle-mesh collider per instance, made from the collision shapes the
+  cooker derived from the same meshes (`"scene": {"collision": "TRIANGLE_MESH"}` in the world's sidecar; AM5.3), created and
+  destroyed between steps, time-sliced like any activation.
+- **The world steps on its own thread** (`asynchronous_stepping`): begun at a frame's end, waited for at the next frame's
+  start; contact events (a ball's BEGIN on a ragdoll part) are read between.
+- **Characters** (`--characters`, 24 by default, 4–96) in the village, on two routes — around the plaza and along the alley
+  between the walls: the animation example's humanoid (skeleton, idle and walk clips and a speed-blended locomotion graph made
+  in code), updated by the AnimationSystem with the adaptive layers (`ProceduralPosePipeline`: feet placed on the physics ground
+  through a `PhysicsGroundProbe`, pelvis and lean), a `RagdollInstance` each (twelve parts, `humanoid_ragdoll_parts()`)
+  following the animation as kinematic bodies, `ActiveRagdollController` muscles for staggers, a `RagdollBlendController` back
+  to the animation, and the hands on the alley's walls (a ray from each shoulder, `TwoBoneSolver` per arm, `WeightSpring` in and
+  out).
+- **Balls** (Space, from the camera; at most 32, those beyond the physics streamer's cells removed): a ball's contact with a
+  walking character makes it stagger as an active ragdoll (1.6 s, then the animation takes over) or fall as a passive one
+  (resting, then getting up); M switches.
+- **Drawing**: the world through AM9.5's cluster renderer; the characters' bones, joints and the balls as cooked meshes (a
+  cylinder and a sphere in the world's pack) through the examples' `MeshRenderer`, with two new calls: `draw()` with a scale
+  per axis, and **`draw_instances()`** — every bone, joint and ball of the frame in two instanced draws (64-byte records in a
+  per-frame buffer of `maximum_instances`, read by `mesh.vert` through the bindless table; `begin(gpu_frame, ...)` selects the
+  frame's region).
+- The HUD: the cells' map (both streamers' radii), drawing and physics statistics (the world's step time, cells with physics,
+  colliders created and destroyed, balls), the characters (walking, knocked, getting up; the animation's time), the toggles
+  (feet IK, hands on walls, what balls do), and a help line.
+
+`--script` (frames of 1/60 s, a step each): loads around the village until every cell within 40 m of it has its physics; lets
+the characters walk (feet: fewer than 1 % of the ankles checked more than 15 cm under the physics ground; hands on the alley's
+walls); shoots balls from beside a walking character's chest until four have staggered someone and four knocked someone over; waits for every character to stand
+again; travels to the world's corner farthest from the village (the village keeps its physics while the camera's cells come and
+go) and back, the characters walking all the while; then checks that every pose stayed finite, the cells' colliders were made
+and destroyed without a missing shape, and nothing failed to load (10 checks). CTest `OpenWorldExample.Device{0,1}` (`--script --validation --cells 8 --detail 5
+--texture-size 2048 --characters 16`, TIMEOUT 900); launch configurations "gfx: Open world example" (Debug, validation) and
+"gfx: Open world example (Release, no debugger)" with the task "gfx: Build Release (open world example)".
+
+Measured (Release, RTX 5060, defaults: 16 × 16 cells, detail 7, an 8192² texture, 24 characters, the workstation locked):
+the world's sources (153 rocks, 2 236 trees, 13 walls, the props; 27.5 million triangles at full detail) cooked into 1 055
+assets, 53.1 MB, in 5.09 s. The script: the village and its physics loaded in 31 frames (15 cells with physics, 356 colliders);
+0 of 12 624 ankles checked more than 15 cm under the physics ground (the deepest 0.0 cm); 1 276 character steps with a hand on a
+wall; four staggers and four or five knock-overs in 9 shots (one stagger shot each run arrives too slow to knock anyone); every
+character up again within 276–338 frames; 793 m away the village kept its 15 cells with physics while the camera's came and went
+(25 cells with physics there, 714 colliders created and 225 destroyed over the run); 0 of 10 checks failed in 3 runs. A world step
+on the GPU 0.80 ms (its own thread), the animation 0.41 ms a step; 2 113 instances in view drawn as 0.37 of their 12.4 million
+triangles. Frames at the display's pace: median 4.17–4.20 ms (240 Hz); their means are not meaningful here (presentation stalls
+of 1–3 s while the workstation is locked). Debug with validation (the CTest world: 8 × 8 cells, detail 5, 16 characters): 146 s
+on the Intel UHD, 156 s on the RTX 5060 (frames' median 70–75 ms), no validation message.
+
+Deviations and findings:
+1. **Characters drawn as bones** (a cylinder per bone, a sphere per joint), not skinned meshes: the world's pack has no
+   character asset, and the GPU skinning path (A4) is the animation example's; the example is about the streaming, the
+   physics and the animation working together.
+2. **Ground probes answered by the abstraction** on GPU XPBD (`QueryEngine::ABSTRACTION`): the GPU backend runs each query as a
+   submission and a wait (0.14 ms, §PERFORMANCE 6.3), too slow for every foot of every character each step; the batch API of
+   AG3 serves GPU-evaluated characters, not the CPU's adaptive layers.
+3. **`MeshRenderer::draw_instances()`** was added for this example: a draw per bone made a validated Debug frame 300 ms (see
+   PERFORMANCE.md §11, which also explains why the layers cost so much more with the GPU physics: the MinGW build's locks).
+4. **A ball knocks a character over only at 4 m/s or more** (`KNOCK_SPEED`, its speed at the start of the step that
+   touched): a ball left rolling in the village after the shots knocked a walker over during the trip away (23 of 24 walking:
+   the first Release run failed that check).
+5. The script's far point is the world's corner farthest from the village, 40 m inside (a fixed distance landed within the
+   physics streamer's radius of the village on small worlds); its shots start beside the target's chest (shots from the camera
+   missed walkers behind others), and it shoots until four balls of each kind have landed (16 shots at most), not eight
+   exactly.

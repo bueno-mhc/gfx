@@ -2009,7 +2009,15 @@ geometry, the ground colored by a virtual texture: no level-of-detail system of 
 chooses are the level of detail, and the pages streamed are what that cut needs (27.5 million triangles at full detail, about
 a quarter of a million drawn). A cell's activation adds its geometries to the geometry provider; one GPU budget holds the
 streamer and both providers. `--script` checks the cuts close up and from above, a lap, and the budget
-(`VirtualWorldExample.Device0`, `.Device1`).
+(`VirtualWorldExample.Device0`, `.Device1`). The **open world example** (`gfx_open_world_example`) puts everything together:
+that virtualized world, with physics on the GPU (GPU XPBD by default, `--physics box3d|reference`) colliding with the cells as a
+second streamer loads them around the camera and the village (a static body per cell, a triangle-mesh collider per instance),
+and animated characters in the village (`--characters`, 24): their feet placed on the physics ground by the adaptive layers'
+inverse kinematics, their hands on the alley's walls, and balls (Space) that make them stagger as active ragdolls or knock
+them over as passive ones (M switches) before they get up and walk on. `--script` checks the feet, the hands, eight shots,
+every character up again, a trip to the world's far corner and back (`OpenWorldExample.Device0`, `.Device1`); it runs at the
+display's rate in Release, and its Debug launch configuration has the validation layers (see
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11 for what they cost with the GPU physics and why).
 
 ```bash
 build/debug/examples/assets/gfx_asset_basics_example.exe --validation
@@ -2112,8 +2120,8 @@ gfx/
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
-│                         virtual_texture/, virtual_geometry/, world_streaming/, virtual_world/ (common/ also holds
-│                         the terrain, the cluster renderer and the virtualized world they share)
+│                         virtual_texture/, virtual_geometry/, world_streaming/, virtual_world/, open_world/ (common/
+│                         also holds the terrain, the cluster renderer and the virtualized world they share)
 ├── source/
 │   ├── core/             gfx.core — what the libraries share (`import gfx.core;`, re-exported by both)
 │   │   ├── enums.cppm               enumeration machinery (traits, verification, bitmask operators,

@@ -661,3 +661,52 @@ shorter prediction or larger cells shorten the margin, and the second pump doubl
 Reproducing: `build/release/benchmarks/assets/gfx_world_simulation.exe [--physics] [--pumps 2] [--report <file.md>]` (about
 80 s; `--cells`, `--cell-size`, `--speeds`, `--seconds`, `--fast-travels`, `--load-radius`, `--unload-radius`, `--budget-ms`,
 `--instance-us`, `--threads`, `--hitch-ms`, `--seed`, `--directory` for the pack's place). CTest runs `WorldSimulation.Smoke`.
+
+## 11. The validation layers with the GPU physics (2026-12-13)
+
+The user: Debug sessions with the GPU XPBD backend run far slower than any other — is it the validation layers, and can they be
+made faster? It is the layers, and two things multiply each other there: the number of commands a frame records, and the
+layer's locks, which MinGW makes slow and which two recording threads fight over.
+
+**Measured** (`gfx_open_world_example` built in Release with `--validation`, 250 frames, the CTest world: 8 × 8 cells, detail 5,
+a 2048² texture, 16 characters; RTX 5060; median frame times, the display paces frames at 240 Hz = 4.17 ms; the layer's checks
+switched off one by one with `VK_KHRONOS_VALIDATION_<SETTING>=false`):
+
+| Layer checks | Before (a draw per bone) | After (instanced) |
+|---|---|---|
+| no layers (Release or Debug build) | 4.17 ms | 4.17 ms |
+| every check (the default) | 299.9–307.5 ms | 61.7–71.1 ms |
+| core checks off (`VALIDATE_CORE`) | 161 ms | 35.4 ms |
+| thread-safety checks off (`THREAD_SAFETY`) | 141 ms | 40.0 ms |
+| both off | 28.8 ms | 4.18 ms |
+| fine-grained locking off (`FINE_GRAINED_LOCKING`) | 299.9 ms | — |
+
+The other checks (shaders, command buffers, objects in use, image layouts, queries, object lifetimes, stateless parameters,
+unique handles) cost a few percent each. The virtual world example — the same drawing, the same streaming, no physics world —
+runs at 4.17 ms with every check on. Debug code without the layers runs the open world at the display's pace too.
+
+**Why.** Two causes:
+
+1. **Commands.** The GPU physics step records some 500 commands (about 255 dispatches and 262 barriers for a small world, §5's
+   `REUSE_RECORDING` row) on the world's thread, and the open world drew a character's bones and joints as a draw each (about
+   43 a character: 700 draws and as many push constants for 16). The layer checks each command. The example now draws every
+   bone, joint and ball with two instanced draws (`MeshRenderer::draw_instances()`: 64-byte instance records in a per-frame
+   buffer read by the vertex shader): 300 → 62–71 ms.
+2. **Locks.** The MSYS2 build of the layer (GCC, libstdc++) guards its object maps and its thread-safety counters with
+   `std::shared_mutex`, which libstdc++ builds on winpthreads' `pthread_rwlock` on MinGW: about 900 ns to take and release even
+   uncontended (measured 2026-11-14; gfx's own code uses `gfx::SharedMutex`, an SRW lock, instead), and its readers wait for
+   each other in the kernel. Twelve stack samples (gdb attached to the running example) put both recording threads — the main thread on its
+   draws and push constants, the physics world's thread on the step's barriers — in `WaitForSingleObject` inside
+   `pthread_rwlock_rdlock`, `pthread_rwlock_wrlock` and `pthread_rwlock_unlock` called from the layer, in every sample. That is
+   why each set of checks alone costs half and both nothing: each takes those locks, and what costs is the two threads waiting
+   for each other, not the checks' own work — one recording thread (the virtual world) costs almost nothing. More characters
+   meant more draws and longer waits: 205 ms a frame with 4 characters, 307 ms with 16 (before instancing).
+
+**What a Debug session can do now:**
+- The examples draw with few commands (above); the scripted open-world run in Debug with the layers takes 146–163 s on the
+  Intel UHD and 156–278 s on the RTX 5060 (about 13 minutes before).
+- `VK_KHRONOS_VALIDATION_THREAD_SAFETY=false` in a launch configuration's environment halves what is left (gfx gives each
+  thread its own command pools and locks each queue, which those checks verify); both core and thread-safety checks off is
+  as fast as no layers, but checks nothing that matters.
+- **A layer built with fast locks**: the LunarG SDK's (MSVC, SRW locks) or MSYS2's `clang64` package (libc++ on Win32 threads)
+  should take the second cause away. Not installed here; measuring it is the next step.

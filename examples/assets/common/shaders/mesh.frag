@@ -20,6 +20,7 @@ layout(push_constant) uniform Push
 
 layout(location = 0) in vec3 world_normal;
 layout(location = 1) in vec2 uv;
+layout(location = 2) in vec4 instance_tint;
 layout(location = 0) out vec4 out_color;
 
 // Linear channels to sRGB-encoded ones.
@@ -30,7 +31,7 @@ vec3 to_srgb(vec3 linear)
 
 void main()
 {
-    vec4 albedo = push.color;
+    vec4 albedo = push.color * instance_tint;
     if (push.texture != 0xFFFFFFFFu)
     {
         albedo *= texture(sampler2D(gfx_sampled_images[nonuniformEXT(push.texture)], gfx_samplers[push.flags & 0xFFFFu]), uv);

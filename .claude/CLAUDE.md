@@ -2235,6 +2235,29 @@ Original hard requirements (from the user's initial specification):
   launch commands end with `; exit $LASTEXITCODE` (their session lasts as long as the shell). Programs and gdb exit within 0.3–3 s
   of WM_CLOSE (also under gdb MI): why cppdbg sessions do not end is still open (DAP replay script dap_close.py in the session
   scratchpad). Gotcha: the shared option parser takes the whole argv (it skips argv[0] itself).
+- **Asset manager AM9.6 as built (2026-12-13)** — docs/asset-manager-design.md "AM9.6 as built" (5 deviations), PERFORMANCE.md
+  **§11** (validation layers). **`gfx_open_world_example`** (examples/assets/open_world/; built when gfx_assets_physics and
+  gfx_animation_physics exist, `GFX_OPEN_WORLD_GPU_XPBD` when the GPU backend is): AM9.5's VirtualWorld + a **physics
+  WorldStreamer** (load 96 / unload 128 m; sources camera + village importance 4) with `PhysicsCellActivator` (triangle-mesh
+  colliders from the sidecar's `scene.collision`), world GPU XPBD on the example's device by default (`--physics
+  gpu_xpbd|box3d|reference`), asynchronous steps (wait at frame start → contact_events() → streaming → characters → begin_step);
+  `--characters` (24, 4–96) on plaza/alley routes: humanoid + idle/walk clips + graph made in code, AnimationSystem with
+  ProceduralPosePipeline (PhysicsGroundProbe; **ABSTRACTION queries on GPU XPBD** — one GPU query = a submission + wait),
+  RagdollInstance (12 parts) + ActiveRagdollController + RagdollBlendController, hands on the alley's walls (shoulder ray,
+  TwoBoneSolver per arm, WeightSpring); balls (Space; M = stagger ACTIVE / knock-over PASSIVE) knock walkers only at ≥ **KNOCK_SPEED
+  4 m/s** (a leftover rolling ball knocked one over during the trip away). Script 10 checks (shoots until 4 + 4 landed, ≤ 16 shots;
+  far point = the world's corner farthest from the village, 40 m inside). CTest `OpenWorldExample.Device{0,1}` (`--cells 8 --detail 5
+  --texture-size 2048 --characters 16`, TIMEOUT 900); launch "gfx: Open world example" (Debug) + "(Release, no debugger)" + task.
+  **MeshRenderer**: `draw()` with a per-axis scale, **`draw_instances()`** (64-byte records in a per-frame TransientBufferAllocator of
+  `maximum_instances` 16384, read by mesh.vert via bindless; push `orientation.xy` = records' buffer + first word as float bits, flags
+  bit 17 instanced; `begin(gpu_frame, ...)` needed) — bones/joints/balls in two draws. **Validation finding**: the open world
+  validated was ~300 ms a frame (4.17 without layers); instancing → 62–71 ms; the rest is **the MSYS2 layer's locks**: VVL's
+  std::shared_mutex = winpthreads pthread_rwlock (defect 17), readers sleep on each other — gdb samples (12) put the main thread and
+  the GPU world's recording thread in WaitForSingleObject inside pthread_rwlock_rdlock/wrlock/unlock from the layer (addresses mapped
+  on libwinpthread's exports with base 0x7ffaeda20000); core checks off or thread-safety off each halve it, both off = 4.18 ms; one
+  recording thread (virtual world) costs nothing. MSYS2 has a clang64 build of the layer (libc++, Win32 threads) — not installed
+  (a download: ask). Measured Release defaults: 1 055 assets 53.1 MB cooked 5.09 s; village + physics in 31 frames; step 0.80 ms,
+  animation 0.41 ms; frames median 4.17–4.20 ms. Debug + validation scripted 146–163 s Intel, 156–278 s NVIDIA.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2842,13 +2865,14 @@ measured, recorded in PERFORMANCE.md §9; meshopt, one graph, graph first and 4-
 own assets in one run of the pack, inspect_world_pack() seeks report) committed (636eb31)**; **AM8.2 (WorldStreamer: sources,
 policy with prediction/view/importance, cell states, time-sliced activation, cancel and reverse, fast travel, persistence hook,
 memory guard, retries, metrics) committed (16326f8)**; **AM8.3 (PhysicsCellActivator, gfx_world_simulation, PERFORMANCE.md §10)
-committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed**; **fix after AM9.4 (the FileWatcher hashes files whose stamps are racy) committed**; **AM9.5 (gfx_virtual_world_example: a world of cells whose every mesh, terrain included, is virtualized geometry colored by a virtual texture; no LOD system; build tasks without Python) committed** — AM9.6 (final open world: + GPU XPBD physics + animation with IK and active ragdolls) next, then the debugger ending with the window, then the Debug + GPU XPBD slowness, then AM9.7 migration; **AM9 extended by the user
+committed** — AM8 complete; **AM9.1 (examples' framework in examples/assets/common, gfx_asset_basics_example; gfx.core.file_stamp fixing quick edits missed by the watchers) committed**; **AM9.2 (gfx_virtual_texture_example: a terrain colored by a streamed virtual texture; GraphicsGpuSink::submissions_wait()) committed**; **AM9.3 (gfx_virtual_geometry_example: a field of million-triangle meshes drawn from clusters chosen on the GPU, pages streamed) committed**; **AM9.4 (gfx_world_streaming_example: a city cooked into a world of cells streamed around a flying camera) committed**; **fix after AM9.4 (the FileWatcher hashes files whose stamps are racy) committed**; **AM9.5 (gfx_virtual_world_example: a world of cells whose every mesh, terrain included, is virtualized geometry colored by a virtual texture; no LOD system; build tasks without Python) committed**; **AM9.6 (gfx_open_world_example: AM9.5's world + GPU XPBD physics streamed per cell + characters with feet IK, hands on walls, passive and active ragdolls; MeshRenderer::draw_instances(); the validation layers' cost explained in PERFORMANCE.md §11) committed** — then the debugger ending with the window, then the rest of the Debug + GPU XPBD slowness (a faster layer build), then AM9.7 migration; **AM9 extended by the user
 (2026-12-06): separate examples for virtual texturing, virtual geometry and world streaming, plus one combining all of them with
 physics and collisions** (besides the asset-manager basics example and the loaders' migration; design doc §15 AM9 row); AM0 was developed with it OFF in its own build directories `build/assets-debug`/`build/assets-release`, because two other sessions — headless graphics sample, tall thin walls — build and test in this checkout at the same time) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: **2119**, 2026-12-13 (asset manager AM9.5: + 2 VirtualWorldExample; Debug 2119/2119, Release 2119/2119).
+Test count at last report: **2121**, 2026-12-13 (asset manager AM9.6: + 2 OpenWorldExample; Debug 2121/2121 (1272 s), Release 2121/2121 (1292 s)).
+Before: **2119**, 2026-12-13 (asset manager AM9.5: + 2 VirtualWorldExample; Debug 2119/2119, Release 2119/2119).
 Before: **2117**, 2026-12-13 (fix after AM9.4, racy file stamps: + 1 FileStampTest, + 2 FileWatcherTest/{NATIVE,SCANS}.EditsThatKeepTheStampAreReportedWhileItIsRacy; Debug 2117/2117 (1127 s); Release with AM9.5's run).
 Before: **2114**, 2026-12-07 (asset manager AM9.4: + 2 WorldStreamingExample; suites run with AM9.3 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed next —, Release 2114/2114 (855 s)).
 Before: **2112**, 2026-12-07 (asset manager AM9.3: + 2 VirtualGeometryExample; its suites ran with AM9.4 in the tree: Debug 2113/2114 — FileWatcherTest/SCANS.QuickEditsOfTheSameSizeAreEachReported missed an edit whose stamp was racy, fixed after AM9.4 —, Release 2114/2114 (855 s)).

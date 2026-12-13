@@ -109,6 +109,13 @@
             "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
         },
         {
+            "label": "gfx: Build Release (open world example)",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "--preset", "release", "--target", "gfx_open_world_example"],
+            "problemMatcher": { "base": "$gcc", "fileLocation": ["autoDetect", "${workspaceFolder}"] }
+        },
+        {
             "label": "gfx: Rebuild Debug (clean first)",
             "type": "process",
             "command": "cmake",

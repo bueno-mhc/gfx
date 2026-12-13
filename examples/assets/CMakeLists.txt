@@ -11,6 +11,10 @@
 #   gfx_virtual_world_example [common options] [--cells 4..32] [--detail 5..9] [--texture-size <texels>] [--speed <m/s>]
 #     (a world streamed in cells whose every piece of geometry is virtualized, the ground too, and whose ground is colored by
 #      a virtual texture: the clusters' cut is the level of detail everywhere, no meshes of other levels)
+#   gfx_open_world_example [common options] [--cells 4..32] [--detail 5..9] [--texture-size <texels>] [--characters <count>]
+#                          [--physics gpu_xpbd|box3d|reference]
+#     (all of it together: the virtualized world with physics on the GPU (GPU XPBD) streamed in cells of its own around the
+#      camera and the village, and animated characters there — feet on the ground, hands on the walls, active ragdolls)
 #
 # Each example writes its sources on its first run into <build>/examples/assets/<example>_content/source (with their sidecars),
 # cooks them through a derived-data cache there into a pack, and mounts the pack: no binary content in the repository, and
@@ -47,6 +51,14 @@ set(_gfx_sources_gfx_virtual_world_example virtual_world/virtual_world_example.c
 set(_gfx_modules_gfx_virtual_world_example ${_gfx_virtual_world_modules})
 set(_gfx_shaders_gfx_virtual_world_example ${_gfx_terrain_shaders} ${_gfx_cluster_shaders})
 set(_gfx_content_gfx_virtual_world_example virtual_world_content)
+# The open world: the virtualized world, the physics bridges (the cells' colliders; the characters' probes and ragdolls).
+if(TARGET gfx_assets_physics AND TARGET gfx_animation_physics)
+    list(APPEND _gfx_asset_example_programs gfx_open_world_example)
+    set(_gfx_sources_gfx_open_world_example open_world/open_world_example.cpp ${_gfx_virtual_world_sources})
+    set(_gfx_modules_gfx_open_world_example ${_gfx_virtual_world_modules})
+    set(_gfx_shaders_gfx_open_world_example ${_gfx_terrain_shaders} ${_gfx_cluster_shaders})
+    set(_gfx_content_gfx_open_world_example open_world_content)
+endif()
 
 include(GfxDependencies)
 include(GfxUiAtlas)
@@ -65,6 +77,16 @@ foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
                 ${_gfx_modules_${_gfx_program}})
     target_link_libraries(${_gfx_program} PRIVATE
         gfx::platform_graphics gfx::ui gfx::ui_platform gfx::camera gfx::assets_graphics gfx::asset_import gfx::project_options)
+    if(_gfx_program STREQUAL "gfx_open_world_example")
+        target_link_libraries(${_gfx_program} PRIVATE gfx::assets_physics gfx::physics gfx::animation_physics)
+        # The GPU backend's world on the example's own device (its direct entry, module gfx.physics.gpu_xpbd).
+        if(GFX_PHYSICS_BACKEND_GPU_XPBD)
+            target_link_libraries(${_gfx_program} PRIVATE gfx::physics_gpu_xpbd)
+            target_compile_definitions(${_gfx_program} PRIVATE GFX_OPEN_WORLD_GPU_XPBD=1)
+        else()
+            target_compile_definitions(${_gfx_program} PRIVATE GFX_OPEN_WORLD_GPU_XPBD=0)
+        endif()
+    endif()
     # Where the example writes its content when --content does not say.
     target_compile_definitions(${_gfx_program} PRIVATE
         GFX_ASSET_EXAMPLE_CONTENT="${CMAKE_CURRENT_BINARY_DIR}/${_gfx_content_${_gfx_program}}")
@@ -111,6 +133,9 @@ if(GFX_BUILD_TESTS)
     set(_gfx_test_name_gfx_virtual_world_example VirtualWorldExample)
     # A world of 8 x 8 cells under CTest, rocks of 2^5 rings, a texture of 2048 texels: cooked in seconds in Debug.
     set(_gfx_test_arguments_gfx_virtual_world_example --cells 8 --detail 5 --texture-size 2048)
+    set(_gfx_test_name_gfx_open_world_example OpenWorldExample)
+    # The same smaller world, 16 characters.
+    set(_gfx_test_arguments_gfx_open_world_example --cells 8 --detail 5 --texture-size 2048 --characters 16)
     foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         foreach(_gfx_device IN ITEMS 0 1)
             set(_gfx_test ${_gfx_test_name_${_gfx_program}}.Device${_gfx_device})

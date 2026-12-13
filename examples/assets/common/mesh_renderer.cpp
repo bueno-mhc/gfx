@@ -3,6 +3,7 @@
 module asset_examples.mesh_renderer;
 
 import std;
+import asset_examples.application;
 import asset_examples.shaders;
 
 namespace asset_examples
@@ -29,6 +30,21 @@ static_assert(sizeof(MeshPush) == 128);
 
 /// No attribute word (mesh.vert).
 constexpr std::uint32_t NO_WORD = 0xFFU;
+
+/// MeshPush::flags: the target is not sRGB (shaders write encoded colors); the draw reads its instances from a buffer
+/// (draw_instances(): MeshPush::orientation then holds the records' bindless buffer and first word, as float bits).
+constexpr std::uint32_t ENCODE_SRGB_FLAG = 0x10000U;
+constexpr std::uint32_t INSTANCED_FLAG = 0x20000U;
+
+/// An instance's record (mesh.vert): translation xyz, -, rotation xyzw, scale xyz, -, tint rgba.
+struct InstanceRecord
+{
+    std::array<float, 4> translation{};
+    std::array<float, 4> orientation{};
+    std::array<float, 4> scale{};
+    std::array<float, 4> tint{};
+};
+static_assert(sizeof(InstanceRecord) == 64);
 
 /// The layout word of @p attributes: stride, normal and first texture coordinates in words.
 auto
@@ -100,12 +116,67 @@ struct MeshRenderer::State
     gfx::Matrix4 view_projection{};
     gfx::Vector3 light{};
     bool bound = false;
+    bool frame_known = false; ///< begin() with the frame: draw_instances() may write its records.
+    std::unique_ptr<gfx::TransientBufferAllocator> instances{};
     MeshRendererStatistics statistics{};
+
+    /// Binds the pipeline (once a frame) and @p mesh's index buffer; false when the mesh is not uploaded yet.
+    auto bind(gfx::RenderingCommands& commands,
+              const gfx::assets::MeshAsset& mesh) -> bool
+    {
+        gfx::Buffer* indices = mesh.index_buffer.is_valid() ? sink.buffer(mesh.index_buffer) : nullptr;
+        if (!mesh.vertex_buffer.is_valid() || indices == nullptr || mesh.submeshes.empty())
+        {
+            ++statistics.skipped;
+            return false;
+        }
+        if (!bound)
+        {
+            commands.bind_pipeline(pipeline->handle());
+            bound = true;
+        }
+        commands.bind_index_buffer(indices->handle(), 0, mesh.index_bytes == 2 ? gfx::IndexType::UNSIGNED_INTEGER_16 : gfx::IndexType::UNSIGNED_INTEGER_32);
+        return true;
+    }
+
+    /// The push constants every draw of @p mesh shares.
+    auto push_for(const gfx::assets::MeshAsset& mesh) const -> MeshPush
+    {
+        return {.light = {light.x, light.y, light.z, 0.0F},
+                .vertex_buffer = sink.shader_index(mesh.vertex_buffer),
+                .layout_word = layout_word(mesh.attributes),
+                .flags = sampler->bindless_index().value() | (encode_srgb ? ENCODE_SRGB_FLAG : 0U)};
+    }
+
+    /// Draws every submesh of @p mesh with @p push, its color the material's times @p tint.
+    void draw_submeshes(gfx::RenderingCommands& commands,
+                        const gfx::assets::MeshAsset& mesh,
+                        std::span<const DrawnMaterial> materials,
+                        MeshPush& push,
+                        std::array<float, 4> tint,
+                        std::uint32_t instance_count)
+    {
+        for (const gfx::assets::MeshSubmesh& submesh : mesh.submeshes)
+        {
+            const DrawnMaterial material = submesh.material < materials.size() ? materials[submesh.material] : DrawnMaterial{};
+            for (std::size_t channel = 0; channel < 4; ++channel)
+            {
+                push.color[channel] = material.base_color[channel] * tint[channel];
+            }
+            push.texture = material.texture;
+            commands.push_constants(push);
+            commands.draw_indexed({.index_count = submesh.index_count, .instance_count = instance_count, .first_index = submesh.first_index});
+            ++statistics.draws;
+            statistics.triangles += std::uint64_t{submesh.index_count / 3} * instance_count;
+        }
+        ++statistics.meshes;
+    }
 };
 
 MeshRenderer::MeshRenderer(gfx::Device& device,
                            gfx::Format color_format,
-                           const gfx::assets::GraphicsGpuSink& sink)
+                           const gfx::assets::GraphicsGpuSink& sink,
+                           std::uint32_t maximum_instances)
     : m_state{std::make_unique<State>(device, sink)}
 {
     // One pipeline (culled from behind, reversed depth tested and written) and an anisotropic repeating sampler.
@@ -125,6 +196,10 @@ MeshRenderer::MeshRenderer(gfx::Device& device,
     const bool anisotropy = device.enabled(gfx::DeviceFeature::SAMPLER_ANISOTROPY);
     state.sampler = device.create_sampler({.maximum_anisotropy = anisotropy ? std::optional{8.0F} : std::nullopt,
                                            .debug_name = "asset example textures"});
+    // The instances' records: a region per frame in flight, read by the vertex shader through the bindless table.
+    state.instances = std::make_unique<gfx::TransientBufferAllocator>(device, std::uint64_t{maximum_instances} * sizeof(InstanceRecord), FRAMES_IN_FLIGHT,
+                                                                      gfx::BufferUsage::STORAGE, gfx::MemoryLocation::HOST_UPLOAD,
+                                                                      "asset example mesh instances");
 }
 
 MeshRenderer::~MeshRenderer() = default;
@@ -137,7 +212,18 @@ MeshRenderer::begin(const gfx::Matrix4& view_projection,
     state.view_projection = view_projection;
     state.light = gfx::normalized(light_direction);
     state.bound = false;
+    state.frame_known = false;
     state.statistics = {};
+}
+
+void
+MeshRenderer::begin(std::uint64_t gpu_frame,
+                    const gfx::Matrix4& view_projection,
+                    gfx::Vector3 light_direction)
+{
+    begin(view_projection, light_direction);
+    m_state->instances->begin_frame(gpu_frame);
+    m_state->frame_known = true;
 }
 
 void
@@ -161,40 +247,51 @@ MeshRenderer::draw(gfx::RenderingCommands& commands,
 {
     // Skipped until both buffers are uploaded; the pipeline bound once a frame, the index buffer once a mesh.
     State& state = *m_state;
-    gfx::Buffer* indices = mesh.index_buffer.is_valid() ? state.sink.buffer(mesh.index_buffer) : nullptr;
-    if (!mesh.vertex_buffer.is_valid() || indices == nullptr || mesh.submeshes.empty())
+    if (!state.bind(commands, mesh))
     {
-        ++state.statistics.skipped;
         return;
     }
-    if (!state.bound)
+    MeshPush push = state.push_for(mesh);
+    push.model_view_projection = state.view_projection * gfx::Matrix4::from_transform(pose) * gfx::Matrix4::scaling({.x = scale[0], .y = scale[1], .z = scale[2]});
+    push.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w};
+    state.draw_submeshes(commands, mesh, materials, push, tint, 1);
+}
+
+void
+MeshRenderer::draw_instances(gfx::RenderingCommands& commands,
+                             const gfx::assets::MeshAsset& mesh,
+                             std::span<const DrawnMaterial> materials,
+                             std::span<const MeshInstance> instances)
+{
+    // The records into this frame's region, then each submesh drawn once for all of them.
+    State& state = *m_state;
+    if (!state.frame_known)
     {
-        commands.bind_pipeline(state.pipeline->handle());
-        state.bound = true;
+        throw gfx::InvalidUsageError({.backend = std::nullopt,
+                                      .operation = "MeshRenderer::draw_instances",
+                                      .problem = "the frame was begun without its GPU frame",
+                                      .suggestion = "call begin(gpu_frame, view_projection, ...) first"});
     }
-    commands.bind_index_buffer(indices->handle(), 0,
-                               mesh.index_bytes == 2 ? gfx::IndexType::UNSIGNED_INTEGER_16 : gfx::IndexType::UNSIGNED_INTEGER_32);
-    MeshPush push{.model_view_projection = state.view_projection * gfx::Matrix4::from_transform(pose) *
-                                           gfx::Matrix4::scaling({.x = scale[0], .y = scale[1], .z = scale[2]}),
-                  .orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
-                  .light = {state.light.x, state.light.y, state.light.z, 0.0F},
-                  .vertex_buffer = state.sink.shader_index(mesh.vertex_buffer),
-                  .layout_word = layout_word(mesh.attributes),
-                  .flags = state.sampler->bindless_index().value() | (state.encode_srgb ? 0x10000U : 0U)};
-    for (const gfx::assets::MeshSubmesh& submesh : mesh.submeshes)
+    if (instances.empty() || !state.bind(commands, mesh))
     {
-        const DrawnMaterial material = submesh.material < materials.size() ? materials[submesh.material] : DrawnMaterial{};
-        for (std::size_t channel = 0; channel < 4; ++channel)
-        {
-            push.color[channel] = material.base_color[channel] * tint[channel];
-        }
-        push.texture = material.texture;
-        commands.push_constants(push);
-        commands.draw_indexed({.index_count = submesh.index_count, .first_index = submesh.first_index});
-        ++state.statistics.draws;
-        state.statistics.triangles += submesh.index_count / 3;
+        return;
     }
-    ++state.statistics.meshes;
+    const gfx::TransientAllocation allocation = state.instances->allocate(instances.size_bytes() / sizeof(MeshInstance) * sizeof(InstanceRecord));
+    std::span<InstanceRecord> records{reinterpret_cast<InstanceRecord*>(allocation.memory.data()), instances.size()};
+    for (std::size_t index = 0; index < instances.size(); ++index)
+    {
+        const MeshInstance& instance = instances[index];
+        records[index] = {.translation = {instance.pose.position.x, instance.pose.position.y, instance.pose.position.z, 0.0F},
+                          .orientation = {instance.pose.orientation.x, instance.pose.orientation.y, instance.pose.orientation.z, instance.pose.orientation.w},
+                          .scale = {instance.scale[0], instance.scale[1], instance.scale[2], 0.0F},
+                          .tint = instance.tint};
+    }
+    MeshPush push = state.push_for(mesh);
+    push.model_view_projection = state.view_projection;
+    push.orientation = {std::bit_cast<float>(allocation.buffer_index.value()), std::bit_cast<float>(static_cast<std::uint32_t>(allocation.offset / 4)), 0.0F, 0.0F};
+    push.flags |= INSTANCED_FLAG;
+    state.draw_submeshes(commands, mesh, materials, push, {1.0F, 1.0F, 1.0F, 1.0F}, static_cast<std::uint32_t>(instances.size()));
+    state.statistics.instances += static_cast<std::uint32_t>(instances.size());
 }
 
 auto

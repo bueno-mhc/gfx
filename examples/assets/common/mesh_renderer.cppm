@@ -42,6 +42,15 @@ struct MeshRendererStatistics
     std::uint32_t draws = 0;     ///< Draw calls (one per submesh).
     std::uint64_t triangles = 0; ///< Triangles.
     std::uint32_t skipped = 0;   ///< Meshes not drawn (not uploaded yet).
+    std::uint32_t instances = 0; ///< Instances drawn by draw_instances() (each mesh drawn once for all of them).
+};
+
+/// One instance of MeshRenderer::draw_instances(): the mesh scaled per axis, then placed at @p pose, tinted.
+struct MeshInstance
+{
+    gfx::Transform pose{};
+    std::array<float, 3> scale{1.0F, 1.0F, 1.0F};
+    std::array<float, 4> tint{1.0F, 1.0F, 1.0F, 1.0F}; ///< Linear RGBA, multiplied with the material's color.
 };
 
 /// @brief The renderer (see the file's description).
@@ -51,9 +60,11 @@ public:
     /// @param device       The device the sink's buffers and textures belong to.
     /// @param color_format The scene pass's color format (sRGB: shaders write linear colors).
     /// @param sink         The asset manager's sink (resolves the meshes' index buffers).
+    /// @param maximum_instances Instances draw_instances() can place in a frame (64 bytes each, per frame in flight).
     MeshRenderer(gfx::Device& device,
                  gfx::Format color_format,
-                 const gfx::assets::GraphicsGpuSink& sink);
+                 const gfx::assets::GraphicsGpuSink& sink,
+                 std::uint32_t maximum_instances = 16384);
     ~MeshRenderer();
 
     MeshRenderer(const MeshRenderer&) = delete;
@@ -62,6 +73,12 @@ public:
     /// @brief Starts a frame's drawing: the camera's @p view_projection, light coming from @p light_direction (toward the
     ///        light, unit), statistics cleared.
     void begin(const gfx::Matrix4& view_projection,
+               gfx::Vector3 light_direction = {.x = 0.4F, .y = 0.8F, .z = 0.45F});
+
+    /// @brief begin() for frame @p gpu_frame (ExampleFrame::gpu_frame): needed by draw_instances(), whose records go into
+    ///        that frame's region of a buffer (reused FRAMES_IN_FLIGHT frames later, once the GPU is done with it).
+    void begin(std::uint64_t gpu_frame,
+               const gfx::Matrix4& view_projection,
                gfx::Vector3 light_direction = {.x = 0.4F, .y = 0.8F, .z = 0.45F});
 
     /// @brief Draws @p mesh at @p pose scaled by @p scale, its submeshes with @p materials (by slot; missing ones white),
@@ -81,6 +98,15 @@ public:
               const gfx::Transform& pose,
               std::array<float, 3> scale,
               std::array<float, 4> tint = {1.0F, 1.0F, 1.0F, 1.0F});
+
+    /// @brief Draws @p mesh once per instance of @p instances — one draw per submesh for all of them (a few commands instead of
+    ///        a few per instance: what a frame's command count, and the validation layers' cost, scale with). Needs the
+    ///        begin() taking the frame; a mesh not uploaded yet is skipped (counted).
+    /// @throws gfx::OutOfMemoryError when the frame's instances exceed the renderer's maximum_instances.
+    void draw_instances(gfx::RenderingCommands& commands,
+                        const gfx::assets::MeshAsset& mesh,
+                        std::span<const DrawnMaterial> materials,
+                        std::span<const MeshInstance> instances);
 
     /// @brief What the frame drew so far.
     [[nodiscard]] auto statistics() const noexcept -> MeshRendererStatistics;
