@@ -702,6 +702,14 @@ runs at 4.17 ms with every check on. Debug code without the layers runs the open
    for each other, not the checks' own work — one recording thread (the virtual world) costs almost nothing. More characters
    meant more draws and longer waits: 205 ms a frame with 4 characters, 307 ms with 16 (before instancing).
 
+**Under the debugger.** gdb adds little to a running frame (the open world validated: a 60–63 ms median with or without
+gdb), but NVIDIA's shader compiler (`nvgpucomp64.dll`) registers each shader it compiles through GDB's JIT interface
+(`__jit_debug_register_code`), where gdb stopped the program and read the object in: compiles after a rebuild crawled, and a
+program closed while the driver still compiled stayed in `vkDestroyDevice` (the animation example: still there two minutes
+later, so the debugging session did not end). Every gdb launch configuration now skips that library's symbols
+(`"symbolLoadInfo"`), which keeps gdb's breakpoint out of it: the sessions replayed against the C++ extension's debug adapter
+end 0.5–8 s after their window closes.
+
 **What a Debug session can do now:**
 - The examples draw with few commands (above); the scripted open-world run in Debug with the layers takes 146–163 s on the
   Intel UHD and 156–278 s on the RTX 5060 (about 13 minutes before).

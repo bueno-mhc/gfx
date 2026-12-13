@@ -2295,6 +2295,14 @@ stops at its first failed assertion; select the test's frame in the call stack.
 - **Tasks**: *gfx: Run One Test (Debug)* runs the tests matching a name pattern without the debugger
   (including the `CompilationFailure.*` tests, which cannot be debugged).
 
+The examples have configurations of their own (Debug under gdb with the validation layers, and Release without a debugger).
+Every gdb configuration skips the symbols of NVIDIA's shader compiler (`"symbolLoadInfo"`, exception `nvgpucomp64.dll`): it
+registers the code it compiles through GDB's JIT interface, where gdb stops the program each time, so shaders compiled for
+minutes under the debugger and a closed window could leave the program waiting in `vkDestroyDevice` — the session did not end.
+The Release configurations end their terminal's command with `; exit $LASTEXITCODE` so that their session ends with the
+program. Debug sessions with the GPU physics backend run slower than others because of the validation layers:
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11.
+
 ## Threading
 
 | Object | Thread safety |

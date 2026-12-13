@@ -5,6 +5,12 @@
     // Every configuration sets _NO_DEBUG_HEAP=1: a process started by a debugger otherwise gets Windows' debug heap, which
     // makes every allocation far slower (the validation layer's SPIR-V validation of the GPU physics backend's shaders took
     // 40 s instead of 0.3 s when the physics sandbox created a GPU world).
+    // Every gdb configuration skips the symbols of nvgpucomp64.dll (symbolLoadInfo): NVIDIA's shader compiler registers the code
+    // it compiles through GDB's JIT interface (__jit_debug_register_code), and gdb, which sets a breakpoint there in every library
+    // whose symbols it reads, stopped the program at each registration and read the object in. Shaders then took minutes to
+    // compile under the debugger, and closing a window could leave the program in vkDestroyDevice waiting for a compile still
+    // running (the animation example was still there two minutes later): the session did not end. Breakpoints in gfx's code and
+    // the other libraries are unaffected.
     // The "(Release, no debugger)" configurations run in a terminal (node-terminal), whose session lasts as long as the
     // terminal's shell: each command ends with "; exit $LASTEXITCODE", so the shell, its terminal and the session end with the
     // program (closing its window).
@@ -28,6 +34,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -55,6 +62,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -83,6 +91,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -109,6 +118,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -137,6 +147,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -164,6 +175,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -189,6 +201,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -219,6 +232,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -254,6 +268,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -295,6 +310,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -342,6 +358,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -369,6 +386,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -403,6 +421,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -437,6 +456,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -471,6 +491,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -506,6 +527,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
@@ -542,6 +564,7 @@
             "externalConsole": false,
             "MIMode": "gdb",
             "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
             "setupCommands": [
                 {
                     "description": "Enable pretty-printing for gdb",
