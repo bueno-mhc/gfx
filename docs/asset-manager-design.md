@@ -2731,3 +2731,79 @@ did not come back:
   - **The example's script assumed the first versions of its sources**: a run stopped between the repaint and its restore
     left crate.png repainted, and the next run's repaint changed nothing. A scripted run now writes back the first versions
     of crate.png and settings.json when they differ (checked: crate.png left as another image → put back, 0 of 15 failed).
+
+### AM10 plan
+
+AM10 (profiling, optimization, gates, documentation) is four committed steps:
+
+| Step | Content |
+|---|---|
+| **AM10.1** | Metadata per asset within the prompt's 128 bytes (§12's last row): what only a load needs moves out of the slot. |
+| **AM10.2** | Every §12 target measured, the bottlenecks found fixed with before/after numbers: zstd decompression scaling to 6 workers; VT tile and geometry page latency in frames on both GPUs; cell request → LOADED p99 with real IO; activation cost per frame; frames stalled above 1 ms; heap allocations per steady-state frame of the world simulation (an allocation hook); the pump at 100k live assets and 1 000 completions a second; profiler traces of the macro runs. |
+| **AM10.3** | Gates: per-machine baselines with the project's 5 % median gate and confirmations for `gfx_asset_benchmark` and `gfx_world_simulation`; a simulated soak (one simulated hour over the synthetic world: no memory growth, no hitch, stable latencies). |
+| **AM10.4** | Documentation: `PERFORMANCE.md` section, README "Asset manager" section with a compiled snippet, `architecture.md` section with diagrams (Mermaid 10.9.1 + 11.4.1), formats checked complete, the prompt's acceptance list checked item by item. |
+
+### AM10.1 as built
+
+**Metadata per asset: 253.5 → 119.1 bytes** (65 536 assets loaded on four threads; 118.8 while they are only requested),
+within the prompt's 128. What only a load needs left the slot:
+
+- **Load records** (`LoadRecord`, chunks of 256 allocated as loads need them, kept on a free list): the source location, the
+  job ticket, the fetch token, the upload fence, the dispatch/fetch/decode times, the IO-queue and completion link, the
+  two-arrival handoff. A slot takes one when its load starts (`take_record()`) and gives it back when it is published or
+  retired, so the records are as many as the loads at once (`jobs_in_flight + fetches_in_flight` plus the uploads waiting),
+  not as many as the assets. A slot names its record by a 32-bit index (`NO_ASSET_INDEX`: none).
+- **Frames and deadlines in 32 bits**, compared in serial order (`frame_word()`, `frame_before()`; `frame_of()` widens a word
+  back to the last frame with those bits, for `information()`): the requested frame, the frame published or retired, the
+  deadline filed and the one asked for. A request without a deadline is due `NO_DEADLINE_FRAMES` (2^31 − 1) frames after it
+  was made — after every real deadline, which is clamped to `MAXIMUM_DEADLINE_FRAMES` (2^30) — so requests without one still
+  go in request order after those with one.
+- **Words shared by fields never live together**: the deadline filed (while queued) with the version (from the load's start);
+  the request time (until published) with the frame published or retired.
+- **The free list of slots is intrusive**: a FIFO through each slot's pending link under a short spin lock (FIFO keeps the
+  8-bit generations of a reused slot from wrapping quickly); fresh slots take no lock.
+- **Error messages interned** into a table of `ERROR_MESSAGES` (1024) static strings: a slot keeps a 16-bit index.
+- **CPU and GPU bytes** moved from the slot's owner-only record to arrays of the chunk; the shadow slot of a reload names its
+  asset through a side table (`reload_links`, 64 reserved), the asset keeps a `reloading` bit.
+- `SlotOwned` is 36 bytes (bit fields for its flags), a slot of the chunk 114 bytes (static_asserts).
+
+Measured (Release, A/B: the AM9.7 commit and this one built alike in a minimal configuration, run in turn four times, medians):
+
+| Benchmark | AM9.7 | AM10.1 |
+|---|---|---|
+| metadata per asset | 253.5 B | **119.1 B** |
+| resolve, one handle / many handles | 1.67 / 2.74 ns | 1.67 / 2.74 ns |
+| request of a READY asset | 59.4 ns | 60.0 ns |
+| new request, batched (1 024 a batch), per request | 90.5 ns | 87.2 ns |
+| `pump()`, 100 000 live, 17 loads a frame inline | 6.06 µs | 7.04 µs |
+| `pump()`, the whole pipeline, 17 loads a frame | 13.2 µs | 14.0 µs |
+
+Deviations from the plan, for validation:
+
+1. **A load locates its asset again when it starts** (`start_load()`): keeping the location the request found cost 40 bytes a
+   slot. That costs about 58 ns a load with a 200 000-entry memory source (the pump above: +1 µs for 17 loads, against the
+   §12 target of 0.2 ms) and changes one behavior: a load reads the asset where it is when the load starts — a patch pack
+   mounted after the request is read; an asset the source no longer holds fails NOT_FOUND, a type changed WRONG_TYPE (before,
+   the location of the request's snapshot was read).
+2. **`AssetInformation::ready_frame` is 0 outside READY and LOAD_FAILED** (an EVICTING asset reported the frame it was
+   retired in), and `version` is 0 while QUEUED (the word holds the deadline then).
+3. **Frames are exact within 2^32 frames of the current one** (2.3 years at 60 Hz); deadlines further than 2^30 frames are
+   clamped. A test pumps across frame 2^32.
+4. **The free list of slots is a spin-locked FIFO**, not the lock-free bounded queue: the queue's storage was 4 bytes a slot.
+   Only slots reused after reclamation take the lock (a few instructions held).
+5. Fixed while doing it: the table's destructor did not free its chunks of entry words (a leak when a manager ended).
+
+Tests: `AssetManagerTest.MetadataPerAssetIsMeasured` now loads the 65 536 assets on four threads and requires at most 128 bytes
+both requested and loaded (it allowed 256); new `AssetManagerTest.FramesPastTwoToThe32KeepTheirOrderDeadlinesAndReclamation`
+(order by deadline, a deadline missed across the wrap, the frames `information()` reports, reclamation across 2^32; three
+mutations — plain comparisons with the static_assert removed, reclamation by a plain comparison, frames reported as their
+words — each fail it).
+
+Test runs (2127 tests): Debug 2127/2127 (953 s); Release 2126/2127 (1012 s): `AssetReloadTest.ReadersOnOtherThreadsSeeOneVersionOrAnother`
+failed again, and its AM9.7 diagnostics named the cause: **the first wrong value was the placeholder (0xDEAD), read by a reader's
+first read while the asset was DECODING** — before any reload. The test waited for the first load with `pump_until()`, which
+stops after 1 000 pumps without saying so; under the full suite the scheduler's two threads had not finished the decoding job by
+then, and the readers started on an asset still loading. The manager was not at fault (the failures in AM7.1 and AM9.7 were the
+same: "a value neither version"). The test now waits by time (`pump_until_time()`) and asserts READY; with the wait cut back to
+one pump it fails the same way five times in five (placeholder, DECODING or READING, first read), and as fixed it passed 480 runs
+in 12 parallel processes. The asset tests (114) pass in both builds after the fix.

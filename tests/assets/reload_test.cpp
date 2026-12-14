@@ -17,6 +17,7 @@ using gfx::tests::guid;
 using gfx::tests::mesh_matches;
 using gfx::tests::number_bytes;
 using gfx::tests::pump_until;
+using gfx::tests::pump_until_time;
 using gfx::tests::TestBlob;
 using gfx::tests::TestMesh;
 using gfx::tests::TestNumber;
@@ -302,7 +303,10 @@ TEST(AssetReloadTest, ReadersOnOtherThreadsSeeOneVersionOrAnother)
     manager.register_type<TestNumber>();
     AssetReference<TestNumber> number = manager.request<TestNumber>(guid(1));
     std::uint64_t frame = 0;
-    pump_until(manager, frame, [&] { return manager.state(number) == AssetState::READY; });
+    // Waited for by time: its decoding job runs on the scheduler's threads, which a loaded machine may not run within a count
+    // of pumps (the readers then read the placeholder of an asset still DECODING: the failures seen under the full suite).
+    pump_until_time(manager, frame, [&] { return manager.state(number) == AssetState::READY; });
+    ASSERT_EQ(manager.state(number), AssetState::READY);
 
     // Three threads read without pause while 50 versions replace each other (the reloads start once every reader has read:
     // on a loaded machine the 50 reloads could otherwise end before a reader ran). A wrong value is kept with the asset's

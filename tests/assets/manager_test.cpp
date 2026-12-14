@@ -167,6 +167,67 @@ TEST(AssetManagerTest, RequestsAreServedByPriorityThenDeadlineThenOrder)
     EXPECT_EQ(fixture.manager.statistics().deadlines_missed, 1U);
 }
 
+TEST(AssetManagerTest, FramesPastTwoToThe32KeepTheirOrderDeadlinesAndReclamation)
+{
+    // The manager keeps frames as 32-bit words compared in serial order: across frame 2^32 the queue's order by deadline,
+    // missed deadlines, the frames information() reports and reclamation stay as below it.
+    constexpr std::uint64_t WRAP = std::uint64_t{1} << 32U;
+    {
+        Fixture fixture{{.dispatches_per_frame = 1}};
+        gfx::tests::add_numbers(fixture.source, 4);
+        fixture.frame = WRAP - 3;
+        fixture.pump(); // frame 2^32 − 2
+        std::vector<AssetReference<TestNumber>> requests;
+        requests.push_back(fixture.manager.request<TestNumber>(guid(0)));                         // no deadline: 4th
+        requests.push_back(fixture.manager.request<TestNumber>(guid(1), {.deadline_frames = 4})); // due 2^32 + 2: 3rd
+        requests.push_back(fixture.manager.request<TestNumber>(guid(2), {.deadline_frames = 1})); // due 2^32 − 1: 1st
+        requests.push_back(fixture.manager.request<TestNumber>(guid(3), {.deadline_frames = 1})); // due 2^32 − 1: 2nd, late
+        const std::array<std::size_t, 4> order{2, 3, 1, 0};
+        for (std::size_t step = 0; step < order.size(); ++step)
+        {
+            fixture.pump(); // frames 2^32 − 1, 2^32, 2^32 + 1, 2^32 + 2
+            for (std::size_t position = 0; position < order.size(); ++position)
+            {
+                EXPECT_EQ(fixture.manager.state(requests[order[position]]) == AssetState::READY, position <= step)
+                    << "after pump " << step + 1 << ", request " << order[position];
+            }
+        }
+        EXPECT_EQ(fixture.manager.statistics().deadlines_missed, 1U); // the second one due 2^32 − 1, ready at 2^32
+        for (std::size_t position = 0; position < order.size(); ++position)
+        {
+            const std::optional<AssetInformation> information = fixture.manager.information(requests[order[position]].untyped().handle());
+            ASSERT_TRUE(information);
+            EXPECT_EQ(information->requested_frame, WRAP - 1) << position;
+            EXPECT_EQ(information->ready_frame, WRAP - 1 + position) << position;
+        }
+        AssetReference<TestNumber> later = fixture.manager.request<TestNumber>(guid(0), {.variant = 1});
+        fixture.pump(); // 2^32 + 3
+        const std::optional<AssetInformation> information = fixture.manager.information(later.untyped().handle());
+        ASSERT_TRUE(information);
+        EXPECT_EQ(information->state, AssetState::LOAD_FAILED);
+        EXPECT_EQ(information->requested_frame, WRAP + 3);
+        EXPECT_EQ(information->ready_frame, WRAP + 3);
+    }
+    {
+        // Evicted at frame 2^32 − 2, readable through 2^32 − 1, reclaimed at 2^32 (reclamation_frames 2).
+        Fixture fixture;
+        gfx::tests::add_numbers(fixture.source, 1);
+        fixture.frame = WRAP - 4;
+        AssetReference<TestNumber> number = fixture.manager.request<TestNumber>(guid(0));
+        fixture.pump(); // 2^32 − 3
+        const AssetHandle<TestNumber> weak = number.handle();
+        ASSERT_EQ(fixture.manager.get(weak).value, 1000U);
+        number.reset();
+        fixture.pump(); // 2^32 − 2
+        EXPECT_EQ(fixture.manager.evict_unreferenced(1), 1U);
+        fixture.pump(); // 2^32 − 1
+        EXPECT_EQ(fixture.manager.state(weak), AssetState::EVICTING);
+        fixture.pump(); // 2^32
+        EXPECT_EQ(fixture.manager.state(weak), AssetState::UNLOADED);
+        EXPECT_EQ(fixture.manager.statistics().live_assets, 0U);
+    }
+}
+
 TEST(AssetManagerTest, RequestsDroppedBeforeTheirJobStartsAreCancelled)
 {
     // Released before any pump: cancelled at no cost (nothing read); its slot reclaimed frames later.
@@ -390,9 +451,11 @@ TEST(AssetManagerTest, FarMoreAssetsThanSlotsLoadInTurnWithoutRefusals)
 
 TEST(AssetManagerTest, MetadataPerAssetIsMeasured)
 {
-    // 65 536 assets loaded: the table, entry words and free list per asset (the prompt's target is 128 bytes; this
-    // records where AM0 stands, AM10 narrows it).
-    Fixture fixture{{.maximum_assets = 65536}};
+    // 65 536 assets requested, then loaded on four threads: the table, entry words, load records, pointer arrays and error
+    // messages per asset stay within the prompt's 128 bytes (AM0 measured 191.5, AM2 253.5; AM10 moved what only a load
+    // needs into records as many as the loads at once).
+    ThreadJobScheduler jobs{4};
+    Fixture fixture{{.maximum_assets = 65536}, &jobs};
     gfx::tests::add_numbers(fixture.source, 65536);
     std::vector<AssetGuid> guids;
     for (std::uint64_t number = 0; number < 65536; ++number)
@@ -401,11 +464,28 @@ TEST(AssetManagerTest, MetadataPerAssetIsMeasured)
     }
     std::vector<AssetReference<TestNumber>> references(guids.size());
     fixture.manager.request_batch<TestNumber>(guids, {}, references);
-    const AssetManagerStatistics statistics = fixture.manager.statistics();
-    EXPECT_EQ(statistics.slots_allocated, 65536U);
-    const double per_asset = static_cast<double>(statistics.metadata_bytes) / 65536.0;
-    std::cout << std::format("metadata: {} bytes for 65 536 assets, {:.1f} bytes per asset\n", statistics.metadata_bytes, per_asset);
-    EXPECT_LT(per_asset, 256.0);
+    const auto per_asset = [&]
+    {
+        const AssetManagerStatistics statistics = fixture.manager.statistics();
+        EXPECT_EQ(statistics.slots_allocated, 65536U);
+        return static_cast<double>(statistics.metadata_bytes) / 65536.0;
+    };
+    const double requested = per_asset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    while (fixture.manager.statistics().ready < 65536U && std::chrono::steady_clock::now() < deadline)
+    {
+        fixture.pump();
+    }
+    ASSERT_EQ(fixture.manager.statistics().ready, 65536U);
+    const double loaded = per_asset();
+    std::cout << std::format("metadata: {:.1f} bytes per asset requested, {:.1f} loaded ({} bytes for 65 536 assets)\n", requested, loaded,
+                             fixture.manager.statistics().metadata_bytes);
+    EXPECT_LE(requested, 128.0);
+    EXPECT_LE(loaded, 128.0);
+    for (std::uint64_t number = 0; number < 65536; number += 4099)
+    {
+        EXPECT_EQ(fixture.manager.get(references[number]).value, 1000 + number) << number;
+    }
 }
 
 TEST(AssetManagerTest, BundlesLoadObserveAndPinTheirMembers)

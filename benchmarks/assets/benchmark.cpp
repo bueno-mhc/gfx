@@ -417,8 +417,8 @@ BENCHMARK(latency_histogram_record);
 void
 metadata_per_asset(benchmark::State& state)
 {
-    // The table's own memory per asset (§12: at most 128 bytes) with 65 536 assets loaded: slot chunks, entry words, chunk
-    // pointer arrays, free list (payloads excluded).
+    // The table's own memory per asset (§12: at most 128 bytes) with 65 536 assets loaded: slot chunks, entry words, load
+    // records, chunk pointer arrays, error messages (payloads excluded).
     for (auto _ : state)
     {
         LoadedManager loaded{65536, 65536};

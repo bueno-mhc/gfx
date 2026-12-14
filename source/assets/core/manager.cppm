@@ -138,7 +138,8 @@ struct AssetManagerStatistics
     std::uint32_t unreferenced = 0;        ///< Cached assets nobody references (eviction candidates).
     std::uint32_t waiting_coroutines = 0;  ///< Coroutines suspended on an asset.
     std::uint32_t slots_allocated = 0;     ///< Slots whose memory is allocated (chunks of ASSET_TABLE_CHUNK_SLOTS).
-    std::uint64_t metadata_bytes = 0;      ///< Memory of the table, entry words and free list (payloads excluded).
+    std::uint64_t metadata_bytes = 0;      ///< Memory of the table, entry words, load records, chunk pointers and error messages
+                                           ///< (payloads excluded).
     std::uint64_t bytes_dispatched = 0;    ///< Cooked bytes of the loads started.
     std::uint64_t dependency_requests = 0; ///< Dependencies requested by loading assets (also counted in requests).
     std::uint64_t dependency_failures = 0; ///< Assets failed because of a dependency (DEPENDENCY_FAILED, DEPENDENCY_DEPTH).
@@ -190,7 +191,7 @@ struct AssetInformation
     std::uint64_t bytes = 0;                            ///< Its cooked bytes (once located).
     AssetError error{};                                 ///< Why it failed (LOAD_FAILED only).
     std::uint64_t requested_frame = 0;                  ///< The frame its first request was filed in.
-    std::uint64_t ready_frame = 0;                      ///< The frame it was published in (READY or LOAD_FAILED).
+    std::uint64_t ready_frame = 0;                      ///< The frame it was published in (READY or LOAD_FAILED; 0 in other states).
     std::uint64_t cpu_bytes = 0;                        ///< CPU memory counted for it.
     std::uint64_t gpu_bytes = 0;                        ///< GPU memory counted for it.
     std::uint32_t dependencies = 0;                     ///< Dependencies it holds.
