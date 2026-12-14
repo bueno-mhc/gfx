@@ -556,10 +556,27 @@ Example::interface(gfx::ui::UiFrame& ui)
     ui.end_window();
 }
 
-/// The content: sources written when missing (or of another version, or asked), then cooked into the pack.
+/// Writes @p bytes into @p path unless it holds them already.
+void
+restore_file(const std::filesystem::path& path,
+             std::span<const std::byte> bytes)
+{
+    std::ifstream file{path, std::ios::binary};
+    const std::vector<char> held{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    if (!std::ranges::equal(std::as_bytes(std::span{held}), bytes))
+    {
+        std::println("putting back the first version of {}", asset_examples::path_text(path));
+        asset_examples::write_file(path, bytes);
+    }
+}
+
+/// The content: sources written when missing (or of another version, or asked), then cooked into the pack. A scripted run
+/// starts from the first versions of the files its script edits: a run stopped midway leaves them edited, and repainting an
+/// image already repainted changes no asset.
 auto
 prepare_content(const std::filesystem::path& root,
                 bool regenerate,
+                bool scripted,
                 gfx::JobScheduler& jobs) -> asset_examples::CookReport
 {
     const std::filesystem::path stamp = root / "content_version.txt";
@@ -574,6 +591,12 @@ prepare_content(const std::filesystem::path& root,
         std::filesystem::remove_all(root / "source");
         generate_sources(root / "source");
         asset_examples::write_file(stamp, std::format("{}\n", CONTENT_VERSION));
+    }
+    else if (scripted)
+    {
+        const std::string settings = settings_text(0.6);
+        restore_file(root / "source" / "textures" / "crate.png", asset_examples::encode_png(256, 256, 4, crate_image(false)));
+        restore_file(root / "source" / "settings.json", std::as_bytes(std::span{settings}));
     }
     const asset_examples::CookReport report = asset_examples::cook_pack(root / "source", SOURCES, root / "basics.gfxpack", root / "cache", &jobs);
     std::println("cooked {} assets into basics.gfxpack ({} bytes): {} cooked, {} from the cache, {:.2f} s", report.assets, report.bytes, report.cooked,
@@ -605,7 +628,7 @@ main(int argc,
         asset_examples::CookReport report{};
         {
             gfx::ThreadJobScheduler cook_jobs{std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U)};
-            report = prepare_content(root, options->regenerate, cook_jobs);
+            report = prepare_content(root, options->regenerate, options->script, cook_jobs);
         }
 
         asset_examples::ExampleApplication app{{.title = "gfx asset basics",

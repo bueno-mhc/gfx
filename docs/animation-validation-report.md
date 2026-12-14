@@ -126,7 +126,7 @@ The `.gfxanim` reader is fuzzed by its own tests (1 000 random damages, every on
 | Logging | **Done**: dropped events, demotions, fallbacks, reloads, ragdoll falls and resets — each when it starts | `gfx.core.log` |
 | Telemetry | **Done**: the frame report's counts per path and problems; the controllers' reports | report structs |
 | Profiling | **Done**: scopes and counters in category ANIMATION | profiler |
-| Hot reload: assets | **Done** (Debug): clips replaced behind their handles, characters rebound; changed skeletons refused | `poll_changes()` |
+| Hot reload: assets | **Done**: clips replaced behind their handles, characters rebound; changed skeletons refused (since AM9.7 through the asset manager) | `reload_asset()`, `AnimationLibraryAssets` |
 | Hot reload: tuning | **Not built**: tuning values are the application's (plain descriptions it may reload) | known limitation |
 | Allocation-free frames | **Done**, tested | allocation tests |
 | API reference | **Done** as Doxygen comments on every public interface (no generated HTML) | module interfaces |

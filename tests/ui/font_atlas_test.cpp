@@ -42,7 +42,13 @@ TEST(FontAtlasTest, EmbeddedAtlasesLoadInPlace)
 
 TEST(FontAtlasTest, OwnedAndFileAtlasesLoad)
 {
-    const std::shared_ptr<const FontAtlas> file = FontAtlas::load_file(GFX_TEST_TEXT_LATIN_ATLAS);
+    // The atlas file the build wrote (the library reads no files: the test does, as the asset manager would).
+    std::ifstream stream{GFX_TEST_TEXT_LATIN_ATLAS, std::ios::binary};
+    ASSERT_TRUE(stream) << GFX_TEST_TEXT_LATIN_ATLAS;
+    std::vector<char> characters{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+    std::vector<std::byte> bytes(characters.size());
+    std::ranges::transform(characters, bytes.begin(), [](char character) { return static_cast<std::byte>(character); });
+    const std::shared_ptr<const FontAtlas> file = FontAtlas::load(std::move(bytes));
     EXPECT_TRUE(std::ranges::equal(file->view().blob(), latin_atlas()));
     std::vector<std::byte> copy(latin_atlas().begin(), latin_atlas().end());
     const std::shared_ptr<const FontAtlas> owned = FontAtlas::load(std::move(copy));
@@ -69,7 +75,7 @@ TEST(FontAtlasTest, DamagedAtlasesAreRefused)
     std::vector<std::byte> newer(latin_atlas().begin(), latin_atlas().end());
     atlas_layout::store(std::span{newer}, atlas_layout::Header::VERSION_MAJOR, std::uint16_t{2});
     EXPECT_THROW(static_cast<void>(FontAtlas::load(std::move(newer))), gfx::BackendCapabilityError);
-    EXPECT_THROW(static_cast<void>(FontAtlas::load_file("missing.uiatlas")), gfx::InvalidUsageError);
+    EXPECT_THROW(static_cast<void>(FontAtlas::load(std::vector<std::byte>{})), gfx::InvalidUsageError);
 }
 
 TEST(FontLibraryTest, FontsNameTheirAtlases)

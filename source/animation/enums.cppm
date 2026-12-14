@@ -314,7 +314,7 @@ enum class GetUpSide : std::uint8_t
     FACE_DOWN, ///< On its front.
 };
 
-/// @brief What AnimationLibrary::poll_changes() did with a changed asset file.
+/// @brief What AnimationLibrary::reload_asset() did with a new version of an asset.
 enum class AssetReloadResult : std::uint8_t
 {
     RELOADED, ///< Its clips were replaced behind their handles (characters rebind at their next update).

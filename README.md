@@ -46,7 +46,10 @@ to present frames.
 > the GPU backend against Box3D through the optimizations it guided ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). The
 > **animation system** is complete ([docs/animation-design.md](docs/animation-design.md)): import, the runtime and its graphs,
 > the CPU and GPU resolvers, texture animation, IK, adaptive movement, ragdolls and active ragdolls, a sample and a benchmark
-> ([Animation](#animation)).
+> ([Animation](#animation)). The **asset manager** ([docs/asset-manager-design.md](docs/asset-manager-design.md)) loads,
+> streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
+> ([examples](#examples)) — and no library opens content files itself any more
+> ([docs/asset-migration.md](docs/asset-migration.md)).
 
 ```cpp
 import std;
@@ -2105,7 +2108,9 @@ gfx/
 │                         physics-design.md (physics and camera: decisions, phases, what each built),
 │                         gpu-xpbd-design.md (the GPU physics backend: decisions, phases, what each built),
 │                         physics-sandbox-design.md (the physics sandbox), profiler-performance-design.md (the
-│                         profiler and the performance work: decisions, phases), PERFORMANCE.md (the measurements)
+│                         profiler and the performance work: decisions, phases), PERFORMANCE.md (the measurements),
+│                         asset-manager-design.md (the asset manager: decisions, phases, what each built),
+│                         asset-formats.md (packs and cooked formats), asset-migration.md (loading through it)
 ├── benchmarks/physics/   gfx_physics_benchmark: seven scenes on Box3D and the GPU backend, quality checks, reports,
 │                         a baseline per machine; pareto.py (solver settings against their error)
 ├── tools/                tetrahedralize.py: any surface mesh to a tetrahedral mesh for XPBD soft bodies;

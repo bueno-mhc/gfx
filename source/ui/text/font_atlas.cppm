@@ -38,13 +38,10 @@ public:
     [[nodiscard]] static auto load(std::span<const std::byte> blob,
                                    AtlasVerification verification = AtlasVerification::CHECKSUMS) -> std::shared_ptr<const FontAtlas>;
 
-    /// @brief Loads the atlas @p blob, which the atlas keeps.
+    /// @brief Loads the atlas @p blob, which the atlas keeps. The UI library reads no files: an atlas comes embedded
+    ///        (gfx_add_ui_atlas(... EMBED)) or through the asset manager (gfx::assets_ui's UiAtlasAsset).
     [[nodiscard]] static auto load(std::vector<std::byte>&& blob,
                                    AtlasVerification verification = AtlasVerification::CHECKSUMS) -> std::shared_ptr<const FontAtlas>;
-
-    /// @brief Reads and loads the atlas file @p path.
-    /// @throws gfx::InvalidUsageError when the file cannot be read or is not a valid atlas.
-    [[nodiscard]] static auto load_file(const std::filesystem::path& path) -> std::shared_ptr<const FontAtlas>;
 
     /// @brief The validated blob.
     [[nodiscard]] auto view() const noexcept -> const AtlasView&

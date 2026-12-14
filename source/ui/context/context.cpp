@@ -1039,7 +1039,7 @@ UiContext::load_font(std::shared_ptr<const FontAtlas> atlas,
 {
     if (atlas == nullptr)
     {
-        throw_context_error("UiContext::load_font", "the atlas is null", "load it with FontAtlas::load() or FontAtlas::load_file()");
+        throw_context_error("UiContext::load_font", "the atlas is null", "load it with FontAtlas::load() (an embedded atlas) or through the asset manager (gfx::assets::UiAtlasAsset)");
     }
     if (!(size > 0))
     {

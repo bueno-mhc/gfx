@@ -64,6 +64,19 @@ public:
         return *m_manager;
     }
 
+    /// Mounts another pack at @p priority (above the first: its entries win, as a hot reloader's patch).
+    void mount(const std::string& pack,
+               std::int32_t priority)
+    {
+        EXPECT_TRUE(m_filesystem.mount({.path = pack, .priority = priority, .unbuffered = false}));
+    }
+
+    /// One pump of the manager.
+    void pump()
+    {
+        m_manager->pump(++m_frame);
+    }
+
     /// Pumps until @p reference is READY or LOAD_FAILED (or a frame limit).
     template<class Type>
     auto settle(const AssetReference<Type>& reference) -> AssetState

@@ -9,7 +9,6 @@ module;
 module gfx.animation.system;
 
 import std;
-import gfx.core.file_stamp;
 import gfx.core.handles;
 import gfx.core.jobs;
 import gfx.core.log;
@@ -72,15 +71,6 @@ struct AnimationLibrary::Storage
     std::vector<SkinnedMeshView> meshes{};
     std::vector<SkinHandle> mesh_skins{};
     std::vector<std::unique_ptr<AnimationGraph>> graphs{};
-
-    /// A file added with add_asset_file(): what it held when last read and when it was written.
-    struct WatchedFile
-    {
-        std::filesystem::path path{};
-        std::optional<FileStamp> written{};
-        AssetContents contents{};
-    };
-    std::vector<WatchedFile> watched{};
     std::uint64_t generation = 0;
 };
 
@@ -90,23 +80,6 @@ AnimationLibrary::AnimationLibrary()
 }
 
 AnimationLibrary::~AnimationLibrary() = default;
-
-auto
-load_asset_file(const std::filesystem::path& path) -> std::vector<std::byte>
-{
-    std::ifstream file{path, std::ios::binary};
-    if (!file)
-    {
-        throw AnimationError({.subsystem = AnimationSubsystem::ASSETS,
-                              .operation = "load_asset_file",
-                              .problems = {std::format("'{}' cannot be opened", path.string())},
-                              .suggestion = "check the path (assets are made by gfx_add_animation_assets() or gfx_animation_importer)"});
-    }
-    std::vector<char> characters{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
-    std::vector<std::byte> bytes(characters.size());
-    std::ranges::transform(characters, bytes.begin(), [](char character) { return static_cast<std::byte>(character); });
-    return bytes;
-}
 
 auto
 AnimationLibrary::add_asset(std::span<const std::byte> blob) -> AssetContents
@@ -155,102 +128,65 @@ AnimationLibrary::add_asset(std::span<const std::byte> blob) -> AssetContents
 }
 
 auto
-AnimationLibrary::add_asset_file(const std::filesystem::path& path) -> AssetContents
+AnimationLibrary::reload_asset(AssetContents& contents,
+                               std::span<const std::byte> blob) -> AssetReload
 {
-    // Read, added, remembered with its time of writing.
-    const std::vector<std::byte> bytes = load_asset_file(path);
-    AssetContents contents = add_asset(bytes);
-    m_storage->watched.push_back({.path = path, .written = file_stamp(path), .contents = contents});
-    return contents;
-}
-
-auto
-AnimationLibrary::poll_changes() -> std::vector<AssetReload>
-{
-    std::vector<AssetReload> reloads;
-    if constexpr (!DEBUG_BUILD)
-    {
-        return reloads;
-    }
+    // Validated in an aligned copy.
+    AssetReload reload{};
     Storage& storage = *m_storage;
-    for (Storage::WatchedFile& file : storage.watched)
+    AlignedBlob copy{.bytes = std::unique_ptr<std::byte, AlignedDelete>{static_cast<std::byte*>(::operator new(std::max<std::size_t>(blob.size(), 1),
+                                                                                                              std::align_val_t{ANIMATION_ASSET_ALIGNMENT}))},
+                     .size = blob.size()};
+    std::ranges::copy(blob, copy.bytes.get());
+    const std::expected<AnimationAssetView, AssetReadError> view = AnimationAssetView::parse(std::span<const std::byte>{copy.bytes.get(), copy.size});
+    if (!view)
     {
-        // Only files written since they were read.
-        const std::optional<FileStamp> written = file_stamp(file.path);
-        if (!written || written == file.written)
-        {
-            continue;
-        }
-        file.written = written;
-        AssetReload& reload = reloads.emplace_back(AssetReload{.path = file.path});
-
-        // Read and validated in an aligned copy.
-        std::vector<std::byte> bytes;
-        try
-        {
-            bytes = load_asset_file(file.path);
-        }
-        catch (const AnimationError& failure)
-        {
-            reload.result = AssetReloadResult::UNREADABLE;
-            reload.message = failure.what();
-            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: unreadable", file.path.string());
-            continue;
-        }
-        AlignedBlob copy{.bytes = std::unique_ptr<std::byte, AlignedDelete>{static_cast<std::byte*>(::operator new(std::max<std::size_t>(bytes.size(), 1),
-                                                                                                                  std::align_val_t{ANIMATION_ASSET_ALIGNMENT}))},
-                         .size = bytes.size()};
-        std::ranges::copy(bytes, copy.bytes.get());
-        const std::expected<AnimationAssetView, AssetReadError> view = AnimationAssetView::parse(std::span<const std::byte>{copy.bytes.get(), copy.size});
-        if (!view)
-        {
-            reload.result = AssetReloadResult::UNREADABLE;
-            reload.message = describe_asset_error(view.error());
-            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: {}", file.path.string(), reload.message);
-            continue;
-        }
-
-        // The same skeletons, or nothing is replaced.
-        bool same_skeletons = view->skeleton_count() == file.contents.skeletons.size();
-        for (std::uint32_t index = 0; same_skeletons && index < view->skeleton_count(); ++index)
-        {
-            same_skeletons = view->skeleton(index).hash() == storage.skeletons[file.contents.skeletons[index].index(handle_key())].hash();
-        }
-        if (!same_skeletons)
-        {
-            reload.result = AssetReloadResult::REFUSED;
-            reload.message = "its skeletons changed: create the characters again with a library holding the new asset";
-            log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "{} not reloaded: its skeletons changed", file.path.string());
-            continue;
-        }
-
-        // Clips matched by name and skeleton replaced behind their handles; new ones added.
-        for (std::uint32_t index = 0; index < view->clip_count(); ++index)
-        {
-            const ClipView clip = view->clip(index);
-            const auto old = std::ranges::find_if(file.contents.clips, [&](ClipHandle handle) {
-                return storage.clips[handle.index(handle_key())].name() == clip.name();
-            });
-            if (old != file.contents.clips.end() && storage.clips[old->index(handle_key())].skeleton_hash() == clip.skeleton_hash())
-            {
-                storage.clips[old->index(handle_key())] = clip;
-                ++reload.clips;
-            }
-            else if (old == file.contents.clips.end())
-            {
-                file.contents.clips.push_back(ClipHandle::create(handle_key(), static_cast<std::uint32_t>(storage.clips.size()), 1));
-                storage.clips.push_back(clip);
-            }
-        }
-        if (view->skin_count() != 0 || view->mesh_count() != 0)
-        {
-            reload.message = "skins and meshes are not reloaded";
-        }
-        storage.blobs.push_back(std::move(copy));
-        ++storage.generation;
-        log_message(LogSeverity::INFORMATION, "gfx::animation::ASSETS", "{} reloaded: {} clips replaced", file.path.string(), reload.clips);
+        reload.result = AssetReloadResult::UNREADABLE;
+        reload.message = describe_asset_error(view.error());
+        log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "an asset was not reloaded: {}", reload.message);
+        return reload;
     }
-    return reloads;
+
+    // The same skeletons, or nothing is replaced.
+    bool same_skeletons = view->skeleton_count() == contents.skeletons.size();
+    for (std::uint32_t index = 0; same_skeletons && index < view->skeleton_count(); ++index)
+    {
+        same_skeletons = view->skeleton(index).hash() == storage.skeletons[contents.skeletons[index].index(handle_key())].hash();
+    }
+    if (!same_skeletons)
+    {
+        reload.result = AssetReloadResult::REFUSED;
+        reload.message = "its skeletons changed: create the characters again with a library holding the new asset";
+        log_message(LogSeverity::WARNING, "gfx::animation::ASSETS", "an asset was not reloaded: its skeletons changed");
+        return reload;
+    }
+
+    // Clips matched by name and skeleton replaced behind their handles; new ones added.
+    for (std::uint32_t index = 0; index < view->clip_count(); ++index)
+    {
+        const ClipView clip = view->clip(index);
+        const auto old = std::ranges::find_if(contents.clips, [&](ClipHandle handle) {
+            return storage.clips[handle.index(handle_key())].name() == clip.name();
+        });
+        if (old != contents.clips.end() && storage.clips[old->index(handle_key())].skeleton_hash() == clip.skeleton_hash())
+        {
+            storage.clips[old->index(handle_key())] = clip;
+            ++reload.clips;
+        }
+        else if (old == contents.clips.end())
+        {
+            contents.clips.push_back(ClipHandle::create(handle_key(), static_cast<std::uint32_t>(storage.clips.size()), 1));
+            storage.clips.push_back(clip);
+        }
+    }
+    if (view->skin_count() != 0 || view->mesh_count() != 0)
+    {
+        reload.message = "skins and meshes are not reloaded";
+    }
+    storage.blobs.push_back(std::move(copy));
+    ++storage.generation;
+    log_message(LogSeverity::INFORMATION, "gfx::animation::ASSETS", "an asset was reloaded: {} clips replaced", reload.clips);
+    return reload;
 }
 
 auto
@@ -259,12 +195,6 @@ AnimationLibrary::generation() const noexcept -> std::uint64_t
     return m_storage->generation;
 }
 
-auto
-AnimationLibrary::watched_contents(const std::filesystem::path& path) const noexcept -> const AssetContents*
-{
-    const auto found = std::ranges::find(m_storage->watched, path, &Storage::WatchedFile::path);
-    return found == m_storage->watched.end() ? nullptr : &found->contents;
-}
 
 auto
 AnimationLibrary::add_skeleton(Skeleton skeleton) -> SkeletonHandle

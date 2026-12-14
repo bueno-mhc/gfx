@@ -7,7 +7,7 @@
 ///        the same bits whatever the number of threads.
 /// @code
 /// gfx::animation::AnimationLibrary library;
-/// const auto asset = library.add_asset(gfx::animation::load_asset_file("hero.gfxanim"));
+/// const auto asset = library.add_asset(hero_blob); // a .gfxanim: embedded, or loaded by the asset manager (gfx::assets_animation)
 /// const auto graph = library.add_graph(gfx::animation::AnimationGraph{LOCOMOTION});
 /// gfx::animation::AnimationSystem system{library, {.scheduler = &jobs}};
 /// const std::array clips{gfx::animation::ClipSlotBinding{"walk"_clip_slot, *library.find_clip("walk")}, ...};
@@ -45,18 +45,13 @@ struct AssetContents
     std::vector<SkinnedMeshHandle> meshes{};  ///< In the asset's order.
 };
 
-/// @brief What AnimationLibrary::poll_changes() did with one changed asset file.
+/// @brief What AnimationLibrary::reload_asset() did with a new version of an asset.
 struct AssetReload
 {
-    std::filesystem::path path{};                            ///< The file.
     AssetReloadResult result = AssetReloadResult::RELOADED;  ///< Reloaded, refused (incompatible) or unreadable.
     std::uint32_t clips = 0;                                 ///< Clips replaced behind their handles.
     std::string message{};                                   ///< Why it was refused or failed, or what was not reloaded.
 };
-
-/// @brief The contents of the `.gfxanim` file @p path, in storage aligned for reading in place.
-/// @throws AnimationError when the file cannot be read.
-[[nodiscard]] auto load_asset_file(const std::filesystem::path& path) -> std::vector<std::byte>;
 
 /// @brief What characters play: skeletons, clips, skins, meshes (from assets or built in code) and graphs, by handle.
 class AnimationLibrary : private HandleIssuer
@@ -67,26 +62,22 @@ public:
     AnimationLibrary(const AnimationLibrary&) = delete;
     auto operator=(const AnimationLibrary&) -> AnimationLibrary& = delete;
 
-    /// @brief Adds the asset in @p blob (validated; the library keeps an aligned copy).
+    /// @brief Adds the asset in @p blob (validated; the library keeps an aligned copy). The library reads no files: blobs come
+    ///        from the asset manager (gfx::assets_animation's AnimationAsset and AnimationLibraryAssets) or are embedded.
     /// @throws AnimationError describing why the blob is not a valid asset.
     auto add_asset(std::span<const std::byte> blob) -> AssetContents;
 
-    /// @brief Adds the asset in the file @p path and remembers the file for poll_changes().
-    /// @throws AnimationError when the file cannot be read or is not a valid asset.
-    auto add_asset_file(const std::filesystem::path& path) -> AssetContents;
+    /// @brief Replaces the asset whose contents add_asset() returned as @p contents with its new version @p blob — its clips
+    ///        replaced behind the same handles (matched by name, each animating the same skeleton; new clips get new handles,
+    ///        added to @p contents), the old data kept alive (views stay valid); a skeleton that changed refuses the new
+    ///        version; skins and meshes are not reloaded (reported). Characters of an AnimationSystem rebind their clips at
+    ///        its next update. Call it outside update(). gfx::assets_animation's AnimationLibraryAssets calls it for every
+    ///        reload the asset manager reports (its hot reloader watches the sources in Debug builds).
+    auto reload_asset(AssetContents& contents,
+                      std::span<const std::byte> blob) -> AssetReload;
 
-    /// @brief Debug builds: reloads every file added with add_asset_file() that changed since it was read — its clips replaced
-    ///        behind the same handles (matched by name, each animating the same skeleton; new clips get new handles, added to
-    ///        the file's contents), the old data kept alive (views stay valid); a skeleton that changed refuses the file;
-    ///        skins and meshes are not reloaded (reported). Characters of an AnimationSystem rebind their clips at its next
-    ///        update. Call it outside update(). Release builds return {} without looking at the files (as shaders).
-    auto poll_changes() -> std::vector<AssetReload>;
-
-    /// @brief Changes whenever poll_changes() replaced clips.
+    /// @brief Changes whenever reload_asset() replaced clips.
     [[nodiscard]] auto generation() const noexcept -> std::uint64_t;
-
-    /// @brief What the file @p path held when last read by add_asset_file() or poll_changes() (null: not watched).
-    [[nodiscard]] auto watched_contents(const std::filesystem::path& path) const noexcept -> const AssetContents*;
 
     /// @brief Adds @p skeleton.
     auto add_skeleton(Skeleton skeleton) -> SkeletonHandle;

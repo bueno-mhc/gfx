@@ -22,9 +22,11 @@ through `GroundProbe`; the build checks it (`AnimationDecoupling.*`).
 
 Import at build time: `gfx_add_animation_assets(target NAME hero SOURCES hero.glb SETTINGS hero.json [EMBED MODULE …])`
 compiles sources into a `.gfxanim` file (or a module holding it as a `std::array<std::byte, N>` checked by `static_assert`).
-At run time `AnimationLibrary::add_asset(bytes)` (an aligned copy) or **`add_asset_file(path)`** (remembered for hot reload)
-returns the handles of its skeletons, clips, skins and meshes; objects built in code go through `add_skeleton()`, `add_clip()`,
-`add_skin()`, `add_mesh()`, `add_graph()`.
+At run time `AnimationLibrary::add_asset(bytes)` (an aligned copy) returns the handles of its skeletons, clips, skins and
+meshes; objects built in code go through `add_skeleton()`, `add_clip()`, `add_skin()`, `add_mesh()`, `add_graph()`. The library
+reads no files: an asset is embedded (`EMBED MODULE`) or loaded by the asset manager — `gfx::assets_animation`'s
+`AnimationAsset`, added with **`AnimationLibraryAssets::add(reference)`** (which also follows its reloads, §1.6). See
+[asset-migration.md](asset-migration.md).
 
 ### 1.3 A frame
 
@@ -70,12 +72,15 @@ pose or skipped; skinning on the CPU, by the GPU compute pass, in the applicatio
 resolver with `AnimationSystem::attach_gpu_resolver()`; without one, GPU choices fall back to the CPU (flag `FALLBACKS`,
 logged once). The default policy picks by screen coverage (every frame, every 2nd, every 4th, skipped).
 
-### 1.6 Hot reload (Debug builds)
+### 1.6 Hot reload
 
-Call `AnimationLibrary::poll_changes()` once per frame outside `update()`. A changed file's clips are replaced behind their
-handles (matched by name, the same skeleton); characters rebind at the next update (`report.rebound`, flag `CLIPS_REBOUND`).
-A changed skeleton is refused (`AssetReloadResult::REFUSED`): create the characters again. Skins and meshes are not reloaded;
-textures baked by the GPU resolver from a reloaded clip keep the old frames until baked again. Release builds return at once.
+The asset manager reloads (its `AssetHotReloader` watches the sources and cooks them again, or the application calls
+`AssetManager::reload()`); call **`AnimationLibraryAssets::update()`** after each `pump()`, outside the system's `update()`: it
+hands every reloaded asset to `AnimationLibrary::reload_asset(contents, blob)`. The new version's clips are replaced behind
+their handles (matched by name, the same skeleton); characters rebind at the next update (`report.rebound`, flag
+`CLIPS_REBOUND`). A changed skeleton is refused (`AssetReloadResult::REFUSED`): create the characters again. Skins and meshes
+are not reloaded; textures baked by the GPU resolver from a reloaded clip keep the old frames until baked again. Until AM9.7
+the library polled its own files (`add_asset_file()`, `poll_changes()`, Debug builds only).
 
 ### 1.7 Logging, telemetry, profiling
 
@@ -139,7 +144,7 @@ wait for `ragdoll.at_rest()`, `get_up_transform()`, blend back with `RagdollBlen
       are skinned on the CPU).
 - [ ] The CPU budget (`cpu_evaluation_budget`) set for the target frame time; priorities set for heroes.
 - [ ] Active ragdolls: the root assist labelled as such in the game's design; muscle frequencies within the step rate's limit.
-- [ ] Debug builds: `poll_changes()` once per frame for hot reload.
+- [ ] Assets through the asset manager: `AnimationLibraryAssets::update()` after each `pump()` for hot reload.
 
 ## 4. Known limitations
 

@@ -503,7 +503,7 @@ report, and your validation (you commit).
   tables), `bidi.cpp` (SheenBidi), `line_breaking.cpp` (libunibreak), `shaping.cpp` (HarfBuzz and the basic shaper),
   `text_layout.cpp`). `gfx_ui` links HarfBuzz, zstd, SheenBidi and libunibreak privately.
 - **`FontAtlas`**: `load(span)` reads an embedded atlas in place, `load(std::vector&&)` keeps the bytes,
-  `load_file(path)`; validated (checksums by default), pages and shaping font decompressed once; immutable,
+  `load_file(path)` (removed in asset manager AM9.7: files load through `gfx::assets_ui`'s `UiAtlasAsset`); validated (checksums by default), pages and shaping font decompressed once; immutable,
   shared through `std::shared_ptr<const FontAtlas>`. A damaged atlas → `InvalidUsageError` with the reason; another
   major format version → `UiCapabilityError`.
 - **`FontLibrary`**: `add_atlas` → `FontAtlasHandle`, `add_font(FontDescription{atlas, fallbacks, size, language,

@@ -42,6 +42,36 @@ add_test(NAME AssetsDecoupling.GraphicsBridgeImportsOnlyGraphicsAndAssets
                  "-DALLOWED=gfx.core;gfx.profiler;gfx.assets;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
                  -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 
+# Run-time content is loaded through the asset manager (AM9.7): no library opens files itself, except the build-time tools and
+# importers, the asset manager's own storage, caches, Debug shader sources, profiler traces and crash reports listed here
+# (docs/asset-migration.md).
+set(_gfx_file_reads_allowed
+    "assets/storage/"                                   # the virtual filesystem, packs, IO backends
+    "assets/import/"                                    # importers, the cooker, its derived-data cache, the file watcher (tools)
+    "assets/tools/"                                     # gfx_asset_shader_records (build time)
+    "animation/import/"                                 # gfx_animation_importer and its importers (build time)
+    "ui/font/"                                          # gfx_ui_atlas_builder's font sources (build time)
+    "ui/tools/"                                         # gfx_ui_atlas_builder (build time)
+    "graphics/shaders/shader_compiler.cpp"              # Debug: GLSL includes compiled at run time
+    "graphics/backends/vulkan/vulkan_pipelines.cpp"     # Debug: shader sources reloaded while editing
+    "graphics/backends/vulkan/vulkan_diagnostics.cpp"   # device-fault reports written after a device loss
+    "physics/backends/gpu_xpbd/gpu_resources.cpp"       # the GPU physics backend's pipeline cache file
+    "profiler/binary_trace.cpp")                        # profiler traces written and read back
+add_test(NAME AssetMigration.SourcesOpenFilesOnlyThroughTheAssetManager
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source "-DALLOWED=${_gfx_file_reads_allowed}"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckFileReads.cmake)
+add_test(NAME AssetMigration.FileReadsOutsideTheAllowListAreFound
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/file_read_fixture "-DALLOWED=tools/;cache.cpp"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckFileReads.cmake)
+set_tests_properties(AssetMigration.FileReadsOutsideTheAllowListAreFound PROPERTIES
+    PASS_REGULAR_EXPRESSION "loader\\.cpp: std::ifstream stream.*loader\\.cpp: FILE\\* handle = fopen.*loader\\.cpp: unsigned char\\* pixels = stbi_load\\("
+    FAIL_REGULAR_EXPRESSION "tool\\.cpp:|cache\\.cpp:|stbi_load_from_memory|in a comment")
+add_test(NAME AssetMigration.StaleAllowListEntriesAreFound
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}/file_read_fixture "-DALLOWED=tools/;cache.cpp;moved.cpp;loader.cpp"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckFileReads.cmake)
+set_tests_properties(AssetMigration.StaleAllowListEntriesAreFound PROPERTIES
+    PASS_REGULAR_EXPRESSION "the allowed path 'moved\\.cpp' does not exist")
+
 # The import side: importers, the registry, cooking (tools only).
 if(TARGET gfx_asset_import)
     include(GfxDependencies)

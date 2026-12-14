@@ -2,7 +2,7 @@
 /// @brief The bridge between the asset manager and the UI library (target gfx::assets_ui): UiAtlasAsset, a `.uiatlas` file
 ///        (written by gfx_ui_atlas_builder, stored as it is by the asset cooker) loaded as a gfx::ui::FontAtlas on the asset
 ///        manager's workers — its tables validated, its pages and shaping font decompressed — ready for
-///        FontLibrary::add_atlas(). It replaces FontAtlas::load_file() for applications that load through the asset manager.
+///        FontLibrary::add_atlas(). The UI library reads no files itself (asset manager AM9.7).
 ///
 /// @code
 /// manager.register_type<gfx::assets::UiAtlasAsset>();

@@ -362,35 +362,22 @@ TEST_P(GpuEvaluationTest, InverseKinematicsChainsAreTheCpusWithinRounding)
     EXPECT_LE(different_paths, 9U) << "the poses agree but where the iterations cross the reach threshold apart";
 }
 
-TEST_P(GpuEvaluationTest, ClipsReloadedFromDiskAreEvaluatedFromTheirNewData)
+TEST_P(GpuEvaluationTest, ReloadedClipsAreEvaluatedFromTheirNewData)
 {
     // Debug builds reload changed asset files (Release builds do not look at them): the frame a reload is seen, GPU-evaluated
     // characters are evaluated on the CPU (their clips' blobs are stale); prepare() makes the blobs again and the next frames
     // evaluate the new clip on the GPU — the CPU reference's palettes again.
-    if constexpr (!DEBUG_BUILD)
-    {
-        GTEST_SKIP() << "hot reload is a Debug feature";
-    }
     constexpr AnimationGraphDefinition SWING_ONLY = make_animation_graph([](GraphBuilder& graph) {
         return graph.clip("swing");
     });
-    const std::filesystem::path directory = std::filesystem::temp_directory_path() / "gfx_animation_gpu_reload_test";
-    std::filesystem::create_directories(directory);
-    const std::filesystem::path path = directory / std::format("hero_{}.gfxanim", GetParam());
     const Skeleton humanoid = gfx::tests::humanoid();
-    const auto write = [&](float phase, std::chrono::seconds later) {
+    const auto version = [&](float phase) {
         AnimationAssetWriter writer;
         const AnimationClip clip = keyed_clip(humanoid.view(), "swing", 1.0F, KeyEncoding::QUANTIZED, phase);
         writer.add_clip(writer.add_skeleton(humanoid.view()), clip.view());
-        const std::vector<std::byte> bytes = writer.write();
-        {
-            std::ofstream file{path, std::ios::binary | std::ios::trunc};
-            file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() + later);
+        return writer.write();
     };
-    write(0.0F, std::chrono::seconds{0});
-    const AssetContents contents = m_library.add_asset_file(path);
+    AssetContents contents = m_library.add_asset(version(0.0F));
     ASSERT_EQ(contents.clips.size(), 1U);
     const SkeletonView skeleton = m_library.skeleton(contents.skeletons[0]);
     std::vector<AffineMatrix> model(skeleton.joint_count());
@@ -428,11 +415,9 @@ TEST_P(GpuEvaluationTest, ClipsReloadedFromDiskAreEvaluatedFromTheirNewData)
         EXPECT_EQ(compare().gpu_evaluated, 1U);
     }
 
-    // The file rewritten with other keys: one frame on the CPU, then the GPU with the new clip.
-    write(1.5F, std::chrono::seconds{2});
-    const std::vector<AssetReload> reloads = m_library.poll_changes();
-    ASSERT_EQ(reloads.size(), 1U);
-    ASSERT_EQ(reloads[0].result, AssetReloadResult::RELOADED) << reloads[0].message;
+    // A new version with other keys: one frame on the CPU, then the GPU with the new clip.
+    const AssetReload reload = m_library.reload_asset(contents, version(1.5F));
+    ASSERT_EQ(reload.result, AssetReloadResult::RELOADED) << reload.message;
     const AnimationFrameReport stale = compare();
     EXPECT_EQ(stale.gpu_evaluated, 0U);
     EXPECT_EQ(stale.fallbacks, 1U);
@@ -444,7 +429,6 @@ TEST_P(GpuEvaluationTest, ClipsReloadedFromDiskAreEvaluatedFromTheirNewData)
     m_characters.clear();
     m_system.reset();
     m_resolver.reset();
-    std::filesystem::remove(path);
 }
 
 TEST_P(GpuEvaluationTest, ThePolicyChoosesTheGpuUnlessThePoseIsReadOnTheCpu)

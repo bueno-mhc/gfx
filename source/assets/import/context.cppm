@@ -7,6 +7,7 @@ export module gfx.assets.import:context;
 import std;
 import gfx.core.enums;
 import gfx.assets.enums;
+import gfx.assets.storage;
 
 export namespace gfx::assets
 {
@@ -103,6 +104,16 @@ struct ByteSource
     std::string path{};                 ///< Where they came from (UTF-8, may be a name only).
 };
 
+/// @brief A file an import read (FileSource::reads()): what the cooked result was made from.
+struct FileRead
+{
+    std::string path{};   ///< The resolved path.
+    Hash128 hash{};       ///< XXH3-128 of the bytes its first read returned (not of the file as it is later).
+    bool changed = false; ///< A later read of it returned other bytes: it was written while the import ran.
+
+    [[nodiscard]] auto operator==(const FileRead&) const -> bool = default;
+};
+
 /// @brief The files an import may read besides its source (includes, external buffers): paths relative to the source's
 ///        directory or to search directories, normalized; anything outside the root is refused.
 class FileSource
@@ -123,6 +134,11 @@ public:
     /// @brief Every file read so far (resolved paths, in order, each once): what a cooked asset depends on.
     [[nodiscard]] auto files_read() const -> std::vector<std::string>;
 
+    /// @brief Every file read so far with the hash of the bytes the import got (in order, each once). A cache entry keyed by
+    ///        these hashes matches exactly what was cooked; hashing the files again after the import would pair an edit
+    ///        made meanwhile with output cooked from the bytes before it.
+    [[nodiscard]] auto reads() const -> std::vector<FileRead>;
+
     /// @brief The root.
     [[nodiscard]] auto root() const noexcept -> std::string_view
     {
@@ -133,7 +149,7 @@ private:
     std::string m_root{};
     std::vector<std::string> m_search_directories{};
     mutable std::mutex m_mutex{};
-    mutable std::vector<std::string> m_read{};
+    mutable std::vector<FileRead> m_read{};
 };
 
 /// @brief What an importer works with.

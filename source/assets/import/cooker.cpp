@@ -692,17 +692,17 @@ AssetCooker::cook(std::string_view source) -> std::expected<std::vector<CookedAs
                 break;
             }
         }
+        // Its dependencies hashed as the import read them (a file written meanwhile must not match this output next time);
+        // a file whose reads disagreed was written during the import: nothing is cached.
         DerivedData entry{.bytes = virtual_texture ? serialize_virtual_texture(asset.bytes, tile_data) : asset.bytes};
-        for (const std::string& read : files.files_read())
+        bool consistent = true;
+        for (const FileRead& read : files.reads())
         {
-            const std::expected<std::vector<std::byte>, ImportError> contents = read_bytes(path_of(read));
-            if (contents)
-            {
-                entry.dependencies.push_back(DerivedDataDependency{.path = read, .hash = xxh3_128(*contents)});
-            }
-            asset.files.push_back(read);
+            entry.dependencies.push_back(DerivedDataDependency{.path = read.path, .hash = read.hash});
+            consistent = consistent && !read.changed;
+            asset.files.push_back(read.path);
         }
-        if (m_description.cache != nullptr)
+        if (m_description.cache != nullptr && consistent)
         {
             m_description.cache->store(key, entry);
         }

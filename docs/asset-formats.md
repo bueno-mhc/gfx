@@ -788,9 +788,12 @@ entry:
 | 12 | u32 | reserved (0) |
 | 16 | u64 | bytes of the cooked asset |
 | 24 | u64 × 2 | XXH3-128 of the payload (high, low) |
-| 40 | | the payload: each dependency (path length u32, UTF-8 path, its contents' XXH3-128 as high u64 then low u64), then the cooked bytes |
+| 40 | | the payload: each dependency (path length u32, UTF-8 path, the XXH3-128 of the bytes the import read, as high u64 then low u64), then the cooked bytes |
 
 A scene's cooked bytes are all its parts (magic `GSC2`: each part's key, name, type, dependencies, pack order and bytes; entries
 of the earlier `GSCN` layout, without pack orders, are misses and are cooked again); a virtual texture's are its head and tile data: magic `GVTC`, the
 head's bytes (u64), the head, the tile data. Entries are written to a temporary file in the same directory and renamed into
 place; a damaged entry is a miss and is removed. A hit is used only while every dependency's contents still hash the same.
+The hashes are of the bytes the import was given, not of the files read again afterwards (a file saved during a cook would
+otherwise be stored next to output made from its previous bytes); a file read twice by one import with different contents
+leaves no entry.

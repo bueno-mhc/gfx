@@ -140,12 +140,19 @@ FileSource::read(std::string_view reference,
         {
             return import_failure(ImportErrorCode::INPUT_OUTPUT, std::format("'{}' could not be read", reference), utf8(candidate));
         }
+        // Recorded with the hash of these bytes; a later read returning other bytes marks the file as changed meanwhile.
         std::string resolved = utf8(candidate);
+        const Hash128 hash = xxh3_128(bytes);
         {
             const std::scoped_lock lock{m_mutex};
-            if (std::ranges::find(m_read, resolved) == m_read.end())
+            const auto found = std::ranges::find(m_read, resolved, &FileRead::path);
+            if (found == m_read.end())
             {
-                m_read.push_back(resolved);
+                m_read.push_back(FileRead{.path = resolved, .hash = hash});
+            }
+            else if (found->hash != hash)
+            {
+                found->changed = true;
             }
         }
         return std::pair{std::move(resolved), std::move(bytes)};
@@ -155,6 +162,19 @@ FileSource::read(std::string_view reference,
 
 auto
 FileSource::files_read() const -> std::vector<std::string>
+{
+    const std::scoped_lock lock{m_mutex};
+    std::vector<std::string> paths;
+    paths.reserve(m_read.size());
+    for (const FileRead& read : m_read)
+    {
+        paths.push_back(read.path);
+    }
+    return paths;
+}
+
+auto
+FileSource::reads() const -> std::vector<FileRead>
 {
     const std::scoped_lock lock{m_mutex};
     return m_read;

@@ -304,26 +304,57 @@ TEST(AssetReloadTest, ReadersOnOtherThreadsSeeOneVersionOrAnother)
     std::uint64_t frame = 0;
     pump_until(manager, frame, [&] { return manager.state(number) == AssetState::READY; });
 
-    // Three threads read without pause while 50 versions replace each other.
+    // Three threads read without pause while 50 versions replace each other (the reloads start once every reader has read:
+    // on a loaded machine the 50 reloads could otherwise end before a reader ran). A wrong value is kept with the asset's
+    // state at that moment and the reader's count of reads, for the failure's message.
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> wrong{0};
     std::atomic<std::uint64_t> reads{0};
+    std::atomic<int> started{0};
+    std::array<std::atomic<std::uint64_t>, 3> first_wrong{};
     const AssetHandle<TestNumber> handle = number.handle();
     std::vector<std::jthread> readers;
     for (int reader = 0; reader < 3; ++reader)
     {
         readers.emplace_back([&]
                              {
+                                 bool counted = false;
+                                 std::uint64_t own_reads = 0;
                                  while (!stop.load(std::memory_order_relaxed))
                                  {
                                      const std::uint64_t value = manager.get(handle).value;
                                      if (value < 100 || value > 150)
                                      {
-                                         wrong.fetch_add(1, std::memory_order_relaxed);
+                                         const AssetState state = manager.state(handle);
+                                         if (wrong.fetch_add(1, std::memory_order_relaxed) == 0)
+                                         {
+                                             first_wrong[0].store(value);
+                                             first_wrong[1].store(static_cast<std::uint64_t>(state));
+                                             first_wrong[2].store(own_reads);
+                                         }
                                      }
                                      reads.fetch_add(1, std::memory_order_relaxed);
+                                     ++own_reads;
+                                     if (!counted)
+                                     {
+                                         counted = true;
+                                         started.fetch_add(1);
+                                     }
                                  }
                              });
+    }
+    // A failed assertion below returns: the readers stopped before they are joined (destroyed after this guard).
+    const std::unique_ptr<std::atomic<bool>, void (*)(std::atomic<bool>*)> stop_readers{&stop, [](std::atomic<bool>* flag) { flag->store(true); }};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (started.load() < 3 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::yield();
+    }
+    if (started.load() < 3)
+    {
+        stop.store(true);
+        readers.clear();
+        FAIL() << "the readers did not start within 30 s";
     }
     std::vector<AssetReload> events;
     for (std::uint64_t version = 1; version <= 50; ++version)
@@ -335,7 +366,9 @@ TEST(AssetReloadTest, ReadersOnOtherThreadsSeeOneVersionOrAnother)
     }
     stop.store(true);
     readers.clear();
-    EXPECT_EQ(wrong.load(), 0U);
+    EXPECT_EQ(wrong.load(), 0U) << "first wrong value " << first_wrong[0].load() << " while the asset was "
+                                << to_string(static_cast<AssetState>(first_wrong[1].load())) << ", after " << first_wrong[2].load()
+                                << " reads of that reader (of " << reads.load() << " in all)";
     EXPECT_GT(reads.load(), 0U);
     EXPECT_EQ(manager.statistics().reloads, 50U);
 }

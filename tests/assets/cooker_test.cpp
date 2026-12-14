@@ -283,6 +283,126 @@ TEST(AssetCookerTest, SidecarsAreRequiredUnlessTheCookerMakesThem)
     EXPECT_TRUE(damaged.error().path.ends_with("glow.frag.meta"));
 }
 
+/// A blob importer whose source names a file it reads through the FileSource; @p during runs after that read (an editor
+/// saving the file while the cook runs). With @p read_again it reads the file once more and keeps those bytes, else the first.
+class EditedDuringImport final : public BlobImporter
+{
+public:
+    EditedDuringImport(std::function<void(const std::string&)> during,
+                       const bool& read_again)
+        : m_during{std::move(during)}
+        , m_read_again{&read_again}
+    {
+    }
+
+    [[nodiscard]] auto information() const noexcept -> const ImporterInformation& override
+    {
+        static constexpr std::array<std::string_view, 1> EXTENSIONS{".during"};
+        static const ImporterInformation INFORMATION{.identifier = "blob.edited_during_import",
+                                                     .kind = ImportKind::BLOB,
+                                                     .version = {.major = 1},
+                                                     .library = "test",
+                                                     .library_version = "1",
+                                                     .license = "MIT",
+                                                     .extensions = EXTENSIONS};
+        return INFORMATION;
+    }
+
+    [[nodiscard]] auto import(const ByteSource& source,
+                              const BlobImportSettings&,
+                              const ImportContext& context) const noexcept -> std::expected<ImportedBlob, ImportError> override
+    {
+        // The first read, the edit, then (when asked) the second read.
+        const std::string reference{reinterpret_cast<const char*>(source.bytes.data()), source.bytes.size()};
+        std::expected<std::pair<std::string, std::vector<std::byte>>, ImportError> read = context.files->read(reference, source.path, context.limits);
+        if (!read)
+        {
+            return std::unexpected(read.error());
+        }
+        m_during(read->first);
+        if (*m_read_again)
+        {
+            read = context.files->read(reference, source.path, context.limits);
+            if (!read)
+            {
+                return std::unexpected(read.error());
+            }
+        }
+        return ImportedBlob{.schema = blob_schema("edited"), .bytes = std::move(read->second)};
+    }
+
+private:
+    std::function<void(const std::string&)> m_during;
+    const bool* m_read_again;
+};
+
+TEST(AssetCookerTest, FilesWrittenDuringACookAreCookedAgainNextTime)
+{
+    const ScratchDirectory directory{test_name()};
+    const std::filesystem::path root = directory.path();
+    write_text(root / "source.during", "data.txt");
+    write_text(root / "data.txt", "version 1");
+    write_text(root / "source.during.meta", format_meta(AssetMeta{.guid = generate_asset_guid(), .importer = "blob.edited_during_import"}));
+    DerivedDataCache cache{utf8(root / "cache")};
+
+    // The importer: the edit it lets in after its first read (none when empty), and whether it reads the file again.
+    std::string edit{};
+    bool read_again = false;
+    ImporterRegistry registry = ImporterRegistry::with_builtins();
+    registry.add(std::make_unique<EditedDuringImport>(
+        [&](const std::string& path)
+        {
+            if (!edit.empty())
+            {
+                write_text(std::filesystem::path{std::u8string{path.begin(), path.end()}}, edit);
+            }
+        },
+        read_again));
+    struct Cooked
+    {
+        std::string text{};
+        CookerStatistics statistics{};
+    };
+    const auto cook = [&]() -> Cooked
+    {
+        AssetCooker cooker{CookerDescription{.registry = &registry, .cache = &cache, .root = utf8(root)}};
+        std::expected<std::vector<CookedAsset>, ImportError> cooked = cooker.cook(utf8(root / "source.during"));
+        EXPECT_TRUE(cooked) << (cooked ? std::string{} : cooked.error().message);
+        if (!cooked || cooked->size() != 1)
+        {
+            return {};
+        }
+        const std::expected<BlobAsset, AssetError> blob = BlobAsset::decode(DecodeInput{.bytes = cooked->front().bytes});
+        EXPECT_TRUE(blob);
+        return {.text = blob ? std::string{reinterpret_cast<const char*>(blob->bytes.data()), blob->bytes.size()} : std::string{},
+                .statistics = cooker.statistics()};
+    };
+
+    // Saved while the cook ran: the output is the first version's; the next cook does not take it for the second's.
+    edit = "version 2";
+    EXPECT_EQ(cook().text, "version 1");
+    edit.clear();
+    const Cooked second = cook();
+    EXPECT_EQ(second.text, "version 2");
+    EXPECT_EQ(second.statistics.cooked, 1U);
+    const Cooked third = cook();
+    EXPECT_EQ(third.text, "version 2");
+    EXPECT_EQ(third.statistics.cached, 1U);
+
+    // Read twice with a save between (the bytes kept are the second's): nothing cached, so the file put back to what the first
+    // read saw is cooked again rather than matched with output made from the other version.
+    write_text(root / "data.txt", "version 3");
+    edit = "version 4";
+    read_again = true;
+    EXPECT_EQ(cook().text, "version 4");
+    edit.clear();
+    read_again = false;
+    write_text(root / "data.txt", "version 3");
+    const Cooked put_back = cook();
+    EXPECT_EQ(put_back.text, "version 3");
+    EXPECT_EQ(put_back.statistics.cooked, 1U);
+}
+
 TEST(AssetCookerTest, PacksAreTheSameOnAnyNumberOfThreadsAndLoadThroughTheManager)
 {
     const ScratchDirectory directory{test_name()};

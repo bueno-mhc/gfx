@@ -100,23 +100,6 @@ FontAtlas::load(std::vector<std::byte>&& blob,
 }
 
 auto
-FontAtlas::load_file(const std::filesystem::path& path) -> std::shared_ptr<const FontAtlas>
-{
-    std::ifstream file{path, std::ios::binary | std::ios::ate};
-    if (!file)
-    {
-        throw InvalidUsageError({.backend = UiSubsystem::FONT,
-                                 .operation = "FontAtlas::load_file",
-                                 .problem = std::format("the atlas file '{}' cannot be opened", path.string()),
-                                 .suggestion = "check the path, and that the file is readable"});
-    }
-    std::vector<std::byte> bytes(static_cast<std::size_t>(file.tellg()));
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return load(std::move(bytes));
-}
-
-auto
 FontAtlas::name() const -> std::string
 {
     const AtlasFaceMetrics face = m_view.face_metrics();

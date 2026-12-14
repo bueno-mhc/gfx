@@ -1985,7 +1985,9 @@ exit code 1 when one remains; `--record-baseline <file>`.
 
 ### A11 as built (2026-11-25)
 
-**Hot reload** (design §2.14): `AnimationLibrary::add_asset_file(path)` (the asset added, the file remembered with its time of
+**Hot reload** (design §2.14; since asset manager AM9.7 the files are the asset manager's: `AnimationLibrary::reload_asset()`
+and `gfx::assets_animation`'s `AnimationLibraryAssets` replace the functions below, see docs/asset-migration.md):
+`AnimationLibrary::add_asset_file(path)` (the asset added, the file remembered with its time of
 writing), **`poll_changes()`** (Debug builds; Release returns at once): each file written since it was read is read again and
 validated in a new aligned copy; the same skeletons (by hash) or `AssetReloadResult::REFUSED`; its clips matched by name and
 skeleton replaced **behind their handles** (new clips get new handles, added to the file's contents, `watched_contents()`); the

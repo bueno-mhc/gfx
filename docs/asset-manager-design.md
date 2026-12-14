@@ -2661,3 +2661,73 @@ Deviations and findings:
    physics streamer's radius of the village on small worlds); its shots start beside the target's chest (shots from the camera
    missed walkers behind others), and it shoots until four balls of each kind have landed (16 shots at most), not eight
    exactly.
+
+### AM9.7 as built (2026-12-13): the loaders' migration
+
+§10's two run-time loaders now go through the asset manager, a CTest keeps any other from appearing, and
+[asset-migration.md](asset-migration.md) gives the before and after of each.
+
+- **Animation**: `load_asset_file()`, `AnimationLibrary::add_asset_file()`, `poll_changes()`, `watched_contents()` and
+  `AssetReload::path` are gone; **`AnimationLibrary::reload_asset(AssetContents&, std::span<const std::byte>) -> AssetReload`**
+  keeps the A11 rules (validated in an aligned copy; skeletons compared by hash — a change is REFUSED; clips matched by name
+  and skeleton replaced behind their handles, new clips added to the caller's contents; skins and meshes reported as not
+  reloaded; the old blob kept so views stay valid; `generation()` moved; logged) without reading files or comparing stamps.
+  `gfx.animation.system` no longer imports `gfx.core.file_stamp`.
+- **Bridge** `gfx::assets_animation`: **`AnimationLibraryAssets`** (manager + library): `add(reference)` (READY in this manager,
+  else `AssetManagerError`; once per asset; holds the reference; contents kept in a deque so the returned reference stays
+  valid), `contents(handle)`, `update()` after each pump → for each `AssetManager::reloads()` event of an added asset,
+  `reload_asset(contents, the new blob)`, or UNREADABLE with the manager's error when the new version failed to load (the
+  manager keeps the old one).
+- **UI**: `FontAtlas::load_file()` is gone (`load(span)` and `load(vector&&)` stay); the context's missing-atlas message and
+  `gfx.assets.ui`'s documentation name `UiAtlasAsset` instead.
+- **Check**: `cmake/scripts/GfxCheckFileReads.cmake` (`-DDIRECTORY`, `-DALLOWED` = files or `directory/`), CTests
+  **`AssetMigration.SourcesOpenFilesOnlyThroughTheAssetManager`** over `source/` with the allow-list in
+  `tests/assets/CMakeLists.txt` (asset storage, asset import and tools, the animation importer, the atlas builder and its font
+  sources, Debug GLSL compilation and shader reload, the Vulkan fault report, the GPU physics pipeline cache, profiler traces —
+  each with its reason), `AssetMigration.FileReadsOutsideTheAllowListAreFound` (fixture `tests/assets/file_read_fixture/`) and
+  `AssetMigration.StaleAllowListEntriesAreFound`. Run over the previous commit's `system.cpp` and `font_atlas.cpp`, it names both
+  loaders.
+- **Tests**: `HotReloadTest.ChangedClipsReplaceTheOldOnesBehindTheirHandlesAndCharactersRebind` reloads from bytes (and a version
+  with a second clip, added to the contents); `GpuEvaluationTest.ClipsReloadedFromDiskAreEvaluatedFromTheirNewData` is now
+  `ReloadedClipsAreEvaluatedFromTheirNewData` (from bytes, and no longer skipped in Release); new
+  `AnimationBridgeTest.ReloadsReachTheLibraryBehindTheSameHandles` (version 1 cooked into a pack and added; version 2 cooked
+  into a patch pack mounted above it, `AssetManager::reload()`, `update()` after the pumps → RELOADED, the same clip handle
+  sampling the new keys); `FontAtlasTest.OwnedAndFileAtlasesLoad` reads the atlas file itself, and an empty blob is its
+  `InvalidUsageError` case.
+
+Deviations from the plan, for validation:
+
+1. **Animation hot reload is no longer Debug-only.** `poll_changes()` returned nothing in Release builds; `reload_asset()` does
+   what it is asked in any build, as the asset manager's `reload()` does. Whether sources are watched is the application's
+   choice (the `AssetHotReloader` is a tool of `gfx::asset_import`).
+2. **`AnimationLibraryAssets` is new.** §10 said only that the polling hot reload "moves to the `.gfxanim` asset type"; an asset
+   type cannot replace clips in a library it does not know, so the bridge has an object holding both.
+3. **The check covers more than §10 listed** (`std::fstream`, `fread`, `freopen`, `_wopen`, besides `ifstream`, `ofstream`,
+   `fopen`, `stbi_load`, `CreateFile`, `ReadFile`), allows build-time tools by directory, and fails on allow-list entries that no
+   longer exist; `source/assets/storage/` is an allow-list entry, not a special case. Comment lines are skipped.
+4. Nothing else in `source/` read content: the other file users are the kept rows of §10's table (now the allow-list).
+
+Test runs: with these fixes 2126 tests, Debug 2126/2126 (1093 s), Release 2126/2126 (961 s). Before them (2125 tests): Release
+2125/2125 (1233 s), Debug 2123/2125 (1202 s), two failures under the full parallel load that
+did not come back:
+
+- `AssetReloadTest.ReadersOnOtherThreadsSeeOneVersionOrAnother` counted 19 985 reads of a value that was neither version
+  (it failed once before, in AM7.1). 480 runs beside eight loaded test processes did not reproduce it, and reading the
+  manager's paths (resolve/get, `finish_reload()`, retire, reclaim, publish, the decode path) found no window. They found a
+  second way to fail instead: the reloads could all finish before a reader had read once (no wrong value, no version seen).
+  The test now starts the reloads only once every reader has read, stops its readers on every early return, and its failure
+  message names the first wrong value, the state it was read in and the reader's count, so a recurrence says what it saw.
+- `AssetBasicsExample.Device1`: the second phase (crate.png repainted) cooked the source again but found no asset changed
+  ("1 sources cooked, 0 assets changed") and timed out. It passes alone and in three runs beside ten loaded test processes.
+  The cache keys hash what was read, so the cook was handed the first version's output. Two ways to get there were found and
+  are fixed:
+  - **The cooker hashed a source's dependencies by reading the files again after the import** (`cooker.cpp`), so a file
+    saved during a cook was stored with its new hash next to output cooked from its old bytes, and every later cook
+    returned that stale output until the file changed again. Now `FileSource::reads()` keeps the XXH3-128 of the bytes each
+    file's first read returned (`FileRead {path, hash, changed}`) and the cooker stores those; a file whose reads during one
+    import disagree (`changed`) leaves nothing in the cache. Test `AssetCookerTest.FilesWrittenDuringACookAreCookedAgainNextTime`
+    (an importer that lets a save in between its reads; both mutations — hashing again after the import, caching despite
+    `changed` — fail it).
+  - **The example's script assumed the first versions of its sources**: a run stopped between the repaint and its restore
+    left crate.png repainted, and the next run's repaint changed nothing. A scripted run now writes back the first versions
+    of crate.png and settings.json when they differ (checked: crate.png left as another image → put back, 0 of 15 failed).
