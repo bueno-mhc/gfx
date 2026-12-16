@@ -1,7 +1,8 @@
 // The conformance suite, joints and constraints: on every backend, a pendulum swings with its period, a hinge holds its
 // limit, a rope its length, a weak weld breaks, a motor reaches its speed, a joint breaks under a shock whatever the
-// sub-steps while a steady load reports its weight; where the backend has them, six-DOF joints keep their locked axes and
-// user constraints hold their bodies and break.
+// sub-steps while a steady load reports its weight, a joint keeps the frames of its creation when its bodies are moved in the
+// same step; where the backend has them, six-DOF joints keep their locked axes and user constraints hold their bodies and
+// break.
 #include "conformance_test.hpp"
 
 namespace gfx::tests::conformance
@@ -38,6 +39,43 @@ TEST_P(JointConformanceTest, APendulumSwingsWithItsPeriod)
     const float expected = 2.0F * PI * std::sqrt(LENGTH / STANDARD_GRAVITY);
     EXPECT_NEAR(period, expected, 0.02F * expected);
     EXPECT_NEAR(length(bob.body->state().pose.position - Vector3{.y = 2.0F}), LENGTH, 0.01F) << "the hinge holds the distance";
+}
+
+TEST_P(JointConformanceTest, JointsKeepTheFramesOfTheirCreationWhenTheirBodiesMoveInTheSameStep)
+{
+    // Two rods hinged end to end about z, then — before any step — both moved together 10 m away and turned a quarter about
+    // y (the hinge's axis now along x), and the second set turning about it: the hinge pivots where the rods meet, about x.
+    // Frames made from the poses at the end of the step's edits put the pivot where the rods were and the axis along z (a
+    // ragdoll built in one pose and placed in another before its first step came apart at its joints).
+    const std::unique_ptr<PhysicsWorld> made = world({.gravity = {}});
+    const Body first = make_body(*made, {.pose = {.position = {.x = -0.5F, .y = 5.0F}}, .angular_damping = 0.0F},
+                                 {.shape = box({.x = 0.5F, .y = 0.05F, .z = 0.05F})});
+    const Body second = make_body(*made, {.pose = {.position = {.x = 0.5F, .y = 5.0F}}, .angular_damping = 0.0F},
+                                  {.shape = box({.x = 0.5F, .y = 0.05F, .z = 0.05F})});
+    const std::unique_ptr<Joint> hinge =
+        made->create_joint(hinge_joint({.first = first.body->handle(), .second = second.body->handle(), .anchor = {.y = 5.0F}, .axis = {.z = 1.0F}}));
+    const Quaternion turn = Quaternion::from_axis_angle({.y = 1.0F}, 0.5F * PI);
+    const Vector3 moved{.x = 10.0F, .y = 5.0F, .z = 3.0F};
+    first.body->set_pose({.position = moved + rotate(turn, Vector3{.x = -0.5F}), .orientation = turn});
+    second.body->set_pose({.position = moved + rotate(turn, Vector3{.x = 0.5F}), .orientation = turn});
+    const Vector3 axis = rotate(turn, Vector3{.z = 1.0F});
+    second.body->set_angular_velocity(axis * 3.0F);
+    float largest_gap = 0.0F;
+    for (int step = 0; step < 60; ++step)
+    {
+        made->step(STEP);
+        const RigidBodyState a = first.body->state();
+        const RigidBodyState b = second.body->state();
+        largest_gap = std::max(largest_gap, length(transform_point(a.pose, {.x = 0.5F}) - transform_point(b.pose, {.x = -0.5F})));
+    }
+    EXPECT_LT(largest_gap, 0.02F) << "the rods' ends stay together";
+    const RigidBodyState a = first.body->state();
+    const RigidBodyState b = second.body->state();
+    const float bend = std::acos(std::clamp(dot(rotate(a.pose.orientation, Vector3{.x = 1.0F}), rotate(b.pose.orientation, Vector3{.x = 1.0F})), -1.0F, 1.0F));
+    EXPECT_GT(bend, 0.5F) << "they turned about the hinge";
+    EXPECT_GT(dot(rotate(a.pose.orientation, Vector3{.z = 1.0F}), rotate(b.pose.orientation, Vector3{.z = 1.0F})), 0.99F) << "the hinge's axis kept";
+    EXPECT_GT(std::abs(dot(rotate(b.pose.orientation, Vector3{.z = 1.0F}), axis)), 0.95F) << "the axis moved along with the rods (along x)";
+    EXPECT_LT(length(transform_point(a.pose, {.x = 0.5F}) - moved), 1.5F) << "where the rods were moved to";
 }
 
 TEST_P(JointConformanceTest, JointsHoldTheirLimitsRopesTheirLengthAndWeldsBreak)

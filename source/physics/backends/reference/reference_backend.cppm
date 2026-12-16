@@ -134,9 +134,10 @@ public:
     /// The trigger events of this step (reference_contacts.cpp).
     void update_triggers(WorldSnapshot& pending);
 
-    /// The joint frames of @p description from the bodies' poses in @p pending (reference_world.cpp).
+    /// The joint frames of @p description from the bodies' poses when it was created (reference_world.cpp).
     [[nodiscard]] static auto joint_entry(const JointDescription& description,
-                                          const WorldSnapshot& pending) -> JointEntry;
+                                          const Transform& first_pose,
+                                          const Transform& second_pose) -> JointEntry;
 
     /// Ends the touches and overlaps of a collider being destroyed (events now).
     void forget_collider(ColliderHandle collider,

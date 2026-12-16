@@ -399,7 +399,7 @@ struct EditApplier
     // Joints.
     void operator()(const edits::CreateJoint& change) const
     {
-        backend.create_joint(change.joint, change.description, pending);
+        backend.create_joint(change);
     }
 
     void operator()(const edits::DestroyJoint& change) const

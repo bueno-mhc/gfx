@@ -1,6 +1,8 @@
 // Active ragdolls on the CPU physics backends: muscles hold the animated pose (a standing ragdoll held up by its root assist
 // keeps its parts within a few degrees), a hit weakens and staggers it and it recovers, random hits never break it (states
-// finite, joints together, resets reported), a fall is detected and the controller goes limp, the system's torques are the same
+// finite, joints together, resets reported), a ragdoll placed in another pose before its first step keeps its joints
+// together, the same hit topples it with little balance left, a fall is detected and the
+// controller goes limp, the system's torques are the same
 // on 1 and 8 threads, and the cost of 50 controllers (printed).
 #include <gtest/gtest.h>
 
@@ -139,6 +141,99 @@ TEST_P(ActiveRagdollTest, RandomHitsNeverBreakARagdoll)
             }
         }
     }
+}
+
+TEST_P(ActiveRagdollTest, ARagdollPlacedBeforeItsFirstStepKeepsItsJointsTogether)
+{
+    // Built in the T-pose (kinematic), placed with its arms down and activated before its first step — as a character's
+    // ragdoll made at load is put at its animated pose —, then pushed three times: every joint stays together (within 6 cm:
+    // Box3D's joints give a little under the falls) and the controller never resets it. Joints made from the poses at the
+    // step's end pivoted where the T-pose had them: the elbows came apart 30 cm on every backend and the guard reset the
+    // ragdoll to its animated pose again and again.
+    const Transform world{.position = {.y = 0.02F}};
+    m_ragdolls.push_back(std::make_unique<RagdollInstance>(RagdollBuilder::build(*m_world, m_skeleton.view(), {.parts = m_parts}, m_pose, world)));
+    RagdollInstance& ragdoll = *m_ragdolls.back();
+    for (const auto& [joint, angle] : {std::pair{7U, -1.3F}, std::pair{11U, 1.3F}})
+    {
+        JointTransform transform = soa_joint(m_pose[joint / 4], joint % 4);
+        transform.rotation = Quaternion::from_axis_angle({.z = 1.0F}, angle);
+        set_soa_joint(m_pose[joint / 4], joint % 4, transform);
+    }
+    ragdoll.place(m_skeleton.view(), m_pose, world);
+    ragdoll.activate(m_skeleton.view(), m_pose, world, m_pose, world, STEP);
+    m_controllers.push_back(std::make_unique<ActiveRagdollController>(ragdoll, m_skeleton.view(), STANDING));
+    ActiveRagdollController& controller = *m_controllers.back();
+
+    // Each child's joint in its parent's frame after the first step, at the placed pose (the bodies' origins are their joints).
+    RagdollSystem system;
+    std::array entries{RagdollEntry{.controller = &controller, .previous_local = m_pose, .local = m_pose, .world = world}};
+    step(entries, system);
+    std::vector<Vector3> anchors(ragdoll.part_count());
+    for (std::uint32_t part = 1; part < ragdoll.part_count(); ++part)
+    {
+        const physics::RigidBodyState parent = ragdoll.body(m_parts[part].parent).state();
+        anchors[part] = rotate(conjugate(parent.pose.orientation), ragdoll.body(part).state().pose.position - parent.pose.position);
+    }
+    float largest_gap = 0.0F;
+    std::uint32_t resets = 0;
+    for (int frame = 0; frame < 600; ++frame)
+    {
+        if (frame == 120 || frame == 300 || frame == 450)
+        {
+            controller.set_balance(frame == 120 ? 0.4F : 0.16F);
+            for (std::uint32_t part = 0; part < ragdoll.part_count(); ++part)
+            {
+                ragdoll.body(part).apply_linear_impulse(Vector3{.x = 3.0F} * ragdoll.part_mass(part));
+            }
+        }
+        step(entries, system);
+        resets += controller.report().reset ? 1U : 0U;
+        for (std::uint32_t part = 1; part < ragdoll.part_count(); ++part)
+        {
+            const physics::RigidBodyState parent = ragdoll.body(m_parts[part].parent).state();
+            const physics::RigidBodyState child = ragdoll.body(part).state();
+            largest_gap = std::max(largest_gap, length(parent.pose.position + rotate(parent.pose.orientation, anchors[part]) - child.pose.position));
+        }
+    }
+    EXPECT_LT(largest_gap, 0.06F) << "every joint together";
+    EXPECT_EQ(resets, 0U) << "never reset to the animated pose";
+}
+
+TEST_P(ActiveRagdollTest, AHitRagdollWithLittleBalanceLeftFalls)
+{
+    // The hit a standing ragdoll shrugs off with its whole balance (above) topples it with a tenth of it: the assist no longer
+    // carries its weight, it is found fallen and goes limp.
+    const Transform world{.position = {.y = 0.02F}};
+    ActiveRagdollController& controller = add(world, STANDING);
+    RagdollSystem system;
+    std::array entries{RagdollEntry{.controller = &controller, .previous_local = m_pose, .local = m_pose, .world = world}};
+    for (int frame = 0; frame < 120; ++frame)
+    {
+        step(entries, system);
+    }
+    ASSERT_FALSE(controller.report().fallen);
+    EXPECT_EQ(controller.balance(), 1.0F);
+    controller.set_balance(0.1F);
+    EXPECT_NEAR(controller.balance(), 0.1F, 1.0e-6F);
+    controller.hit(2, controller.ragdoll().body(2).state().pose.position, {.x = 60.0F});
+    bool fallen = false;
+    for (int frame = 0; frame < 300 && !fallen; ++frame)
+    {
+        step(entries, system);
+        fallen = controller.report().fallen;
+    }
+    EXPECT_TRUE(fallen) << "a tenth of the balance does not carry the body";
+    EXPECT_EQ(controller.mode(), RagdollMode::PASSIVE);
+    controller.recover();
+    EXPECT_NEAR(controller.balance(), 0.1F, 1.0e-6F) << "recover() keeps the balance the game set";
+
+    // Clamped to [0, 1]; NaN counts as none.
+    controller.set_balance(3.0F);
+    EXPECT_EQ(controller.balance(), 1.0F);
+    controller.set_balance(-1.0F);
+    EXPECT_EQ(controller.balance(), 0.0F);
+    controller.set_balance(std::numeric_limits<float>::quiet_NaN());
+    EXPECT_EQ(controller.balance(), 0.0F);
 }
 
 TEST_P(ActiveRagdollTest, AFallIsDetectedAndTheRagdollGoesLimp)

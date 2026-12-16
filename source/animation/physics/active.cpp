@@ -365,8 +365,11 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
     // mass's and inertia's share — no part is pushed against its neighbours, so the whole body's gains stay stable however
     // light the root is (on the root alone they turned a 70 kg body with the pelvis's 0.03 kg·m² and could not stop a stagger).
     const float body_mass = subtree_mass[0];
-    const bool pushes = m_description.root_assist_force > 0.0F;
-    const bool turns = m_description.root_assist_torque > 0.0F;
+    // The balance left: the assist's force and torque scaled by it (a character hit often carries less of its weight).
+    const float assist_force = m_description.root_assist_force * m_balance;
+    const float assist_torque = m_description.root_assist_torque * m_balance;
+    const bool pushes = assist_force > 0.0F;
+    const bool turns = assist_torque > 0.0F;
     if ((pushes || turns) && body_mass > 0.0F)
     {
         const Vector3 body_center = subtree_center(0);
@@ -392,15 +395,15 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
         {
             // The weight at the root (at most the assist's force), the rest for the spring.
             Vector3 weight = m_description.gravity * -body_mass;
-            if (length(weight) > m_description.root_assist_force)
+            if (length(weight) > assist_force)
             {
-                weight = normalized(weight) * m_description.root_assist_force;
+                weight = normalized(weight) * assist_force;
             }
             m_forces[0] = weight;
             const float omega = TWO_PI * m_description.root_position_frequency;
             const Vector3 gap = root_animated.position - states[0].pose.position;
             linear = ((gap - body_velocity * seconds) * (omega * omega) - body_velocity * (2.0F * omega)) * (1.0F / (1.0F + seconds * 2.0F * omega));
-            const float available = std::max(m_description.root_assist_force - length(weight), 0.0F);
+            const float available = std::max(assist_force - length(weight), 0.0F);
             if (length(linear) * body_mass > available)
             {
                 linear = linear * (available / (length(linear) * body_mass));
@@ -412,16 +415,16 @@ ActiveRagdollController::compute(std::span<const SoaJointTransform> previous_loc
             const Vector3 error = rotation_vector_of(normalized(root_animated.orientation * conjugate(states[0].pose.orientation)));
             angular = ((error - body_spin * seconds) * (omega * omega) - body_spin * (2.0F * omega)) * (1.0F / (1.0F + seconds * 2.0F * omega));
             const float size = length(body_inertia * angular);
-            if (size > m_description.root_assist_torque)
+            if (size > assist_torque)
             {
-                angular = angular * (m_description.root_assist_torque / size);
+                angular = angular * (assist_torque / size);
             }
             if (pushes)
             {
                 Vector3 carried = cross(body_center - centers[0], m_description.gravity * -body_mass);
-                if (length(carried) > m_description.root_assist_torque)
+                if (length(carried) > assist_torque)
                 {
-                    carried = normalized(carried) * m_description.root_assist_torque;
+                    carried = normalized(carried) * assist_torque;
                 }
                 m_torques[0] = m_torques[0] + carried;
             }
@@ -553,6 +556,13 @@ ActiveRagdollController::recover() noexcept
     m_mode = RagdollMode::ACTIVE;
     m_fallen = false;
     std::ranges::fill(m_strength, 1.0F);
+}
+
+void
+ActiveRagdollController::set_balance(float balance) noexcept
+{
+    // NaN counts as none.
+    m_balance = balance >= 0.0F ? std::min(balance, 1.0F) : 0.0F;
 }
 
 void

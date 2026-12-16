@@ -228,6 +228,12 @@ struct CreateJoint
 {
     JointHandle joint{};
     JointDescription description{};
+    /// @brief The bodies' poses when the joint was created, which its description's world anchor and axis are given for: the
+    ///        framework writes them as it applies a step's edits to the records in order, so a backend making the joint's
+    ///        frames reads these, not the records at the end of the edits (a body moved later in the same step — a
+    ///        ragdoll built then placed — would give the joint a pivot where the body was no more). Identity for no body.
+    Transform first_pose{};
+    Transform second_pose{}; ///< Likewise for the second body.
 };
 
 /// @brief A joint's destruction.

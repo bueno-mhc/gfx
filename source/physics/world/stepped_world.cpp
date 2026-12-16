@@ -684,8 +684,17 @@ struct RecordApplier
     }
 
     // Joints.
-    void operator()(const edits::CreateJoint& change) const
+    void operator()(edits::CreateJoint& change) const
     {
+        // The bodies' poses now, after the edits before this one and before those after it: the joint's frames are made from
+        // them (see edits::CreateJoint).
+        const auto [first, second] = physics::joint_bodies(change.description);
+        const auto pose_of = [this](RigidBodyHandle handle) {
+            const RigidBodyRecord* record = handle ? find(pending, handle) : nullptr;
+            return record != nullptr ? record->state.pose : Transform{};
+        };
+        change.first_pose = pose_of(first);
+        change.second_pose = pose_of(second);
         grown(pending.joints, slot_of(change.joint)) = {.handle = change.joint, .configuration = change.description, .state = {}, .configuration_changed = true};
     }
 

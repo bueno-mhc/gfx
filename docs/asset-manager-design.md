@@ -3064,3 +3064,23 @@ Documentation, and the prompt's acceptance list checked item by item.
    - Each was accepted when §14 was answered (Q3, Q4, Q14, AM5.1) and stays with the project's step 6 (CI).
 2. **`recover_geometry_head()` is a function the application calls**: the manager does not reread a head from its page data by
    itself. A head is one pack entry; its page data is another, read by ranges by the provider.
+
+### Follow-up after AM10: the open world's characters ragdoll (2026-12-16)
+
+User: the characters "do not ragdoll, they return to a normal position"; they should be staggered, collapse on the floor, and
+not stand up again after a few hits. Found and fixed:
+
+| Cause | Fix |
+|---|---|
+| Since the ragdolls are placed when made (the fix of 2026-12-15), every joint's frames came from the placed poses with the anchors and axes of the T-pose the ragdoll was built in: the elbows came apart and the controller's guard reset the ragdoll to the animated pose again and again (7–28 resets in a scripted run) | Physics framework: joints' frames from their bodies' poses at their creation (physics-design.md §B "Follow-up after PH8: joints' frames…"); 0 resets |
+| Built in the T-pose, the shoulders' cones (1.2 rad of swing) could not reach the idle's hanging arms (1.3 rad): the muscles pushed against them | The ragdolls are built in `ragdoll_build_pose()` (the rest pose with the idle's arms, `IDLE_ARM_ANGLE`) |
+| A hit only weakened the muscles; the root assist held every hit character up, whatever the hits | `ActiveRagdollController::set_balance()` (new, gfx::animation_physics): a multiplier in [0, 1] on the root assist's force and torque, kept by `recover()`; the open world sets 0.4^hits |
+| The ball met kinematic parts (a wall) and bounced off; the ragdoll got none of its momentum | The hit's momentum handed over at activation: m M / (m + M) times the ball's velocity, each part its mass's share; the ball keeps the rest. Balls of 10 kg (`BALL_DENSITY` 600) |
+| No notion of "down for good" | Phases WALKING → STAGGERING (active, the world follows the pelvis) or FALLEN (passive) → back on the route (GETTING_UP) after `ACTIVE_SECONDS` or at rest; the third hit (`HITS_TO_STAY_DOWN`) within a stagger or a fall → DOWN, limp, until revived (R key, panel button "Revive everyone"); a ball counts once per character within half a second |
+
+The script gained TOPPLE (a plaza character shot every 50 frames until its third hit; it must stay down 5 s, its pelvis under
+0.5 m) and REVIVE (every character walks again). Test `ActiveRagdollTest.AHitRagdollWithLittleBalanceLeftFalls` (the same chest
+hit topples a ragdoll at balance 0.1 within 300 steps; mutation-checked: without the multiplier it stands). Scripted run on the
+RTX 5060 (Release, GPU XPBD): 12/12 checks, 0 resets, physics steps median 2.93 ms, p99 5.80, slowest 13.15 (the step that
+loads the village); with knocked characters the slowest 9.12 ms (a first version handing the whole momentum to the touched
+part tore its joints apart: steps of 1.66 s, nearly all narrow phase).

@@ -2,8 +2,9 @@
 /// @brief gfx_open_world_example: the asset manager's examples together — the virtualized world of gfx_virtual_world_example
 ///        (cells streamed around the camera, every piece of geometry virtualized, the ground a virtual texture) with physics
 ///        on the GPU (GPU XPBD) colliding with the cells as they stream, and animated characters in its village: feet placed on
-///        the ground by inverse kinematics, hands on the alley's walls, knocked over by balls into ragdolls, active ragdolls
-///        staggering on their muscles before the animation takes over again.
+///        the ground by inverse kinematics, hands on the alley's walls, staggered by balls into active ragdolls that keep
+///        their feet as their balance allows (less after each hit), falling as limp ragdolls when they lose it, and down for
+///        good after a third hit.
 ///
 /// Two streamers over one world asset, as engines do: the drawing one (asset_examples.virtual_world) loads cells within 320 m
 /// of the camera; the physics one loads cells within 96 m of two sources — the camera and the village — and gives each a static
@@ -24,12 +25,16 @@
 /// --gpu-optimizations: the GPU world's GpuOptimization flags (names joined by ' | ', or NONE; the library's defaults when
 /// absent). --shot-interval: frames between the script's shots (45; a few frames shoot the characters in quick succession).
 ///
-/// Space shoots a ball where the camera looks; M switches what balls do (stagger: active ragdolls; knock over: passive ones).
+/// Space shoots a ball where the camera looks; M switches what balls do (stagger: active ragdolls; knock over: passive ones); R
+/// revives everyone (their hits forgotten, those on the ground get up). A hit character staggers on its muscles with
+/// BALANCE_PER_HIT to the power of its hits of its root assist: it walks on if it keeps its feet for ACTIVE_SECONDS, falls (a
+/// limp ragdoll) when it loses them, gets up from a fall at rest — unless it took HITS_TO_STAY_DOWN hits: then it stays down.
 ///
 /// --script (frames of 1/60 s, a step each): loads around the village, watches the characters walk (feet on the ground, hands on
 /// the walls), shoots balls at them until four stagger and four are knocked over (16 shots at most), waits for every one to
-/// stand again, travels to the world's far corner and back (the village's physics stays; the camera's cells come and go), and
-/// checks that nothing failed.
+/// stand again, shoots one character until it is down for good and checks it stays on the ground, revives everyone, travels to
+/// the world's far corner and back (the village's physics stays; the camera's cells come and go), and checks that nothing
+/// failed.
 #include <gfx/profiler.hpp>
 import std;
 import gfx.profiler;
@@ -61,6 +66,8 @@ constexpr std::uint32_t STEPS_PER_SECOND = 60;
 constexpr std::uint32_t MAXIMUM_CHARACTERS = 96;
 constexpr float SHOT_SPEED = 32.0F;
 constexpr float BALL_RADIUS = 0.16F;
+/// kg/m³: a ball of 10 kg (a heavy medicine ball at 32 m/s staggers a character; denser ones threw them meters away).
+constexpr float BALL_DENSITY = 600.0F;
 /// A ball touching a character knocks it over only this fast (at the start of the step that touched): one left rolling in the
 /// village after the shots only pushes the walkers it meets.
 constexpr float KNOCK_SPEED = 4.0F;
@@ -69,8 +76,13 @@ constexpr float KNOCK_SPEED = 4.0F;
 /// whatever it passes through.
 constexpr float TURN_SPEED = 6.2831853F;
 constexpr std::size_t MAXIMUM_BALLS = 32;
-constexpr float REST_SECONDS = 3.0F;   ///< A passive ragdoll gets up after resting this long (or at most twice that).
-constexpr float ACTIVE_SECONDS = 1.6F; ///< An active ragdoll's stagger before the animation takes over again.
+constexpr float REST_SECONDS = 3.0F;   ///< A fallen character gets up after resting this long (or at most twice that).
+constexpr float ACTIVE_SECONDS = 2.0F; ///< A stagger that kept its feet: seconds after the last hit before it walks on.
+/// Hits after which a character stays down once it has fallen (until revived: R): a third ball fells it for good.
+constexpr std::uint32_t HITS_TO_STAY_DOWN = 3;
+/// A staggering character's balance (the share of its active ragdoll's root assist it keeps) is this to the power of the
+/// hits it took: 0.4 after the first, 0.16 after the second — it no longer carries its weight and falls.
+constexpr float BALANCE_PER_HIT = 0.4F;
 constexpr float HAND_REACH = 0.75F;    ///< A wall within this of a walker's shoulder takes its hand.
 constexpr float PHYSICS_LOAD_RADIUS = 96.0F;
 constexpr float PHYSICS_UNLOAD_RADIUS = 128.0F;
@@ -79,7 +91,7 @@ constexpr physics::LayerMask BALL_LAYER = physics::LayerMask::LAYER_2;
 /// Ankles found this far under the physics ground count as below it (the script's check; the probes' rays end on the mesh).
 constexpr float BELOW_GROUND_DEPTH = 0.15F;
 
-constexpr std::array KEYS{gfx::platform::Key::SPACE, gfx::platform::Key::M};
+constexpr std::array KEYS{gfx::platform::Key::SPACE, gfx::platform::Key::M, gfx::platform::Key::R};
 
 // ------------------------------------------------------------------------------------------------- the character
 
@@ -142,6 +154,26 @@ swing_track(animation::JointIndex joint,
     return {.target = animation::TrackTarget::ROTATION, .target_index = joint, .times = times, .values = values};
 }
 
+/// Radians the upper arms turn down from the skeleton's T-pose about z: idling, walking (they swing 0.05 and 0.1 about it).
+constexpr float IDLE_ARM_ANGLE = 1.3F;
+constexpr float WALK_ARM_ANGLE = 1.2F;
+
+/// The pose the ragdolls are built in: the rest pose with the arms hanging as idling. A ragdoll's joint limits are
+/// relative to the pose it is built in — in the T-pose the shoulders' cones (1.2 rad of swing) could not reach the idle's
+/// hanging arms, and the muscles pushed against them all the time.
+auto
+ragdoll_build_pose(const animation::SkeletonView& skeleton) -> std::vector<animation::SoaJointTransform>
+{
+    std::vector<animation::SoaJointTransform> pose(skeleton.rest_pose().begin(), skeleton.rest_pose().end());
+    for (const auto& [joint, angle] : {std::pair{7U, -IDLE_ARM_ANGLE}, std::pair{11U, IDLE_ARM_ANGLE}})
+    {
+        animation::JointTransform transform = animation::soa_joint(pose[joint / animation::SOA_JOINTS], joint % animation::SOA_JOINTS);
+        transform.rotation = gfx::Quaternion::from_axis_angle({.z = 1.0F}, angle);
+        animation::set_soa_joint(pose[joint / animation::SOA_JOINTS], joint % animation::SOA_JOINTS, transform);
+    }
+    return pose;
+}
+
 /// A walk cycle of a second (legs and arms swinging, knees bending), or an idle of three (a slow sway).
 auto
 make_clip(const animation::SkeletonView& skeleton,
@@ -157,14 +189,14 @@ make_clip(const animation::SkeletonView& skeleton,
         tracks.push_back(swing_track(18, across, 0.45F, 3.1415927F, 0.0F, duration, storage));
         tracks.push_back(swing_track(15, across, 0.35F, 1.2F, -0.4F, duration, storage));
         tracks.push_back(swing_track(19, across, 0.35F, 1.2F + 3.1415927F, -0.4F, duration, storage));
-        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.1F, 0.0F, -1.2F, duration, storage));
-        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.1F, 0.0F, 1.2F, duration, storage));
+        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.1F, 0.0F, -WALK_ARM_ANGLE, duration, storage));
+        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.1F, 0.0F, WALK_ARM_ANGLE, duration, storage));
     }
     else
     {
         tracks.push_back(swing_track(2, {.z = 1.0F}, 0.04F, 0.0F, 0.0F, duration, storage));
-        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.05F, 0.0F, -1.3F, duration, storage));
-        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.05F, 0.0F, 1.3F, duration, storage));
+        tracks.push_back(swing_track(7, {.z = 1.0F}, 0.05F, 0.0F, -IDLE_ARM_ANGLE, duration, storage));
+        tracks.push_back(swing_track(11, {.z = 1.0F}, 0.05F, 0.0F, IDLE_ARM_ANGLE, duration, storage));
     }
     return animation::AnimationClip{skeleton, {.name = walking ? "walk" : "idle", .duration = duration, .tracks = tracks}};
 }
@@ -227,9 +259,18 @@ enum class Route : std::uint8_t
 enum class Phase : std::uint8_t
 {
     WALKING,
-    KNOCKED,    ///< Its ragdoll simulated (passive, or driven by its muscles).
+    STAGGERING, ///< Hit: its active ragdoll's muscles drive it toward the animation, its balance what its hits left it.
+    FALLEN,     ///< Off its feet: a limp (passive) ragdoll; it gets up once at rest unless hit HITS_TO_STAY_DOWN times.
+    DOWN,       ///< Fallen after HITS_TO_STAY_DOWN hits: it stays where it lies until revived.
     GETTING_UP, ///< Blending back to the animation.
 };
+
+/// Whether @p phase simulates the walker's ragdoll.
+constexpr auto
+ragdolling(Phase phase) noexcept -> bool
+{
+    return phase == Phase::STAGGERING || phase == Phase::FALLEN || phase == Phase::DOWN;
+}
 
 struct Walker
 {
@@ -257,8 +298,10 @@ struct Walker
     std::array<float, 3> color{};
     animation::WeightSpring hand_weight{0.06F};
     Phase phase = Phase::WALKING;
-    animation::RagdollMode knocked_mode = animation::RagdollMode::PASSIVE;
-    float phase_time = 0.0F;
+    float phase_time = 0.0F;     ///< Seconds in its phase (a hit while staggering starts it again).
+    std::uint32_t hits = 0;      ///< Balls that hit it since it was last revived.
+    physics::ColliderHandle last_ball{}; ///< The ball that hit it last, and the step it did (a ball is one hit).
+    std::uint64_t last_ball_step = 0;
     std::uint32_t knocked = 0;
     std::uint32_t got_up = 0;
 };
@@ -268,7 +311,8 @@ struct Ball
     std::unique_ptr<physics::RigidBody> body{};
     std::unique_ptr<physics::Collider> collider{};
     float age = 0.0F;
-    float speed = 0.0F; ///< At the start of the step running (contact_events() reads it for that step's contacts).
+    float speed = 0.0F;      ///< At the start of the step running (contact_events() reads it for that step's contacts).
+    gfx::Vector3 velocity{}; ///< Likewise.
 };
 
 /// A color of the hue @p hue (0 to 1), linear.
@@ -294,6 +338,8 @@ enum class ScriptPhase : std::uint8_t
     WALK,    ///< Watching them walk.
     SHOOT,   ///< Eight balls at them.
     RECOVER, ///< Until every one walks again.
+    TOPPLE,  ///< Balls at one character until it is down for good, then it stays down.
+    REVIVE,  ///< Every character revived: until every one walks again.
     AWAY,    ///< At the world's far corner.
     BACK,    ///< Back at the village.
     DONE,
@@ -375,6 +421,12 @@ struct Example
     std::uint64_t last_script_shot = 0; ///< The phase's frame of its last shot.
     std::uint32_t staggers = 0;
     std::uint32_t knock_overs = 0;
+    std::uint32_t falls = 0;            ///< Staggering characters that lost their balance and fell.
+    std::uint32_t downs = 0;            ///< Characters that went down for good.
+    std::uint32_t revives = 0;
+    std::size_t topple_target = 0;      ///< The TOPPLE phase's character.
+    std::uint32_t topple_shots = 0;
+    std::uint64_t down_frame = 0;       ///< The TOPPLE phase's frame its character went down (0: not yet).
     std::uint64_t hand_steps = 0;
     std::uint64_t ankles_checked = 0;
     std::uint64_t below_ground = 0;
@@ -529,7 +581,7 @@ struct Example
             world->wait_step();
             stepping = false;
             step_milliseconds = 0.9 * step_milliseconds + 0.1 * world->statistics().wall_seconds * 1000.0;
-            const auto knocked = static_cast<std::uint32_t>(std::ranges::count_if(walkers, [](const Walker& walker) { return walker.phase == Phase::KNOCKED; }));
+            const auto knocked = static_cast<std::uint32_t>(std::ranges::count_if(walkers, [](const Walker& walker) { return ragdolling(walker.phase); }));
             step_records.push_back(StepRecord{.step = steps, .statistics = world->statistics(), .balls = static_cast<std::uint32_t>(balls.size()), .knocked = knocked});
             contact_events();
         }
@@ -546,6 +598,10 @@ struct Example
         if (frame.pressed(gfx::platform::Key::M))
         {
             shot_mode = shot_mode == animation::RagdollMode::ACTIVE ? animation::RagdollMode::PASSIVE : animation::RagdollMode::ACTIVE;
+        }
+        if (frame.pressed(gfx::platform::Key::R))
+        {
+            revive();
         }
         // A step of 1/60 s when due (each frame under --script; at most one a frame: the rest of the time dropped).
         due_seconds = script ? STEP_SECONDS : std::min(due_seconds + static_cast<double>(frame.seconds), 2.0 * STEP_SECONDS);
@@ -590,6 +646,14 @@ struct Example
     {
         return static_cast<std::uint32_t>(std::ranges::count_if(walkers, [](const Walker& walker) { return walker.phase == Phase::WALKING; }));
     }
+
+    [[nodiscard]] auto in_phase_count(Phase wanted) const -> std::uint32_t
+    {
+        return static_cast<std::uint32_t>(std::ranges::count_if(walkers, [wanted](const Walker& walker) { return walker.phase == wanted; }));
+    }
+
+    void revive();
+    void get_up(Walker& walker);
 };
 
 void
@@ -641,6 +705,7 @@ Example::spawn_walkers()
     const std::vector<animation::RagdollPartDescription> parts =
         animation::humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
     const animation::ActiveRagdollDescription active{.root_assist_force = 3000.0F, .root_assist_torque = 1200.0F};
+    const std::vector<animation::SoaJointTransform> build_pose = ragdoll_build_pose(skeleton);
     std::mt19937 generator{7};
     std::uniform_real_distribution<float> unit{0.0F, 1.0F};
     const float alley_half = 0.5F * (plan.alley_end.x - plan.alley_start.x) - 1.5F;
@@ -680,7 +745,7 @@ Example::spawn_walkers()
         walker.world = {.position = start, .orientation = facing};
         walker.previous_world = walker.world;
         walker.ragdoll = std::make_unique<animation::RagdollInstance>(
-            animation::RagdollBuilder::build(*world, skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}}, walker.previous_pose, walker.world));
+            animation::RagdollBuilder::build(*world, skeleton, {.parts = parts, .filter = {.category = RAGDOLL_LAYER}}, build_pose, walker.world));
         walker.controller = std::make_unique<animation::ActiveRagdollController>(*walker.ragdoll, skeleton, active);
         for (std::uint32_t part = 0; part < walker.ragdoll->part_count(); ++part)
         {
@@ -760,8 +825,9 @@ Example::shoot(gfx::Vector3 origin,
     }
     Ball& ball = balls.emplace_back();
     ball.body = world->create_rigid_body({.pose = {.position = origin}, .linear_velocity = direction * SHOT_SPEED, .motion_quality = physics::MotionQuality::CONTINUOUS});
-    ball.collider = ball.body->add_collider({.shape = ball_shape, .density = 3000.0F, .filter = {.category = BALL_LAYER}});
+    ball.collider = ball.body->add_collider({.shape = ball_shape, .density = BALL_DENSITY, .filter = {.category = BALL_LAYER}});
     ball.speed = SHOT_SPEED;
+    ball.velocity = direction * SHOT_SPEED;
     ball_colliders.insert(ball.collider->handle());
     ++shots;
 }
@@ -769,8 +835,10 @@ Example::shoot(gfx::Vector3 origin,
 void
 Example::contact_events()
 {
-    // A fast ball touching a walking character's ragdoll knocks it over (passive) or staggers it (active), as the shot mode
-    // says; then each ball's speed for the step about to begin.
+    // A fast ball touching a character's ragdoll is a hit. A walking character staggers (its active ragdoll keeping its feet
+    // with the balance its hits left it) or is knocked over (passive), as the shot mode says; a staggering one is hit again
+    // (weaker, less balance; at HITS_TO_STAY_DOWN hits it collapses); a fallen one counts the hit. Then each ball's speed for
+    // the step about to begin.
     for (const physics::ContactEvent& contact : world->events().contacts)
     {
         if (contact.kind != physics::ContactEventKind::BEGIN)
@@ -791,24 +859,121 @@ Example::contact_events()
             continue;
         }
         Walker& walker = walkers[owner->second];
-        if (walker.phase != Phase::WALKING)
+        if (walker.phase == Phase::DOWN || (walker.last_ball == ball_collider && steps < walker.last_ball_step + STEPS_PER_SECOND / 2))
         {
+            // Down for good; or the ball that hit it a moment ago touching another of its parts: one hit.
             continue;
         }
-        walker.phase = Phase::KNOCKED;
-        walker.phase_time = 0.0F;
-        walker.knocked_mode = shot_mode;
-        ++walker.knocked;
-        (shot_mode == animation::RagdollMode::ACTIVE ? staggers : knock_overs) += 1;
-        walker.ragdoll->activate(skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, STEP_SECONDS);
-        walker.blend.activate();
-        walker.controller->recover();
-        walker.controller->set_mode(walker.knocked_mode);
+        walker.last_ball = ball_collider;
+        walker.last_ball_step = steps;
+        ++walker.hits;
+        // The part the ball touched, weakened with its neighbours (the contact pushed it already: no impulse added).
+        std::uint32_t part = 0;
+        for (std::uint32_t candidate = 0; candidate < walker.ragdoll->part_count(); ++candidate)
+        {
+            part = walker.ragdoll->collider(candidate).handle() == owner->first ? candidate : part;
+        }
+        gfx::Vector3 handed{}; // the momentum the hit hands the ragdoll (none when its bodies took the ball themselves)
+        if (walker.phase == Phase::WALKING || walker.phase == Phase::GETTING_UP)
+        {
+            // Off its route: its ragdoll takes over from the animated pose, standing still (the idle pose the muscles follow).
+            // Its bodies were kinematic when the ball touched them — the ball bounced off as off a wall —, so the hit's
+            // momentum is handed over now, as an inelastic hit of the ball on the whole body would: m M / (m + M) times the
+            // ball's velocity, each part its mass's share (the same velocity change everywhere: on the touched part alone it
+            // tore the joints apart); the ball keeps the rest (momentum conserved). The feet's friction then tips the body.
+            ++walker.knocked;
+            (shot_mode == animation::RagdollMode::ACTIVE ? staggers : knock_overs) += 1;
+            walker.ragdoll->activate(skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, STEP_SECONDS);
+            float body_mass = 0.0F;
+            for (std::uint32_t index = 0; index < walker.ragdoll->part_count(); ++index)
+            {
+                body_mass += walker.ragdoll->part_mass(index);
+            }
+            constexpr float ball_mass = 4.1887902F * BALL_RADIUS * BALL_RADIUS * BALL_RADIUS * BALL_DENSITY; // 4/3 π r³ ρ
+            handed = ball->velocity * (ball_mass * body_mass / (ball_mass + body_mass));
+            ball->body->set_linear_velocity(ball->velocity - handed * (1.0F / ball_mass));
+            walker.blend.activate();
+            walker.controller->recover();
+            walker.character.set_parameter("speed"_parameter, 0.0F);
+            walker.character.set_motion({});
+            walker.phase = shot_mode == animation::RagdollMode::ACTIVE ? Phase::STAGGERING : Phase::FALLEN;
+            walker.phase_time = 0.0F;
+            if (walker.phase == Phase::FALLEN)
+            {
+                walker.controller->set_mode(animation::RagdollMode::PASSIVE);
+            }
+            for (std::uint32_t index = 0; index < walker.ragdoll->part_count(); ++index)
+            {
+                walker.ragdoll->body(index).apply_linear_impulse(handed * (walker.ragdoll->part_mass(index) / body_mass));
+            }
+        }
+        if (walker.phase == Phase::STAGGERING)
+        {
+            // The stagger starts again from each hit.
+            walker.phase_time = 0.0F;
+            walker.controller->set_mode(animation::RagdollMode::ACTIVE);
+            walker.controller->set_balance(std::pow(BALANCE_PER_HIT, static_cast<float>(walker.hits)));
+            static_cast<void>(walker.controller->hit(part, contact.point, {}));
+            if (walker.hits >= HITS_TO_STAY_DOWN)
+            {
+                // Too many: it collapses where it stands, down for good.
+                walker.controller->set_mode(animation::RagdollMode::PASSIVE);
+                walker.phase = Phase::DOWN;
+                walker.phase_time = 0.0F;
+                ++downs;
+            }
+        }
+        else if (walker.phase == Phase::FALLEN && walker.hits >= HITS_TO_STAY_DOWN)
+        {
+            walker.phase = Phase::DOWN;
+            walker.phase_time = 0.0F;
+            ++downs;
+        }
     }
     for (Ball& ball : balls)
     {
-        ball.speed = gfx::length(ball.body->state().linear_velocity);
+        ball.velocity = ball.body->state().linear_velocity;
+        ball.speed = gfx::length(ball.velocity);
     }
+}
+
+void
+Example::get_up(Walker& walker)
+{
+    // Back onto its route nearest where it lies or stands, blending back to the animation (walking again once blended).
+    const asset_examples::WorldPlan& plan = content.plan;
+    const float alley_half = 0.5F * (plan.alley_end.x - plan.alley_start.x) - 1.5F;
+    const gfx::Transform stand = walker.ragdoll->get_up_transform(0.0F);
+    if (walker.route == Route::ALLEY)
+    {
+        walker.along = std::clamp(stand.position.x - plan.village.x, -alley_half, alley_half);
+    }
+    else
+    {
+        walker.angle = std::atan2(stand.position.z - plan.plaza.z, stand.position.x - plan.plaza.x);
+    }
+    walker.ragdoll->deactivate();
+    walker.controller->recover();
+    walker.controller->set_balance(1.0F);
+    walker.place_ragdoll = true;
+    walker.blend.deactivate();
+    walker.phase = Phase::GETTING_UP;
+    walker.phase_time = 0.0F;
+}
+
+void
+Example::revive()
+{
+    // Every character's hits forgotten; those on the ground get up.
+    for (Walker& walker : walkers)
+    {
+        walker.hits = 0;
+        if (walker.phase == Phase::FALLEN || walker.phase == Phase::DOWN)
+        {
+            get_up(walker);
+        }
+    }
+    ++revives;
 }
 
 void
@@ -885,52 +1050,49 @@ Example::step_characters()
                 walker.ragdoll->follow(skeleton, pose, walker.world, STEP_SECONDS);
             }
         }
-        else if (walker.phase == Phase::KNOCKED && walker.knocked_mode == animation::RagdollMode::ACTIVE)
+        else if (walker.phase == Phase::STAGGERING)
         {
+            // The animation it follows stands where its body is: the root assist keeps it upright as its balance allows and
+            // never pulls it back to where it was hit.
+            const gfx::Vector3 pelvis = walker.ragdoll->body(0).state().pose.position;
+            const float drawn = asset_examples::ground_height(pelvis.x, pelvis.z);
+            walker.world.position = {.x = pelvis.x,
+                                     .y = probe_height(*ground, pelvis.x, pelvis.z, std::max(walker.world.position.y, drawn) + 1.0F).value_or(drawn),
+                                     .z = pelvis.z};
             entries.push_back({.controller = walker.controller.get(), .previous_local = walker.previous_pose, .local = pose, .world = walker.world});
         }
     }
     ragdolls.before_step(entries, STEP_SECONDS);
 
-    // Knocked characters: their shown pose blended toward the bodies'; at rest (passive) or after the stagger (active) they get
-    // up — where the passive ragdoll lies — and blend back to the animation.
+    // Ragdolling characters: their shown pose blended toward the bodies'. A staggering one that lost its balance (its
+    // controller found it fallen and went limp) has fallen; one that kept its feet walks on after the stagger; a fallen one at
+    // rest gets up — where it lies — unless it was hit too often: then it stays down.
     for (Walker& walker : walkers)
     {
         const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
         walker.blend.update(STEP_SECONDS);
-        if (walker.phase == Phase::KNOCKED)
+        if (ragdolling(walker.phase))
         {
             std::ranges::copy(pose, walker.ragdoll_pose.begin());
             walker.ragdoll->read_pose(skeleton, walker.ragdoll_pose, walker.world);
-            const bool passive_done = walker.knocked_mode == animation::RagdollMode::PASSIVE
-                                      && ((walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS);
-            const bool active_done = walker.knocked_mode == animation::RagdollMode::ACTIVE && walker.phase_time > ACTIVE_SECONDS;
-            if (passive_done || active_done)
+            if (walker.phase == Phase::STAGGERING && walker.controller->report().fallen)
             {
-                if (walker.knocked_mode == animation::RagdollMode::PASSIVE)
-                {
-                    // Back onto its route nearest where it lies.
-                    const gfx::Transform stand = walker.ragdoll->get_up_transform(0.0F);
-                    if (walker.route == Route::ALLEY)
-                    {
-                        walker.along = std::clamp(stand.position.x - plan.village.x, -alley_half, alley_half);
-                    }
-                    else
-                    {
-                        walker.angle = std::atan2(stand.position.z - plan.plaza.z, stand.position.x - plan.plaza.x);
-                    }
-                }
-                walker.ragdoll->deactivate();
-                walker.place_ragdoll = true;
-                walker.blend.deactivate();
-                walker.phase = Phase::GETTING_UP;
+                walker.phase = walker.hits >= HITS_TO_STAY_DOWN ? Phase::DOWN : Phase::FALLEN;
                 walker.phase_time = 0.0F;
+                ++falls;
+                downs += walker.phase == Phase::DOWN ? 1U : 0U;
+            }
+            const bool at_rest = (walker.phase_time > 1.0F && walker.ragdoll->at_rest(0.15F, 0.3F)) || walker.phase_time > 2.0F * REST_SECONDS;
+            if ((walker.phase == Phase::FALLEN && at_rest) || (walker.phase == Phase::STAGGERING && walker.phase_time > ACTIVE_SECONDS))
+            {
+                get_up(walker);
             }
         }
         else if (walker.phase == Phase::GETTING_UP && walker.blend.state() == animation::RagdollState::ANIMATION)
         {
             walker.phase = Phase::WALKING;
             walker.place_ragdoll = true; // the next step puts it back onto its route
+            walker.character.set_parameter("speed"_parameter, std::min(1.0F, walker.speed / 1.4F));
             ++walker.got_up;
         }
         walker.blend.blend(skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
@@ -1063,21 +1225,82 @@ Example::advance_script()
             break;
         }
         case ScriptPhase::RECOVER:
-            if (walking() == walkers.size() && in_phase() > 30)
+            if (walking() + in_phase_count(Phase::DOWN) == walkers.size() && in_phase() > 30)
             {
                 std::uint32_t got_up = 0;
                 for (const Walker& walker : walkers)
                 {
                     got_up += walker.got_up;
                 }
-                checks.check(got_up >= staggers + knock_overs, std::format("every character got up again ({} times) in {} frames", got_up, in_phase()));
+                checks.check(got_up + in_phase_count(Phase::DOWN) >= staggers + knock_overs,
+                             std::format("every character hit fewer than {} times got up again ({} times, {} fell after losing their balance) in {} frames",
+                                         HITS_TO_STAY_DOWN, got_up, falls, in_phase()));
+                enter(ScriptPhase::TOPPLE);
+            }
+            else if (in_phase() > 1500)
+            {
+                checks.check(false, std::format("every character got up again within 1500 frames ({} of {} walking)", walking(), walkers.size()));
+                enter(ScriptPhase::DONE);
+            }
+            break;
+        case ScriptPhase::TOPPLE:
+        {
+            // One character on the plaza shot until it is down for good: the balls staggering it with less balance each
+            // time, the third felling it; it lies on the ground and stays there.
+            const std::uint64_t frame = in_phase();
+            if (frame == 1)
+            {
+                shot_mode = animation::RagdollMode::ACTIVE;
+                const auto plaza = std::ranges::find_if(walkers, [](const Walker& walker) { return walker.route == Route::PLAZA && walker.phase == Phase::WALKING; });
+                topple_target = static_cast<std::size_t>((plaza != walkers.end() ? plaza : walkers.begin()) - walkers.begin());
+                topple_shots = 0;
+                down_frame = 0;
+                app.aim(walkers[topple_target].world.position + gfx::Vector3{.y = 1.0F}, 9.0F, 0.8F, -0.3F);
+            }
+            Walker& target = walkers[topple_target];
+            if (target.phase != Phase::DOWN && target.hits < HITS_TO_STAY_DOWN && topple_shots < 12 && frame >= 30 && (frame - 30) % 50 == 0)
+            {
+                // At the chest of a standing character, at the pelvis of a falling one, from beside it and above.
+                const gfx::Vector3 at = ragdolling(target.phase) ? target.ragdoll->body(0).state().pose.position + gfx::Vector3{.y = 0.1F}
+                                                                 : target.world.position + gfx::Vector3{.y = 1.35F};
+                const gfx::Vector3 origin = at + gfx::Vector3{.x = 2.0F, .y = 1.2F, .z = 0.3F};
+                shoot(origin, gfx::normalized(at - origin));
+                ++topple_shots;
+            }
+            if (target.phase == Phase::DOWN && down_frame == 0)
+            {
+                down_frame = frame;
+            }
+            if (down_frame != 0 && frame == down_frame + 300)
+            {
+                const gfx::Vector3 pelvis = target.ragdoll->body(0).state().pose.position;
+                const float above = pelvis.y - asset_examples::ground_height(pelvis.x, pelvis.z);
+                checks.check(target.phase == Phase::DOWN && target.hits >= HITS_TO_STAY_DOWN && above < 0.5F,
+                             std::format("a character hit {} times by {} balls went down and stayed down for 5 s: its pelvis {:.2f} m above the ground "
+                                         "({} staggered characters fell after losing their balance)",
+                                         target.hits, topple_shots, above, falls));
+                revive();
+                enter(ScriptPhase::REVIVE);
+            }
+            else if (down_frame == 0 && frame > 1500)
+            {
+                checks.check(false, std::format("a character went down for good within 1500 frames ({} hits, {} shots, {})", target.hits, topple_shots,
+                                                std::to_underlying(target.phase)));
+                enter(ScriptPhase::DONE);
+            }
+            break;
+        }
+        case ScriptPhase::REVIVE:
+            if (walking() == walkers.size() && in_phase() > 30)
+            {
+                checks.check(true, std::format("revived, every character walks again in {} frames", in_phase()));
                 // Far away: the camera's cells come and go, the village keeps its physics.
                 virtual_world.fast_travel(far_point());
                 enter(ScriptPhase::AWAY);
             }
             else if (in_phase() > 1500)
             {
-                checks.check(false, std::format("every character got up again within 1500 frames ({} of {} walking)", walking(), walkers.size()));
+                checks.check(false, std::format("revived, every character walks again within 1500 frames ({} of {} walking)", walking(), walkers.size()));
                 enter(ScriptPhase::DONE);
             }
             break;
@@ -1155,11 +1378,15 @@ Example::interface(gfx::ui::UiFrame& ui)
             }
             if (ui.collapsing_header("Characters", gfx::ui::TreeNodeFlag::DEFAULT_OPEN))
             {
-                const std::uint32_t walking_now = walking();
-                const auto knocked = static_cast<std::uint32_t>(std::ranges::count_if(walkers, [](const Walker& walker) { return walker.phase == Phase::KNOCKED; }));
-                ui.text("{} characters: {} walking, {} knocked, {} up", walkers.size(), walking_now, knocked, walkers.size() - walking_now - knocked);
+                ui.text("{} characters: {} walking, {} staggering, {} fallen, {} down, {} getting up", walkers.size(), walking(),
+                        in_phase_count(Phase::STAGGERING), in_phase_count(Phase::FALLEN), in_phase_count(Phase::DOWN), in_phase_count(Phase::GETTING_UP));
                 ui.text("Animation {:.2f} ms a step", animation_milliseconds);
-                ui.text("Shots: {} ({} staggers, {} knock-overs)", shots, staggers, knock_overs);
+                ui.text("Shots: {} ({} staggers, {} knock-overs, {} falls, {} down for good)", shots, staggers, knock_overs, falls, downs);
+                ui.text("A third hit fells a character for good.");
+                if (ui.button("Revive everyone (R)"))
+                {
+                    revive();
+                }
                 ui.checkbox("Feet on the ground (IK)", adapt);
                 ui.checkbox("Hands on the walls", hands);
                 bool active = shot_mode == animation::RagdollMode::ACTIVE;

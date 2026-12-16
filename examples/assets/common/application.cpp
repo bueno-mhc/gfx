@@ -2,6 +2,7 @@
 module asset_examples.application;
 
 import std;
+import gfx.profiler;
 
 namespace asset_examples
 {
@@ -113,7 +114,9 @@ parse_example_options(std::span<char* const> arguments,
                 return std::unexpected(std::format("unknown platform backend '{}'", arguments[index]));
             }
         }
-        else if ((argument == "--device" || argument == "--frames" || argument == "--capture-frame") && has_value)
+        else if ((argument == "--device" || argument == "--frames" || argument == "--capture-frame" || argument == "--trace-from"
+                  || argument == "--trace-frames")
+                 && has_value)
         {
             const std::optional<std::uint64_t> value = parse_number(arguments[++index]);
             if (!value)
@@ -128,6 +131,14 @@ parse_example_options(std::span<char* const> arguments,
             {
                 options.frames = *value;
             }
+            else if (argument == "--trace-from")
+            {
+                options.trace_from = *value;
+            }
+            else if (argument == "--trace-frames")
+            {
+                options.trace_frames = std::max<std::uint64_t>(*value, 1);
+            }
             else
             {
                 options.capture_frame = *value;
@@ -136,6 +147,10 @@ parse_example_options(std::span<char* const> arguments,
         else if (argument == "--capture" && has_value)
         {
             options.capture = arguments[++index];
+        }
+        else if (argument == "--trace" && has_value)
+        {
+            options.trace = arguments[++index];
         }
         else if (argument == "--frame-rate" && has_value)
         {
@@ -537,8 +552,45 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
     const auto start = std::chrono::steady_clock::now();
     auto previous = start;
     const bool blue_first = presentation.format() == gfx::Format::B8G8R8A8_SRGB || presentation.format() == gfx::Format::B8G8R8A8_UNORM;
+    // --trace: a profiler current for the whole run (the libraries' threads record into it), its session's frames the loop's.
+    std::unique_ptr<gfx::profiler::Profiler> tracer;
+    gfx::profiler::SessionHandle trace_session{};
+    if (state.options.trace)
+    {
+        if constexpr (!gfx::profiler::PROFILER_ENABLED)
+        {
+            std::println(std::cerr, "--trace needs a build with the profiler (GFX_PROFILER on: the profile preset); nothing is recorded");
+        }
+        tracer = gfx::profiler::create_profiler({.ring_capacity = 1U << 20U});
+        gfx::profiler::set_current_profiler(tracer.get());
+        gfx::profiler::set_thread_name("example main");
+    }
+    const auto traced = [&](std::uint64_t frame) {
+        return tracer != nullptr && frame >= state.options.trace_from && frame < state.options.trace_from + state.options.trace_frames;
+    };
     while (running && (!state.options.frames || presented < *state.options.frames))
     {
+        if (traced(presented) && !trace_session.is_valid())
+        {
+            trace_session = tracer->create_session({.name = std::string{state.description.title}, .frames = static_cast<std::uint32_t>(state.options.trace_frames)});
+        }
+        if (traced(presented))
+        {
+            tracer->begin_frame(trace_session);
+        }
+        struct FrameEnd
+        {
+            gfx::profiler::Profiler* tracer = nullptr;
+            gfx::profiler::SessionHandle session{};
+
+            ~FrameEnd()
+            {
+                if (tracer != nullptr)
+                {
+                    static_cast<void>(tracer->end_frame(session));
+                }
+            }
+        } const frame_end{traced(presented) ? tracer.get() : nullptr, trace_session};
         // --frame-rate: the frame starts when it is due (yields: MinGW's sleeps are 15.6 ms coarse).
         if (state.options.frame_rate)
         {
@@ -725,6 +777,16 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
 
     // The GPU finishes before the example destroys what it drew.
     device.wait_idle();
+    if (tracer != nullptr && trace_session.is_valid())
+    {
+        const gfx::profiler::Trace trace = tracer->finalize_session(trace_session);
+        gfx::profiler::export_trace(trace, gfx::profiler::TraceFormat::CHROME_JSON, *state.options.trace);
+        std::println("trace of {} frames written to {}", trace.frames().size(), *state.options.trace);
+    }
+    if (tracer != nullptr)
+    {
+        gfx::profiler::set_current_profiler(nullptr);
+    }
     if (!frame_times.empty())
     {
         // Each time is from one frame's start to the next's: the frame rate a user sees (presentation pacing included).

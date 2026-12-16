@@ -7,10 +7,12 @@
 ///
 ///   <example> [--backend sdl3|glfw] [--device <index>] [--frames <count>] [--validation] [--script]
 ///             [--capture <file.ppm>] [--capture-frame <index>] [--content <directory>] [--regenerate] [--frame-rate <hz>]
-///             [example options]
+///             [--trace <file.json>] [--trace-from <frame>] [--trace-frames <count>] [example options]
 ///
 /// --frame-rate paces the loop (a frame starts when it is due; presentation still paces it too): the streaming examples print
 /// their tiles' and pages' latencies in frames at the end, which then are frames at that rate.
+/// --trace records --trace-frames frames (300) from frame --trace-from (0) with the profiler — the libraries' scopes and the
+/// example's — into a Chrome trace (chrome://tracing, Perfetto); a build with the profiler is needed (the profile preset).
 /// Mouse: right button turns, middle button pans, the wheel zooms; F flies (W A S D, Q E); Escape quits.
 export module asset_examples.application;
 
@@ -50,6 +52,9 @@ struct ExampleOptions
     std::filesystem::path content{};                             ///< Where the generated content and its pack go.
     bool regenerate = false;                                     ///< Writes and cooks the content again.
     std::optional<double> frame_rate{};                          ///< Frames a second the loop is paced to (default: presentation's pace).
+    std::optional<std::string> trace{};                          ///< A Chrome trace of some frames is written to this file.
+    std::uint64_t trace_from = 0;                                ///< The first frame traced.
+    std::uint64_t trace_frames = 300;                            ///< Frames traced.
     std::vector<std::string> extra{};                            ///< Arguments the example reads itself, in order.
 };
 

@@ -1252,6 +1252,23 @@ shapes resist, Box3D takes the larger coefficient and the larger radius: exact w
 `Friction::rolling`'s documentation now says it is a lever in meters. Checked by the suite's
 `BallsBounceAndRollingResistanceStopsThem` on Box3D (it failed before).
 
+### Follow-up after PH8: joints' frames from their bodies' poses at their creation (2026-12-16, found by the open world's ragdolls)
+
+A joint's description gives its anchor and axis in world space at its creation. Every backend turned them into each body's
+frame when it applied the `CreateJoint` edit, reading the bodies' poses from the pending records — but `SteppedWorld` applies
+a whole step's edits to the records first (`apply_to_records()`), then hands them to the backend: the poses read were those at
+the end of the step's edits. A body moved after the joint's creation and before the next step — a ragdoll built in its T-pose
+then placed at the character's animated pose, as the open world does since its ragdolls are placed when made — gave the joint
+a pivot where the body had been, and an axis turned with it. The ragdoll looked whole until it bent: its elbows came 30–39 cm
+apart on every backend, and the active-ragdoll controller's guard reset it to the animated pose over and over (the characters
+"went back to standing"). Now `edits::CreateJoint` carries `first_pose` and `second_pose`: the framework writes them as it
+applies the edits to the records, in order (so they are the poses after the edits before the joint's and before those after
+it), and the reference, Box3D and GPU XPBD backends make the frames from them. Joints changed (`UpdateJoint`) or enabled
+again keep the frames of their creation, as before. Tests: `JointConformanceTest.JointsKeepTheFramesOfTheirCreationWhenTheir
+BodiesMoveInTheSameStep` (two rods hinged, moved 10 m and turned a quarter before the first step, one set turning: the ends stay
+within 2 cm and turn about the moved axis; fails on all six backend configurations with the old frames) and
+`ActiveRagdollTest.ARagdollPlacedBeforeItsFirstStepKeepsItsJointsTogether` (fails on GPU XPBD with them).
+
 ---
 
 ## C. The API as proposed (for validation, not final code)

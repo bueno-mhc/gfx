@@ -82,22 +82,20 @@ Box3dBackend::check_joint(const JointDescription& description,
 }
 
 void
-Box3dBackend::create_joint(JointHandle joint,
-                           const JointDescription& description,
-                           const WorldSnapshot& pending)
+Box3dBackend::create_joint(const edits::CreateJoint& change)
 {
-    // The frames in each body's frame, from the bodies' poses now (the second body's frame is the world's when there is none).
+    // The frames in each body's frame, from the bodies' poses when the joint was created (the second body's frame is the
+    // world's when there is none).
+    const JointHandle joint = change.joint;
+    const JointDescription& description = change.description;
     if (m_joints.size() <= slot(joint))
     {
         m_joints.resize(slot(joint) + 1);
     }
     JointEntry& entry = m_joints[slot(joint)];
     entry = {.handle = joint};
-    const auto [first, second] = joint_bodies(description);
-    const RigidBodyRecord* first_record = find(pending, first);
-    const RigidBodyRecord* second_record = second ? find(pending, second) : nullptr;
-    const Transform first_pose = first_record != nullptr ? first_record->state.pose : Transform{};
-    const Transform second_pose = second_record != nullptr ? second_record->state.pose : Transform{};
+    const Transform& first_pose = change.first_pose;
+    const Transform& second_pose = change.second_pose;
     const auto frames = [&](const Transform& world) {
         entry.frame_first = to_box3d(inverse(first_pose) * world);
         entry.frame_second = to_box3d(inverse(second_pose) * world);

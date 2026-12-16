@@ -111,8 +111,19 @@ public:
         return m_mode;
     }
 
-    /// @brief Gets up from a fall: back to ACTIVE, full strength, the fall forgotten.
+    /// @brief Gets up from a fall: back to ACTIVE, full strength, the fall forgotten (the balance is kept).
     void recover() noexcept;
+
+    /// @brief How much of the root assist it may use (1: the description's force and torque; 0: none — the muscles alone,
+    ///        which cannot keep a ragdoll on its feet). A game lowers it as hits accumulate, so a staggering character loses
+    ///        its balance, falls and is found fallen (the controller then goes limp). Clamped to [0, 1].
+    void set_balance(float balance) noexcept;
+
+    /// @brief The balance set_balance() gave (1 at construction).
+    [[nodiscard]] auto balance() const noexcept -> float
+    {
+        return m_balance;
+    }
 
     /// @brief The torque compute() decided on @p part for the next step (the root assist's included; 0 past the parts).
     [[nodiscard]] auto torque(std::uint32_t part) const noexcept -> Vector3;
@@ -152,6 +163,7 @@ private:
     bool m_fallen = false;
     RagdollMode m_mode = RagdollMode::ACTIVE;
     float m_standing_height = 0.0F;
+    float m_balance = 1.0F;
     ActiveRagdollReport m_report{};
 };
 

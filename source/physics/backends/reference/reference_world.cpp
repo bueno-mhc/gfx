@@ -302,7 +302,7 @@ struct EditApplier
         {
             backend.m_joints.resize(slot + 1);
         }
-        backend.m_joints[slot] = ReferenceBackend::joint_entry(change.description, pending);
+        backend.m_joints[slot] = ReferenceBackend::joint_entry(change.description, change.first_pose, change.second_pose);
     }
 
     void operator()(const edits::UpdateJoint& change) const
@@ -475,16 +475,12 @@ ReferenceBackend::collider_box(const WorldSnapshot& pending,
 
 auto
 ReferenceBackend::joint_entry(const JointDescription& description,
-                              const WorldSnapshot& pending) -> JointEntry
+                              const Transform& first_pose,
+                              const Transform& second_pose) -> JointEntry
 {
-    // The joint's world frame now, in each body's frame (distance joints' anchors are in the bodies' frames already).
-    const auto [first, second] = joint_bodies(description);
-    const auto pose_of = [&pending](RigidBodyHandle body) {
-        const RigidBodyRecord* record = body ? find(pending, body) : nullptr;
-        return record != nullptr ? record->state.pose : Transform{};
-    };
-    const Transform first_pose = pose_of(first);
-    const Transform second_pose = pose_of(second);
+    // The joint's world frame at its creation, in each body's frame (distance joints' anchors are in the bodies' frames
+    // already).
+    const RigidBodyHandle second = joint_bodies(description).second;
     const auto entry_of = [&](const Transform& world) {
         return JointEntry{.frame_first = inverse(first_pose) * world, .frame_second = second ? inverse(second_pose) * world : world, .impulses = {}};
     };

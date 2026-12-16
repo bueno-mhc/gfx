@@ -290,9 +290,7 @@ private:
     // box3d_joints.cpp
     void check_joint(const JointDescription& description,
                      std::string_view operation) const;
-    void create_joint(JointHandle joint,
-                      const JointDescription& description,
-                      const WorldSnapshot& pending);
+    void create_joint(const edits::CreateJoint& change);
     void make_joint(JointEntry& entry,
                     const JointDescription& description);
     void destroy_joint(JointEntry& entry);

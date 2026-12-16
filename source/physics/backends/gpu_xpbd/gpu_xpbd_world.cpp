@@ -514,12 +514,8 @@ struct ChangeMarker
     // each step); a joint created, changed or enabled wakes its bodies.
     void operator()(const edits::CreateJoint& change) const
     {
-        const auto [first, second] = joint_bodies(change.description);
-        const auto pose_of = [this](RigidBodyHandle body) {
-            const RigidBodyRecord* record = body ? find(pending, body) : nullptr;
-            return record != nullptr ? record->state.pose : Transform{};
-        };
-        backend.joint_entry(change.joint) = {.handle = change.joint, .frames = joint_frames(change.description, pose_of(first), pose_of(second))};
+        // From the bodies' poses when the joint was created (see edits::CreateJoint).
+        backend.joint_entry(change.joint) = {.handle = change.joint, .frames = joint_frames(change.description, change.first_pose, change.second_pose)};
         wake(change.description);
     }
 
