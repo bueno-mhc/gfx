@@ -1371,6 +1371,43 @@ MemoryGeometryPageReader::read(std::uint64_t offset,
 }
 
 auto
+recover_geometry_head(GeometryPageReader& data,
+                      std::uint64_t pages_bytes) -> std::expected<std::vector<std::byte>, AssetError>
+{
+    // The trailer: the footer's place, size and checksum.
+    std::array<std::byte, GEOMETRY_TRAILER_BYTES> trailer{};
+    if (pages_bytes < GEOMETRY_TRAILER_BYTES || !data.read(pages_bytes - GEOMETRY_TRAILER_BYTES, trailer))
+    {
+        return corrupt("a virtualized geometry's trailer cannot be read");
+    }
+    const std::span<const std::byte> bytes{trailer};
+    const auto footer_offset = load<std::uint64_t>(bytes, TRAILER_FOOTER_OFFSET);
+    const auto footer_bytes = load<std::uint32_t>(bytes, TRAILER_FOOTER_BYTES);
+    if (!std::ranges::equal(bytes.subspan(TRAILER_MAGIC, 4), std::as_bytes(std::span{GEOMETRY_FOOTER_MAGIC})) || footer_bytes == 0
+        || footer_offset > pages_bytes - GEOMETRY_TRAILER_BYTES || pages_bytes - GEOMETRY_TRAILER_BYTES - footer_offset != footer_bytes)
+    {
+        return corrupt("a virtualized geometry's trailer does not name a footer before it");
+    }
+
+    // The footer: its checksum, then a head whose page data is this one.
+    std::vector<std::byte> footer(footer_bytes);
+    if (!data.read(footer_offset, footer) || static_cast<std::uint32_t>(xxh3_64(footer)) != load<std::uint32_t>(bytes, TRAILER_CHECKSUM))
+    {
+        return corrupt("a virtualized geometry's footer is damaged (checksum)");
+    }
+    const std::expected<GeometryView, AssetError> view = GeometryView::parse(footer);
+    if (!view)
+    {
+        return std::unexpected(view.error());
+    }
+    if (view->pages_bytes() != pages_bytes || view->footer_offset() != footer_offset)
+    {
+        return corrupt("a virtualized geometry's footer names other page data");
+    }
+    return footer;
+}
+
+auto
 decode_geometry_page(const GeometryView& view,
                      GeometryPageReader& data,
                      std::uint32_t page) -> std::expected<std::vector<std::byte>, AssetError>

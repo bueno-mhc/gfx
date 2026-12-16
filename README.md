@@ -20,6 +20,8 @@ to present frames.
 | profiler bridge | `import gfx.profiler.graphics;` | GPU timing with the graphics library's query pools, on the CPU's timeline ([Profiler](#profiler)) |
 | animation | `import gfx.animation;` | skeletal animation: skeletons, clips, blending, graphs checked at compile time, an allocation-free system for crowds, IK, adaptive movement ([Animation](#animation)) |
 | animation bridges | `import gfx.animation.import;`, `.gpu;`, `.physics;` | importers and the asset compiler, the GPU resolver (skinning, texture animation), ground probes and (active) ragdolls on a physics world ([Animation](#animation)) |
+| assets | `import gfx.assets;` | one loading path for every library's content: typed requests by GUID, cooked packs read on an IO thread, decoding on workers, budgets, hot reload; virtual textures, virtualized geometry, world streaming ([Asset manager](#asset-manager)) |
+| asset bridges and tools | `import gfx.assets.graphics;`, `.physics;`, `.animation;`, `.ui;`, `.import;` | uploads through a graphics device, physics shapes and cells activated in a world, animation and UI atlas assets; importers, the cooker and the hot reloader (tools only) ([Asset manager](#asset-manager)) |
 
 > **Status:** the graphics interface is complete: objects, typed recording, bindless resources,
 > parallel rendering passes, ray tracing, mesh shading, GPU-driven drawing, pipeline caches, frame
@@ -1632,6 +1634,124 @@ vertices skinned by the GPU pass in 0.49–0.53 ms; 10 000 characters played fro
 solve 0.35 µs, a full-body solve 8.1 µs; the adaptive layers of 100 characters 0.21 ms on one thread; 50 active ragdolls'
 controllers 0.53 ms on one thread.
 
+## Asset manager
+
+`gfx::assets` (`import gfx.assets;`) is one loading path for every kind of content. A program asks for an asset by its GUID
+and gets a typed reference at once. The bytes are read from cooked packs (`.gfxpack`) on an IO thread and decoded on worker
+threads. A GPU part goes up through a `GpuSink`. The asset is published at the program's next `pump()`; until then `get()`
+returns the type's placeholder.
+
+On top of that path sit three pillars:
+- **virtual textures**: terrain-sized textures streamed by tile from GPU feedback;
+- **virtualized geometry**: million-triangle meshes drawn from clusters chosen on the GPU, streamed by page;
+- **world streaming**: a world cooked into cells, loaded and activated around moving sources.
+
+The library links only core and the profiler; graphics, physics, animation and UI content arrive through bridges. The design
+and each phase's record are in [docs/asset-manager-design.md](docs/asset-manager-design.md), the cooked formats in
+[docs/asset-formats.md](docs/asset-formats.md), moving a library onto it in
+[docs/asset-migration.md](docs/asset-migration.md), the measurements in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) §9–§12.
+
+```cpp
+import std;
+import gfx.assets;
+
+using namespace gfx::assets;
+using namespace gfx::assets::literals;
+
+// An asset type of the program's own: a name, a decoder from cooked bytes, a placeholder.
+struct Dialogue
+{
+    static constexpr std::string_view ASSET_TYPE_NAME = "Dialogue";
+
+    std::string text{};
+
+    static auto decode(const DecodeInput& input) -> std::expected<Dialogue, AssetError>
+    {
+        return Dialogue{.text = std::string{reinterpret_cast<const char*>(input.bytes.data()), input.bytes.size()}};
+    }
+
+    static auto placeholder() -> Dialogue
+    {
+        return Dialogue{.text = "..."};
+    }
+};
+
+constexpr AssetGuid GREETING = "6f1c0a52-3d8e-4b7a-9c21-5e0f4a8b7d01"_guid;
+constexpr AssetGuid FAREWELL = "6f1c0a52-3d8e-4b7a-9c21-5e0f4a8b7d02"_guid;
+
+auto
+main() -> int
+{
+    // A pack (the cooker writes them: gfx_asset_cooker, or gfx_add_assets() in CMake).
+    {
+        PackWriter writer{"dialogues.gfxpack"};
+        const std::string_view greeting = "Welcome to the village.";
+        const std::string_view farewell = "Safe travels.";
+        for (const auto& [guid, text] : {std::pair{GREETING, greeting}, std::pair{FAREWELL, farewell}})
+        {
+            writer.add({.guid = guid, .type = AssetTypeId::from_name(Dialogue::ASSET_TYPE_NAME), .version = 1,
+                        .bytes = std::as_bytes(std::span{text})});
+        }
+        static_cast<void>(writer.finish());
+    }
+
+    // The pack mounted and read around the operating system's cache, decoding on worker threads.
+    ThreadPoolIoBackend io;
+    VirtualFilesystem filesystem{io};
+    if (!filesystem.mount({.path = "dialogues.gfxpack"}))
+    {
+        return 1;
+    }
+    PackAssetSource source{filesystem};
+    gfx::ThreadJobScheduler jobs;
+    AssetManager manager{{.source = &source, .jobs = &jobs}};
+    manager.register_type<Dialogue>();
+
+    // A typed reference at once, a bundle with its progress; pump() once a frame publishes what finished.
+    const AssetReference<Dialogue> greeting = manager.request<Dialogue>(GREETING);
+    const Bundle level = manager.request_bundle(std::array{GREETING, FAREWELL});
+    std::println("before: {}", manager.get(greeting).text); // the placeholder
+    for (std::uint64_t frame = 1; !manager.progress(level).complete(); ++frame)
+    {
+        manager.pump(frame);
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    std::println("after: {} ({} of {} ready)", manager.get(greeting).text, manager.progress(level).ready, manager.progress(level).total);
+}
+```
+
+What else it does, in short:
+- **Cooking.** Importers run in tools only: PNG/TGA/BMP/HDR/DDS/KTX2/EXR textures encoded to BC1–BC7, glTF scenes with Draco
+  and meshopt, GLSL/HLSL shaders, WAV/FLAC/MP3/Vorbis/Opus sounds, JSON and binary blobs, TetGen meshes. The cooker keeps a
+  derived-data cache, writes deterministic packs, takes settings and fixed GUIDs from `.meta` sidecars, and writes the SPDX
+  bill of materials.
+- **Pumping.** `pump()` never waits. Budgets (CPU and GPU bytes, IO and upload bytes a frame) defer what does not fit, and a
+  `ResidencyGovernor` asks every provider to shrink under memory pressure.
+- **Hot reload.** `AssetHotReloader` watches sources, cooks what changed into patch packs and reloads those assets behind the
+  same handles.
+
+**Measured** (Release, i9-14900HX, NVMe, `PERFORMANCE.md` §12):
+
+| Operation | Time |
+|---|---|
+| resolving a handle | 1.7 ns |
+| a deduplicated request | 62 ns |
+| a new batched request | 95 ns |
+| `pump()` at 100 000 live assets | 7.3 µs |
+
+Other results:
+- tiles and geometry pages arrive within 3–7 frames at the 99th percentile;
+- no cell is entered before it is active, from 2 to 120 m/s;
+- metadata is 119 bytes an asset;
+- a steady frame makes no heap allocation;
+- a simulated hour of world streaming shows no memory growth.
+
+`gfx_asset_benchmark --check-baseline benchmarks/assets/baselines` holds the micro benchmarks to this machine's baseline (5 %).
+
+Six examples show it in a window (Examples below): the basics (typed handles, a bundle with its progress, hot reload), a
+virtual-textured terrain, a field of virtualized meshes, a streamed city, a virtual world, and an open world with physics and
+characters.
+
 ## Profiler
 
 `import gfx.profiler;` (target `gfx::profiler`, which depends on gfx::core only) and the macros of
@@ -2083,6 +2203,10 @@ its version, its license and what of it ends up in a program.
 | `GFX_BUILD_ANIMATION_GPU` | `ON` | The GPU resolver (`gfx::animation_gpu`, `import gfx.animation.gpu;`), on the graphics library |
 | `GFX_BUILD_ANIMATION_PHYSICS` | `ON` | The physics bridge (`gfx::animation_physics`, `import gfx.animation.physics;`): ground probes, ragdolls, active ragdolls |
 | `GFX_BUILD_ANIMATION_IMPORT` | `ON` | The animation importers and asset compiler (`gfx::animation_import`, `import gfx.animation.import;`) and the tool `gfx_animation_importer` behind `gfx_add_animation_assets()` (`cmake/GfxAnimationAssets.cmake`): glTF 2.0 through cgltf, FBX and OBJ through ufbx, BVH, Collada and other formats through assimp, all fetched and pinned |
+| `GFX_BUILD_ASSETS` | `ON` | The asset manager (`gfx::assets`, `import gfx.assets;` — [docs/asset-manager-design.md](docs/asset-manager-design.md)), which depends on the core library and the profiler only — the build checks it; its bridges to physics, animation and UI are built with those libraries |
+| `GFX_BUILD_ASSET_IMPORT` | `ON` | The importers, the cooker and the hot reloader (`gfx::asset_import`, `import gfx.assets.import;`; tools only) and the tool `gfx_asset_cooker` behind `gfx_add_assets()` (`cmake/GfxAssets.cmake`) |
+| `GFX_BUILD_ASSETS_GRAPHICS` | `ON` | The graphics bridge (`gfx::assets_graphics`, `import gfx.assets.graphics;`): `GraphicsGpuSink`, uploads on a transfer or graphics queue of a Vulkan device |
+| `GFX_VULKAN_FAST_VALIDATION_LAYER` | `ON` | Tests and Debug launch configurations use MSYS2's clang64 build of the validation layer when it is installed (copied into `<build>/vulkan-validation-layer`; many times faster on multithreaded recording, [PERFORMANCE.md](docs/PERFORMANCE.md) §11), else the ucrt64 one |
 | `GFX_PROFILER` | `ON` in Debug, `OFF` otherwise | The profiler records (`gfx::profiler`, `import gfx.profiler;`, the `PROFILE_*` macros of `<gfx/profiler.hpp>`); off, its macros compile to nothing. The `profile` preset (`python build.py --profile`, into `build/profile`) is a Release build with it on, for measurements |
 | `GFX_SIMD_INSTRUCTION_SET` | `SSE2` | The instruction set of the SIMD paths: `SSE2`, `AVX2` (with FMA) or `NATIVE` (`-march=native`) |
 | `GFX_BUILD_EXAMPLES` | `ON` | The examples (the windowed one and the UI editor need the platform library and Vulkan, the UI editor the UI library and its atlas tools too; the physics one needs the physics library) |

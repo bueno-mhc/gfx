@@ -443,7 +443,8 @@ from the next 16-byte boundary a word per triangle (three 8-bit indices into its
 
 **The page data**: the pages that are not root pages, in page order, then the **footer** (a copy of the head) and a 24-byte
 trailer: the footer's offset (u64), its bytes (u32), the low 32 bits of its XXH3-64 (u32), magic `GGEF`, reserved (u32, 0) —
-the head can be recovered from the page data alone.
+the head can be recovered from the page data alone: `recover_geometry_head(pages, size)` reads the trailer, checks the
+footer's checksum and that it parses into a view of this page data, and returns the head's bytes (CORRUPT otherwise).
 
 `GeometryView::parse()` checks a head whole once: magic, version (0 is damage, a newer one refused as such), ranges of every
 header field, reserved fields, the section table (known sections once each, aligned, in order, within the head), counts against

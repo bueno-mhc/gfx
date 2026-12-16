@@ -3006,3 +3006,61 @@ Deviations from the plan, for validation:
    `--soak 60 --soak-frame-ms 16.667`.
 3. **Gating pins the process to the performance cores at high priority**, and three benchmarks are judged on their targets only
    (above): the plain 5 % rule on this laptop flagged unchanged code.
+
+### AM10.4 as built
+
+Documentation, and the prompt's acceptance list checked item by item.
+
+- **README**:
+  - a section "Asset manager" (a library's own asset type, a pack written, mounted and read on an IO thread, a typed reference
+    and a bundle with its progress, what else it does, the measured numbers);
+  - rows for the asset libraries in the libraries table and for `GFX_BUILD_ASSETS`, `GFX_BUILD_ASSET_IMPORT`,
+    `GFX_BUILD_ASSETS_GRAPHICS` and `GFX_VULKAN_FAST_VALIDATION_LAYER` in the options table.
+  - The snippet was compiled with `-Werror` in a temporary `examples/readme_snippet_check` target, run ("after: Welcome to the
+    village. (2 of 2 ready)"), and removed.
+- **architecture.md** §12 "The asset manager", with five diagrams:
+  - targets and modules;
+  - a request's states;
+  - the threads of a load;
+  - virtual textures and virtualized geometry;
+  - worlds cooked and streamed;
+  - plus a table of what checks it.
+  - "Build and tests" is now §13, and §1 lists the asset libraries.
+  - All 53 diagrams render in Mermaid 10.9.1 and 11.4.1.
+- **asset-formats.md** was checked complete: every cooked format, GPU layout, GLSL include, sidecar and cache entry the
+  libraries read or write has its section, and each magic in `enums.cppm` is described.
+- **Found while checking**: a head damaged beyond reading could not yet be recovered from its footer copy. The footer was written
+  and validated since AM7.1, but no code read it back. Now `recover_geometry_head(pages, size)` returns the head's bytes from the
+  page data alone:
+  - it reads the trailer, checks the footer's checksum, and checks that the footer parses into a view of the same page data;
+  - test `GeometryCookTest.DamagedHeadsAreRecoveredFromTheFooterUnlessItIsDamagedToo`: the head comes back byte for byte;
+  - a damaged footer, a damaged trailer, or a wrong size is refused, never answered with a wrong head;
+  - the test fails without the checksum test (checked).
+
+**The acceptance list** (prompt §15), item by item:
+
+| Item | State | Where |
+|---|---|---|
+| Builds clean on GCC 12+, Clang 15+, MSVC 19.35+ with warnings as errors; ASan, UBSan and TSan green | **GCC 16 only, `-Werror`, Debug and Release**: no Clang or MSVC is installed, and MinGW GCC has no sanitizer runtimes. Q4 answer: the substitutes below now, sanitizers with the project's step 6. | §14 Q4 |
+| Unit tests: handles (generation wrap, stale detection, concurrent create/destroy), states, deduplication, cancellation, dependency graph, VFS overlay order, pack reader, compression round trip, LRU and eviction order, budgets, placeholders | met | `gfx_assets_tests` (manager, foundation, storage, pipeline, residency, reload) |
+| Concurrency: 16+ threads request/get/release, TSan clean, shutdown under load, reclamation safe under ASan | 16-thread stress, shutdown under load, and frame reclamation are tested. TSan and ASan are not available (above). | `AssetConcurrencyTest`, `AssetPipelineTest`, `AssetManagerTest.FramesPastTwoToThe32…` |
+| Fuzzing of every cooked-format parser and the pack/VFS readers (geometry: header, graph, chunks, footer) | The own deterministic mutation fuzzer covers packs and paths. Each cooked format has its damage test: blob, shader, KTX2, mesh, material, sound, physics, animation, UI atlas, virtual-texture head and tiles, geometry heads (1000 random mutations), pages, footer and trailer, world and cell. There is no libFuzzer and no corpus checked in. | `gfx_assets_fuzz_tests` and the damage tests |
+| Golden: cooker output byte-identical across runs and machines; importer conformance and swap tests; `vt_validate`, `geo_validate` | Byte-identical across runs and thread counts on this one machine. The conformance harness runs for every importer kind. The scene importer has no swap partner (AM5.1 deviation). Both validators exist as functions (`validate_virtual_texture`, `validate_geometry`). | `AssetCookerTest`, import tests, `VirtualTextureTest`, `GeometryCookTest` |
+| Integration through the renderer's adapter | gfx is Vulkan: `GraphicsGpuSink` runs on both GPUs with validation, and `NullGpuSink`/`SimulatedGpuSink` everywhere else. | `gfx_assets_graphics_tests`, the GPU tests |
+| Chaos: IO errors, corrupted chunks, disk latency, upload stalls, exhausted budgets; previous LOD kept on a failed page that recovers after a retry; corrupted top-level graph recovered from the footer | Faults are injected for IO, chunk checksums, latency, refused staging and budgets. Failed pages are retried and then quarantined, and their dependents are BLOCKED; coarser pages stay drawn. Footer recovery was added now. Graph chunks do not exist (one graph per geometry, AM7.4). | `FaultInjectingIoBackend`, `GeometryProviderTest.DamagedPagesAreRetried…`, `VirtualTextureProviderTest.DamagedTilesAreRetried…`, the recovery test |
+| Soak: one simulated hour, no memory growth, no hitch, steady latencies | met | `WorldSimulation.Soak` (AM10.3), PERFORMANCE.md §12.1 |
+| No GPU or OS headers in public interfaces; no `std::function`, `shared_ptr`, exceptions or RTTI on hot paths | Native headers sit in plain translation units behind std-free headers, never in a module's purview. The runtime has no `shared_ptr`, `dynamic_cast` or `typeid`. It throws only on misuse (wrong thread, unregistered type, a refused construction); load failures are `AssetError` values. Jobs go through core's `JobScheduler` (`std::function`), whose captures fit its inline storage: 0 allocations a frame. | grep of `source/assets`; allocation tests |
+| Every module that loaded data loads through the manager (lint passes); importers implement their interfaces, none hand-parses a format; license audit passes | met | `AssetMigration.*`, `LicenseAudit.*`, AM9.7 |
+| §12 targets met or explained | All met. | PERFORMANCE.md §12 |
+| Virtual textures never show a missing tile; geometry never a hole or crack, a failed page leaves the previous LOD; cells entered at sprint speed are Active | met | the tail pinned and the ancestor fallback (`VirtualTextureProviderTest`, GPU sampling tests); watertight cuts for random views and residencies and every page-table copy closed (`GeometryCookTest`, `GeometryProviderTest`); 0 early entries at 2–120 m/s (`WorldStreamerTest`, `WorldSimulation.Gate`) |
+| Every public API documented; an example with a typed handle load, a bundle with progress, a virtual-texture sample, geometry streaming, world streaming with a metrics HUD | Documented: a scan of the modules' declarations finds none undocumented apart from overrides, using-declarations and forward declarations. Six examples, each with a HUD (§15 AM9). | `examples/assets` |
+
+**Deviations, for validation.**
+
+1. **The acceptance list is not met in full on this machine**:
+   - no Clang, MSVC, sanitizers or libFuzzer;
+   - no second machine for byte-identical cooks;
+   - no scene-importer swap.
+   - Each was accepted when §14 was answered (Q3, Q4, Q14, AM5.1) and stays with the project's step 6 (CI).
+2. **`recover_geometry_head()` is a function the application calls**: the manager does not reread a head from its page data by
+   itself. A head is one pack entry; its page data is another, read by ranges by the provider.

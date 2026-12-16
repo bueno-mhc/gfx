@@ -354,6 +354,13 @@ private:
     std::span<const std::byte> m_data;
 };
 
+/// @brief The head kept at the end of a virtualized geometry's page data (the footer, found by the trailer), for a head that
+///        cannot be read or parsed: @p data reads the page data, @p pages_bytes is its size (the page data entry's). The bytes
+///        returned parse (GeometryView::parse()) into a view whose page data is this one. CORRUPT when the trailer, the footer's
+///        checksum or the footer itself is damaged, or names other page data.
+[[nodiscard]] auto recover_geometry_head(GeometryPageReader& data,
+                                         std::uint64_t pages_bytes) -> std::expected<std::vector<std::byte>, AssetError>;
+
 /// @brief Page @p page of @p view read (root pages from the head, the others through @p data) and decoded: CORRUPT when it
 ///        cannot be read or does not decode.
 [[nodiscard]] auto decode_geometry_page(const GeometryView& view,

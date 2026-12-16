@@ -1,13 +1,13 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-11-30: the libraries, their modules, the
+This document describes the code as it is built, on 2026-12-16: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
 backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
-system (on the CPU and on the GPU), and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
+system (on the CPU and on the GPU), the asset manager, and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
 the sandbox and the profiler, with the alternatives considered, are in [platform-design.md](platform-design.md),
 [ui-design.md](ui-design.md), [physics-design.md](physics-design.md), [gpu-xpbd-design.md](gpu-xpbd-design.md),
-[physics-sandbox-design.md](physics-sandbox-design.md) and [profiler-performance-design.md](profiler-performance-design.md)
-(the last five also record what each phase built); the measurements are in [PERFORMANCE.md](PERFORMANCE.md); the atlas
+[physics-sandbox-design.md](physics-sandbox-design.md), [profiler-performance-design.md](profiler-performance-design.md),
+[animation-design.md](animation-design.md) and [asset-manager-design.md](asset-manager-design.md) (the last seven also record what each phase built); the measurements are in [PERFORMANCE.md](PERFORMANCE.md); the atlas
 file format is in [ui-atlas-format.md](ui-atlas-format.md); how to use the libraries is in the [README](../README.md).
 
 Diagrams are [Mermaid](https://mermaid.js.org/) (GitHub renders them). Arrows read "uses" or "depends
@@ -15,7 +15,7 @@ on" unless a diagram says otherwise.
 
 ## 1. Libraries, modules and dependencies
 
-Seventeen libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
+Twenty-five libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
 Backends are modules of a **private** file set: only the factory of their library imports them, so no
 consumer can name a backend type or include a native header through gfx.
 
@@ -28,6 +28,7 @@ flowchart TB
         physics_example["gfx_physics_example<br/>examples/physics"]
         sandbox["gfx_physics_sandbox, gfx_physics_comparison<br/>examples/physics_sandbox (§9, §10.3)"]
         benchmark["gfx_physics_benchmark<br/>benchmarks/physics (§10.3)"]
+        asset_examples["asset examples, gfx_world_simulation<br/>examples/assets, benchmarks/assets (§12)"]
         tests["tests/*"]
     end
     subgraph profiler_libs["gfx::profiler, gfx::profiler_graphics (§10)"]
@@ -67,6 +68,11 @@ flowchart TB
         animation["gfx.animation<br/>runtime, graphs, system, IK, adaptive"]
         animation_bridges["gfx.animation.gpu, .physics, .import"]
     end
+    subgraph assets_libs["gfx::assets and its bridges (§12)"]
+        assets["gfx.assets<br/>manager, packs, types, virtual textures,<br/>virtualized geometry, world streaming"]
+        assets_bridges["gfx.assets.graphics, .physics,<br/>.animation, .ui"]
+        asset_import["gfx.assets.import (tools)<br/>importers, cooker, hot reload"]
+    end
     subgraph core_lib["gfx::core"]
         core["gfx.core<br/>enums machinery, errors, handles,<br/>identifiers, types, native_window"]
         tables["gfx.core.slot_table, gfx.core.handle_table<br/>(backend utilities), gfx.core.shared_mutex"]
@@ -101,6 +107,17 @@ flowchart TB
     animation_bridges --> gfx_module
     animation_bridges --> physics_modules
     animation_bridges --> third_import["cgltf, ufbx, assimp"]
+    asset_examples --> assets_bridges
+    asset_examples --> asset_import
+    assets --> profiler
+    assets_bridges --> assets
+    assets_bridges --> gfx_module
+    assets_bridges --> physics_modules
+    assets_bridges --> animation
+    assets_bridges --> ui
+    asset_import --> assets
+    assets --> third_assets["zstd, LZ4, xxHash, libktx subset,<br/>meshoptimizer, opusfile, stb_vorbis"]
+    asset_import --> third_asset_tools["stb_image, DirectXTex, OpenEXR, glslang,<br/>cgltf, Draco, DGF, dr_libs, Opus"]
     core --> third_math["cglm, SIMDe<br/>(gfx.core.math at run time)"]
     ui_platform --> ui
     ui_platform --> platform_module
@@ -146,6 +163,11 @@ flowchart TB
 | animation import | `source/animation/import/` | `gfx.animation.import`; the tool `gfx_animation_importer` behind `gfx_add_animation_assets()` | `gfx::animation` |
 | animation GPU | `source/animation/gpu/` | `gfx.animation.gpu` (partition `:textures`) | `gfx::animation` |
 | animation physics | `source/animation/physics/` | `gfx.animation.physics` (partitions `:ragdoll`, `:active`) | `gfx::animation` |
+| animation GPU physics | `source/animation/gpu_physics/` | `gfx.animation.gpu_physics` (`GpuGroundProbes`, `GpuRagdollFeed`, `GpuActiveRagdoll`) | `gfx::animation` |
+| assets | `source/assets/` | `gfx.assets` = `gfx.assets.enums`, `.handles`, `.errors`, `.foundation`, `.core`, `.storage`, `.types`, `.virtual_texture`, `.geometry`, `.world` (each with partitions) | `gfx::assets` |
+| assets graphics | `source/assets/graphics/` | `gfx.assets.graphics` (`GraphicsGpuSink`, `VirtualTextureFeedbackReadback`) | `gfx::assets` |
+| asset bridges | `source/assets/{physics,animation,ui}/` | `gfx.assets.physics` (`PhysicsAsset`, `PhysicsCellActivator`), `gfx.assets.animation` (`AnimationAsset`, `AnimationLibraryAssets`), `gfx.assets.ui` (`UiAtlasAsset`) | `gfx::assets` |
+| asset import | `source/assets/import/`, `source/assets/tools/` | `gfx.assets.import` (partitions); the tools `gfx_asset_cooker` (behind `gfx_add_assets()`) and `gfx_asset_shader_records` | `gfx::assets` |
 
 Rules every library follows:
 
@@ -991,7 +1013,7 @@ flowchart TB
 ```
 
 - **`gfx::physics_common`**: one enumerations file for physics and camera, 17 handle kinds (core's `Handle<Tag>`,
-  explicitly instantiated once: a toolchain workaround, §12), `PhysicsError` (capability gaps throw core's `BackendCapabilityError`),
+  explicitly instantiated once: a toolchain workaround, §13), `PhysicsError` (capability gaps throw core's `BackendCapabilityError`),
   `QueryResult<T> = std::expected<T, QueryFailure>`, and primitives whose tests are constexpr, with SIMD batches
   (frustum culling of boxes and spheres) giving the same bits as the scalar code.
 - **`gfx::camera`** depends on the primitives only; **`gfx::physics_components`** never on the camera.
@@ -1956,13 +1978,185 @@ transcendental functions are not correctly rounded, so results match the CPU's w
 about 1e-6) rather than bit for bit. The sample's street runs both paths (`--animation gpu|cpu`): the CPU's animation work falls by
 65 to 85 % ([PERFORMANCE.md §6.5](PERFORMANCE.md)); the design and each phase are in [animation-gpu-design.md](animation-gpu-design.md).
 
-## 12. Build and tests
+## 12. The asset manager
+
+One loading path for every kind of content: a typed handle requested by GUID, bytes read from cooked packs on an IO thread,
+decoded on worker threads, uploaded through a GPU sink, published at the owning thread's pump — plus the three pillars built on
+it: virtual textures, virtualized geometry and world streaming. The decisions and each phase's record are in
+[asset-manager-design.md](asset-manager-design.md); the cooked formats in [asset-formats.md](asset-formats.md); moving a library
+onto it in [asset-migration.md](asset-migration.md); the measurements in [PERFORMANCE.md](PERFORMANCE.md) §9–§12.
+
+### 12.1 Targets and modules
+
+```mermaid
+flowchart LR
+    subgraph runtime_target["gfx::assets"]
+        direction TB
+        core_module["gfx.assets.core<br/>AssetManager, handles and references,<br/>sources, GpuSink, residency"]
+        storage_module["gfx.assets.storage<br/>.gfxpack, VirtualFilesystem,<br/>IO backends, PackAssetSource"]
+        types_module["gfx.assets.types<br/>blob, shader, texture, mesh, audio,<br/>physics data, virtual texture,<br/>geometry, world"]
+        providers["gfx.assets.virtual_texture,<br/>gfx.assets.geometry, gfx.assets.world<br/>providers and the streamer"]
+        foundation["gfx.assets.foundation<br/>queues, counters, tasks, histograms"]
+    end
+    subgraph tools_target["gfx::asset_import (tools)"]
+        import_module["gfx.assets.import<br/>importers, registry, cook,<br/>cache, cooker, hot reload"]
+    end
+    subgraph bridges["bridges"]
+        graphics_bridge["gfx.assets.graphics<br/>GraphicsGpuSink"]
+        physics_bridge["gfx.assets.physics<br/>PhysicsAsset, cell activator"]
+        other_bridges["gfx.assets.animation, gfx.assets.ui"]
+    end
+    runtime_target ~~~ tools_target
+    providers --> core_module --> storage_module
+    core_module --> foundation
+    types_module --> core_module
+    import_module --> types_module
+    graphics_bridge --> core_module
+    graphics_bridge --> graphics_lib["gfx (graphics)"]
+    physics_bridge --> providers
+    physics_bridge --> physics_lib["gfx.physics"]
+    other_bridges --> core_module
+    core_module --> core_lib["gfx.core, gfx.profiler"]
+```
+
+- **Decoupled**: `gfx::assets` links core and the profiler only — no graphics, physics, animation or UI. The GPU is reached
+  through the `GpuSink` interface (`GraphicsGpuSink` in the graphics bridge; `NullGpuSink` and `SimulatedGpuSink` in tests);
+  the other libraries' content through bridges that each define an asset type. The build checks each target's imports
+  (`AssetsDecoupling.*`), and a lint checks that no other library opens files itself (`AssetMigration.*`).
+- **Cooking is a tool**: importers (stb_image, DirectXTex, KTX-Software, OpenEXR, glslang, cgltf + meshoptimizer + Draco,
+  dr_libs, stb_vorbis, opusfile, TetGen files) run only in `gfx_asset_cooker`, `gfx_add_assets()` and the hot reloader; a
+  program ships packs and the runtime reads them in place.
+
+### 12.2 A request's path
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: request (deduplicated by the source entry's word)
+    QUEUED --> READING: pump, by priority and deadline, within budgets
+    READING --> DECODING: bytes read (IO thread), decode job (worker)
+    DECODING --> UPLOADING: has a GPU part (after its hard dependencies)
+    DECODING --> READY: no GPU part
+    UPLOADING --> READY: staging copies, fence passed
+    READING --> LOAD_FAILED: read failed
+    DECODING --> LOAD_FAILED: decode or a hard dependency failed
+    UPLOADING --> LOAD_FAILED: upload failed
+    READY --> EVICTING: unreferenced, evicted (budget, shrink)
+    EVICTING --> UNLOADED: reclaimed frames later
+    QUEUED --> UNLOADED: cancelled (released before its job)
+```
+
+- **A handle is a slot and a generation**: resolving it is one load of the slot's hot word (1.7 ns); a stale handle finds
+  another generation and the type's placeholder. References count; the slot's metadata is 119 bytes.
+- **Everything is published at the owning thread's pump**: workers and the IO thread push completions to lock-free stacks;
+  the pump files them, starts loads, uploads, retires, and records the stage latencies.
+- **Reloads keep the handle**: `reload()` loads a hidden shadow slot through the same path and swaps it into the asset with
+  one release store (`AssetHotReloader` cooks changed sources into patch packs and asks for the reloads).
+
+### 12.3 The threads of a load
+
+```mermaid
+sequenceDiagram
+    participant F as frame thread
+    participant M as AssetManager
+    participant I as IO thread
+    participant W as worker threads
+    participant G as GpuSink
+    F->>M: request(guid) → reference
+    F->>M: pump(frame)
+    M->>I: dispatch: fetches (merged pack reads)
+    I->>W: bytes ready: decode job
+    W->>M: completion (lock-free stack)
+    F->>M: pump(frame + 1)
+    M->>G: upload: staging copies, submit
+    F->>M: pump(frame + n)
+    M->>F: READY (fence passed): get(reference)
+```
+
+The pump never waits: a decode job still running is finished at a later pump (`JobScheduler::try_finish`), an IO thread asleep
+is woken, and budgets (CPU, GPU, IO bytes and uploads a frame) defer what does not fit.
+
+### 12.4 Virtual textures and virtualized geometry
 
 ```mermaid
 flowchart TB
-    presets["CMakePresets.json<br/>debug / release / profile (Ninja, MSYS2 GCC 16)"] --> configure["CMakeLists.txt<br/>options GFX_BACKEND_*, GFX_PLATFORM_BACKEND_*,<br/>GFX_BUILD_PLATFORM, GFX_BUILD_UI, GFX_BUILD_UI_ATLAS_TOOLS,<br/>GFX_BUILD_PHYSICS, GFX_PHYSICS_BACKEND_BOX3D,<br/>GFX_PHYSICS_BACKEND_GPU_XPBD, GFX_PROFILER,<br/>GFX_SIMD_INSTRUCTION_SET, GFX_BUILD_EXAMPLES,<br/>GFX_BUILD_BENCHMARKS, GFX_BUILD_TESTS"]
+    subgraph gpu["the GPU, each frame"]
+        direction LR
+        draw["shaders: gfx/assets/virtual_texture.glsl,<br/>gfx/assets/geometry.glsl"]
+        feedback["feedback buffers:<br/>tiles and pages wanted"]
+        draw --> feedback
+    end
+    subgraph cpu["the providers, each frame"]
+        direction LR
+        readback["VirtualTextureFeedbackReadback<br/>(frames in flight later)"]
+        provider["VirtualTextureProvider,<br/>GeometryPageProvider"]
+        loads["loads on jobs:<br/>positional reads of the pack"]
+        readback --> provider --> loads
+    end
+    feedback --> readback
+    loads --> pools["atlas pools / page slots<br/>(uploads through the GpuSink)"]
+    provider --> tables["page table: one copy<br/>per frame in flight"]
+    pools --> draw
+    tables --> draw
+    governor["ResidencyGovernor<br/>(pressure: evict, bias)"] --> provider
+```
+
+- **Never a hole**: a virtual texture's coarsest levels (its tail) are pinned, and a tile not resident reads its finest
+  resident ancestor; a geometry's root pages are pinned, every page-table copy is closed under dependencies (a page is
+  marked valid only after the pages it depends on), and the cut rule — a cluster drawn when its group is not coarse enough
+  and its refined group is, or is not resident — gives a watertight surface for any view and any residency.
+- **Records are described once**: the GPU records of geometry are C++ layouts from which the build generates the GLSL
+  (`gfx_asset_shader_records`); the CPU's decisions are bit-identical to the shaders'.
+
+### 12.5 Worlds: cooked into cells, streamed around sources
+
+```mermaid
+flowchart LR
+    subgraph cook["cooking (gfx::asset_import)"]
+        direction TB
+        scene["scene + sidecar<br/>(scene.world)"]
+        cells["cells along a Hilbert curve:<br/>manifests, own and shared assets"]
+        pack[".gfxpack: each cell's assets<br/>in one run"]
+        scene --> cells --> pack
+    end
+    subgraph run["streaming (gfx::assets)"]
+        direction TB
+        sources["streaming sources<br/>(position, velocity, view)"]
+        policy["policy: wanted, kept, critical,<br/>keys by distance and prediction"]
+        states["cell states: REQUESTED → LOADING<br/>→ LOADED → ACTIVE → DEACTIVATING"]
+        activators["CellActivators, time-sliced<br/>(drawing, PhysicsCellActivator)"]
+        sources --> policy --> states --> activators
+    end
+    cook ~~~ run
+    pack --> states
+```
+
+- **Positions are cells and offsets** (`WorldPosition`: 64-bit cells, a float within the cell): a world can be larger than a
+  float can place; physics and drawing work relative to an origin (`PhysicsCellActivator::rebase()`).
+- **No cell entered before it is active**, at every speed of the macro runs: wanted cells load ahead of the sources
+  (prediction by velocity), activation has a per-frame budget (1 ms, predicted unit by unit), and a fast travel blocks only on
+  its minimal set of cells.
+
+### 12.6 Checked by tests, gates and runs
+
+| What | Where |
+|---|---|
+| handles, states, deduplication, cancellation, dependencies, budgets, eviction, reloads, 16-thread stress, shutdown under load, 0 allocations | `gfx_assets_tests`, `gfx_assets_allocation_tests` |
+| packs, paths, IO backends, damaged and fuzzed input | storage tests, `gfx_assets_fuzz_tests` |
+| importers' conformance, cooking determinism, caches, hot reload, licenses | `gfx_asset_import_tests`, `LicenseAudit.*` |
+| uploads, virtual-texture sampling and geometry traversal on both GPUs | `gfx_assets_graphics_tests`, `gfx_virtual_texture_gpu_tests`, `gfx_geometry_gpu_tests` |
+| watertight geometry for random views and residencies, no missing tile | `GeometryCookTest`, `VirtualTextureProviderTest` |
+| world streaming at 2–120 m/s and fast travels: no early entry, no stall, no frame allocation | `WorldStreamerTest`, `WorldSimulation.Smoke` / `.Gate` |
+| a simulated hour: no memory growth, no hitch, steady latencies | `WorldSimulation.SoakSmoke` / `.Soak` |
+| micro benchmarks against this machine's baseline (5 %) and the design's targets | `AssetBenchmark.Gate` |
+| the examples, scripted on both GPUs with validation | `AssetBasicsExample`, `VirtualTextureExample`, `VirtualGeometryExample`, `WorldStreamingExample`, `VirtualWorldExample`, `OpenWorldExample` |
+
+## 13. Build and tests
+
+```mermaid
+flowchart TB
+    presets["CMakePresets.json<br/>debug / release / profile (Ninja, MSYS2 GCC 16)"] --> configure["CMakeLists.txt<br/>options GFX_BACKEND_*, GFX_PLATFORM_BACKEND_*,<br/>GFX_BUILD_PLATFORM, GFX_BUILD_UI, GFX_BUILD_UI_ATLAS_TOOLS,<br/>GFX_BUILD_PHYSICS, GFX_PHYSICS_BACKEND_BOX3D,<br/>GFX_PHYSICS_BACKEND_GPU_XPBD, GFX_PROFILER,<br/>GFX_BUILD_ANIMATION*, GFX_BUILD_ASSETS*,<br/>GFX_SIMD_INSTRUCTION_SET, GFX_BUILD_EXAMPLES,<br/>GFX_BUILD_BENCHMARKS, GFX_BUILD_TESTS"]
     configure --> modules["cmake/: import std gate, toolchain checks,<br/>project options and toolchain workarounds,<br/>dependencies (find_package, else FetchContent),<br/>gfx_add_shaders(), gfx_add_ui_atlas(), gfx_require_decoupled(),<br/>test helpers"]
-    modules --> targets["gfx_core, gfx, gfx_platform, gfx_platform_graphics,<br/>gfx_ui, gfx_ui_platform, gfx_ui_atlas_tools,<br/>gfx_ui_atlas_builder, gfx_physics_common, gfx_camera,<br/>gfx_physics_components, gfx_physics,<br/>gfx_physics_gpu_xpbd, gfx_profiler, gfx_profiler_graphics,<br/>examples, benchmarks, tests"]
+    modules --> targets["gfx_core, gfx, gfx_platform, gfx_platform_graphics,<br/>gfx_ui, gfx_ui_platform, gfx_ui_atlas_tools,<br/>gfx_ui_atlas_builder, gfx_physics_common, gfx_camera,<br/>gfx_physics_components, gfx_physics,<br/>gfx_physics_gpu_xpbd, gfx_profiler, gfx_profiler_graphics,<br/>gfx_animation and its bridges, gfx_assets and its bridges,<br/>gfx_asset_import, examples, benchmarks, tests"]
     targets --> ctest["CTest: one test per GoogleTest case<br/>(POST_BUILD discovery), compilation-failure tests,<br/>naming check, decoupling checks, compile-out check,<br/>atlas tool runs, example and benchmark runs"]
 ```
 
@@ -1977,6 +2171,8 @@ flowchart TB
 | `tests/platform_graphics` | presentation to visible windows on every platform backend and GPU: cleared frames read back, the UI renderer drawing into the window (with the UI library), resize, minimize, frame latency, unsupported settings |
 | `tests/ui` | the atlas tools (every font format, decoder, generator and packer; reproducible bytes; the command-line tool), embedded atlases, text layout (bidi, fallbacks, shaping, breaking, the cache), the text editor, draw lists, the renderer on every GPU (shapes and text read back, text compared with the field evaluated on the CPU), the context under synthetic input (windows, widgets, tables, docking and layouts, navigation, shortcuts, the accessibility tree; drawn on every GPU), allocation counts (`operator new` replaced: none after the first frames), the platform adapter, a UI in visible windows, a UI Automation client reading the tree through AccessKit |
 | `tests/physics` | the primitives at compile time and against references, SIMD batches against the scalar code, shapes and shape queries against exact answers, GJK/EPA under random sweeps, spatial structures and broad phases against brute force, the cameras, debug drawing (meshes closed and on the surface, volumes converging), the structures' nodes covering their proxies, the world framework on a recording backend (edits in order, snapshots, the reader handshake, the error contract of every interface), integrators against analytic orbits, soft bodies with known outcomes, Box3D, the reference backend (its components replaced, its exact fall, user constraints), the GPU backend on every GPU (§8.6), the conformance suite (27 scenarios — stacks, pendulum periods, joints, friction, restitution, continuous bodies, events, triggers, queries, soft bodies, the same bits on one and four threads — on every simulating backend); the decoupling checks (link closures and imports) |
+| `tests/animation` | skeletons, clips, blending, events, skinning, graphs checked at compile time, the system on many threads (the same bits on one and eight), inverse kinematics, adaptive movement, ragdolls and active ragdolls on every physics backend, the importers on the same scenes through cgltf, ufbx and assimp, the `.gfxanim` format under damage and a fuzzer, the GPU resolver on every GPU (skinning bit-exact with the CPU, textures, pose evaluation, IK, adaptive movement and ragdolls on the GPU), allocation counts (§11.5) |
+| `tests/assets` | the asset manager (handles, states, deduplication, cancellation, dependencies, budgets, eviction, reloads, 16-thread stress, shutdown under load, allocation counts), packs and the virtual filesystem under damage and a fuzzer, the importers' conformance and the cooker's determinism, the derived-data cache, hot reload, the license audit and the bill of materials, uploads, virtual-texture sampling and geometry traversal on every GPU, watertight geometry cuts, world streaming at every speed, the file-read lint (§12.6) |
 | `tests/compilation` | code that must not compile (handle kinds that do not mix, draws on compute recorders, invalid input schemas, UI misuse such as sliders over booleans, ...) and a check that no enumerator collides with a platform macro |
 | `HeadlessExample.*` | the headless example on physical devices 0 and 1 with the validation layers: 16 frames of generations and the picture, every cell and pixel as the CPU computes them (§3.5; a missing device is skipped, label `example`) |
 | `WindowedExample.*` | the windowed example, 120 frames on each platform backend with the validation layers (label `example`) |
@@ -1984,6 +2180,9 @@ flowchart TB
 | `PhysicsSandbox.*` | the physics sandbox's scripted runs, one with each physics backend, and its tour of every preset on every physics backend, with the validation layers (§9.4, label `example`) |
 | `PhysicsComparison.*` | the physics comparison on a small pile, 120 frames with Box3D and the GPU backend side by side, and the GPU backend's world alone (`--single`) on a small pyramid in real time, with the validation layers (label `example`) |
 | `PhysicsBenchmark.*` | a smoke run of the physics benchmark at 1 % of its scenes (label `example`); the whole benchmark only with `GFX_RUN_BENCHMARKS=1` (label `benchmark`) |
+| `AnimationExample.*` | the animation example's park on Box3D and the reference backend, and its street at 240 steps a second with the animation on the CPU and on the GPU, scripted, with the validation layers (label `example`) |
+| `Asset*Example.*`, `Virtual*Example.*`, `WorldStreamingExample.*`, `OpenWorldExample.*` | the six asset-manager examples, scripted on physical devices 0 and 1 with the validation layers (label `example`) |
+| `WorldSimulation.*`, `AssetBenchmark.*` | the world simulation's smoke runs (scenarios and a two-minute soak) and the micro benchmarks' smoke runs (label `example`); the gates — the micro benchmarks against this machine's baseline, the world simulation against the targets, the hour soak — only with `GFX_RUN_BENCHMARKS=1` (label `benchmark`) |
 | `UiEditorExample.*` | the UI editor example on each platform backend with the validation layers: five cycles of a synthetic mouse sweep at a fixed time step, no allocation in the UI's frames and its renderer in the last two (label `example`) |
 
 Toolchain workarounds the build applies (each with a detector test): `--allow-multiple-definition`

@@ -731,6 +731,52 @@ TEST(GeometryCookTest, DamagedHeadsPagesAndFootersAreFoundOrWalkedSafely)
     EXPECT_GT(accepted, 50U) << "some damage lands where parse() cannot tell (sphere bits, page bytes)";
 }
 
+TEST(GeometryCookTest, DamagedHeadsAreRecoveredFromTheFooterUnlessItIsDamagedToo)
+{
+    const TestMesh mesh = torus(40, 20);
+    const std::array sources{mesh.source()};
+    const Cooked cooked = cook(sources, SMALL);
+    ASSERT_TRUE(cooked.view.valid());
+    const std::vector<std::byte>& head = cooked.geometry.head;
+    const std::vector<std::byte>& pages = cooked.geometry.pages;
+
+    // A head damaged where parse() tells (its magic): the footer gives the head back, byte for byte, and it parses.
+    std::vector<std::byte> damaged = head;
+    damaged[0] ^= std::byte{0x5A};
+    ASSERT_FALSE(GeometryView::parse(damaged));
+    MemoryGeometryPageReader reader{pages};
+    const std::expected<std::vector<std::byte>, AssetError> recovered = recover_geometry_head(reader, pages.size());
+    ASSERT_TRUE(recovered) << recovered.error().message;
+    EXPECT_EQ(*recovered, head);
+    const std::expected<GeometryView, AssetError> view = GeometryView::parse(*recovered);
+    ASSERT_TRUE(view) << view.error().message;
+    EXPECT_TRUE(validate_geometry(*view, reader).empty());
+
+    // A damaged footer, trailer or size, or page data cut short: refused, never a wrong head.
+    const auto recover_damaged = [&](std::size_t at, std::uint64_t size) {
+        std::vector<std::byte> data = pages;
+        if (at < data.size())
+        {
+            data[at] ^= std::byte{0x21};
+        }
+        MemoryGeometryPageReader damaged_reader{data};
+        return recover_geometry_head(damaged_reader, size);
+    };
+    const std::size_t footer = static_cast<std::size_t>(cooked.view.footer_offset());
+    for (const std::size_t at : {footer, footer + head.size() / 2, footer + head.size() - 1})
+    {
+        EXPECT_FALSE(recover_damaged(at, pages.size())) << "footer byte " << at - footer;
+    }
+    for (std::size_t at = pages.size() - GEOMETRY_TRAILER_BYTES; at < pages.size(); ++at)
+    {
+        const std::expected<std::vector<std::byte>, AssetError> answer = recover_damaged(at, pages.size());
+        EXPECT_TRUE(!answer || *answer == head) << "trailer byte " << at - (pages.size() - GEOMETRY_TRAILER_BYTES);
+    }
+    EXPECT_FALSE(recover_damaged(pages.size(), pages.size() - 1));
+    EXPECT_FALSE(recover_damaged(pages.size(), pages.size() + 1));
+    EXPECT_FALSE(recover_damaged(pages.size(), GEOMETRY_TRAILER_BYTES - 1));
+}
+
 // ================================================================================================= Export
 
 TEST(GeometryCookTest, ExportedCutsAreReadBackByTheGltfImporter)
