@@ -90,4 +90,55 @@ TEST(JobSchedulerTest, ReservedStartedWorkRunsAndFinishesInAnyOrder)
     }
 }
 
+TEST(JobSchedulerTest, TryFinishReturnsAtOnceWhileTheWorkRuns)
+{
+    // A job held by a flag: try_finish() is false (and runs nothing) until it returns, then true once; a job that throws
+    // rethrows from try_finish(). The base class finishes at once.
+    ThreadJobScheduler scheduler{2};
+    std::atomic<bool> release{false};
+    std::atomic<bool> done{false};
+    const JobTicket ticket = scheduler.start([&] {
+        while (!release.load())
+        {
+            std::this_thread::yield();
+        }
+        done.store(true);
+    });
+    for (int attempt = 0; attempt < 100; ++attempt)
+    {
+        EXPECT_FALSE(scheduler.try_finish(ticket));
+    }
+    release.store(true);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    bool finished = false;
+    while (!finished && std::chrono::steady_clock::now() < limit)
+    {
+        finished = scheduler.try_finish(ticket);
+    }
+    EXPECT_TRUE(finished);
+    EXPECT_TRUE(done.load());
+    EXPECT_TRUE(scheduler.try_finish(ticket)) << "a finished ticket is finished";
+
+    const JobTicket failing = scheduler.start([] { throw std::runtime_error{"failed"}; });
+    bool thrown = false;
+    const auto failing_limit = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!thrown && std::chrono::steady_clock::now() < failing_limit)
+    {
+        try
+        {
+            static_cast<void>(scheduler.try_finish(failing));
+        }
+        catch (const std::runtime_error&)
+        {
+            thrown = true;
+        }
+    }
+    EXPECT_TRUE(thrown);
+
+    InlineJobScheduler inline_scheduler;
+    bool ran = false;
+    EXPECT_TRUE(inline_scheduler.try_finish(inline_scheduler.start([&ran] { ran = true; })));
+    EXPECT_TRUE(ran);
+}
+
 } // namespace

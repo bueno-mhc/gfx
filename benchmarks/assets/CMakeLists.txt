@@ -23,6 +23,20 @@ if(TARGET gfx_asset_import)
     gfx_deploy_runtime_dependencies(gfx_geometry_benchmark)
 endif()
 
+# Virtual-texture tile and virtualized-geometry page latency at a paced frame rate (AM10.2): a virtual texture and a
+# geometry cooked into packs on disk, streamed back by both providers over a simulated GPU (or a GPU with --device) while a
+# camera flies over them at 60 frames a second in real time: gfx_streaming_latency [--seconds <s>] [--device <index>] ...
+# (streaming_latency.cpp lists its options; results in PERFORMANCE.md).
+if(TARGET gfx_asset_import)
+    add_executable(gfx_streaming_latency streaming_latency.cpp)
+    target_link_libraries(gfx_streaming_latency PRIVATE gfx::asset_import gfx::project_options)
+    if(TARGET gfx_assets_graphics)
+        target_link_libraries(gfx_streaming_latency PRIVATE gfx::assets_graphics)
+        target_compile_definitions(gfx_streaming_latency PRIVATE GFX_STREAMING_LATENCY_GPU)
+    endif()
+    gfx_deploy_runtime_dependencies(gfx_streaming_latency)
+endif()
+
 # World streaming end to end (AM8.3): a seeded world written into a pack on disk, streamed back by an AssetManager and a
 # WorldStreamer while a source walks at each speed and fast-travels, 60 frames a second in real time (world_simulation.cpp
 # lists its options); exit 1 when a source entered a cell before it was ACTIVE. With the physics bridge, --physics adds the
@@ -47,6 +61,13 @@ if(GFX_BUILD_TESTS)
                  COMMAND gfx_geometry_benchmark --triangles 20000 --repetitions 2 --threads 4
                          --directory ${CMAKE_CURRENT_BINARY_DIR}/geometry_benchmark_data)
         set_tests_properties(AssetBenchmark.GeometrySmoke PROPERTIES LABELS example)
+    endif()
+    if(TARGET gfx_streaming_latency)
+        # Small content, two short flights (no timing judged).
+        add_test(NAME AssetBenchmark.StreamingLatencySmoke
+                 COMMAND gfx_streaming_latency --seconds 2 --texture-size 1024 --triangles 20000 --speeds 30 --no-cuts
+                         --directory ${CMAKE_CURRENT_BINARY_DIR}/streaming_latency_data)
+        set_tests_properties(AssetBenchmark.StreamingLatencySmoke PROPERTIES LABELS example)
     endif()
     # A small world streamed at a walk and a run, and two fast travels: no cell entered before it is ACTIVE.
     set(_gfx_world_simulation_arguments --cells 24 --cell-size 32 --seconds 2 --speeds 6,60 --fast-travels 2

@@ -2807,3 +2807,96 @@ then, and the readers started on an asset still loading. The manager was not at 
 same: "a value neither version"). The test now waits by time (`pump_until_time()`) and asserts READY; with the wait cut back to
 one pump it fails the same way five times in five (placeholder, DECODING or READING, first read), and as fixed it passed 480 runs
 in 12 parallel processes. The asset tests (114) pass in both builds after the fix.
+
+### AM10.2 as built
+
+**Every §12 target measured** (Release, i9-14900HX, Micron NVMe, RTX 5060 Laptop and Intel UHD; medians of repeated runs; the
+commands are in `PERFORMANCE.md` §12):
+
+| Metric | Target | Measured |
+|---|---|---|
+| resolve, uncontended / 16 threads p99 | ≤ 5 ns / ≤ 15 ns | 1.73 ns (2.83 over 100k random handles) / 6.6 ns (p99.9 12.1) |
+| submit cached or deduplicated / new batched | ≤ 200 ns / ≤ 1 µs | 62 ns / 95 ns a request |
+| heap allocations per steady-state frame | 0 | **0** on the frame's thread in every world-simulation scenario (780 counted frames each); other threads: one per cell loaded (below) |
+| `pump()` at 100k live assets, ~1 000 completions/s | ≤ 0.2 ms | 7.3 µs inline / 12.9 µs with the whole pipeline (17 loads a frame); world simulation: pumps of a frame p99 ≤ 0.18 ms, worst 0.26 ms |
+| IO throughput (128 KiB, QD ≥ 8) | ≥ 90 % | 99–100 % at 16 and 32 in flight (both backends; the manager keeps 32 or more), 65–69 % at 8; 91 % random at 32 (a quiet drive) |
+| zstd decompression scaling to 6 workers | ≥ 80 % | **84–86 %** (the processor alone, a register-only loop: 92 %) |
+| VT tile / geometry page latency at 60 Hz | p50 ≤ 3, p99 ≤ 8 frames | tiles p50 1–3, p99 3–6; pages p50 1–4, p99 4–7 (simulated GPU, RTX 5060, Intel UHD) |
+| cell request → LOADED | p99 ≤ 250 ms | p99 33–82 ms (p50 33–49) |
+| activation main-thread cost | ≤ 1.0 ms a frame | at most 1.00 ms (the budget; 0.99–1.00 at 120 m/s and in fast travels) |
+| frames stalled > 1 ms by the manager | 0 | 0 in every scenario |
+| metadata per asset | ≤ 128 B | 119.1 B (AM10.1) |
+
+**Bottlenecks found and fixed** (before → after, same runs):
+
+1. **The frame's thread allocated for every cell it requested.** The streamer built a `std::vector<Bundle>` per request and
+   `request_bundle()` a vector of references per bundle: gdb counted 150 such allocations in one world-simulation run (75 of
+   each), plus their releases. Now `AssetManager::request_bundle(guids, Bundle&, …)` fills a bundle in place — the new members
+   taken before the old ones are released, so an asset in both stays referenced — and `Bundle::reserve()` sizes it; the
+   streamer's cell records keep their bundles (cleared, never freed), made with room for the world's largest manifest (twice:
+   a bundle asked again at a more urgent priority holds the old and the new members a moment). The world simulation's hook
+   (`--check-allocations`) now counts **0** allocations on the frame's thread in every scenario. What other threads allocate —
+   3 to 250 a scenario, about one per cell loaded — is each manifest's decoded copy (`WorldCellAsset::decode`), the asset's own
+   storage, not work a frame repeats.
+2. **A pump could run other assets' decoding.** A decoding job pushes its completion just before it returns; the pump finished
+   its ticket with `JobScheduler::finish()`, which, when the job had not returned yet, runs queued jobs on the calling thread
+   while it waits — the pump then decoded other assets. New `JobScheduler::try_finish(ticket)` (core; `ThreadJobScheduler`:
+   true when the work is done, false at once otherwise, nothing run; default: finish(), true): the pump keeps the tickets not
+   done (`unfinished_tickets`, reserved) and finishes them at a later pump; the manager reserves twice its loads in flight in the
+   scheduler. Pumps of a frame, fast travels: p99 0.220 → 0.030–0.068 ms, worst 0.316 → 0.067–0.261 ms; updates at 120 m/s
+   p50 0.074 → 0.013–0.029 ms.
+3. **The providers started half their loads.** `update()` processed completed reads, started loads, then uploaded: a read
+   waiting for its upload held its load slot through the start, so only the slots freed by the previous update's uploads could
+   start (half the loads in flight, frame after frame). Now the reads completed since the last update are uploaded first, then
+   loads start, then reads completed meanwhile are uploaded with what the update's budget has left (`upload_used` counts both
+   uploads against `upload_bytes_per_frame`). Both providers.
+4. **Geometry pages took 9 frames at p99.** A view's first wants are many — fine pages and every parent they depend on — and
+   16 loads a frame (32 in flight) let them trickle in: pages p50 5, p99 9 frames at 10 m/s (simulated GPU). The geometry
+   provider's defaults are now **64 loads a frame, 64 in flight** (`GeometryPageProviderDescription`; 64 load buffers of a slot
+   each): pages p50 1–4, p99 4–7 frames (Intel UHD 5–6), tiles unchanged. 32/32 gave p99 7. The texture provider's 16/32 already met the target (tiles p99 1–3).
+5. **The activation budget was crossed by one unit.** `ActivationBudget::expired()` answered whether the deadline had passed,
+   so the unit that crossed it ran whole: 1.004 ms at 120 m/s, 1.284 ms during fast travels. It now predicts: expired when now +
+   the longest unit seen since the budget began would pass the deadline (the first unit always runs: every kind makes progress
+   each update). Fast travels that block (`blocking_fast_travel`) have no budget — their frames are a loading screen's — and no
+   longer count in `maximum_activation_time`. Worst update since: at most 1.00 ms in three runs (0.99–1.00 at 120 m/s and in fast travels). The slicing test
+   now requires at most 4 units of 200 µs in a 1 ms budget (5 ran before: a mutation without the prediction fails it).
+6. **Latencies included the loading screen's.** `WorldStreamer::clear_latencies()` (new) empties the request → LOADED / ACTIVE
+   histograms; the world simulation calls it after its loading screen, whose unpaced burst (up to 420 ms when the drive was
+   slow) had put p99 at 753 ms for a 6 m/s walk. Request → LOADED is now p99 33–82 ms at every speed.
+
+**Not a bottleneck of the asset manager: the Intel driver's submissions while the workstation is locked.** With the Intel UHD
+and the screen locked (LogonUI running), the providers' updates took up to 0.5 s a few times a second: gdb samples put the
+thread in `vkQueueSubmit2` → `NtGdiDdDDISubmitCommand` inside the Intel driver (8 of 30 samples), under
+`GraphicsGpuSink::submit()`. The RTX 5060 never blocked there in the same state; latencies in frames on the Intel UHD still met
+the target (pages p99 5). An application whose GPU driver blocks submissions would submit the sink's copies from its render
+thread (follow-up: a sink that submits on its own thread).
+
+**Added for the measurements**: `gfx_streaming_latency` (benchmarks/assets: a virtual texture and a geometry field flown over at
+10/30/120 m/s and with cuts, on the simulated sink or a GPU; options `--loads-per-frame`, `--loads-in-flight`, `--device`,
+`--speeds`, `--seconds`; CTest `AssetBenchmark.StreamingLatencySmoke`); in `gfx_world_simulation` an allocation hook
+(`--check-allocations`, `--warm-up`), the manager's own time a frame and its stalls (`--stall-ms`), and **profiler traces**
+(`--trace <dir>`, builds with the profiler); profiler scopes "World: update / policy / cell states / requests / activation" and
+counters "World: cells loading / active" in the streamer; `decompress_scaling` and `compute_scaling` (the processor's own) in
+`gfx_asset_benchmark`.
+
+**What the traces show** (`--trace`, the profile build, two pumps a frame): on the frame's thread the streamer's update is
+0.006–0.048 ms a frame on average, p99 0.02–0.26 ms (1.0 ms in fast travels: its activation, which has the budget), of which
+activation is nearly all at speed; policy, cell states and requests stay under 0.03 ms. The manager's pumps are 0.002–0.006 ms
+a frame on average and nearly all of a pump is `Assets: dispatch`. Reads (`Assets: fetch`, the IO thread, 0.3–0.4 ms a call
+with its waits) and decoding (`Assets: decode`, worker threads, 0.13–0.24 ms a call) stay off the frame's thread. The longest
+dispatches (0.15–0.43 ms, a few a scenario) start one load or a few: probes around each step of a load's start measured
+locating, records, dependencies and payloads under 1 µs each and the rest in `notify_one()` waking the sleeping IO thread
+(9.6 µs at the median, up to 180–216 µs). A test program measured the same wake through `WakeByAddressSingle`: 1.2–1.7 µs on
+average with the same rare 50–300 µs outliers as `std::atomic::notify_one` — the operating system's wake-up path, not
+libstdc++'s; nothing to replace (the probes were removed).
+
+Deviations from the plan, for validation:
+
+1. **The IO target is met at the manager's queue depth, not at 8.** As in AM1: at 8 reads of 128 KiB in flight the drive is
+   not saturated (65–69 %; 1 MiB in flight is less than its bandwidth × latency); at 16 and 32 it is (99–100 %), and the
+   manager keeps 32 or more (the pack source's 256 fetches, merged reads). Runs right after one another vary from 47 to 100 %
+   at the same depth while the drive does its own work after each 2 GiB write; the numbers above are a quiet run's.
+2. **The geometry provider's defaults changed** (16/32 → 64/64): an application that sized its memory by them gets 64 load
+   buffers of a slot each (1 MiB with 16 KiB slots).
+3. **`maximum_activation_time` leaves blocking fast travels out** (they have no budget).
+4. **The Intel submissions while locked are recorded, not worked around** (above).

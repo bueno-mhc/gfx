@@ -90,10 +90,22 @@ public:
     {
     }
 
-    /// @brief Whether the time is up.
+    /// @brief Whether the time is up, or so nearly that one more unit of work would end past the deadline: callers ask
+    ///        between units, so the longest interval between two calls so far is taken as the next unit's length (the
+    ///        streamer asks between activators too). A budget is used on the streamer's thread only.
     [[nodiscard]] auto expired() const noexcept -> bool
     {
-        return m_deadline != std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= m_deadline;
+        if (m_deadline == std::chrono::steady_clock::time_point::max())
+        {
+            return false;
+        }
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        if (m_last_check != std::chrono::steady_clock::time_point{})
+        {
+            m_longest_unit = std::max(m_longest_unit, now - m_last_check);
+        }
+        m_last_check = now;
+        return now + m_longest_unit >= m_deadline;
     }
 
     /// @brief The time left (zero once expired; a very long time without a deadline).
@@ -101,6 +113,8 @@ public:
 
 private:
     std::chrono::steady_clock::time_point m_deadline{};
+    mutable std::chrono::steady_clock::time_point m_last_check{};        ///< The last call of expired().
+    mutable std::chrono::steady_clock::duration m_longest_unit{};        ///< The longest interval between two calls.
 };
 
 /// @brief Turns loaded cells into live ones (drawing, collision, sound) and back, a slice at a time.
@@ -164,6 +178,10 @@ struct WorldStreamerDescription
     float minimum_radius_factor = WORLD_MINIMUM_RADIUS_FACTOR; ///< The memory guard's lowest factor on the radii.
     std::uint32_t relax_updates = WORLD_RELAX_UPDATES;  ///< Quiet updates before the guard raises the factor again.
     std::uint32_t retry_updates = WORLD_RETRY_UPDATES;  ///< Updates before a cell whose manifest failed is requested again.
+    /// Cell records made at construction, each with room for the world's largest manifest (one variant): streaming allocates
+    /// nothing while it holds no more cells at once (0: the cells of the square around one source's unload circle,
+    /// (⌈2 × unload_radius / cell size⌉ + 2)²). More are made as needed.
+    std::uint32_t reserved_cells = 0;
 };
 
 /// @brief What a streamer did and does.
@@ -181,7 +199,8 @@ struct WorldStreamerStatistics
     std::uint64_t prefetch_hits = 0;              ///< Prefetched cells a source then came within its load radius of.
     std::uint64_t entered_not_ready = 0;          ///< Times a source entered a cell that was not ACTIVE.
     std::chrono::nanoseconds activation_time{};   ///< Activation and deactivation time in the last update.
-    std::chrono::nanoseconds maximum_activation_time{}; ///< The most of any update.
+    std::chrono::nanoseconds maximum_activation_time{}; ///< The most of any update with a budget (a blocking fast travel's
+                                                        ///< have none: their frames are a loading screen's).
     float radius_factor = 1.0F;                   ///< The memory guard's factor on the radii.
     LatencySummary to_loaded{};                   ///< Request → LOADED.
     LatencySummary to_active{};                   ///< Request → ACTIVE.
@@ -253,6 +272,10 @@ public:
 
     /// @brief What it did and does.
     [[nodiscard]] auto statistics() const noexcept -> WorldStreamerStatistics;
+
+    /// @brief Starts the latencies (request → LOADED, → ACTIVE) again: e.g. once a loading screen is over, so that they
+    ///        describe streaming while the sources move.
+    void clear_latencies() noexcept;
 
     [[nodiscard]] auto residency_name() const noexcept -> std::string_view override;
     /// @brief 0: the manager accounts the cells' assets.

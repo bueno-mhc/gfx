@@ -342,10 +342,16 @@ public:
         return m_references.size();
     }
 
-    /// @brief Releases every member.
+    /// @brief Releases every member; its storage is kept for request_bundle() into it.
     void clear() noexcept
     {
         m_references.clear();
+    }
+
+    /// @brief Room for @p count members: request_bundle() into it allocates nothing while its old and new members fit.
+    void reserve(std::size_t count)
+    {
+        m_references.reserve(count);
     }
 
 private:
@@ -455,6 +461,14 @@ public:
     [[nodiscard]] auto request_bundle(std::span<const AssetGuid> guids,
                                       RequestPriority priority = RequestPriority::NORMAL,
                                       std::uint32_t variant = 0) -> Bundle;
+
+    /// @brief As above, into @p bundle: its members are replaced — the new ones taken before the old ones are released, so an
+    ///        asset in both stays referenced throughout — and its storage is kept: no allocation once it has room for its old
+    ///        members and the new ones (a bundle cleared, or asked again for the same GUIDs, needs twice their count).
+    void request_bundle(std::span<const AssetGuid> guids,
+                        Bundle& bundle,
+                        RequestPriority priority = RequestPriority::NORMAL,
+                        std::uint32_t variant = 0);
 
     /// @brief How far @p bundle is. Any thread.
     [[nodiscard]] auto progress(const Bundle& bundle) const noexcept -> BundleProgress;

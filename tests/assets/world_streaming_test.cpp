@@ -623,8 +623,9 @@ TEST(WorldStreamerTest, ActivationIsSlicedWithinItsBudgetAndProgressesEveryUpdat
     std::uint64_t frame = 0;
     const AssetReference<WorldAsset> world = load_world(*manager, test_world.guid, frame);
 
-    // Ten units of 200 µs a cell, 1 ms an update: at most 6 units an update (the unit that crosses the deadline included), every
-    // cell over several updates.
+    // Ten units of 200 µs a cell, 1 ms an update: at most 4 units an update (after the fourth, a fifth as long as the longest
+    // so far would end at the deadline: the budget counts as expired), every cell over several updates; the latencies start
+    // again when cleared.
     {
         RecordingActivator activator{*manager};
         activator.activation_slices = 10;
@@ -647,11 +648,16 @@ TEST(WorldStreamerTest, ActivationIsSlicedWithinItsBudgetAndProgressesEveryUpdat
             stalled = stalled || (waiting && activator.calls == 0);
         }
         EXPECT_EQ(active_cells(streamer), cells_within(streamer, 96.0, 96.0, 64.0));
-        EXPECT_LE(most_calls, 6U);
+        EXPECT_LE(most_calls, 4U) << "a unit started that would cross the deadline";
         EXPECT_FALSE(stalled) << "an update with LOADED cells and no activation";
         EXPECT_EQ(activator.spread, activator.activations) << "a cell activated within one update";
         EXPECT_GE(streamer.statistics().maximum_activation_time, std::chrono::microseconds{200});
         EXPECT_TRUE(activator.problems.empty()) << activator.problems.front();
+        EXPECT_GT(streamer.statistics().to_loaded.count, 0U);
+        EXPECT_GT(streamer.statistics().to_active.count, 0U);
+        streamer.clear_latencies();
+        EXPECT_EQ(streamer.statistics().to_loaded.count, 0U);
+        EXPECT_EQ(streamer.statistics().to_active.count, 0U);
         streamer.deactivate_all();
     }
 

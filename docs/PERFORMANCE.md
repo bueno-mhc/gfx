@@ -1,7 +1,7 @@
 # Performance of the physics backends (and of the asset manager's streaming)
 
 [§9](#9-virtualized-geometry-asset-manager-am74-2026-12-06) records the asset manager's virtualized geometry: its formats,
-codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
+codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end; [§12](#12-the-asset-managers-targets-am102-2026-12-16) every target the asset manager was given, measured. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
 steps worlds against Box3D, where a step's time goes, and the optimizations that changed it. The decisions and each phase's
 full record are in [profiler-performance-design.md](profiler-performance-design.md) (phases PF0–PF6); the profiler that
 measured everything is described in the [README](../README.md#profiler) and in [architecture.md](architecture.md#10-the-profiler-and-the-physics-benchmark).
@@ -739,4 +739,83 @@ SPIRV-Tools and a loader), then reconfigure:
 
 ```bash
 pacman -S --needed mingw-w64-clang-x86_64-vulkan-validation-layers
+```
+
+## 12. The asset manager's targets (AM10.2, 2026-12-16)
+
+The asset manager's design ([asset-manager-design.md](asset-manager-design.md) §12) set eleven targets; AM10.2 measured each
+and fixed what missed (the record, with before and after, is the design's "AM10.2 as built"). Release, i9-14900HX, Micron NVMe,
+RTX 5060 Laptop and Intel UHD; medians of repeated runs.
+
+| Metric | Target | Measured | Measured with |
+|---|---|---|---|
+| resolve, uncontended / 16 threads p99 | ≤ 5 ns / ≤ 15 ns | 1.73 ns / 6.6 ns | `gfx_asset_benchmark` |
+| submit cached or deduplicated / new batched | ≤ 200 ns / ≤ 1 µs | 62 ns / 95 ns | `gfx_asset_benchmark` |
+| heap allocations per steady-state frame | 0 | 0 | `gfx_world_simulation --check-allocations` |
+| `pump()` at 100k live assets, ~1 000 completions/s | ≤ 0.2 ms | 7.3 µs inline, 12.9 µs whole pipeline | `gfx_asset_benchmark` |
+| IO throughput (128 KiB reads, QD ≥ 8) | ≥ 90 % | 99–100 % at 16 and 32 in flight (65–69 % at 8; the manager keeps 32+) | `gfx_asset_io_benchmark` |
+| zstd decompression scaling to 6 workers | ≥ 80 % | 84–86 % | `gfx_asset_benchmark` |
+| VT tile / geometry page latency at 60 Hz | p50 ≤ 3, p99 ≤ 8 frames | tiles p50 1–3, p99 3–6; pages p50 1–4, p99 4–7 | `gfx_streaming_latency` |
+| cell request → LOADED | p99 ≤ 250 ms | 33–82 ms | `gfx_world_simulation --pumps 2` |
+| activation cost | ≤ 1.0 ms a frame | ≤ 1.00 ms | `gfx_world_simulation` |
+| frames stalled > 1 ms by the manager | 0 | 0 | `gfx_world_simulation` |
+| metadata per asset | ≤ 128 B | 119.1 B | `gfx_asset_benchmark` |
+
+**World streaming** (`gfx_world_simulation --pumps 2 --check-allocations`: the 48 × 48-cell world of §10, a source walking at
+2/6/30/120 m/s, then four fast travels, 15 s each at 60 frames a second; latencies after the loading screen):
+
+| Scenario | Entered not ready | Initial load ms | Late frames | Hitches | Worst frame ms | Update p50 / p99 ms | Activation max ms | Request → LOADED p50 / p99 ms | → ACTIVE p50 / p99 ms | Cells/s | MB/s | Prefetch hits | Colliders | Physics step p99 ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| walk 2 m/s | 0 | 30.1 | 0 | 0 | 0.19 | 0.004 / 0.043 | 0.138 | 33.03 / 33.03 | 33.03 / 33.03 | 0.2 | 0.0 | 3 of 3 | 0 | 0.000 |
+| walk 6 m/s | 0 | 26.7 | 0 | 0 | 0.19 | 0.005 / 0.137 | 0.652 | 33.03 / 33.03 | 33.03 / 33.03 | 0.9 | 0.1 | 11 of 13 | 0 | 0.000 |
+| walk 30 m/s | 0 | 12.1 | 0 | 0 | 0.79 | 0.004 / 0.143 | 0.771 | 33.03 / 49.28 | 33.03 / 49.28 | 4.7 | 0.7 | 63 of 71 | 0 | 0.000 |
+| walk 120 m/s | 0 | 11.7 | 0 | 0 | 1.06 | 0.016 / 0.266 | 1.000 | 33.03 / 49.28 | 33.03 / 66.06 | 18.9 | 2.9 | 252 of 285 | 0 | 0.000 |
+| 4 fast travels | 0 | 12.2 | 0 | 0 | 1.28 | 0.004 / 1.039 | 0.999 | 49.28 / 81.79 | 51.38 / 81.79 | 19.2 | 3.0 | 8 of 15 | 0 | 0.000 |
+
+| Scenario | Pumps a frame p99 / worst ms | Frames stalled > 1 ms by the manager | Steady-state frames | of them allocating (main thread) | Allocations on the main thread / other threads |
+|---|---|---|---|---|---|
+| walk 2 m/s | 0.004 / 0.177 | 0 | 780 | 0 | 0 / 3 |
+| walk 6 m/s | 0.037 / 0.179 | 0 | 780 | 0 | 0 / 12 |
+| walk 30 m/s | 0.016 / 0.023 | 0 | 780 | 0 | 0 / 56 |
+| walk 120 m/s | 0.022 / 0.039 | 0 | 780 | 0 | 0 / 219 |
+| 4 fast travels | 0.030 / 0.067 | 0 | 780 | 0 | 0 / 250 |
+
+The allocations on other threads — about one per cell loaded — are each manifest's decoded copy (the asset's own storage).
+
+**Streaming latency** (`gfx_streaming_latency`: an 8192² virtual texture over 4 096 m and a field of 7 225 instances of four
+250 000-triangle meshes, flown over at 10, 30 and 120 m/s and with cuts every 3 s, 20 s each, 60 frames a second; frames from the
+first feedback naming a tile or page to its upload — a renderer adds its frames in flight):
+
+| Sink | Scenario | Tile p50 / p95 / p99 frames | Page p50 / p95 / p99 frames | Texture update p50 / p99 / max ms | Geometry update p50 / p99 / max ms |
+|---|---|---|---|---|---|
+| simulated | flight 10 m/s | 1 / 3 / 3 | 3 / 4 / 4 | 0.056 / 0.112 / 0.144 | 0.021 / 0.113 / 2.078 |
+| simulated | flight 30 m/s | 1 / 3 / 3 | 1 / 4 / 4 | 0.057 / 0.099 / 0.134 | 0.023 / 0.086 / 1.615 |
+| simulated | flight 120 m/s | 1 / 1 / 3 | 1 / 3 / 4 | 0.063 / 0.130 / 0.206 | 0.048 / 0.173 / 0.784 |
+| simulated | cuts every 3 s, 30 m/s | 1 / 3 / 3 | 1 / 4 / 4 | 0.059 / 0.117 / 0.192 | 0.031 / 0.112 / 0.740 |
+| RTX 5060 | flight 10 m/s | 3 / 4 / 4 | 4 / 6 / 7 | 0.062 / 0.191 / 0.284 | 0.038 / 0.193 / 1.329 |
+| RTX 5060 | flight 30 m/s | 1 / 3 / 3 | 1 / 4 / 4 | 0.061 / 0.188 / 0.368 | 0.041 / 0.208 / 1.332 |
+| RTX 5060 | flight 120 m/s | 1 / 1 / 3 | 1 / 3 / 4 | 0.070 / 0.175 / 0.274 | 0.048 / 0.252 / 0.594 |
+| RTX 5060 | cuts every 3 s, 30 m/s | 1 / 3 / 3 | 1 / 4 / 4 | 0.060 / 0.185 / 0.265 | 0.035 / 0.256 / 0.571 |
+| Intel UHD (locked) | flight 10 m/s | 1 / 4 / 4 | 4 / 6 / 6 | 0.056 / 0.186 / 388.827 | 0.033 / 0.258 / 441.443 |
+| Intel UHD (locked) | flight 30 m/s | 1 / 3 / 3 | 1 / 5 / 5 | 0.057 / 0.295 / 460.188 | 0.041 / 0.409 / 512.678 |
+| Intel UHD (locked) | flight 120 m/s | 1 / 1 / 3 | 1 / 4 / 5 | 0.037 / 0.198 / 500.842 | 0.039 / 0.260 / 463.413 |
+| Intel UHD (locked) | cuts every 3 s, 30 m/s | 1 / 4 / 6 | 1 / 4 / 6 | 0.026 / 0.370 / 468.575 | 0.022 / 0.203 / 510.587 |
+
+The geometry provider's loads were 16 a frame, 32 in flight until AM10.2: pages p50 5, p99 9 frames at 10 m/s. On the Intel UHD
+with the workstation locked, the driver's kernel submission blocked the updates up to 0.5 s a few times a second (the RTX 5060
+never did; the latencies in frames held). The geometry update's rare maxima grew with its loads (0.6–2.1 ms on the simulated
+GPU and the RTX 5060, against 0.3–0.4 ms at 16 a frame); its p99 stays at 0.09–0.26 ms.
+
+**Decompression** (`gfx_asset_benchmark`, a 128 KiB chunk per thread, zstd level 3, a context per thread): 1.76–1.81 GiB/s on one
+thread, 9.06–9.24 GiB/s on six — 84–86 % of six times one; `compute_scaling` (a register-only loop) reaches 92 %: the rest of the
+loss is the processor's clock with more cores busy, not the decoder.
+
+Reproducing (Release; the profile preset for `--trace`):
+
+```powershell
+build\release\benchmarks\assets\gfx_asset_benchmark.exe --benchmark_repetitions=5 --benchmark_report_aggregates_only=true
+build\release\benchmarks\assets\gfx_asset_io_benchmark.exe --size 2048
+build\release\benchmarks\assets\gfx_streaming_latency.exe [--device 0|1] [--speeds 10,30,120] [--loads-per-frame n] [--loads-in-flight n]
+build\release\benchmarks\assets\gfx_world_simulation.exe --pumps 2 --check-allocations [--report <file.md>]
+build\profile\benchmarks\assets\gfx_world_simulation.exe --pumps 2 --trace <directory>
 ```

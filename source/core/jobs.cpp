@@ -37,6 +37,13 @@ JobScheduler::finish(JobTicket /*ticket*/)
 {
 }
 
+auto
+JobScheduler::try_finish(JobTicket ticket) -> bool
+{
+    finish(ticket);
+    return true;
+}
+
 void
 JobScheduler::reserve(std::uint32_t /*started*/)
 {
@@ -374,6 +381,35 @@ ThreadJobScheduler::finish(JobTicket ticket)
     {
         std::rethrow_exception(failure);
     }
+}
+
+auto
+ThreadJobScheduler::try_finish(JobTicket ticket) -> bool
+{
+    // Done: its slot freed (what it threw rethrown); not done: nothing run, false.
+    if (ticket.generation == 0)
+    {
+        return true;
+    }
+    State& state = *m_state;
+    std::unique_lock lock{state.mutex};
+    if (state.started[ticket.slot].generation != ticket.generation)
+    {
+        return true;
+    }
+    if (!state.started[ticket.slot].done)
+    {
+        return false;
+    }
+    const std::exception_ptr failure = std::exchange(state.started[ticket.slot].failure, nullptr);
+    state.started[ticket.slot].generation = 0;
+    state.free_slots.push_back(ticket.slot);
+    lock.unlock();
+    if (failure)
+    {
+        std::rethrow_exception(failure);
+    }
+    return true;
 }
 
 void

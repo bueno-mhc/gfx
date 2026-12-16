@@ -160,8 +160,10 @@ struct GeometryPageProviderDescription
     std::uint32_t maximum_geometries = 64;                 ///< Geometries added at once (at most MAXIMUM_STREAMED_GEOMETRIES).
     std::uint32_t page_table_entries = 1U << 18U;          ///< Entries of every geometry together (one per page).
     std::uint32_t frames_in_flight = 0;                    ///< Copies of the page table (0: the sink's frames in flight).
-    std::uint32_t loads_in_flight = 32;                    ///< Pages being read at once.
-    std::uint32_t loads_per_frame = 16;                    ///< Requested pages started per update at most (with the pages they need first).
+    std::uint32_t loads_in_flight = 64;                    ///< Pages being read at once (each holds a load buffer of slot_bytes).
+    std::uint32_t loads_per_frame = 64;                    ///< Requested pages started per update at most (with the pages they need first):
+                                                           ///< a view's first wants are many (fine pages and their parents), and
+                                                           ///< with 16 a frame they took 9 frames at the 99th percentile (AM10.2).
     std::uint64_t upload_bytes_per_frame = 0;              ///< Page and head bytes uploaded per update at most (0: what the sink's staging takes).
     std::uint64_t page_table_bytes_per_frame = 64 * 1024;  ///< Page-table bytes written per update for new pages (evictions, records and root pages always).
     std::uint32_t feedback_capacity = 1U << 16U;           ///< Distinct pages of feedback taken per update (more are dropped).

@@ -54,6 +54,12 @@ public:
     /// @throws What the work threw.
     virtual void finish(JobTicket ticket);
 
+    /// @brief Finishes @p ticket when its work is done — as finish(), which then waits for nothing — and returns true; returns
+    ///        false at once, running nothing, while the work still runs or waits (call again later). By default finish(),
+    ///        then true.
+    /// @throws What the work threw.
+    [[nodiscard]] virtual auto try_finish(JobTicket ticket) -> bool;
+
     /// @brief Makes room for @p started pieces of started work at once (started, not yet finished), so that starting up to
     ///        that many allocates nothing (an asset manager reserves its jobs in flight). By default nothing to reserve.
     virtual void reserve(std::uint32_t started);
@@ -118,6 +124,9 @@ public:
 
     /// @brief Waits for @p ticket's work, running queued work while it waits.
     void finish(JobTicket ticket) override;
+
+    /// @brief Finishes @p ticket when its work is done (true), else returns false at once without running queued work.
+    [[nodiscard]] auto try_finish(JobTicket ticket) -> bool override;
 
     /// @brief Grows the slots of started work, their free list and the queue to @p started.
     void reserve(std::uint32_t started) override;

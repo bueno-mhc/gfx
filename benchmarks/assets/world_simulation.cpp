@@ -9,23 +9,213 @@
 // a second, prefetch hits; fast travels: time to the minimal set. Exit 1 when a source entered a cell before it was ACTIVE.
 // --pumps 2 pumps the manager again after the streamer's update, so the requests an update makes start in the same frame
 // (each step of a cell — manifest, then its assets — then takes one frame instead of two).
+// Also reported (AM10.2): the manager's own time a frame (its pumps, timed apart from the streamer's update) and the frames it
+// stalled (above --stall-ms, 1 ms), and the heap allocations of the steady state — after --warm-up frames of each scenario
+// (120), the main thread's within a frame's streaming work (source updates, pumps, the streamer's update and its activators)
+// and every other thread's (IO, decoding jobs). --check-allocations: exit 1 when the main thread allocated in such a frame
+// (without --physics: the physics world allocates its colliders; a breakpoint on counted_allocation() shows each one).
+// --trace <dir> (builds with the profiler: the profile preset) records each scenario's frames with the profiler — the manager's
+// "Assets: ..." and the streamer's "World: ..." scopes, on every thread — writes them as Chrome traces into <dir> and adds the
+// longest stages to the report (the profiler's rings, made on each thread's first scope, count as other threads' allocations).
 //
 //   gfx_world_simulation [--seed <n>] [--cells <side>] [--cell-size <m>] [--assets <per cell>] [--instances <per asset>]
 //                        [--asset-kib <n>] [--speeds 2,6,30,120] [--seconds <per scenario>] [--fast-travels <n>]
 //                        [--load-radius <m>] [--unload-radius <m>] [--budget-ms <n>] [--instance-us <n>] [--threads <n>]
-//                        [--hitch-ms <n>] [--pumps 1|2] [--physics] [--directory <dir>] [--report <file.md>]
+//                        [--hitch-ms <n>] [--stall-ms <n>] [--warm-up <frames>] [--check-allocations] [--pumps 1|2]
+//                        [--physics] [--directory <dir>] [--report <file.md>] [--trace <dir>]
 #if defined(GFX_WORLD_SIMULATION_PHYSICS)
 import gfx.assets.physics;
 import gfx.physics;
 #endif
 import std;
 import gfx.assets;
+import gfx.profiler;
+
+// ================================================================================================= Allocations
+
+namespace
+{
+
+/// Whether the steady state's allocations are counted now (after the warm-up of a scenario).
+std::atomic<bool> g_counting{false};
+
+/// The main thread's allocations within a frame's streaming work, and every other thread's, while g_counting.
+std::atomic<std::uint64_t> g_frame_allocations{0};
+std::atomic<std::uint64_t> g_background_allocations{0};
+
+/// Whether this thread is the main thread, and whether it is within a frame's streaming work.
+thread_local bool t_main = false;
+thread_local bool t_in_frame = false;
+
+/// Called for each allocation counted: a breakpoint here shows where it comes from.
+[[gnu::noinline]] void
+counted_allocation(std::atomic<std::uint64_t>& counter) noexcept
+{
+    counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Counts an allocation of this thread when it is counted now.
+void
+count_allocation() noexcept
+{
+    if (g_counting.load(std::memory_order_relaxed))
+    {
+        if (!t_main)
+        {
+            counted_allocation(g_background_allocations);
+        }
+        else if (t_in_frame)
+        {
+            counted_allocation(g_frame_allocations);
+        }
+    }
+}
+
+} // namespace
+
+// The program's global allocation functions: counted while g_counting.
+auto
+operator new(std::size_t size) -> void*
+{
+    count_allocation();
+    if (void* memory = std::malloc(size == 0 ? 1 : size); memory != nullptr)
+    {
+        return memory;
+    }
+    throw std::bad_alloc{};
+}
+
+auto
+operator new[](std::size_t size) -> void*
+{
+    return operator new(size);
+}
+
+[[gnu::noinline]] void
+operator delete(void* memory) noexcept
+{
+    std::free(memory);
+}
+
+[[gnu::noinline]] void
+operator delete[](void* memory) noexcept
+{
+    std::free(memory);
+}
+
+[[gnu::noinline]] void
+operator delete(void* memory,
+                std::size_t) noexcept
+{
+    std::free(memory);
+}
+
+[[gnu::noinline]] void
+operator delete[](void* memory,
+                  std::size_t) noexcept
+{
+    std::free(memory);
+}
+
+// The aligned forms (over-aligned types: the manager's payload chunks, aligned buffers), counted alike: the block from malloc()
+// is kept just before the aligned address.
+namespace
+{
+
+auto
+aligned_allocation(std::size_t size,
+                   std::align_val_t alignment) -> void*
+{
+    count_allocation();
+    const auto align = std::max(static_cast<std::size_t>(alignment), sizeof(void*));
+    void* block = std::malloc(size + align + sizeof(void*));
+    if (block == nullptr)
+    {
+        throw std::bad_alloc{};
+    }
+    const std::uintptr_t address = (reinterpret_cast<std::uintptr_t>(block) + sizeof(void*) + align - 1) & ~(std::uintptr_t{align} - 1);
+    reinterpret_cast<void**>(address)[-1] = block;
+    return reinterpret_cast<void*>(address);
+}
+
+void
+aligned_release(void* memory) noexcept
+{
+    if (memory != nullptr)
+    {
+        std::free(static_cast<void**>(memory)[-1]);
+    }
+}
+
+} // namespace
+
+auto
+operator new(std::size_t size,
+             std::align_val_t alignment) -> void*
+{
+    return aligned_allocation(size, alignment);
+}
+
+auto
+operator new[](std::size_t size,
+               std::align_val_t alignment) -> void*
+{
+    return aligned_allocation(size, alignment);
+}
+
+[[gnu::noinline]] void
+operator delete(void* memory,
+                std::align_val_t) noexcept
+{
+    aligned_release(memory);
+}
+
+[[gnu::noinline]] void
+operator delete[](void* memory,
+                  std::align_val_t) noexcept
+{
+    aligned_release(memory);
+}
+
+[[gnu::noinline]] void
+operator delete(void* memory,
+                std::size_t,
+                std::align_val_t) noexcept
+{
+    aligned_release(memory);
+}
+
+[[gnu::noinline]] void
+operator delete[](void* memory,
+                  std::size_t,
+                  std::align_val_t) noexcept
+{
+    aligned_release(memory);
+}
 
 namespace
 {
 
 using namespace gfx;
 using namespace gfx::assets;
+
+/// The main thread's frame work, for the allocation hook, while it lives.
+class FrameWork
+{
+public:
+    FrameWork() noexcept
+    {
+        t_in_frame = true;
+    }
+
+    FrameWork(const FrameWork&) = delete;
+    auto operator=(const FrameWork&) -> FrameWork& = delete;
+
+    ~FrameWork()
+    {
+        t_in_frame = false;
+    }
+};
 
 constexpr std::uint64_t WORLD_SERIES = 0x57534D0000000001ULL;
 constexpr std::uint64_t MANIFEST_SERIES = 0x57534D0000000002ULL;
@@ -76,10 +266,14 @@ struct Options
     double instance_us = 4.0;
     std::uint32_t threads = 4;
     double hitch_ms = 4.0;
+    double stall_ms = 1.0;         ///< A frame whose pumps took longer: stalled by the manager.
+    std::uint32_t warm_up = 120;   ///< Frames of a scenario before its allocations are counted.
+    bool check_allocations = false; ///< Exit 1 when the main thread allocated in a steady-state frame.
     std::uint32_t pumps = 1; ///< The manager's pumps a frame: 1 (pump, update) or 2 (pump, update, pump).
     bool physics = false;
     std::filesystem::path directory{"world_simulation_data"};
     std::filesystem::path report{};
+    std::filesystem::path trace{}; ///< Where the scenarios' Chrome traces go (empty: no profiler session).
 };
 
 /// The options from the command line (an error message for what it cannot read).
@@ -100,6 +294,11 @@ parse_options(std::span<char*> arguments) -> std::expected<Options, std::string>
             options.physics = true;
             continue;
         }
+        if (name == "--check-allocations")
+        {
+            options.check_allocations = true;
+            continue;
+        }
         if (index + 1 >= arguments.size())
         {
             return std::unexpected(std::format("{} needs a value", name));
@@ -113,6 +312,15 @@ parse_options(std::span<char*> arguments) -> std::expected<Options, std::string>
         if (name == "--report")
         {
             options.report = std::filesystem::path{std::u8string{text.begin(), text.end()}};
+            continue;
+        }
+        if (name == "--trace")
+        {
+            if constexpr (!profiler::PROFILER_ENABLED)
+            {
+                return std::unexpected(std::string{"--trace: this build has no profiler (configure with -DGFX_PROFILER=ON, as the profile preset does)"});
+            }
+            options.trace = std::filesystem::path{std::u8string{text.begin(), text.end()}};
             continue;
         }
         if (name == "--speeds")
@@ -189,6 +397,14 @@ parse_options(std::span<char*> arguments) -> std::expected<Options, std::string>
         else if (name == "--hitch-ms")
         {
             options.hitch_ms = *value;
+        }
+        else if (name == "--stall-ms")
+        {
+            options.stall_ms = *value;
+        }
+        else if (name == "--warm-up")
+        {
+            options.warm_up = static_cast<std::uint32_t>(*value);
         }
         else if (name == "--pumps")
         {
@@ -360,8 +576,10 @@ write_world_pack(const Options& options,
 class DrawingStandIn final : public CellActivator
 {
 public:
-    explicit DrawingStandIn(std::chrono::nanoseconds per_instance)
+    DrawingStandIn(std::chrono::nanoseconds per_instance,
+                   std::uint32_t cells)
         : m_per_instance{per_instance}
+        , m_progress(cells, 0)
     {
     }
 
@@ -383,14 +601,14 @@ public:
         {
             return false;
         }
-        m_progress.erase(cell.index);
+        m_progress[cell.index] = 0;
         return true;
     }
 
     auto deactivate(const StreamedCell& cell,
                     const ActivationBudget&) -> bool override
     {
-        m_progress.erase(cell.index);
+        m_progress[cell.index] = 0;
         return true;
     }
 
@@ -404,7 +622,7 @@ private:
     }
 
     std::chrono::nanoseconds m_per_instance{};
-    std::unordered_map<std::uint32_t, std::uint32_t> m_progress{};
+    std::vector<std::uint32_t> m_progress{}; // instances drawn, by cell index
 };
 
 /// A closed path around the world's middle (a rounded square), followed at a speed.
@@ -480,6 +698,14 @@ struct ScenarioReport
     double worst_frame_ms = 0.0;
     double update_p50_ms = 0.0;
     double update_p99_ms = 0.0;
+    double pump_p99_ms = 0.0;
+    double pump_maximum_ms = 0.0;
+    std::uint32_t stalls = 0;
+    std::uint32_t counted_frames = 0;
+    std::uint32_t allocating_frames = 0;
+    std::uint64_t frame_allocations = 0;
+    std::uint64_t background_allocations = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> first_allocating{}; // (frame of the scenario, allocations)
     double activation_maximum_ms = 0.0;
     LatencySummary to_loaded{};
     LatencySummary to_active{};
@@ -490,6 +716,7 @@ struct ScenarioReport
     std::uint64_t colliders = 0;
     double physics_step_p99_ms = 0.0;
     std::vector<double> fast_travel_ms{};
+    std::vector<profiler::StageReport> stages{}; ///< With --trace: the longest stages, longest total first.
 };
 
 /// The simulation's shared parts: the mounted pack and its source.
@@ -522,9 +749,11 @@ run_scenario(const Options& options,
     PackAssetSource source{mounted.filesystem};
     ThreadJobScheduler jobs{options.threads};
     AssetManager manager{AssetManagerDescription{.source = &source, .jobs = &jobs}};
+    // Payloads for the whole world made at registration, as an application sizes its pools: otherwise a type's payload storage
+    // grows (by chunks of 256) the first time more of its assets live at once than ever before.
     manager.register_type<WorldAsset>();
-    manager.register_type<WorldCellAsset>();
-    manager.register_type<SimulatedAsset>();
+    manager.register_type<WorldCellAsset>({.initial_capacity = generated.cells});
+    manager.register_type<SimulatedAsset>({.initial_capacity = generated.assets});
 #if defined(GFX_WORLD_SIMULATION_PHYSICS)
     manager.register_type<PhysicsAsset>();
 #endif
@@ -541,7 +770,7 @@ run_scenario(const Options& options,
         throw std::runtime_error{"the world did not load"};
     }
 
-    DrawingStandIn drawing{std::chrono::nanoseconds{static_cast<std::int64_t>(options.instance_us * 1000.0)}};
+    DrawingStandIn drawing{std::chrono::nanoseconds{static_cast<std::int64_t>(options.instance_us * 1000.0)}, generated.cells};
     std::vector<CellActivator*> activators{&drawing};
 #if defined(GFX_WORLD_SIMULATION_PHYSICS)
     std::unique_ptr<physics::PhysicsWorld> physics_world;
@@ -586,6 +815,18 @@ run_scenario(const Options& options,
         std::this_thread::yield();
     }
     report.initial_load_ms = milliseconds(std::chrono::steady_clock::now() - start);
+    streamer.clear_latencies();
+
+    // With --trace: a profiler session over the scenario's frames (each frame's streaming work), every thread recording.
+    std::unique_ptr<profiler::Profiler> recorder;
+    profiler::SessionHandle session{};
+    if (!options.trace.empty())
+    {
+        recorder = profiler::create_profiler({.ring_capacity = 1U << 18U});
+        profiler::set_current_profiler(recorder.get());
+        profiler::set_thread_name("simulation");
+        session = recorder->create_session({.name = report.name});
+    }
     const WorldStreamerStatistics before = streamer.statistics();
     const std::uint64_t bytes_before = manager.statistics().bytes_dispatched;
 
@@ -593,8 +834,12 @@ run_scenario(const Options& options,
     const auto period = std::chrono::nanoseconds{16'666'667};
     const auto frames = static_cast<std::uint32_t>(options.seconds * 60.0);
     std::vector<double> updates;
+    std::vector<double> pumps;
     std::vector<double> physics_steps;
     updates.reserve(frames);
+    pumps.reserve(frames);
+    physics_steps.reserve(frames);
+    report.first_allocating.reserve(10);
     const std::uint32_t travel_every = options.fast_travels > 0 ? std::max(1U, frames / options.fast_travels) : frames + 1;
     std::array<double, 2> direction{1.0, 0.0};
     std::optional<std::chrono::steady_clock::time_point> travelling_since;
@@ -603,6 +848,19 @@ run_scenario(const Options& options,
     for (std::uint32_t step = 0; step < frames; ++step)
     {
         const double seconds = static_cast<double>(step) / 60.0;
+        const bool counted = step >= options.warm_up;
+        if (counted && !g_counting.load(std::memory_order_relaxed))
+        {
+            g_frame_allocations.store(0);
+            g_background_allocations.store(0);
+            g_counting.store(true);
+        }
+        if (recorder)
+        {
+            recorder->begin_frame(session);
+        }
+        const std::uint64_t allocations_before = g_frame_allocations.load(std::memory_order_relaxed);
+        std::optional<FrameWork> frame_work{std::in_place};
         if (speed > 0.0)
         {
             const auto [at, heading] = path.at(seconds);
@@ -626,12 +884,36 @@ run_scenario(const Options& options,
         }
         const auto work = std::chrono::steady_clock::now();
         manager.pump(++frame);
+        const auto pumped = std::chrono::steady_clock::now();
         streamer.update(frame);
+        const auto updated = std::chrono::steady_clock::now();
         if (options.pumps == 2)
         {
             manager.pump(++frame); // the update's requests start now
         }
         const auto worked = std::chrono::steady_clock::now();
+        frame_work.reset();
+        if (recorder)
+        {
+            static_cast<void>(recorder->end_frame(session));
+        }
+        if (counted)
+        {
+            ++report.counted_frames;
+            const std::uint64_t allocated = g_frame_allocations.load(std::memory_order_relaxed) - allocations_before;
+            if (allocated > 0)
+            {
+                ++report.allocating_frames;
+                if (report.first_allocating.size() < 10)
+                {
+                    report.first_allocating.emplace_back(step, allocated);
+                }
+            }
+        }
+        const double pump_ms = milliseconds((pumped - work) + (worked - updated));
+        pumps.push_back(pump_ms);
+        report.pump_maximum_ms = std::max(report.pump_maximum_ms, pump_ms);
+        report.stalls += pump_ms > options.stall_ms ? 1U : 0U;
         const double frame_ms = milliseconds(worked - work);
         updates.push_back(frame_ms);
         report.worst_frame_ms = std::max(report.worst_frame_ms, frame_ms);
@@ -661,6 +943,23 @@ run_scenario(const Options& options,
         }
     }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    g_counting.store(false);
+    if (recorder)
+    {
+        // The trace written (its name from the scenario's), its longest stages kept for the report.
+        const profiler::Trace trace = recorder->finalize_session(session);
+        profiler::set_current_profiler(nullptr);
+        std::string file_name = report.name;
+        std::ranges::replace_if(file_name, [](char character) { return !std::isalnum(static_cast<unsigned char>(character)); }, '_');
+        std::filesystem::create_directories(options.trace);
+        profiler::export_trace(trace, profiler::TraceFormat::CHROME_JSON, options.trace / std::format("{}.json", file_name));
+        profiler::Report profile = profiler::make_report(trace, {.skipped_frames = options.warm_up});
+        profile.stages.resize(std::min<std::size_t>(profile.stages.size(), 10));
+        report.stages = std::move(profile.stages);
+    }
+    report.frame_allocations = g_frame_allocations.load();
+    report.background_allocations = g_background_allocations.load();
+    report.pump_p99_ms = percentile(pumps, 0.99);
     const WorldStreamerStatistics after = streamer.statistics();
     report.frames = frames;
     report.entered_not_ready = after.entered_not_ready - before.entered_not_ready;
@@ -692,13 +991,13 @@ format_report(const Options& options,
 {
     std::string text = std::format("# World streaming simulation\n\nSeed {}, {} × {} cells of {} m ({} cells, {} assets, {} instances, {:.1f} MB cooked), "
                                    "load/unload radius {}/{} m, activation budget {} ms, {} µs a drawn instance, {} threads{}; "
-                                   "{} s a scenario at 60 frames a second in real time, {} a frame. Latencies include the "
-                                   "loading screen's (unpaced) loads.\n\n",
+                                   "{} s a scenario at 60 frames a second in real time, {} a frame. Latencies are the cells' "
+                                   "requested after the loading screen. Allocations counted after the first {} frames of each scenario.\n\n",
                                    options.seed, options.cells, options.cells, options.cell_size, generated.cells, generated.assets,
                                    generated.instances, static_cast<double>(generated.bytes) / 1.0e6, options.load_radius,
                                    options.unload_radius, options.budget_ms, options.instance_us, options.threads,
                                    options.physics ? ", physics colliders (reference backend)" : "", options.seconds,
-                                   options.pumps == 2 ? "pump, update, pump" : "pump then update");
+                                   options.pumps == 2 ? "pump, update, pump" : "pump then update", options.warm_up);
     text += "| Scenario | Entered not ready | Initial load ms | Late frames | Hitches | Worst frame ms | Update p50 / p99 ms | Activation max ms "
             "| Request → LOADED p50 / p99 ms | → ACTIVE p50 / p99 ms | Cells/s | MB/s | Prefetch hits | Colliders | Physics step p99 ms |\n";
     text += "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
@@ -710,6 +1009,42 @@ format_report(const Options& options,
                             milliseconds(scenario.to_loaded.p50), milliseconds(scenario.to_loaded.p99), milliseconds(scenario.to_active.p50),
                             milliseconds(scenario.to_active.p99), scenario.cells_per_second, scenario.megabytes_per_second,
                             scenario.prefetch_hits, scenario.prefetched, scenario.colliders, scenario.physics_step_p99_ms);
+    }
+    text += std::format("\n| Scenario | Pumps a frame p99 / worst ms | Frames stalled > {} ms by the manager | Steady-state frames | of them allocating "
+                        "(main thread) | Allocations on the main thread / other threads |\n|---|---|---|---|---|---|\n",
+                        options.stall_ms);
+    for (const ScenarioReport& scenario : scenarios)
+    {
+        text += std::format("| {} | {:.3f} / {:.3f} | {} | {} | {} | {} / {} |\n", scenario.name, scenario.pump_p99_ms, scenario.pump_maximum_ms,
+                            scenario.stalls, scenario.counted_frames, scenario.allocating_frames, scenario.frame_allocations,
+                            scenario.background_allocations);
+    }
+    for (const ScenarioReport& scenario : scenarios)
+    {
+        if (!scenario.first_allocating.empty())
+        {
+            text += std::format("\n{}: allocating frames", scenario.name);
+            for (const auto& [at, count] : scenario.first_allocating)
+            {
+                text += std::format(" {} ({})", at, count);
+            }
+            text += " (break on counted_allocation() to see where).\n";
+        }
+    }
+    if (std::ranges::any_of(scenarios, [](const ScenarioReport& scenario) { return !scenario.stages.empty(); }))
+    {
+        text += std::format("\nProfiler stages after the first {} frames of each scenario (the ten longest in total; a frame's time on every "
+                            "thread, so jobs on worker threads add up):\n\n| Scenario | Stage | Per frame mean / p99 / worst ms | Per call p99 ms | Calls |\n"
+                            "|---|---|---|---|---|\n",
+                            options.warm_up);
+        for (const ScenarioReport& scenario : scenarios)
+        {
+            for (const profiler::StageReport& stage : scenario.stages)
+            {
+                text += std::format("| {} | {} | {:.3f} / {:.3f} / {:.3f} | {:.3f} | {} |\n", scenario.name, stage.name, stage.per_frame.mean * 1.0e-6,
+                                    stage.per_frame.p99 * 1.0e-6, stage.per_frame.maximum * 1.0e-6, stage.per_call.p99 * 1.0e-6, stage.per_call.samples);
+            }
+        }
     }
     for (const ScenarioReport& scenario : scenarios)
     {
@@ -730,6 +1065,7 @@ auto
 main(int count,
      char** values) -> int
 {
+    t_main = true;
     try
     {
         const std::expected<Options, std::string> options = parse_options(std::span{values, static_cast<std::size_t>(count)});
@@ -774,6 +1110,12 @@ main(int count,
         if (entered)
         {
             std::println(std::cerr, "gfx_world_simulation: a source entered a cell before it was ACTIVE");
+            return 1;
+        }
+        const bool allocated = std::ranges::any_of(scenarios, [](const ScenarioReport& scenario) { return scenario.allocating_frames > 0; });
+        if (options->check_allocations && allocated)
+        {
+            std::println(std::cerr, "gfx_world_simulation: the main thread allocated in steady-state frames");
             return 1;
         }
         return 0;

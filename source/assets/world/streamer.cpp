@@ -1,5 +1,10 @@
 // World streaming: the policy (wanted cells and their keys), the cells' states, time-sliced activation and deactivation, fast
-// travel, the memory guard, the metrics.
+// travel, the memory guard, the metrics. Profiler scopes "World: ...".
+module;
+
+#define GFX_PROFILE_CATEGORY ::gfx::profiler::ProfilerCategory::ASSETS
+#include <gfx/profiler.hpp>
+
 module gfx.assets.world;
 
 import std;
@@ -10,6 +15,7 @@ import gfx.assets.errors;
 import gfx.assets.foundation;
 import gfx.assets.core;
 import gfx.assets.types;
+import gfx.profiler;
 
 namespace gfx::assets
 {
@@ -129,7 +135,8 @@ struct CellRecord
     std::uint32_t cell = 0;
     WorldCellState state = WorldCellState::UNLOADED;
     AssetReference<WorldCellAsset> manifest{};
-    std::vector<Bundle> bundles{};                 ///< One per variant the manifest lists.
+    std::vector<Bundle> bundles{};                 ///< One per variant the manifest lists (those after bundle_count: empty, kept).
+    std::uint32_t bundle_count = 0;                ///< Bundles in use.
     std::vector<UntypedAssetReference> assets{};   ///< In the manifest's order.
     RequestPriority priority = RequestPriority::PREFETCH;
     std::uint32_t activator = 0;                   ///< Activators done (activating) or left (deactivating).
@@ -193,6 +200,7 @@ struct WorldStreamer::State
     std::vector<std::uint32_t> order{};
     std::vector<std::uint32_t> variants{};         ///< Scratch: the variants a manifest lists.
     std::vector<AssetGuid> guids{};                ///< Scratch: the GUIDs of one variant.
+    std::uint32_t maximum_cell_assets = 0;         ///< The most assets a cell's manifest lists (the world says): records' room.
     std::uint64_t updates = 0;
     bool travelling = false;
     std::uint32_t travel_source = 0;
@@ -270,11 +278,25 @@ struct WorldStreamer::State
     /// Whether cell @p index is within a source's unload radius.
     [[nodiscard]] auto within_unload_radius(std::uint32_t index) const noexcept -> bool;
 
+    /// A new record at the end of records, with room for the largest manifest (one variant; its bundle can be asked again).
+    auto make_record() -> std::uint32_t
+    {
+        const auto index = static_cast<std::uint32_t>(records.size());
+        CellRecord& record = records.emplace_back();
+        record.assets.reserve(maximum_cell_assets);
+        record.bundles.emplace_back().reserve(2 * std::size_t{maximum_cell_assets});
+        return index;
+    }
+
     /// Releases @p record's references: the cell is UNLOADED.
     void release(CellRecord& record)
     {
         record.manifest.reset();
-        record.bundles.clear();
+        for (Bundle& bundle : record.bundles)
+        {
+            bundle.clear();
+        }
+        record.bundle_count = 0;
         record.assets.clear();
         record.state = WorldCellState::UNLOADED;
         record.activator = 0;
@@ -353,6 +375,7 @@ void
 WorldStreamer::State::policy()
 {
     // Each record's key, wanted, kept and critical from every source; cells without records wanted as candidates.
+    PROFILE_SCOPE("World: policy");
     for (CellRecord& record : records)
     {
         record.key = NOT_WANTED;
@@ -437,7 +460,8 @@ WorldStreamer::State::request_assets(CellRecord& record,
                                      RequestPriority priority)
 {
     // The manifest's assets, a bundle per variant, references in the manifest's order (asked again at a more urgent priority:
-    // the new bundles hold the same assets, the old ones go).
+    // the bundles take the same assets again, then release the old references). Records and their bundles are reused: their
+    // storage only grows (a record meeting more variants or assets than before).
     AssetManager& manager = *description.manager;
     const WorldCellView& view = manager.get(record.manifest).view;
     variants.clear();
@@ -448,10 +472,19 @@ WorldStreamer::State::request_assets(CellRecord& record,
             variants.push_back(view.asset(asset).variant);
         }
     }
-    std::vector<Bundle> bundles;
     record.assets.resize(view.asset_count());
-    for (const std::uint32_t variant : variants)
+    for (std::uint32_t used = static_cast<std::uint32_t>(variants.size()); used < record.bundle_count; ++used)
     {
+        record.bundles[used].clear();
+    }
+    record.bundle_count = static_cast<std::uint32_t>(variants.size());
+    while (record.bundles.size() < variants.size())
+    {
+        record.bundles.emplace_back().reserve(2 * std::size_t{maximum_cell_assets}); // asked again: old and new members at once
+    }
+    for (std::uint32_t at = 0; at < variants.size(); ++at)
+    {
+        const std::uint32_t variant = variants[at];
         guids.clear();
         for (std::uint32_t asset = 0; asset < view.asset_count(); ++asset)
         {
@@ -460,7 +493,8 @@ WorldStreamer::State::request_assets(CellRecord& record,
                 guids.push_back(view.asset(asset).guid);
             }
         }
-        Bundle bundle = manager.request_bundle(guids, priority, variant);
+        Bundle& bundle = record.bundles[at];
+        manager.request_bundle(guids, bundle, priority, variant);
         std::uint32_t member = 0;
         for (std::uint32_t asset = 0; asset < view.asset_count(); ++asset)
         {
@@ -469,9 +503,7 @@ WorldStreamer::State::request_assets(CellRecord& record,
                 record.assets[asset] = bundle.references()[member++];
             }
         }
-        bundles.push_back(std::move(bundle));
     }
-    record.bundles = std::move(bundles);
     record.priority = priority;
     record.state = WorldCellState::LOADING;
 }
@@ -481,6 +513,7 @@ WorldStreamer::State::request_candidates(std::uint32_t loading,
                                          std::chrono::steady_clock::time_point now)
 {
     // Duplicates (several sources, layers) merged, then the smallest keys first while fewer cells load than allowed.
+    PROFILE_SCOPE("World: requests");
     std::ranges::sort(candidates, [](const Candidate& first, const Candidate& second) { return std::tie(first.cell, first.key) < std::tie(second.cell, second.key); });
     std::size_t kept = 0;
     for (std::size_t index = 0; index < candidates.size(); ++index)
@@ -515,8 +548,8 @@ WorldStreamer::State::request_candidates(std::uint32_t loading,
         std::uint32_t index = 0;
         if (free_records.empty())
         {
-            index = static_cast<std::uint32_t>(records.size());
-            records.emplace_back();
+            index = make_record();
+            free_records.reserve(records.size());
         }
         else
         {
@@ -557,6 +590,7 @@ WorldStreamer::State::activate_and_deactivate()
 {
     // Activations nearest first, then deactivations farthest first, within one budget (none during a blocking fast travel);
     // each kind makes progress every update even when the budget is spent.
+    PROFILE_SCOPE("World: activation");
     const bool blocking = travelling && description.blocking_fast_travel;
     const auto started = std::chrono::steady_clock::now();
     const ActivationBudget budget{blocking ? std::chrono::steady_clock::time_point::max() : started + description.activation_budget};
@@ -657,7 +691,10 @@ WorldStreamer::State::activate_and_deactivate()
         }
     }
     statistics.activation_time = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
-    statistics.maximum_activation_time = std::max(statistics.maximum_activation_time, statistics.activation_time);
+    if (!blocking)
+    {
+        statistics.maximum_activation_time = std::max(statistics.maximum_activation_time, statistics.activation_time);
+    }
 }
 
 void
@@ -819,9 +856,25 @@ WorldStreamer::WorldStreamer(WorldStreamerDescription description)
     {
         const WorldCell record = state.world.cell(cell);
         state.lookup.push_back({record.layer, record.coordinates.x, record.coordinates.z, cell});
+        state.maximum_cell_assets = std::max(state.maximum_cell_assets, record.assets);
     }
     std::ranges::sort(state.lookup);
     state.record_of_cell.assign(state.world.cell_count(), NO_RECORD);
+
+    // The records of the cells it may hold at once, made now (their storage is reused cell after cell).
+    std::uint32_t reserved = state.description.reserved_cells;
+    if (reserved == 0)
+    {
+        const auto side = static_cast<std::uint32_t>(std::ceil(2.0 * static_cast<double>(state.description.unload_radius) / state.cell_size)) + 2;
+        reserved = std::min(side * side, state.world.cell_count());
+    }
+    state.records.reserve(reserved);
+    state.free_records.reserve(reserved);
+    for (std::uint32_t made = 0; made < reserved; ++made)
+    {
+        state.free_records.push_back(state.make_record());
+    }
+    std::ranges::reverse(state.free_records); // the first made taken first
     state.statistics.cells[std::to_underlying(WorldCellState::UNLOADED)] = state.world.cell_count();
 }
 
@@ -921,6 +974,7 @@ WorldStreamer::fast_travel_progress() const noexcept -> FastTravelProgress
 void
 WorldStreamer::update([[maybe_unused]] std::uint64_t frame)
 {
+    PROFILE_SCOPE("World: update");
     State& state = *m_state;
     AssetManager& manager = *state.description.manager;
     ++state.updates;
@@ -929,6 +983,7 @@ WorldStreamer::update([[maybe_unused]] std::uint64_t frame)
 
     // The records' states.
     std::uint32_t loading = 0;
+    PROFILE_NAMED_SCOPE(records_scope, "World: cell states");
     for (CellRecord& record : state.records)
     {
         if (record.state == WorldCellState::UNLOADED)
@@ -1012,7 +1067,7 @@ WorldStreamer::update([[maybe_unused]] std::uint64_t frame)
             state.request_assets(record, priority);
         }
         if (record.state == WorldCellState::LOADING
-            && std::ranges::all_of(record.bundles, [&](const Bundle& bundle) { return manager.progress(bundle).complete(); }))
+            && std::ranges::all_of(std::span{record.bundles}.first(record.bundle_count), [&](const Bundle& bundle) { return manager.progress(bundle).complete(); }))
         {
             record.state = WorldCellState::LOADED;
             record.activator = 0;
@@ -1021,6 +1076,7 @@ WorldStreamer::update([[maybe_unused]] std::uint64_t frame)
         }
         loading += record.state == WorldCellState::REQUESTED || record.state == WorldCellState::LOADING ? 1U : 0U;
     }
+    records_scope.end();
     state.request_candidates(loading, now);
     state.activate_and_deactivate();
     state.count_entries();
@@ -1040,6 +1096,9 @@ WorldStreamer::update([[maybe_unused]] std::uint64_t frame)
         state.quiet = 0;
     }
     state.count_cells();
+    PROFILE_COUNTER("World: cells loading",
+                    state.statistics.cells[std::to_underlying(WorldCellState::REQUESTED)] + state.statistics.cells[std::to_underlying(WorldCellState::LOADING)]);
+    PROFILE_COUNTER("World: cells active", state.statistics.cells[std::to_underlying(WorldCellState::ACTIVE)]);
 }
 
 void
@@ -1131,6 +1190,13 @@ WorldStreamer::statistics() const noexcept -> WorldStreamerStatistics
     return result;
 }
 
+void
+WorldStreamer::clear_latencies() noexcept
+{
+    m_state->to_loaded.clear();
+    m_state->to_active.clear();
+}
+
 auto
 WorldStreamer::residency_name() const noexcept -> std::string_view
 {
@@ -1162,7 +1228,7 @@ WorldStreamer::shrink([[maybe_unused]] MemoryTier tier,
     {
         if ((record.state == WorldCellState::LOADED || record.state == WorldCellState::ACTIVE) && !state.within_unload_radius(record.cell))
         {
-            for (const Bundle& bundle : record.bundles)
+            for (const Bundle& bundle : std::span{record.bundles}.first(record.bundle_count))
             {
                 freed += state.description.manager->progress(bundle).bytes_ready;
             }

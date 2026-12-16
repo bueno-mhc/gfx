@@ -605,6 +605,7 @@ struct AssetManager::State : private HandleIssuer
     GpuSink* sink = nullptr;
     bool asynchronous = false;
     std::uint32_t in_flight_limit = 0;
+    std::vector<JobTicket> unfinished_tickets{}; ///< Tickets of jobs that pushed their completion but had not returned yet.
 
     // ------------------------------------------------------------------------------------------------- Table
 
@@ -1930,14 +1931,20 @@ struct AssetManager::State : private HandleIssuer
 
     void process_completions(std::uint64_t now)
     {
+        // A job pushes its completion just before it returns: its ticket is finished when the job is done, else kept for the
+        // next pump (finish() would run other queued jobs — other assets' decoding — on this thread while it waits).
+        if (jobs != nullptr && !unfinished_tickets.empty())
+        {
+            std::erase_if(unfinished_tickets, [this](JobTicket ticket) { return jobs->try_finish(ticket); });
+        }
         std::uint32_t index = completions.take_all();
         while (index != NO_ASSET_INDEX)
         {
             const std::uint32_t next = completion_link(index).load(std::memory_order_relaxed);
             LoadRecord& load = record_of(index);
-            if (jobs != nullptr && load.ticket.generation != 0)
+            if (jobs != nullptr && load.ticket.generation != 0 && !jobs->try_finish(load.ticket))
             {
-                jobs->finish(load.ticket);
+                unfinished_tickets.push_back(load.ticket);
             }
             load.ticket = JobTicket{};
             --in_flight;
@@ -2811,7 +2818,9 @@ AssetManager::AssetManager(AssetManagerDescription description)
     State& state = *m_state;
     if (state.jobs != nullptr)
     {
-        state.jobs->reserve(state.in_flight_limit);
+        // Twice the loads in flight: a job that pushed its completion holds its slot until the next pump finishes it.
+        state.jobs->reserve(2 * state.in_flight_limit);
+        state.unfinished_tickets.reserve(state.in_flight_limit);
     }
     if (state.asynchronous && state.configuration.io_thread)
     {
@@ -2860,6 +2869,11 @@ AssetManager::~AssetManager()
     try
     {
         state.process_completions(state.frame.load(std::memory_order_relaxed));
+        for (const JobTicket ticket : state.unfinished_tickets)
+        {
+            state.jobs->finish(ticket);
+        }
+        state.unfinished_tickets.clear();
     }
     catch (...)
     {
@@ -3069,10 +3083,22 @@ AssetManager::request_bundle(std::span<const AssetGuid> guids,
                              RequestPriority priority,
                              std::uint32_t variant) -> Bundle
 {
-    // Each member located for its type (refused when unknown or unregistered), requested, its size recorded for progress.
-    State& state = *m_state;
     Bundle bundle;
-    bundle.m_references.reserve(guids.size());
+    request_bundle(guids, bundle, priority, variant);
+    return bundle;
+}
+
+void
+AssetManager::request_bundle(std::span<const AssetGuid> guids,
+                             Bundle& bundle,
+                             RequestPriority priority,
+                             std::uint32_t variant)
+{
+    // Each member located for its type (refused when unknown or unregistered), requested, its size recorded for progress;
+    // appended after the old members, which go last.
+    State& state = *m_state;
+    const std::size_t previous = bundle.m_references.size();
+    bundle.m_references.reserve(previous + guids.size());
     PendingChain chain{};
     for (const AssetGuid guid : guids)
     {
@@ -3089,7 +3115,7 @@ AssetManager::request_bundle(std::span<const AssetGuid> guids,
         bundle.m_references.push_back(UntypedAssetReference{this, state.handle_of(value)});
     }
     state.push(chain);
-    return bundle;
+    bundle.m_references.erase(bundle.m_references.begin(), bundle.m_references.begin() + static_cast<std::ptrdiff_t>(previous));
 }
 
 auto

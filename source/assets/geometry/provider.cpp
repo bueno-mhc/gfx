@@ -323,6 +323,7 @@ struct GeometryPageProvider::State
     std::vector<std::uint32_t> slot_page{};
     std::vector<std::uint32_t> slot_dependents{};
     std::vector<std::uint64_t> slot_used{};
+    std::uint64_t upload_used = 0; ///< Page and head bytes this update's uploads used (update() calls upload() twice).
     std::vector<std::uint8_t> slot_flags{};
     std::vector<std::uint32_t> previous{};
     std::vector<std::uint32_t> next{};
@@ -1507,7 +1508,11 @@ struct GeometryPageProvider::State
             const std::uint64_t reserve = table_reserve(staging);
             room = staging > reserve ? staging - reserve : 0;
         }
-        std::uint64_t used = upload_heads(std::min(budget, room));
+        std::uint64_t used = upload_used;
+        if (used < std::min(budget, room))
+        {
+            used += upload_heads(std::min(budget, room) - used);
+        }
         std::ranges::sort(ready,
                           [this](std::uint32_t left, std::uint32_t right)
                           {
@@ -1567,6 +1572,7 @@ struct GeometryPageProvider::State
         }
         ready.resize(kept_count);
         statistics.uploads_waiting = static_cast<std::uint32_t>(ready.size());
+        upload_used = used;
     }
 
     /// Makes load @p load's page resident in @p slot.
@@ -2201,9 +2207,14 @@ GeometryPageProvider::update(std::uint64_t frame) noexcept
 
     state.release_retired();
     state.process_feedback();
+    // The reads done since the last update are uploaded first, giving their loads back before new ones start (else a read
+    // waiting for its upload holds its load, and only half the loads in flight start each update); reads done meanwhile
+    // (on the caller, or quick jobs) are uploaded with what the update's budget has left.
+    state.upload_used = 0;
     state.process_completions();
+    state.upload();
     state.start_loads();
-    state.process_completions(); // reads done already (on the caller, or quick jobs) upload this update
+    state.process_completions();
     state.upload();
     state.relax();
     state.keep_reserve();

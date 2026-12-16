@@ -486,6 +486,46 @@ BENCHMARK(decompress_chunk)
     ->ArgNames({"kind", "KiB"});
 
 void
+decompress_scaling(benchmark::State& state)
+{
+    // §12: zstd decompression scaling to 6 workers (≥ 80 % efficiency). Each thread decompresses its own 128 KiB chunk (zstd
+    // level 3, a decompression context per thread as the decoding jobs have): bytes a second of all threads together, real
+    // time. Efficiency = bytes a second at N threads ÷ (N × at one thread).
+    const std::vector<std::byte> input = compressible(128 * 1024);
+    std::vector<std::byte> stored(compress_bound(CompressionKind::ZSTD, input.size()));
+    stored.resize(compress(CompressionKind::ZSTD, 3, input, stored));
+    std::vector<std::byte> output(input.size());
+    for (auto _ : state)
+    {
+        bool decompressed = decompress(CompressionKind::ZSTD, stored, output);
+        benchmark::DoNotOptimize(decompressed);
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) * static_cast<std::int64_t>(input.size()));
+}
+BENCHMARK(decompress_scaling)->DenseThreadRange(1, 6)->UseRealTime();
+
+void
+compute_scaling(benchmark::State& state)
+{
+    // The processor's own scaling, for decompress_scaling: a dependent chain of integer operations per thread (no memory), so
+    // what it loses with more threads is the clock (turbo frequencies fall as more cores run) or the core each thread got
+    // (performance or efficiency core). Items a second at N threads ÷ (N × at one thread) is the most decompression can reach.
+    std::uint64_t value = 0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(state.thread_index());
+    for (auto _ : state)
+    {
+        for (int step = 0; step < 4096; ++step)
+        {
+            value ^= value << 13U;
+            value ^= value >> 7U;
+            value ^= value << 17U;
+        }
+        benchmark::DoNotOptimize(value);
+    }
+    state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) * 4096);
+}
+BENCHMARK(compute_scaling)->DenseThreadRange(1, 6)->UseRealTime();
+
+void
 pack_lookup(benchmark::State& state)
 {
     // A GUID found among 100 000 entries of a pack (binary search over the records).

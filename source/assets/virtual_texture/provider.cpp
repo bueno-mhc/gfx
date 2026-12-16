@@ -288,6 +288,7 @@ struct VirtualTextureProvider::State
     std::vector<std::uint32_t> free_loads{};
     IndexStack completions{};
     std::vector<std::uint32_t> ready{};
+    std::uint64_t upload_used = 0; ///< Tile bytes this update's uploads used (update() calls upload() twice).
     std::array<RecentTile, RECENT_TILES> recent{};
     std::uint32_t recent_count = 0;
     std::uint32_t recent_next = 0;
@@ -1297,7 +1298,7 @@ struct VirtualTextureProvider::State
                               return loads[left].level != loads[right].level ? loads[left].level > loads[right].level : left < right;
                           });
         const std::uint64_t budget = description.upload_bytes_per_frame == 0 ? std::numeric_limits<std::uint64_t>::max() : description.upload_bytes_per_frame;
-        std::uint64_t used = 0;
+        std::uint64_t used = upload_used; // the update's earlier uploads count
         bool staging_left = true;
         std::size_t kept_count = 0;
         GpuSink& sink = *description.sink;
@@ -1375,6 +1376,7 @@ struct VirtualTextureProvider::State
         }
         ready.resize(kept_count);
         statistics.uploads_waiting = static_cast<std::uint32_t>(ready.size());
+        upload_used = used;
     }
 
     /// Makes load @p load's tile resident in @p slot.
@@ -2005,9 +2007,14 @@ VirtualTextureProvider::update(std::uint64_t frame) noexcept
 
     state.release_retired();
     state.process_feedback();
+    // The reads done since the last update are uploaded first, giving their loads back before new ones start (else a read
+    // waiting for its upload holds its load, and only half the loads in flight start each update); reads done meanwhile
+    // (on the caller, or quick jobs) are uploaded with what the update's budget has left.
+    state.upload_used = 0;
     state.process_completions();
+    state.upload();
     state.start_loads();
-    state.process_completions(); // reads done already (on the caller, or quick jobs) upload this update
+    state.process_completions();
     state.upload();
     state.relax();
     state.keep_reserve();
