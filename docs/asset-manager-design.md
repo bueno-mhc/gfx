@@ -2900,3 +2900,109 @@ Deviations from the plan, for validation:
    buffers of a slot each (1 MiB with 16 KiB slots).
 3. **`maximum_activation_time` leaves blocking fast travels out** (they have no budget).
 4. **The Intel submissions while locked are recorded, not worked around** (above).
+
+### AM10.3 as built
+
+**The micro benchmarks' gate.** `gfx_asset_benchmark` has its own `main` (Google Benchmark's display reporter extended to keep
+each benchmark's median): `--record-baseline <dir>` and `--check-baseline <dir>` run every benchmark ten times
+(`--benchmark_repetitions=10`, aggregates only, each benchmark warmed up for 0.2 s) and write or compare this machine's
+baseline, `<dir>/baseline-<FNV-1a 64 of "processor | operating system">.tsv` (the physics benchmark's naming), whose `settings`
+line — the build (optimized or not, the profiler compiled in or out), the repetitions, the arguments given to Google Benchmark,
+the logical processors used — must match for a comparison. The rules:
+
+- **A regression** is a median more than 5 % above the baseline's (`REGRESSION_TOLERANCE`). It is measured again
+  (`--confirmations`, 2) and judged on its best run.
+- **The design's targets** (§12) that the micro benchmarks measure fail the run too, in optimized builds: resolve ≤ 5 ns, its p99
+  at 16 threads ≤ 15 ns, a deduplicated request ≤ 200 ns, a new batched one ≤ 1 µs, `pump()` ≤ 200 µs (inline and with the whole
+  pipeline), metadata ≤ 128 bytes an asset, zstd on six workers ≥ 80 % of six times one. A missed target's benchmarks are
+  measured again like a regression's before the miss counts.
+- **Recorded baselines are the median of three whole runs** (`RECORDED_RUNS`).
+- **While gating, the process keeps to the processor's performance cores at high priority** (`prefer_performance_cores()` in the
+  benchmarks' shared environment: the cores of the highest efficiency class, `SetProcessAffinityMask` + `HIGH_PRIORITY_CLASS`;
+  16 logical processors of the i9-14900HX's 32).
+- **Three benchmarks are judged on their targets only**: the whole pipeline's pump (its time depends on how many loads other
+  threads complete between pumps), the 16-thread percentiles and the metadata count (one iteration timing a setup whose result
+  is a counter).
+
+`--only-when-asked` exits 77 unless `GFX_RUN_BENCHMARKS=1`: CTest `AssetBenchmark.Gate` (label `benchmark`, run serially). The
+baseline of this machine is in `benchmarks/assets/baselines/`, recorded with the release build.
+
+**Why the extra rules** (same binary, measured): unpinned, a single run's medians moved by up to ±10 % from one run to the next —
+four benchmarks of 1–100 ns "regressed" 5.7–8.6 % against a baseline made a few minutes before, also after two confirmations
+(a thread on an efficiency core runs a nanosecond loop up to 30 % slower, and Windows moves threads between kinds). Pinned to the
+performance cores, the same check found every gated benchmark within ±5 % but two (+5.0 and +5.6 %) whose baseline came from a
+single run: the median of three runs fixed that. The whole pipeline's pump moved +11 to +24 % with nothing changed.
+With the rules as built, a recording and a check of the same binary: every gated benchmark between −9.7 and +3.6 % of the
+baseline, zstd on six workers 83.2 % of six times one. Two checks under earlier versions of the rules (the scaling benchmarks'
+threads not yet pinned to cores of their own, targets judged before the confirmations): one passed (−7.9 to +4.2 %); the
+other failed only on the scaling target, read from the first, unconfirmed medians (77.0 %; 81.3 % after re-measuring) — the
+reasons for the last two rules. Six worker threads left to the scheduler sometimes shared cores through hyper-threading on the
+performance cores (77–81 % instead of AM10.2's 84–86 %, measured unpinned).
+
+**The world simulation's gate.** `gfx_world_simulation --check-targets` exits 1 when a scenario misses a target of §12 that a
+macro run measures (optimized builds): a frame stalled above `--stall-ms` (1 ms) by the manager, an update's activation above its
+budget (5 % allowed for the clock's reading), request → LOADED p99 above 250 ms, a hitch (a frame's streaming work above
+`--hitch-ms`, fast travels left out); with `--check-allocations` an allocation on the frame's thread after the warm-up fails it
+too (as before). CTest `WorldSimulation.Gate` (label `benchmark`, `--pumps 2`). The macro run's metrics are gated by these
+thresholds, not by a 5 % baseline (deviation 1). Its run of the default scenarios (walks at 2, 6, 30 and 120 m/s and four fast travels,
+15 s each, two pumps a frame): no entry into a cell not ACTIVE, no stall (a frame's pumps p99 at most 0.195 ms, worst 0.389 ms),
+no hitch, activation at most 0.998 ms, request → LOADED p99 33–66 ms, no allocation on the frame's thread (780 counted frames
+a scenario; 3 to 248 on other threads).
+
+**The soak.** `gfx_world_simulation --soak <minutes>` replaces the scenarios with one simulated flight that long over the
+synthetic world (48 × 48 cells of 64 m, 14 112 assets, 348 MB cooked):
+
+- The source follows the loop path at `--soak-speed` (30 m/s) and fast-travels to a random place and back every five simulated
+  minutes, standing there ten seconds.
+- Each simulated frame (1/60 s) gets `--soak-frame-ms` of real time (1 ms: an hour of frames in about four minutes; reads and
+  decoding keep their real speed, so a load spans more frames than at 60 Hz — a harder test of the prediction, not an easier one).
+- The manager works under a CPU budget (`--soak-budget-mib`, 64): its cache stays bounded, as an application's would; without a
+  budget it would keep every asset met, which is growth by design.
+
+Sampled every simulated minute: the process's private bytes (new `process_memory()` in the benchmarks' shared environment:
+`GetProcessMemoryInfo`, or `/proc/self/statm`), the manager's CPU bytes and live assets, the cells held, the worst frame, stalls,
+and the minute's request → LOADED / ACTIVE p99 (`clear_latencies()` after each minute). It fails on:
+
+- **memory growth** after the first sixth: the least-squares line's rise over the run above 1 % of the mean (2 MiB at least) for
+  private bytes, 2 % (1 MiB at least) for the manager's;
+- a hitch or an entry into a cell not ACTIVE;
+- a minute whose request → ACTIVE p99 is above twice the minutes' median (50 ms more at least);
+- an allocation on the frame's thread after the warm-up, with `--check-allocations`.
+
+CTest `WorldSimulation.Soak` (an hour, label `benchmark`, `--check-targets --check-allocations --pumps 2`) and
+`WorldSimulation.SoakSmoke` (two simulated minutes of a small world at 2 ms a frame, label `example`, every run; at 0.5 ms a
+frame it entered cells before they were active when the processor was saturated — a parallel CTest run, or 32 busy processes —
+because the starved reads and decodes could not keep up with 33 times real time; at 2 ms it passes under the same load —
+and under that load a stalled pump's record, kept within the frame's counted work, grew its list: reserved now). The hour (216 000 frames in 226 s of real time): no hitch, no stall, no
+entry into a cell not ACTIVE, no allocation on the frame's thread; 16 361 cells activated and 107 273 assets evicted; the
+manager's CPU bytes at their 64 MiB budget from minute 5 (+0.001 MiB over the run); the process's private bytes 14.1 MiB in the
+first minute, 15.8 MiB from minute 30 to the end (the least-squares line after the first sixth: +0.73 MiB, the heap reaching its
+working size, then flat); request → ACTIVE p99 3.1–20.4 ms each minute (median 4.1 ms). A stalled pump is reported with the time
+its thread ran (`QueryThreadCycleTime`) — a pump that took far longer than it ran was waiting, on the job scheduler's lock or
+for the processor — and judged by the scenarios' gate, not the soak's: one of three runs without a debugger had one pump above 1 ms
+in 216 000 frames.
+
+**Found by the soak, fixed**: the frame's thread allocated once a run, now and then — in one run in six of the soak's smoke
+test and once in the hour soak (gdb, a breakpoint on counted frame allocations): the streamer's list of cells to activate or
+deactivate (`order`) grew the first time more cells were loaded at once than ever before (`activate_and_deactivate` →
+`vector::_M_realloc_append`), and a fast travel's minimal set (`minimal`) grew with the number of cells its destination's
+radius happened to cover (`fast_travel`). The streamer now reserves its update's scratch lists (`order`, `candidates`,
+`variants`, `guids`) with its cell records at construction, `order` again whenever the records grow, and `minimal` for the most
+cells of every layer a fast-travel radius can cover: 0 frame allocations in 20 smoke runs and two hour soaks since. The smoke
+test now runs with `--check-allocations`.
+
+The benchmarks' machine description (`environment.cpp/.hpp`: processor, operating system, power scheme, now process memory and
+`prefer_performance_cores()`) moved from benchmarks/physics to **benchmarks/common**; each benchmark compiles it itself
+(`gfx_add_benchmark_environment()`), and its namespace is `gfx::benchmark_environment` (`gfx::benchmark` collided with Google
+Benchmark's namespace under `using namespace gfx`).
+
+Deviations from the plan, for validation:
+
+1. **The world simulation has thresholds, not a 5 % baseline.** Its metrics are latencies of real reads, decoding on other
+   threads and the IO thread's wake-ups, measured in real time: request → LOADED p99 was 33–82 ms in AM10.2's runs of the same
+   binary — a 5 % median gate would fail most runs. The §12 targets are its gate; its report keeps the numbers.
+2. **The soak compresses time**: an hour of simulated frames runs in about four minutes of real time. Everything a frame does is
+   done each frame; what takes real time (reads, decoding) spans more frames than at 60 Hz. A real-time hour is
+   `--soak 60 --soak-frame-ms 16.667`.
+3. **Gating pins the process to the performance cores at high priority**, and three benchmarks are judged on their targets only
+   (above): the plain 5 % rule on this laptop flagged unchanged code.

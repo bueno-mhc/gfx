@@ -8,8 +8,8 @@ target_sources(gfx_physics_benchmark
         FILE_SET CXX_MODULES
         FILES scenes.cppm
     PRIVATE
-        benchmark.cpp
-        environment.cpp)
+        benchmark.cpp)
+gfx_add_benchmark_environment(gfx_physics_benchmark)
 target_link_libraries(gfx_physics_benchmark PRIVATE gfx::physics gfx::project_options)
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     target_link_libraries(gfx_physics_benchmark PRIVATE gfx::physics_gpu_xpbd)

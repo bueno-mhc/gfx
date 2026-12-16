@@ -285,6 +285,10 @@ struct WorldStreamer::State
         CellRecord& record = records.emplace_back();
         record.assets.reserve(maximum_cell_assets);
         record.bundles.emplace_back().reserve(2 * std::size_t{maximum_cell_assets});
+        if (order.capacity() < records.size())
+        {
+            order.reserve(records.capacity()); // every record may be activated or deactivated in one update
+        }
         return index;
     }
 
@@ -870,6 +874,15 @@ WorldStreamer::WorldStreamer(WorldStreamerDescription description)
     }
     state.records.reserve(reserved);
     state.free_records.reserve(reserved);
+    // The scratch lists of an update, at the most they hold with the cells reserved (one source): an update allocates only
+    // when the records grow past them (more sources, larger radii).
+    state.order.reserve(reserved);
+    state.candidates.reserve(reserved);
+    state.variants.reserve(state.maximum_cell_assets);
+    state.guids.reserve(state.maximum_cell_assets);
+    // A fast travel's minimal set: the cells of every layer within its radius of any destination.
+    const auto travel_side = static_cast<std::uint32_t>(std::ceil(2.0 * static_cast<double>(state.description.fast_travel_radius) / state.cell_size)) + 2;
+    state.minimal.reserve(std::min<std::size_t>(std::size_t{travel_side} * travel_side * state.layer_enabled.size(), state.world.cell_count()));
     for (std::uint32_t made = 0; made < reserved; ++made)
     {
         state.free_records.push_back(state.make_record());

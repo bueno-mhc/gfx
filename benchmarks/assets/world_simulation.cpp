@@ -17,16 +17,32 @@
 // --trace <dir> (builds with the profiler: the profile preset) records each scenario's frames with the profiler — the manager's
 // "Assets: ..." and the streamer's "World: ..." scopes, on every thread — writes them as Chrome traces into <dir> and adds the
 // longest stages to the report (the profiler's rings, made on each thread's first scope, count as other threads' allocations).
+// --check-targets (AM10.3, the macro gate): exit 1 when a scenario misses a target of the design (asset-manager-design.md §12):
+// a frame stalled above --stall-ms by the manager, an update's activation above its budget (5 % allowed for the clock's reading),
+// a request → LOADED 99th percentile above 250 ms, a hitch outside fast travels.
+// --soak <minutes> (AM10.3) replaces the scenarios with one simulated flight that long: the source follows the loop path at the
+// first speed (--soak-speed) and fast-travels away and back every five simulated minutes, each simulated frame (1/60 s) given
+// --soak-frame-ms of real time (1 ms: an hour in about four minutes; the prediction and the streaming keep their real-time
+// margins), the manager under a CPU budget (--soak-budget-mib, 64: the cache stays bounded, as in an application). Sampled every
+// simulated minute: the process's private bytes, the manager's CPU bytes and live assets, the cells held, the worst frame and the
+// minute's request → LOADED / ACTIVE 99th percentiles. Exit 1 when memory grows (the slope of a least-squares line over the
+// minutes after the first sixth, times the minutes, above 1 % of the mean — 2 MiB at least — for private bytes, 2 % for the
+// manager's bytes), on a hitch, an entry into a cell not ACTIVE, a minute whose latency 99th percentile is above twice the
+// minutes' median (50 ms more at least), or — with --check-allocations — an allocation on the frame's thread after the warm-up.
 //
 //   gfx_world_simulation [--seed <n>] [--cells <side>] [--cell-size <m>] [--assets <per cell>] [--instances <per asset>]
 //                        [--asset-kib <n>] [--speeds 2,6,30,120] [--seconds <per scenario>] [--fast-travels <n>]
 //                        [--load-radius <m>] [--unload-radius <m>] [--budget-ms <n>] [--instance-us <n>] [--threads <n>]
 //                        [--hitch-ms <n>] [--stall-ms <n>] [--warm-up <frames>] [--check-allocations] [--pumps 1|2]
-//                        [--physics] [--directory <dir>] [--report <file.md>] [--trace <dir>]
+//                        [--physics] [--directory <dir>] [--report <file.md>] [--trace <dir>] [--check-targets]
+//                        [--soak <minutes> [--soak-speed <m/s>] [--soak-frame-ms <ms>] [--soak-budget-mib <MiB>]]
+//                        [--only-when-asked]
 #if defined(GFX_WORLD_SIMULATION_PHYSICS)
 import gfx.assets.physics;
 import gfx.physics;
 #endif
+#include "environment.hpp"
+
 import std;
 import gfx.assets;
 import gfx.profiler;
@@ -274,6 +290,12 @@ struct Options
     std::filesystem::path directory{"world_simulation_data"};
     std::filesystem::path report{};
     std::filesystem::path trace{}; ///< Where the scenarios' Chrome traces go (empty: no profiler session).
+    bool check_targets = false;    ///< Exit 1 when a scenario misses a target (the macro gate).
+    bool only_when_asked = false;  ///< Exit 77 unless GFX_RUN_BENCHMARKS=1 (CTest: skipped).
+    double soak_minutes = 0.0;     ///< A soak of this many simulated minutes instead of the scenarios (0: none).
+    double soak_speed = 30.0;      ///< The soak's speed along the loop path (m/s).
+    double soak_frame_ms = 1.0;    ///< Real milliseconds a simulated frame of the soak gets.
+    double soak_budget_mib = 64.0; ///< The soak manager's CPU budget (MiB).
 };
 
 /// The options from the command line (an error message for what it cannot read).
@@ -297,6 +319,16 @@ parse_options(std::span<char*> arguments) -> std::expected<Options, std::string>
         if (name == "--check-allocations")
         {
             options.check_allocations = true;
+            continue;
+        }
+        if (name == "--check-targets")
+        {
+            options.check_targets = true;
+            continue;
+        }
+        if (name == "--only-when-asked")
+        {
+            options.only_when_asked = true;
             continue;
         }
         if (index + 1 >= arguments.size())
@@ -405,6 +437,22 @@ parse_options(std::span<char*> arguments) -> std::expected<Options, std::string>
         else if (name == "--warm-up")
         {
             options.warm_up = static_cast<std::uint32_t>(*value);
+        }
+        else if (name == "--soak" && value && *value > 0.0)
+        {
+            options.soak_minutes = *value;
+        }
+        else if (name == "--soak-speed" && value && *value > 0.0)
+        {
+            options.soak_speed = *value;
+        }
+        else if (name == "--soak-frame-ms" && value && *value > 0.0)
+        {
+            options.soak_frame_ms = *value;
+        }
+        else if (name == "--soak-budget-mib" && value && *value > 0.0)
+        {
+            options.soak_budget_mib = *value;
         }
         else if (name == "--pumps")
         {
@@ -983,6 +1031,424 @@ run_scenario(const Options& options,
     return report;
 }
 
+// ================================================================================================= The soak (AM10.3)
+
+/// One simulated minute of the soak.
+struct SoakMinute
+{
+    std::uint64_t private_bytes = 0;  ///< The process's private bytes at its end.
+    std::uint64_t cpu_bytes = 0;      ///< The manager's CPU bytes at its end.
+    std::uint32_t live_assets = 0;    ///< The manager's live and cached assets at its end.
+    std::uint32_t cells_held = 0;     ///< Cells not UNLOADED at its end.
+    double worst_frame_ms = 0.0;      ///< Its slowest frame's streaming work (fast travels' frames left out).
+    double loaded_p99_ms = 0.0;       ///< Its requests' → LOADED 99th percentile (0 without requests).
+    double active_p99_ms = 0.0;       ///< Its requests' → ACTIVE 99th percentile (0 without requests).
+    std::uint64_t entered_not_ready = 0;
+    std::uint32_t stalls = 0;         ///< Its frames whose pumps took longer than --stall-ms.
+};
+
+struct SoakReport
+{
+    std::vector<SoakMinute> minutes{};
+    std::uint64_t frames = 0;
+    std::uint64_t late_frames = 0;
+    std::uint32_t hitches = 0;
+    std::uint64_t stalls = 0;
+    /// The first stalled pumps: frame, wall time and the time the thread ran (ms) — a pump that ran far less than it took was
+    /// waiting (preempted, or on a lock).
+    std::vector<std::array<double, 3>> stalled{};
+    std::uint64_t entered_not_ready = 0;
+    std::uint32_t fast_travels = 0;
+    std::uint32_t allocating_frames = 0;
+    std::uint64_t frame_allocations = 0;
+    std::uint64_t background_allocations = 0;
+    std::uint64_t cells_activated = 0;
+    std::uint64_t evicted = 0;
+    double real_seconds = 0.0;
+    double private_growth = 0.0; ///< Bytes the private bytes' line grows over the measured minutes.
+    double private_mean = 0.0;
+    double cpu_growth = 0.0;
+    double cpu_mean = 0.0;
+    double latency_median_p99_ms = 0.0;
+    std::vector<std::string> problems{};
+};
+
+/// The growth over the samples of a least-squares line through them (slope times their span), and their mean.
+[[nodiscard]] auto
+growth_of(std::span<const double> values) -> std::pair<double, double>
+{
+    const auto count = static_cast<double>(values.size());
+    if (values.size() < 2)
+    {
+        return {0.0, values.empty() ? 0.0 : values.front()};
+    }
+    double mean_x = 0.0;
+    double mean_y = 0.0;
+    for (std::size_t index = 0; index < values.size(); ++index)
+    {
+        mean_x += static_cast<double>(index);
+        mean_y += values[index];
+    }
+    mean_x /= count;
+    mean_y /= count;
+    double covariance = 0.0;
+    double variance = 0.0;
+    for (std::size_t index = 0; index < values.size(); ++index)
+    {
+        covariance += (static_cast<double>(index) - mean_x) * (values[index] - mean_y);
+        variance += (static_cast<double>(index) - mean_x) * (static_cast<double>(index) - mean_x);
+    }
+    return {covariance / variance * (count - 1.0), mean_y};
+}
+
+/// Five simulated minutes between fast travels; ten simulated seconds at the travel's place before going back.
+constexpr std::uint32_t SOAK_TRAVEL_FRAMES = 5 * 60 * 60;
+constexpr std::uint32_t SOAK_STAY_FRAMES = 10 * 60;
+
+/// The soak: one simulated flight of options.soak_minutes (see the file's description).
+auto
+run_soak(const Options& options,
+         const GeneratedWorld& generated,
+         Mounted& mounted) -> SoakReport
+{
+    SoakReport report;
+    PackAssetSource source{mounted.filesystem};
+    ThreadJobScheduler jobs{options.threads};
+    AssetManagerConfiguration configuration{};
+    configuration.budgets.cpu_bytes = static_cast<std::uint64_t>(options.soak_budget_mib * 1024.0 * 1024.0);
+    AssetManager manager{AssetManagerDescription{.configuration = configuration, .source = &source, .jobs = &jobs}};
+    manager.register_type<WorldAsset>();
+    manager.register_type<WorldCellAsset>({.initial_capacity = generated.cells});
+    manager.register_type<SimulatedAsset>({.initial_capacity = generated.assets});
+#if defined(GFX_WORLD_SIMULATION_PHYSICS)
+    manager.register_type<PhysicsAsset>();
+#endif
+    std::uint64_t frame = 0;
+    AssetReference<WorldAsset> world = manager.request<WorldAsset>(generated.world);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (manager.state(world) != AssetState::READY && std::chrono::steady_clock::now() < deadline)
+    {
+        manager.pump(++frame);
+        std::this_thread::yield();
+    }
+    if (manager.state(world) != AssetState::READY)
+    {
+        throw std::runtime_error{"the world did not load"};
+    }
+    DrawingStandIn drawing{std::chrono::nanoseconds{static_cast<std::int64_t>(options.instance_us * 1000.0)}, generated.cells};
+    const std::vector<CellActivator*> activators{&drawing};
+    WorldStreamer streamer{{.manager = &manager,
+                            .world = world,
+                            .activators = activators,
+                            .load_radius = options.load_radius,
+                            .unload_radius = options.unload_radius,
+                            .activation_budget = std::chrono::nanoseconds{static_cast<std::int64_t>(options.budget_ms * 1.0e6)},
+                            .fast_travel_radius = options.cell_size}};
+    const double extent = static_cast<double>(options.cell_size) * options.cells;
+    const LoopPath path{extent, options.soak_speed};
+    std::mt19937_64 random{options.seed + 29};
+    std::uniform_real_distribution<double> anywhere{extent * 0.1, extent * 0.9};
+    const auto position = [&](std::array<double, 2> at) { return world_position({at[0], 1.7, at[1]}, options.cell_size); };
+
+    // The loading screen, then the flight.
+    const StreamingSourceHandle handle = streamer.add_source({.position = position(path.at(0.0).first)});
+    streamer.fast_travel(handle, position(path.at(0.0).first));
+    for (std::uint32_t warming = 0; warming < 100000; ++warming)
+    {
+        manager.pump(++frame);
+        streamer.update(frame);
+        const WorldStreamerStatistics statistics = streamer.statistics();
+        if (!streamer.fast_travel_progress().travelling
+            && statistics.cells[std::to_underlying(WorldCellState::REQUESTED)] + statistics.cells[std::to_underlying(WorldCellState::LOADING)]
+                       + statistics.cells[std::to_underlying(WorldCellState::LOADED)]
+                   == 0)
+        {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    streamer.clear_latencies();
+    const auto frames = static_cast<std::uint64_t>(options.soak_minutes * 3600.0);
+    // The thread's cycles a millisecond (the time-stamp counter's rate: the thread runs the whole calibration).
+    const auto calibration = std::chrono::steady_clock::now();
+    const unsigned long long calibration_cycles = gfx::benchmark_environment::thread_cycles();
+    while (std::chrono::steady_clock::now() - calibration < std::chrono::milliseconds{50})
+    {
+    }
+    const double cycles_per_millisecond = static_cast<double>(gfx::benchmark_environment::thread_cycles() - calibration_cycles)
+                                          / milliseconds(std::chrono::steady_clock::now() - calibration);
+    const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>{options.soak_frame_ms});
+    const std::uint64_t entered_at_start = streamer.statistics().entered_not_ready;
+    std::uint64_t entered_before = entered_at_start;
+    const std::uint64_t activated_before = streamer.statistics().activated;
+    const std::uint64_t evicted_before = manager.statistics().evicted;
+    // Kept here before the frames: a stalled pump is recorded within a frame's counted work.
+    report.stalled.reserve(10);
+    SoakMinute minute;
+    std::optional<std::array<double, 2>> away;   // where a fast travel went
+    std::uint64_t away_until = 0;               // the frame it goes back
+    double path_seconds = 0.0;                  // the path's own clock (stopped while away)
+    const auto began = std::chrono::steady_clock::now();
+    for (std::uint64_t step = 0; step < frames; ++step)
+    {
+        const bool counted = step >= options.warm_up;
+        if (counted && !g_counting.load(std::memory_order_relaxed))
+        {
+            g_frame_allocations.store(0);
+            g_background_allocations.store(0);
+            g_counting.store(true);
+        }
+        const std::uint64_t allocations_before = g_frame_allocations.load(std::memory_order_relaxed);
+        bool travelled = false;
+        {
+            const FrameWork frame_work;
+            if (!away && step > 0 && step % SOAK_TRAVEL_FRAMES == 0)
+            {
+                away = std::array{anywhere(random), anywhere(random)};
+                away_until = step + SOAK_STAY_FRAMES;
+                streamer.fast_travel(handle, position(*away));
+                ++report.fast_travels;
+                travelled = true;
+            }
+            else if (away && step >= away_until && !streamer.fast_travel_progress().travelling)
+            {
+                away.reset();
+                streamer.fast_travel(handle, position(path.at(path_seconds).first));
+                ++report.fast_travels;
+                travelled = true;
+            }
+            else if (away)
+            {
+                // Standing where it went (no velocity: nothing predicted ahead).
+                streamer.update_source(handle, {.position = position(*away)});
+            }
+            else
+            {
+                path_seconds += 1.0 / 60.0;
+                const auto [at, heading] = path.at(path_seconds);
+                streamer.update_source(handle, {.position = position(at),
+                                                .velocity = {static_cast<float>(heading[0] * options.soak_speed), 0.0F,
+                                                             static_cast<float>(heading[1] * options.soak_speed)},
+                                                .view_direction = {static_cast<float>(heading[0]), 0.0F, static_cast<float>(heading[1])}});
+            }
+            const unsigned long long cycles_start = gfx::benchmark_environment::thread_cycles();
+            const auto work = std::chrono::steady_clock::now();
+            manager.pump(++frame);
+            const auto pumped = std::chrono::steady_clock::now();
+            const unsigned long long cycles_pumped = gfx::benchmark_environment::thread_cycles();
+            streamer.update(frame);
+            const unsigned long long cycles_updated = gfx::benchmark_environment::thread_cycles();
+            const auto updated = std::chrono::steady_clock::now();
+            if (options.pumps == 2)
+            {
+                manager.pump(++frame);
+            }
+            const auto worked = std::chrono::steady_clock::now();
+            const unsigned long long cycles_worked = gfx::benchmark_environment::thread_cycles();
+            const double frame_ms = milliseconds(worked - work);
+            const double pump_ms = milliseconds((pumped - work) + (worked - updated));
+            if (pump_ms > options.stall_ms)
+            {
+                ++minute.stalls;
+                if (report.stalled.size() < 10 && cycles_per_millisecond > 0.0)
+                {
+                    const double running_ms = static_cast<double>((cycles_pumped - cycles_start) + (cycles_worked - cycles_updated)) / cycles_per_millisecond;
+                    report.stalled.push_back({static_cast<double>(step), pump_ms, running_ms});
+                }
+            }
+            const bool travelling = travelled || streamer.fast_travel_progress().travelling;
+            if (!travelling)
+            {
+                minute.worst_frame_ms = std::max(minute.worst_frame_ms, frame_ms);
+                report.hitches += frame_ms > options.hitch_ms ? 1U : 0U;
+            }
+        }
+        if (counted && g_frame_allocations.load(std::memory_order_relaxed) != allocations_before)
+        {
+            ++report.allocating_frames;
+        }
+
+        // A simulated minute's sample.
+        if ((step + 1) % 3600 == 0)
+        {
+            const AssetManagerStatistics manager_statistics = manager.statistics();
+            const WorldStreamerStatistics statistics = streamer.statistics();
+            unsigned long long private_bytes = 0;
+            unsigned long long working_set = 0;
+            static_cast<void>(gfx::benchmark_environment::process_memory(&private_bytes, &working_set));
+            minute.private_bytes = private_bytes;
+            minute.cpu_bytes = manager_statistics.cpu_bytes;
+            minute.live_assets = manager_statistics.live_assets;
+            minute.cells_held = 0;
+            for (std::size_t state = 0; state < statistics.cells.size(); ++state)
+            {
+                minute.cells_held += state == std::to_underlying(WorldCellState::UNLOADED) ? 0U : statistics.cells[state];
+            }
+            minute.loaded_p99_ms = statistics.to_loaded.count > 0 ? milliseconds(statistics.to_loaded.p99) : 0.0;
+            minute.active_p99_ms = statistics.to_active.count > 0 ? milliseconds(statistics.to_active.p99) : 0.0;
+            minute.entered_not_ready = statistics.entered_not_ready - entered_before;
+            entered_before = statistics.entered_not_ready;
+            report.minutes.push_back(minute);
+            minute = SoakMinute{};
+            streamer.clear_latencies();
+        }
+
+        // Paced: each simulated frame at its real time.
+        const auto next = began + period * static_cast<std::int64_t>(step + 1);
+        if (std::chrono::steady_clock::now() > next + period)
+        {
+            ++report.late_frames;
+        }
+        while (std::chrono::steady_clock::now() < next)
+        {
+            std::this_thread::yield();
+        }
+    }
+    report.real_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    g_counting.store(false);
+    report.frame_allocations = g_frame_allocations.load();
+    report.background_allocations = g_background_allocations.load();
+    report.frames = frames;
+    report.entered_not_ready = streamer.statistics().entered_not_ready - entered_at_start;
+    report.cells_activated = streamer.statistics().activated - activated_before;
+    report.stalls = std::ranges::fold_left(report.minutes, std::uint64_t{0}, [](std::uint64_t sum, const SoakMinute& sample) { return sum + sample.stalls; });
+    report.evicted = manager.statistics().evicted - evicted_before;
+    streamer.deactivate_all();
+
+    // The checks: memory flat after the first sixth, no hitch, no early entry, latencies of every minute alike.
+    const std::size_t skipped = std::max<std::size_t>(1, report.minutes.size() / 6);
+    std::vector<double> private_bytes;
+    std::vector<double> cpu_bytes;
+    std::vector<double> latencies;
+    for (std::size_t index = 0; index < report.minutes.size(); ++index)
+    {
+        if (index >= skipped)
+        {
+            private_bytes.push_back(static_cast<double>(report.minutes[index].private_bytes));
+            cpu_bytes.push_back(static_cast<double>(report.minutes[index].cpu_bytes));
+        }
+        if (report.minutes[index].active_p99_ms > 0.0)
+        {
+            latencies.push_back(report.minutes[index].active_p99_ms);
+        }
+    }
+    std::tie(report.private_growth, report.private_mean) = growth_of(private_bytes);
+    std::tie(report.cpu_growth, report.cpu_mean) = growth_of(cpu_bytes);
+    if (report.private_growth > std::max(2.0 * 1024.0 * 1024.0, 0.01 * report.private_mean))
+    {
+        report.problems.push_back(std::format("the process's private bytes grow: {:.2f} MiB over {} minutes (mean {:.1f} MiB)", report.private_growth / 1048576.0,
+                                              private_bytes.size(), report.private_mean / 1048576.0));
+    }
+    if (report.cpu_growth > std::max(1024.0 * 1024.0, 0.02 * report.cpu_mean))
+    {
+        report.problems.push_back(std::format("the manager's CPU bytes grow: {:.2f} MiB over {} minutes (mean {:.1f} MiB)", report.cpu_growth / 1048576.0, cpu_bytes.size(),
+                                              report.cpu_mean / 1048576.0));
+    }
+    if (report.hitches > 0)
+    {
+        report.problems.push_back(std::format("{} frames' streaming work above {} ms (fast travels left out)", report.hitches, options.hitch_ms));
+    }
+    if (report.entered_not_ready > 0)
+    {
+        report.problems.push_back(std::format("{} entries into cells not ACTIVE", report.entered_not_ready));
+    }
+    if (!latencies.empty())
+    {
+        std::vector<double> sorted = latencies;
+        std::ranges::sort(sorted);
+        report.latency_median_p99_ms = sorted[sorted.size() / 2];
+        const double limit = std::max(2.0 * report.latency_median_p99_ms, report.latency_median_p99_ms + 50.0);
+        for (std::size_t index = 0; index < report.minutes.size(); ++index)
+        {
+            if (report.minutes[index].active_p99_ms > limit)
+            {
+                report.problems.push_back(std::format("minute {}: request → ACTIVE p99 {:.1f} ms, more than {:.1f} ms (the minutes' median {:.1f} ms)", index + 1,
+                                                      report.minutes[index].active_p99_ms, limit, report.latency_median_p99_ms));
+            }
+        }
+    }
+    if (options.check_allocations && report.allocating_frames > 0)
+    {
+        report.problems.push_back(std::format("{} frames allocated on the frame's thread after the warm-up", report.allocating_frames));
+    }
+    return report;
+}
+
+/// The soak's report as Markdown.
+auto
+format_soak(const Options& options,
+            const GeneratedWorld& generated,
+            const SoakReport& report) -> std::string
+{
+    std::string text = std::format("# World streaming soak\n\nSeed {}, {} × {} cells of {} m ({} cells, {} assets, {:.1f} MB cooked), load/unload radius {}/{} m; "
+                                   "{:.0f} simulated minutes ({} frames of 1/60 s, {} ms of real time each: {:.1f} s), the loop path at {} m/s, a fast travel "
+                                   "away and back every 5 minutes ({} travels), the manager's CPU budget {} MiB, {}.\n\n",
+                                   options.seed, options.cells, options.cells, options.cell_size, generated.cells, generated.assets,
+                                   static_cast<double>(generated.bytes) / 1.0e6, options.load_radius, options.unload_radius, options.soak_minutes, report.frames,
+                                   options.soak_frame_ms, report.real_seconds, options.soak_speed, report.fast_travels, options.soak_budget_mib,
+                                   options.pumps == 2 ? "pump, update, pump a frame" : "pump then update a frame");
+    text += std::format("Cells activated: {}; assets evicted: {}; late frames: {}; hitches (> {} ms, fast travels left out): {}; frames stalled (pumps "
+                        "> {} ms): {}; entries into cells not ACTIVE: {}; frames allocating on the frame's thread after {} frames: {} ({} allocations; "
+                        "other threads {}).\n\n",
+                        report.cells_activated, report.evicted, report.late_frames, options.hitch_ms, report.hitches, options.stall_ms, report.stalls,
+                        report.entered_not_ready,
+                        options.warm_up, report.allocating_frames, report.frame_allocations, report.background_allocations);
+    for (const std::array<double, 3>& stall : report.stalled)
+    {
+        text += std::format("A stalled frame: {:.0f}, its pumps {:.3f} ms, of which the thread ran {:.3f} ms.\n", stall[0], stall[1], stall[2]);
+    }
+    text += report.stalled.empty() ? "" : "\n";
+    text += std::format("Memory after the first sixth: private bytes {:.1f} MiB on average, the least-squares line {:+.3f} MiB over the run; the manager's "
+                        "CPU bytes {:.1f} MiB, {:+.3f} MiB. Request → ACTIVE p99, the minutes' median: {:.1f} ms.\n\n",
+                        report.private_mean / 1048576.0, report.private_growth / 1048576.0, report.cpu_mean / 1048576.0, report.cpu_growth / 1048576.0,
+                        report.latency_median_p99_ms);
+    text += "| Minute | Private MiB | Manager CPU MiB | Live assets | Cells held | Worst frame ms | Stalls | → LOADED p99 ms | → ACTIVE p99 ms | Entered not ready |\n"
+            "|---|---|---|---|---|---|---|---|---|---|\n";
+    const std::size_t every = report.minutes.size() > 20 ? 5 : 1;
+    for (std::size_t index = 0; index < report.minutes.size(); ++index)
+    {
+        if ((index + 1) % every != 0 && index + 1 != report.minutes.size() && index != 0)
+        {
+            continue;
+        }
+        const SoakMinute& minute = report.minutes[index];
+        text += std::format("| {} | {:.1f} | {:.1f} | {} | {} | {:.3f} | {} | {:.1f} | {:.1f} | {} |\n", index + 1, static_cast<double>(minute.private_bytes) / 1048576.0,
+                            static_cast<double>(minute.cpu_bytes) / 1048576.0, minute.live_assets, minute.cells_held, minute.worst_frame_ms, minute.stalls,
+                            minute.loaded_p99_ms, minute.active_p99_ms, minute.entered_not_ready);
+    }
+    text += report.problems.empty() ? "\nThe soak passed: no growth, no hitch, no early entry, latencies alike every minute.\n" : "\nProblems:\n";
+    for (const std::string& problem : report.problems)
+    {
+        text += std::format("- {}\n", problem);
+    }
+    return text;
+}
+
+/// The targets a scenario missed (the macro gate, --check-targets).
+[[nodiscard]] auto
+missed_targets(const Options& options,
+               const ScenarioReport& scenario) -> std::vector<std::string>
+{
+    std::vector<std::string> missed;
+    if (scenario.stalls > 0)
+    {
+        missed.push_back(std::format("{}: {} frames stalled above {} ms by the manager", scenario.name, scenario.stalls, options.stall_ms));
+    }
+    if (scenario.activation_maximum_ms > options.budget_ms * 1.05)
+    {
+        missed.push_back(std::format("{}: an update's activation took {:.3f} ms (budget {} ms)", scenario.name, scenario.activation_maximum_ms, options.budget_ms));
+    }
+    if (scenario.to_loaded.count > 0 && milliseconds(scenario.to_loaded.p99) > 250.0)
+    {
+        missed.push_back(std::format("{}: request → LOADED p99 {:.1f} ms (target 250 ms)", scenario.name, milliseconds(scenario.to_loaded.p99)));
+    }
+    if (scenario.hitches > 0)
+    {
+        missed.push_back(std::format("{}: {} hitches", scenario.name, scenario.hitches));
+    }
+    return missed;
+}
+
 /// The report as Markdown.
 auto
 format_report(const Options& options,
@@ -1074,6 +1540,15 @@ main(int count,
             std::println(std::cerr, "gfx_world_simulation: {}", options.error());
             return 2;
         }
+        if (options->only_when_asked)
+        {
+            const char* asked = std::getenv("GFX_RUN_BENCHMARKS");
+            if (asked == nullptr || std::string_view{asked} != "1")
+            {
+                std::println("gfx_world_simulation: skipped (set GFX_RUN_BENCHMARKS=1 to run it)");
+                return 77;
+            }
+        }
 #if !defined(GFX_WORLD_SIMULATION_PHYSICS)
         if (options->physics)
         {
@@ -1084,6 +1559,24 @@ main(int count,
         std::filesystem::create_directories(options->directory);
         const std::filesystem::path path = options->directory / std::format("world_{}_{}.gfxpack", options->seed, options->cells);
         const GeneratedWorld generated = write_world_pack(*options, path);
+        if (options->soak_minutes > 0.0)
+        {
+            // The soak alone.
+            SoakReport soak;
+            {
+                Mounted mounted{path, std::min(options->threads, 4U)};
+                soak = run_soak(*options, generated, mounted);
+            }
+            std::filesystem::remove(path);
+            const std::string text = format_soak(*options, generated, soak);
+            std::print("\n{}", text);
+            if (!options->report.empty())
+            {
+                std::ofstream file{options->report, std::ios::binary};
+                file << text;
+            }
+            return soak.problems.empty() ? 0 : 1;
+        }
         std::vector<ScenarioReport> scenarios;
         {
             Mounted mounted{path, std::min(options->threads, 4U)};
@@ -1117,6 +1610,22 @@ main(int count,
         {
             std::println(std::cerr, "gfx_world_simulation: the main thread allocated in steady-state frames");
             return 1;
+        }
+        if (options->check_targets)
+        {
+            bool missed_any = false;
+            for (const ScenarioReport& scenario : scenarios)
+            {
+                for (const std::string& missed : missed_targets(*options, scenario))
+                {
+                    std::println(std::cerr, "gfx_world_simulation: target missed — {}", missed);
+                    missed_any = true;
+                }
+            }
+            if (missed_any)
+            {
+                return 1;
+            }
         }
         return 0;
     }

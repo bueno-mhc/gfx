@@ -7,6 +7,18 @@
 # ==============================================================================
 include(GfxRuntimeDeployment)
 
+# What the benchmarks share: the machine they run on (processor, operating system, power scheme, the process's memory), read
+# in a plain translation unit (common/environment.cpp) each benchmark compiles itself (a library would synthesize its own
+# std module).
+set(GFX_BENCHMARK_COMMON_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common)
+function(gfx_add_benchmark_environment target)
+    target_sources(${target} PRIVATE ${GFX_BENCHMARK_COMMON_DIRECTORY}/environment.cpp)
+    target_include_directories(${target} PRIVATE ${GFX_BENCHMARK_COMMON_DIRECTORY})
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE psapi)
+    endif()
+endfunction()
+
 # The physics benchmark: every scene on Box3D and the GPU backend (and the reference backend when asked).
 if(TARGET gfx_physics)
     add_subdirectory(physics)

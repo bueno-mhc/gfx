@@ -1,10 +1,11 @@
 # The asset manager's micro benchmarks (Google Benchmark): gfx_asset_benchmark [--benchmark_filter=...]
-# [--benchmark_repetitions=10] (benchmark.cpp tells what each measures). Numbers come from the optimized build; the macro
-# simulation and the regression gate come in later phases (docs/asset-manager-design.md §12, §15).
+# [--benchmark_repetitions=10] [--check-baseline <dir>] [--record-baseline <dir>] (benchmark.cpp tells what each measures and
+# how the gate judges). Numbers come from the optimized build; this machine's baselines are kept in baselines/.
 include(GfxDependencies)
 gfx_require_google_benchmark()
 
 add_executable(gfx_asset_benchmark benchmark.cpp)
+gfx_add_benchmark_environment(gfx_asset_benchmark)
 target_link_libraries(gfx_asset_benchmark PRIVATE gfx::assets gfx::google_benchmark gfx::project_options)
 gfx_deploy_runtime_dependencies(gfx_asset_benchmark)
 
@@ -42,6 +43,7 @@ endif()
 # lists its options); exit 1 when a source entered a cell before it was ACTIVE. With the physics bridge, --physics adds the
 # PhysicsCellActivator over a reference physics world (results in PERFORMANCE.md).
 add_executable(gfx_world_simulation world_simulation.cpp)
+gfx_add_benchmark_environment(gfx_world_simulation)
 target_link_libraries(gfx_world_simulation PRIVATE gfx::assets gfx::project_options)
 if(TARGET gfx_assets_physics AND TARGET gfx_physics)
     target_link_libraries(gfx_world_simulation PRIVATE gfx::assets_physics gfx::physics)
@@ -78,4 +80,28 @@ if(GFX_BUILD_TESTS)
     add_test(NAME WorldSimulation.Smoke
              COMMAND gfx_world_simulation ${_gfx_world_simulation_arguments})
     set_tests_properties(WorldSimulation.Smoke PROPERTIES LABELS example)
+
+    # The soak, briefly: two simulated minutes of a small world, two milliseconds a frame (any build; no hitch judged; no
+    # allocation on the frame's thread after its warm-up). Half a millisecond a frame (33 times real time) entered cells before
+    # they were active when the processor was saturated (a parallel CTest run): the reads and decodes could not keep up.
+    add_test(NAME WorldSimulation.SoakSmoke
+             COMMAND gfx_world_simulation --soak 2 --soak-frame-ms 2 --cells 24 --cell-size 32 --load-radius 96 --unload-radius 128
+                     --soak-budget-mib 8 --hitch-ms 1000 --check-allocations
+                     --directory ${CMAKE_CURRENT_BINARY_DIR}/world_soak_smoke_data)
+    set_tests_properties(WorldSimulation.SoakSmoke PROPERTIES LABELS example)
+
+    # The gates (AM10.3; only with GFX_RUN_BENCHMARKS=1, an optimized build — the profile build is the one measured):
+    # the micro benchmarks against this machine's baseline (5 % on medians of ten runs) and the design's targets; the world
+    # simulation's scenarios against the targets with no allocation on the frame's thread; the soak, one simulated hour.
+    add_test(NAME AssetBenchmark.Gate
+             COMMAND gfx_asset_benchmark --only-when-asked --check-baseline ${CMAKE_CURRENT_SOURCE_DIR}/baselines)
+    add_test(NAME WorldSimulation.Gate
+             COMMAND gfx_world_simulation --only-when-asked --check-targets --check-allocations --pumps 2
+                     --directory ${CMAKE_CURRENT_BINARY_DIR}/world_simulation_gate_data
+                     --report ${CMAKE_CURRENT_BINARY_DIR}/world_simulation_gate.md)
+    add_test(NAME WorldSimulation.Soak
+             COMMAND gfx_world_simulation --only-when-asked --soak 60 --check-targets --check-allocations --pumps 2
+                     --directory ${CMAKE_CURRENT_BINARY_DIR}/world_soak_data --report ${CMAKE_CURRENT_BINARY_DIR}/world_soak.md)
+    set_tests_properties(AssetBenchmark.Gate WorldSimulation.Gate WorldSimulation.Soak
+                         PROPERTIES LABELS benchmark SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 7200)
 endif()

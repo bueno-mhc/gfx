@@ -902,9 +902,9 @@ main(int argument_count,
     }
 
     // The machine; the GPU the GPU backend runs on.
-    Environment environment{.processor = read_text(&gfx::benchmark::environment::processor_name),
-                            .operating_system = read_text(&gfx::benchmark::environment::operating_system),
-                            .power_scheme = read_text(&gfx::benchmark::environment::power_scheme)};
+    Environment environment{.processor = read_text(&gfx::benchmark_environment::processor_name),
+                            .operating_system = read_text(&gfx::benchmark_environment::operating_system),
+                            .power_scheme = read_text(&gfx::benchmark_environment::power_scheme)};
     environment.date = std::format("{:%Y-%m-%d %H:%M} UTC", std::chrono::floor<std::chrono::minutes>(std::chrono::system_clock::now()));
     environment.build = std::format("{} build, profiler {}", gfx::DEBUG_BUILD ? "Debug" : "optimized", profiler::PROFILER_ENABLED ? "on" : "off");
     GpuDevice gpu{};

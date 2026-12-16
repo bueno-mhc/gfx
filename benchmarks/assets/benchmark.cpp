@@ -4,7 +4,16 @@
 // decodes on workers, dependencies, uploads), latency histograms, and the storage layer. Run the optimized build for
 // numbers:
 //   build/release/benchmarks/assets/gfx_asset_benchmark [--benchmark_repetitions=10] [--benchmark_filter=Resolve]
+// The gate (AM10.3): --record-baseline <dir> / --check-baseline <dir> run every benchmark ten times (the medians are judged)
+// and write or compare this machine's baseline, <dir>/baseline-<FNV-1a 64 of "processor | operating system">.tsv, recorded
+// with the same build and arguments: a median more than 5 % above the baseline's is measured again (--confirmations, 2; the
+// best run is judged) and fails the run when it stays above. The design's targets (asset-manager-design.md §12) the micro
+// benchmarks measure fail the run too (optimized builds): resolve ≤ 5 ns, p99 at 16 threads ≤ 15 ns, a deduplicated request
+// ≤ 200 ns, a new batched one ≤ 1 µs, pump() ≤ 200 µs, metadata ≤ 128 bytes an asset, zstd on six workers ≥ 80 % of six
+// times one. --only-when-asked exits 77 unless GFX_RUN_BENCHMARKS=1 (CTest: AssetBenchmark.Gate).
 #include <benchmark/benchmark.h>
+
+#include "environment.hpp"
 
 import std;
 import gfx.assets;
@@ -491,6 +500,9 @@ decompress_scaling(benchmark::State& state)
     // §12: zstd decompression scaling to 6 workers (≥ 80 % efficiency). Each thread decompresses its own 128 KiB chunk (zstd
     // level 3, a decompression context per thread as the decoding jobs have): bytes a second of all threads together, real
     // time. Efficiency = bytes a second at N threads ÷ (N × at one thread).
+    // Each thread on a core of its own: six workers are six cores, not three cores' two logical processors each (thread 0 is
+    // Google Benchmark's own: its affinity is given back after).
+    const unsigned long long previous = gfx::benchmark_environment::pin_thread_to_performance_core(static_cast<unsigned int>(state.thread_index()));
     const std::vector<std::byte> input = compressible(128 * 1024);
     std::vector<std::byte> stored(compress_bound(CompressionKind::ZSTD, input.size()));
     stored.resize(compress(CompressionKind::ZSTD, 3, input, stored));
@@ -501,6 +513,7 @@ decompress_scaling(benchmark::State& state)
         benchmark::DoNotOptimize(decompressed);
     }
     state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) * static_cast<std::int64_t>(input.size()));
+    gfx::benchmark_environment::restore_thread_affinity(previous);
 }
 BENCHMARK(decompress_scaling)->DenseThreadRange(1, 6)->UseRealTime();
 
@@ -510,6 +523,7 @@ compute_scaling(benchmark::State& state)
     // The processor's own scaling, for decompress_scaling: a dependent chain of integer operations per thread (no memory), so
     // what it loses with more threads is the clock (turbo frequencies fall as more cores run) or the core each thread got
     // (performance or efficiency core). Items a second at N threads ÷ (N × at one thread) is the most decompression can reach.
+    const unsigned long long previous = gfx::benchmark_environment::pin_thread_to_performance_core(static_cast<unsigned int>(state.thread_index()));
     std::uint64_t value = 0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(state.thread_index());
     for (auto _ : state)
     {
@@ -522,6 +536,7 @@ compute_scaling(benchmark::State& state)
         benchmark::DoNotOptimize(value);
     }
     state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) * 4096);
+    gfx::benchmark_environment::restore_thread_affinity(previous);
 }
 BENCHMARK(compute_scaling)->DenseThreadRange(1, 6)->UseRealTime();
 
@@ -585,6 +600,584 @@ read_planning(benchmark::State& state)
 }
 BENCHMARK(read_planning);
 
+// ================================================================================================= The gate (AM10.3)
+
+namespace gate
+{
+
+/// A median above the baseline's by more than this is a regression (the project's 5 %).
+constexpr double REGRESSION_TOLERANCE = 0.05;
+
+/// Repetitions of each benchmark when a baseline is recorded or checked (the medians of at least ten runs).
+constexpr int GATE_REPETITIONS = 10;
+
+/// Whole runs a recorded baseline is made of: each benchmark's baseline is the median of their medians (one run's medians
+/// move by ±3 % with the machine's state: a baseline from one run made the next runs' fail).
+constexpr int RECORDED_RUNS = 3;
+
+/// Benchmarks whose time is not what they measure, judged against their targets only (not against the baseline's 5 %): the
+/// whole pipeline's pump depends on how many loads other threads complete between pumps (±20 % run to run, measured); the
+/// percentiles' and the metadata's single iteration time a setup whose result is a counter.
+constexpr std::array UNGATED{
+    std::string_view{"pump_pipeline_with_100000_live_assets/iterations:2000/manual_time"},
+    std::string_view{"resolve_percentiles_at_sixteen_threads/iterations:1"},
+    std::string_view{"metadata_per_asset/iterations:1"},
+};
+
+[[nodiscard]] auto
+gated(std::string_view name) noexcept -> bool
+{
+    return !std::ranges::contains(UNGATED, name);
+}
+
+/// One benchmark's median over its repetitions: its real time a iteration (in its unit) and its counters.
+struct Median
+{
+    std::string name{};
+    double time = 0.0;
+    std::string unit{};
+    std::map<std::string, double, std::less<>> counters{};
+};
+
+/// The console reporter, keeping each benchmark's median (the aggregate "median" of its repetitions).
+class MedianReporter final : public benchmark::ConsoleReporter
+{
+public:
+    void ReportRuns(const std::vector<Run>& runs) override
+    {
+        ConsoleReporter::ReportRuns(runs);
+        for (const Run& run : runs)
+        {
+            if (run.run_type == Run::RT_Aggregate && run.aggregate_name == "median" && run.skipped == benchmark::internal::NotSkipped)
+            {
+                Median median{.name = run.run_name.str(), .time = run.GetAdjustedRealTime(), .unit = benchmark::GetTimeUnitString(run.time_unit)};
+                for (const auto& [name, counter] : run.counters)
+                {
+                    median.counters.emplace(name, counter.value);
+                }
+                m_medians.push_back(std::move(median));
+            }
+        }
+    }
+
+    [[nodiscard]] auto medians() const noexcept -> std::span<const Median>
+    {
+        return m_medians;
+    }
+
+    void clear() noexcept
+    {
+        m_medians.clear();
+    }
+
+private:
+    std::vector<Median> m_medians{};
+};
+
+/// The gate's own options, taken out of the command line before Google Benchmark reads it.
+struct Options
+{
+    std::optional<std::filesystem::path> check_baseline{};
+    std::optional<std::filesystem::path> record_baseline{};
+    std::uint32_t confirmations = 2;
+    bool only_when_asked = false;
+};
+
+/// What the numbers were measured on (the baseline's name comes from it).
+struct Environment
+{
+    std::string processor{};
+    std::string operating_system{};
+    std::string power_scheme{};
+    std::string date{};
+    std::string build{};
+
+    [[nodiscard]] auto fingerprint() const -> std::string
+    {
+        return std::format("{} | {}", processor, operating_system);
+    }
+};
+
+[[nodiscard]] auto
+read_text(unsigned long (*reader)(char*, unsigned long) noexcept) -> std::string
+{
+    std::array<char, 256> text{};
+    const unsigned long length = reader(text.data(), static_cast<unsigned long>(text.size()));
+    return std::string{text.data(), length};
+}
+
+[[nodiscard]] auto
+environment() -> Environment
+{
+    namespace machine = gfx::benchmark_environment;
+    return Environment{.processor = read_text(machine::processor_name),
+                       .operating_system = read_text(machine::operating_system),
+                       .power_scheme = read_text(machine::power_scheme),
+                       .date = std::format("{:%Y-%m-%d %H:%M} UTC", std::chrono::floor<std::chrono::minutes>(std::chrono::system_clock::now())),
+#if defined(NDEBUG) && GFX_PROFILER_ENABLED
+                       .build = "optimized build, profiler compiled in"
+#elif defined(NDEBUG)
+                       .build = "optimized build, profiler compiled out"
+#else
+                       .build = "debug build (numbers are not representative)"
+#endif
+    };
+}
+
+/// FNV-1a 64 of @p text, in hexadecimal (a baseline's file name).
+[[nodiscard]] auto
+fingerprint_hash(std::string_view text) -> std::string
+{
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char character : text)
+    {
+        hash ^= static_cast<std::uint8_t>(character);
+        hash *= 0x100000001b3ULL;
+    }
+    return std::format("{:016x}", hash);
+}
+
+[[nodiscard]] auto
+baseline_path(const std::filesystem::path& directory,
+              const Environment& machine) -> std::filesystem::path
+{
+    return directory / std::format("baseline-{}.tsv", fingerprint_hash(machine.fingerprint()));
+}
+
+/// The settings a baseline holds for: the build and the repetitions (the arguments given to Google Benchmark change what is
+/// measured, so they are part of it too).
+[[nodiscard]] auto
+settings_text(const Environment& machine,
+              std::span<const std::string> benchmark_arguments) -> std::string
+{
+    std::string text = std::format("{}; medians of {} repetitions", machine.build, GATE_REPETITIONS);
+    for (const std::string& argument : benchmark_arguments)
+    {
+        text += ' ';
+        text += argument;
+    }
+    return text;
+}
+
+struct BaselineRow
+{
+    std::string name{};
+    double time = 0.0;
+    std::string unit{};
+};
+
+struct Baseline
+{
+    std::string machine{};
+    std::string settings{};
+    std::string recorded{};
+    std::vector<BaselineRow> rows{};
+};
+
+[[nodiscard]] auto
+read_baseline(const std::filesystem::path& path) -> std::optional<Baseline>
+{
+    std::ifstream stream{path};
+    if (!stream)
+    {
+        return std::nullopt;
+    }
+    Baseline baseline{};
+    std::string line;
+    while (std::getline(stream, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+        std::vector<std::string> fields;
+        for (const auto part : std::views::split(line, '\t'))
+        {
+            fields.emplace_back(part.begin(), part.end());
+        }
+        if (line.starts_with('#') || fields.size() < 2)
+        {
+            continue;
+        }
+        if (fields[0] == "machine")
+        {
+            baseline.machine = fields[1];
+        }
+        else if (fields[0] == "settings")
+        {
+            baseline.settings = fields[1];
+        }
+        else if (fields[0] == "recorded")
+        {
+            baseline.recorded = fields[1];
+        }
+        else if (fields.size() >= 3 && fields[0] != "benchmark")
+        {
+            BaselineRow row{.name = fields[0], .unit = fields[2]};
+            static_cast<void>(std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), row.time));
+            baseline.rows.push_back(std::move(row));
+        }
+    }
+    return baseline;
+}
+
+void
+write_baseline(const std::filesystem::path& path,
+               const Environment& machine,
+               const std::string& settings,
+               std::span<const Median> medians)
+{
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream stream{path, std::ios::binary};
+    stream << "# gfx asset manager micro benchmarks baseline (gfx_asset_benchmark --record-baseline): each benchmark's median real "
+              "time a iteration\n";
+    stream << std::format("machine\t{}\nsettings\t{}\nrecorded\t{} (power scheme {})\nbenchmark\tmedian\tunit\n", machine.fingerprint(), settings,
+                          machine.date, machine.power_scheme);
+    for (const Median& median : medians)
+    {
+        stream << std::format("{}\t{:.6g}\t{}\n", median.name, median.time, median.unit);
+    }
+}
+
+/// The design's targets (asset-manager-design.md §12) that the micro benchmarks measure, checked whatever the baseline:
+/// a benchmark's median time (or one of its counters) at most the target.
+struct Target
+{
+    std::string_view benchmark{};
+    std::string_view counter{}; ///< Empty: the median time (in the benchmark's unit).
+    double maximum = 0.0;
+    std::string_view what{};
+};
+
+constexpr std::array TARGETS{
+    Target{.benchmark = "resolve_one_handle", .maximum = 5.0, .what = "resolve, uncontended (ns)"},
+    Target{.benchmark = "resolve_percentiles_at_sixteen_threads/iterations:1", .counter = "p99_ns", .maximum = 15.0, .what = "resolve at 16 threads, p99 (ns)"},
+    Target{.benchmark = "request_deduplicated", .maximum = 200.0, .what = "request of a READY asset (ns)"},
+    Target{.benchmark = "request_new_batched", .counter = "ns_per_request", .maximum = 1000.0, .what = "new request, batched (ns)"},
+    Target{.benchmark = "pump_with_100000_live_assets/manual_time", .maximum = 200.0, .what = "pump() at 100 000 live assets (µs)"},
+    Target{.benchmark = "pump_pipeline_with_100000_live_assets/iterations:2000/manual_time", .maximum = 200.0, .what = "pump(), whole pipeline (µs)"},
+    Target{.benchmark = "metadata_per_asset/iterations:1", .counter = "bytes_per_asset", .maximum = 128.0, .what = "metadata per asset (bytes)"},
+};
+
+/// Decompression scaling to six workers: at least 80 % of six times one worker's throughput.
+constexpr double MINIMUM_SCALING = 0.8;
+
+[[nodiscard]] auto
+find(std::span<const Median> medians,
+     std::string_view name) -> const Median*
+{
+    const auto found = std::ranges::find(medians, name, &Median::name);
+    return found == medians.end() ? nullptr : &*found;
+}
+
+/// A target missed: what, and the benchmarks that measure it (measured again before it counts).
+struct Miss
+{
+    std::string message{};
+    std::vector<std::string> benchmarks{};
+};
+
+/// The targets missed (empty: none; judged in optimized builds only).
+[[nodiscard, maybe_unused]] auto
+check_targets(std::span<const Median> medians) -> std::vector<Miss>
+{
+    std::vector<Miss> missed;
+    for (const Target& target : TARGETS)
+    {
+        const Median* median = find(medians, target.benchmark);
+        if (median == nullptr)
+        {
+            continue; // filtered out
+        }
+        double value = median->time;
+        if (!target.counter.empty())
+        {
+            const auto counter = median->counters.find(target.counter);
+            if (counter == median->counters.end())
+            {
+                missed.push_back({.message = std::format("{}: the counter {} is missing", target.benchmark, target.counter)});
+                continue;
+            }
+            value = counter->second;
+        }
+        if (value > target.maximum)
+        {
+            missed.push_back({.message = std::format("{}: {:.4g}, target {:.4g}", target.what, value, target.maximum), .benchmarks = {std::string{target.benchmark}}});
+        }
+    }
+    const Median* one = find(medians, "decompress_scaling/real_time/threads:1");
+    const Median* six = find(medians, "decompress_scaling/real_time/threads:6");
+    if (one != nullptr && six != nullptr && one->counters.contains("bytes_per_second") && six->counters.contains("bytes_per_second"))
+    {
+        const double scaling = six->counters.at("bytes_per_second") / (6.0 * one->counters.at("bytes_per_second"));
+        if (scaling < MINIMUM_SCALING)
+        {
+            missed.push_back({.message = std::format("zstd decompression on six workers: {:.1f} % of six times one, target {:.0f} %", 100.0 * scaling,
+                                                     100.0 * MINIMUM_SCALING),
+                              .benchmarks = {one->name, six->name}});
+        }
+    }
+    return missed;
+}
+
+/// A regex matching exactly @p names (Google Benchmark's filter).
+[[nodiscard]] auto
+filter_of(std::span<const std::string> names) -> std::string
+{
+    std::string filter = "^(";
+    for (std::size_t index = 0; index < names.size(); ++index)
+    {
+        if (index > 0)
+        {
+            filter += '|';
+        }
+        for (const char character : names[index])
+        {
+            if (std::string_view{"\\^$.|?*+()[]{}"}.find(character) != std::string_view::npos)
+            {
+                filter += '\\';
+            }
+            filter += character;
+        }
+    }
+    return filter + ")$";
+}
+
+} // namespace gate
+
 } // namespace
 
-BENCHMARK_MAIN();
+auto
+main(int argument_count,
+     char** argument_values) -> int
+{
+    // The gate's options out of the command line; the rest is Google Benchmark's.
+    gate::Options options;
+    std::vector<char*> arguments{argument_values[0]};
+    std::vector<std::string> benchmark_arguments;
+    for (int index = 1; index < argument_count; ++index)
+    {
+        const std::string_view argument = argument_values[index];
+        const auto value = [&](std::string_view name) -> std::optional<std::string_view> {
+            if (index + 1 >= argument_count)
+            {
+                std::println(std::cerr, "gfx_asset_benchmark: {} needs a value", name);
+                return std::nullopt;
+            }
+            return std::string_view{argument_values[++index]};
+        };
+        if (argument == "--check-baseline" || argument == "--record-baseline")
+        {
+            const std::optional<std::string_view> text = value(argument);
+            if (!text)
+            {
+                return 2;
+            }
+            (argument == "--check-baseline" ? options.check_baseline : options.record_baseline) = std::filesystem::path{std::u8string{text->begin(), text->end()}};
+        }
+        else if (argument == "--confirmations")
+        {
+            const std::optional<std::string_view> text = value(argument);
+            if (!text || std::from_chars(text->data(), text->data() + text->size(), options.confirmations).ec != std::errc{})
+            {
+                return 2;
+            }
+        }
+        else if (argument == "--only-when-asked")
+        {
+            options.only_when_asked = true;
+        }
+        else
+        {
+            arguments.push_back(argument_values[index]);
+            if (!argument.starts_with("--benchmark_out") && !argument.starts_with("--benchmark_filter") && !argument.starts_with("--benchmark_color"))
+            {
+                benchmark_arguments.emplace_back(argument);
+            }
+        }
+    }
+    if (options.only_when_asked)
+    {
+        const char* asked = std::getenv("GFX_RUN_BENCHMARKS");
+        if (asked == nullptr || std::string_view{asked} != "1")
+        {
+            std::println("gfx_asset_benchmark: skipped (set GFX_RUN_BENCHMARKS=1 to run the gate)");
+            return 77;
+        }
+    }
+    const bool gating = options.check_baseline || options.record_baseline;
+    std::string repetitions = std::format("--benchmark_repetitions={}", gate::GATE_REPETITIONS);
+    std::string aggregates = "--benchmark_report_aggregates_only=true";
+    std::string warm_up = "--benchmark_min_warmup_time=0.2";
+    unsigned int cores = 0;
+    if (gating)
+    {
+        // The medians of ten runs (the prompt's gate), each benchmark warmed up first; asked repetitions are replaced. On the
+        // performance cores at high priority: a thread placed on an efficiency core from one run to the next moves a
+        // nanosecond benchmark's median by 10 % (measured).
+        std::erase_if(arguments, [](char* argument) {
+            return std::string_view{argument}.starts_with("--benchmark_repetitions") || std::string_view{argument}.starts_with("--benchmark_min_warmup_time");
+        });
+        std::erase_if(benchmark_arguments, [](const std::string& argument) {
+            return argument.starts_with("--benchmark_repetitions") || argument.starts_with("--benchmark_min_warmup_time");
+        });
+        arguments.push_back(repetitions.data());
+        arguments.push_back(aggregates.data());
+        arguments.push_back(warm_up.data());
+        cores = gfx::benchmark_environment::prefer_performance_cores();
+        std::println("gating on {} logical processors (the fastest cores), high priority", cores);
+    }
+    int count = static_cast<int>(arguments.size());
+    arguments.push_back(nullptr);
+    benchmark::Initialize(&count, arguments.data());
+    if (benchmark::ReportUnrecognizedArguments(count, arguments.data()))
+    {
+        return 2;
+    }
+    gate::MedianReporter reporter;
+    benchmark::RunSpecifiedBenchmarks(&reporter);
+    if (!gating)
+    {
+        benchmark::Shutdown();
+        return 0;
+    }
+    std::vector<gate::Median> medians{reporter.medians().begin(), reporter.medians().end()};
+    if (options.record_baseline)
+    {
+        // A baseline: each benchmark's median over RECORDED_RUNS whole runs (its time and its counters).
+        std::vector<std::vector<gate::Median>> runs{medians};
+        for (int run = 1; run < gate::RECORDED_RUNS; ++run)
+        {
+            std::println("recording: run {} of {}", run + 1, gate::RECORDED_RUNS);
+            reporter.clear();
+            benchmark::RunSpecifiedBenchmarks(&reporter);
+            runs.emplace_back(reporter.medians().begin(), reporter.medians().end());
+        }
+        for (gate::Median& median : medians)
+        {
+            std::vector<double> times;
+            for (const std::vector<gate::Median>& run : runs)
+            {
+                if (const gate::Median* found = gate::find(run, median.name))
+                {
+                    times.push_back(found->time);
+                }
+            }
+            std::ranges::sort(times);
+            median.time = times[times.size() / 2];
+        }
+    }
+
+    // The baseline (when asked, recorded with these settings) and the design's targets (optimized builds only: a debug build's
+    // numbers say nothing about them). Benchmarks more than 5 % above the baseline, or in a missed target, are measured again
+    // (--confirmations times); each one's best run is judged.
+    const gate::Environment machine = gate::environment();
+    const std::string settings = gate::settings_text(machine, benchmark_arguments) + std::format(", {} logical processors", cores);
+    int exit_code = 0;
+    if (options.record_baseline)
+    {
+        const std::filesystem::path path = gate::baseline_path(*options.record_baseline, machine);
+        gate::write_baseline(path, machine, settings, medians);
+        std::println("baseline written: {} ({})", path.string(), machine.fingerprint());
+    }
+    std::optional<gate::Baseline> baseline;
+    std::filesystem::path baseline_file;
+    if (options.check_baseline)
+    {
+        baseline_file = gate::baseline_path(*options.check_baseline, machine);
+        baseline = gate::read_baseline(baseline_file);
+        if (!baseline)
+        {
+            std::println("no baseline for this machine ({}: {}); record one with --record-baseline", baseline_file.string(), machine.fingerprint());
+        }
+        else if (baseline->settings != settings)
+        {
+            std::println("the baseline was recorded with other settings ({}; now {}): not compared", baseline->settings, settings);
+            baseline.reset();
+        }
+    }
+    const auto regressed = [&](const gate::Median& median) -> bool {
+        if (!baseline || !gate::gated(median.name))
+        {
+            return false;
+        }
+        const auto row = std::ranges::find(baseline->rows, median.name, &gate::BaselineRow::name);
+        return row != baseline->rows.end() && row->time > 0.0 && row->unit == median.unit
+               && median.time > row->time * (1.0 + gate::REGRESSION_TOLERANCE);
+    };
+    const auto suspects_now = [&]() -> std::vector<std::string> {
+        std::vector<std::string> names;
+        for (const gate::Median& median : medians)
+        {
+            if (regressed(median))
+            {
+                names.push_back(median.name);
+            }
+        }
+#if defined(NDEBUG)
+        for (const gate::Miss& miss : gate::check_targets(medians))
+        {
+            for (const std::string& name : miss.benchmarks)
+            {
+                if (!std::ranges::contains(names, name))
+                {
+                    names.push_back(name);
+                }
+            }
+        }
+#endif
+        return names;
+    };
+    std::vector<std::string> suspects = suspects_now();
+    for (std::uint32_t confirmation = 0; confirmation < options.confirmations && !suspects.empty(); ++confirmation)
+    {
+        std::println("measuring again ({} of {}): {}", confirmation + 1, options.confirmations, gate::filter_of(suspects));
+        reporter.clear();
+        benchmark::RunSpecifiedBenchmarks(&reporter, gate::filter_of(suspects));
+        for (const gate::Median& again : reporter.medians())
+        {
+            const auto kept = std::ranges::find(medians, again.name, &gate::Median::name);
+            if (kept != medians.end() && again.time < kept->time)
+            {
+                *kept = again;
+            }
+        }
+        suspects = suspects_now();
+    }
+    if (baseline)
+    {
+        std::println("\nAgainst the baseline of {} ({}):", baseline->recorded, baseline_file.string());
+        std::uint32_t regressions = 0;
+        for (const gate::Median& median : medians)
+        {
+            const auto row = std::ranges::find(baseline->rows, median.name, &gate::BaselineRow::name);
+            if (row == baseline->rows.end())
+            {
+                std::println("  {:<72} {:>10.4g} {:<3} (not in the baseline)", median.name, median.time, median.unit);
+                continue;
+            }
+            const double change = row->time > 0.0 ? median.time / row->time - 1.0 : 0.0;
+            const bool failed = regressed(median);
+            regressions += failed ? 1U : 0U;
+            std::println("  {:<72} {:>10.4g} {:<3} baseline {:>10.4g} {:+6.1f} %{}", median.name, median.time, median.unit, row->time, 100.0 * change,
+                         !gate::gated(median.name) ? "  (its target only)" : failed ? "  REGRESSION" : "");
+        }
+        if (regressions > 0)
+        {
+            std::println(std::cerr, "gfx_asset_benchmark: {} benchmark(s) regressed more than {:.0f} % against the baseline", regressions,
+                         100.0 * gate::REGRESSION_TOLERANCE);
+            exit_code = 1;
+        }
+    }
+#if defined(NDEBUG)
+    for (const gate::Miss& miss : gate::check_targets(medians))
+    {
+        std::println(std::cerr, "gfx_asset_benchmark: target missed — {}", miss.message);
+        exit_code = 1;
+    }
+#else
+    std::println("the design's targets are judged in optimized builds only");
+#endif
+    benchmark::Shutdown();
+    return exit_code;
+}

@@ -810,6 +810,48 @@ GPU and the RTX 5060, against 0.3–0.4 ms at 16 a frame); its p99 stays at 0.09
 thread, 9.06–9.24 GiB/s on six — 84–86 % of six times one; `compute_scaling` (a register-only loop) reaches 92 %: the rest of the
 loss is the processor's clock with more cores busy, not the decoder.
 
+### 12.1 Gates and the soak (AM10.3)
+
+**Micro benchmarks against this machine's baseline** (`gfx_asset_benchmark --check-baseline benchmarks/assets/baselines`;
+CTest `AssetBenchmark.Gate` with `GFX_RUN_BENCHMARKS=1`): medians of ten runs, a median more than 5 % above the baseline's
+measured again twice before it counts, the design's targets judged after that. The baseline is the median of three whole runs;
+the process keeps to the performance cores at high priority, and the scaling benchmarks put each thread on a core of its own.
+How steady that is (same binary, minutes apart):
+
+| Setting | Gated benchmarks beyond ±5 % after confirmations |
+|---|---|
+| unpinned, baseline from one run | 4 of 30 (+5.7 to +8.6 %) |
+| performance cores, baseline from one run | 2 of 30 (+5.0, +5.6 %), the whole pipeline's pump +18 to +24 % |
+| performance cores, baseline the median of three runs | 0 of 30 (−9.7 to +3.6 %), zstd on six workers 83.2 % (each thread on a core of its own) |
+
+The whole pipeline's pump, the 16-thread percentiles and the metadata count are judged on their targets only (their time depends
+on other threads, or times a setup).
+
+**The macro run's gate** (`gfx_world_simulation --check-targets --check-allocations --pumps 2`; CTest `WorldSimulation.Gate`):
+walks at 2, 6, 30 and 120 m/s and four fast travels, 15 s each: no entry into a cell not ACTIVE, no hitch, no stall (a
+frame's pumps p99 at most 0.195 ms, worst 0.389 ms), activation at most 0.998 ms (budget 1 ms), request → LOADED p99 33–66 ms
+(target 250 ms), no allocation on the frame's thread in 780 counted frames a scenario.
+
+**The soak** (`gfx_world_simulation --soak 60 --check-targets --check-allocations --pumps 2`; CTest `WorldSimulation.Soak`): one
+simulated hour, 216 000 frames of 1/60 s at 1 ms of real time each, over 48 × 48 cells of 64 m (14 112 assets, 348 MB
+cooked), the loop path at 30 m/s with a fast travel away and back every five minutes, the manager under a 64 MiB CPU budget:
+
+| Minute | Private MiB | Manager CPU MiB | Live assets | Cells held | Worst frame ms | → LOADED p99 ms | → ACTIVE p99 ms |
+|---|---|---|---|---|---|---|---|
+| 1 | 14.1 | 48.9 | 2 374 | 87 | 0.574 | 6.9 | 7.2 |
+| 10 | 14.6 | 64.0 | 3 116 | 86 | 0.665 | 14.9 | 14.9 |
+| 20 | 15.2 | 64.0 | 3 116 | 84 | 0.396 | 4.0 | 4.1 |
+| 30 | 15.8 | 64.0 | 3 133 | 86 | 0.521 | 2.9 | 3.3 |
+| 40 | 15.8 | 64.0 | 3 130 | 86 | 0.523 | 2.9 | 3.2 |
+| 50 | 15.8 | 64.0 | 3 124 | 86 | 0.562 | 4.0 | 4.3 |
+| 60 | 15.8 | 64.0 | 3 124 | 87 | 0.437 | 13.9 | 13.9 |
+
+226 s of real time; 22 fast travels; 16 361 cells activated, 107 273 assets evicted; no hitch (> 4 ms), no stall, no entry into a
+cell not ACTIVE, no allocation on the frame's thread (15 303 on other threads: the cells' manifests). Memory after the first
+sixth: the manager's bytes +0.001 MiB over the run (at its budget), the private bytes' least-squares line +0.73 MiB (the heap
+reaching its working size by minute 30, then flat). The soak found two rare allocations on the frame's thread (the streamer's
+scratch lists growing the first time a larger set of cells than ever before was loaded or covered by a fast travel; now reserved).
+
 Reproducing (Release; the profile preset for `--trace`):
 
 ```powershell
@@ -818,4 +860,7 @@ build\release\benchmarks\assets\gfx_asset_io_benchmark.exe --size 2048
 build\release\benchmarks\assets\gfx_streaming_latency.exe [--device 0|1] [--speeds 10,30,120] [--loads-per-frame n] [--loads-in-flight n]
 build\release\benchmarks\assets\gfx_world_simulation.exe --pumps 2 --check-allocations [--report <file.md>]
 build\profile\benchmarks\assets\gfx_world_simulation.exe --pumps 2 --trace <directory>
+build\release\benchmarks\assets\gfx_asset_benchmark.exe --check-baseline benchmarks\assets\baselines   # or --record-baseline
+build\release\benchmarks\assets\gfx_world_simulation.exe --check-targets --check-allocations --pumps 2
+build\release\benchmarks\assets\gfx_world_simulation.exe --soak 60 --check-targets --check-allocations --pumps 2 --report soak.md
 ```

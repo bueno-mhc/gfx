@@ -1,0 +1,38 @@
+# gfx asset manager micro benchmarks baseline (gfx_asset_benchmark --record-baseline): each benchmark's median real time a iteration
+machine	Intel(R) Core(TM) i9-14900HX | Microsoft Windows [versão 10.0.26300.10251]
+settings	optimized build, profiler compiled out; medians of 10 repetitions, 16 logical processors
+recorded	2026-12-16 12:50 UTC (power scheme Silent)
+benchmark	median	unit
+resolve_one_handle	1.64475	ns
+resolve_many_handles	2.65002	ns
+resolve_contended/real_time/threads:1	2.52037	ns
+resolve_contended/real_time/threads:16	5.507	ns
+resolve_percentiles_at_sixteen_threads/iterations:1	11.3115	ms
+request_deduplicated	58.8346	ns
+request_new_batched	89563.8	ns
+pump_with_100000_live_assets/manual_time	7.09309	us
+pump_pipeline_with_100000_live_assets/iterations:2000/manual_time	13.7015	us
+latency_histogram_record	7.39849	ns
+metadata_per_asset/iterations:1	46.3253	ms
+checksum_xxh3	31610.8	ns
+decompress_chunk/kind:1/KiB:64	37442.1	ns
+decompress_chunk/kind:2/KiB:64	22465	ns
+decompress_chunk/kind:1/KiB:128	74179.3	ns
+decompress_chunk/kind:2/KiB:128	39545.3	ns
+decompress_chunk/kind:1/KiB:256	146839	ns
+decompress_chunk/kind:2/KiB:256	79438	ns
+decompress_scaling/real_time/threads:1	69223	ns
+decompress_scaling/real_time/threads:2	71021.4	ns
+decompress_scaling/real_time/threads:3	72366.4	ns
+decompress_scaling/real_time/threads:4	79647.4	ns
+decompress_scaling/real_time/threads:5	80118.3	ns
+decompress_scaling/real_time/threads:6	83282.7	ns
+compute_scaling/real_time/threads:1	4463.06	ns
+compute_scaling/real_time/threads:2	4576.38	ns
+compute_scaling/real_time/threads:3	4841.17	ns
+compute_scaling/real_time/threads:4	4837.32	ns
+compute_scaling/real_time/threads:5	4840.79	ns
+compute_scaling/real_time/threads:6	4889.45	ns
+pack_lookup	105.241	ns
+path_normalization	71.6678	ns
+read_planning	21437.4	ns
