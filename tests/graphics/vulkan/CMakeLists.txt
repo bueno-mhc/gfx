@@ -1,19 +1,10 @@
 # Tests of the Vulkan backend on the real GPUs of the machine. Every test skips when no Vulkan device is
 # available; with one, the validation layers are enabled and any validation error fails the test.
 
-# Where the validation layers' manifest lives (MSYS2 installs it in bin/): the tests point
-# VK_ADD_LAYER_PATH at it unless the environment already does.
-cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH _gfx_toolchain_binary_directory)
-find_path(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY VkLayer_khronos_validation.json
-    HINTS "${_gfx_toolchain_binary_directory}" "${_gfx_toolchain_binary_directory}/../share/vulkan/explicit_layer.d"
-          ENV VULKAN_SDK
-    PATH_SUFFIXES Bin bin)
-if(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY)
-    message(STATUS "gfx: Vulkan validation layers for the tests: ${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
-else()
-    message(STATUS "gfx: Vulkan validation layers not found: the Vulkan tests run without them")
-    set(GFX_VULKAN_VALIDATION_LAYER_DIRECTORY "")
-endif()
+# The validation layer's manifest folder (<build>/vulkan-validation-layer, cmake/GfxValidationLayer.cmake tells which
+# layer): the tests point VK_ADD_LAYER_PATH at it unless the environment already does.
+include(GfxValidationLayer)
+gfx_prepare_validation_layer()
 
 gfx_add_test(gfx_vulkan_tests
     SOURCES

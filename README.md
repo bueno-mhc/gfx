@@ -2041,6 +2041,13 @@ Install the MSYS2 packages from an MSYS2 shell:
 pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,ninja,vulkan-headers,vulkan-loader,vulkan-validation-layers,glslang,spirv-tools,spirv-cross,vulkan-memory-allocator}
 ```
 
+Optional, much faster validation for the Debug runs (the tests and the examples' launch configurations use it when present:
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11):
+
+```bash
+pacman -S --needed mingw-w64-clang-x86_64-vulkan-validation-layers
+```
+
 Dependencies that are not installed (or not usable, such as DLLs refused by Windows application
 control) are downloaded and built with CMake's `FetchContent`. GoogleTest is always built from
 source on Windows and linked statically. volk and RenderDoc's in-application API header are always
@@ -2305,8 +2312,9 @@ Every gdb configuration skips the symbols of NVIDIA's shader compiler (`"symbolL
 registers the code it compiles through GDB's JIT interface, where gdb stops the program each time, so shaders compiled for
 minutes under the debugger and a closed window could leave the program waiting in `vkDestroyDevice` — the session did not end.
 The Release configurations end their terminal's command with `; exit $LASTEXITCODE` so that their session ends with the
-program. Debug sessions with the GPU physics backend run slower than others because of the validation layers:
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11.
+program. The Debug configurations point `VK_ADD_LAYER_PATH` at `build/debug/vulkan-validation-layer`, which the configure
+step fills with MSYS2's clang64 build of the validation layer when it is installed (15 times faster than the ucrt64 build with
+the GPU physics: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11), else with a manifest naming the ucrt64 layer.
 
 ## Threading
 

@@ -716,5 +716,26 @@ end 0.5–8 s after their window closes.
 - `VK_KHRONOS_VALIDATION_THREAD_SAFETY=false` in a launch configuration's environment halves what is left (gfx gives each
   thread its own command pools and locks each queue, which those checks verify); both core and thread-safety checks off is
   as fast as no layers, but checks nothing that matters.
-- **A layer built with fast locks**: the LunarG SDK's (MSVC, SRW locks) or MSYS2's `clang64` package (libc++ on Win32 threads)
-  should take the second cause away. Not installed here; measuring it is the next step.
+- **A layer built with fast locks** takes the second cause away: since 2026-12-15 the tests and launch configurations use
+  MSYS2's clang64 build (below).
+
+**The clang64 layer (2026-12-15).** MSYS2's `mingw-w64-clang-x86_64-vulkan-validation-layers` 1.4.350.0 — the ucrt64 layer's
+version, built with Clang and libc++, whose `std::shared_mutex` is an SRW lock — validates the same open-world frames at the
+display's pace: a 4.16–4.17 ms median against 61.3–61.5 ms for the ucrt64 layer, in runs alternated between the two (the Debug
+build, `--validation`, 600 frames, the CTest world, RTX 5060; no validation message from either). It catches what the other
+catches: the headless example without its queue-family release barrier gets `VUID-vkQueueSubmit2-commandBuffer-03879` from both.
+
+It cannot be used where MSYS2 installs it. It imports `libSPIRV-Tools.dll` and `libSPIRV-Tools-opt.dll`, the names of the
+ucrt64 builds every Debug program already holds (glslang's), and Windows binds a DLL to an already loaded module of the same
+name: the layer failed to load with error 127 (a procedure not found — libc++'s mangled names against libstdc++'s).
+`cmake/GfxValidationLayer.cmake` therefore copies it at configure time into `<build>/vulkan-validation-layer`, with those two
+renamed `vvlSPIRV-Tools*.dll` in every import (names of the same length, so nothing else in the files moves;
+`cmake/tools/copy_with_imports.cpp`, built by `try_compile`); the Vulkan loader finds `libc++.dll` and `libunwind.dll` beside the
+layer. CTest (`VK_ADD_LAYER_PATH`), the test harness (`GFX_TEST_VULKAN_LAYER_DIRECTORY`) and every launch configuration use
+that folder. Without the clang64 package, or with `-DGFX_VULKAN_FAST_VALIDATION_LAYER=OFF`, the folder holds a manifest naming
+the system's layer by its absolute path, so the same folder works either way. To install it (about 11 MiB with libc++, libunwind,
+SPIRV-Tools and a loader), then reconfigure:
+
+```bash
+pacman -S --needed mingw-w64-clang-x86_64-vulkan-validation-layers
+```

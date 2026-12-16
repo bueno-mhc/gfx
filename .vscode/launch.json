@@ -84,7 +84,7 @@
             "args": ["--device", "${input:physicalDevice}", "--validation", "--image", "headless_example.ppm"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -111,7 +111,7 @@
             "args": ["--backend", "${input:platformBackend}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -140,7 +140,7 @@
             "args": ["--backend", "${input:platformBackend}", "--validation", "--layout", "editor_layout.json"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -168,7 +168,7 @@
             "args": ["--backend", "${input:platformBackend}", "--physics", "${input:physicsBackend}", "--preset", "${input:sandboxPreset}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -303,7 +303,7 @@
             "args": ["--backend", "${input:platformBackend}", "--physics", "${input:animationPhysicsBackend}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -379,7 +379,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -414,7 +414,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -449,7 +449,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -484,7 +484,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -520,7 +520,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
@@ -557,7 +557,7 @@
             "args": ["--backend", "${input:platformBackend}", "--device", "${input:physicalDevice}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
-                { "name": "VK_ADD_LAYER_PATH", "value": "C:/msys64/ucrt64/bin" },
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
                 { "name": "_NO_DEBUG_HEAP", "value": "1" }
             ],
             "stopAtEntry": false,
