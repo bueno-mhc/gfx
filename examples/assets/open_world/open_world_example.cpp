@@ -19,6 +19,10 @@
 ///
 ///   gfx_open_world_example [common options: see asset_examples.application] [--cells <4..32>] [--detail <5..9>]
 ///                          [--texture-size <1024..32768>] [--characters <4..96>] [--physics gpu_xpbd|box3d|reference]
+///                          [--gpu-optimizations "A | B" | NONE] [--shot-interval <2..600>]
+///
+/// --gpu-optimizations: the GPU world's GpuOptimization flags (names joined by ' | ', or NONE; the library's defaults when
+/// absent). --shot-interval: frames between the script's shots (45; a few frames shoot the characters in quick succession).
 ///
 /// Space shoots a ball where the camera looks; M switches what balls do (stagger: active ragdolls; knock over: passive ones).
 ///
@@ -60,6 +64,10 @@ constexpr float BALL_RADIUS = 0.16F;
 /// A ball touching a character knocks it over only this fast (at the start of the step that touched): one left rolling in the
 /// village after the shots only pushes the walkers it meets.
 constexpr float KNOCK_SPEED = 4.0F;
+/// How fast a walker turns toward the way it walks (radians a second): half a turn in half a second where an alley walker
+/// turns back. Turned at once, its kinematic ragdoll would sweep half a turn in one step (188 rad/s), batting away
+/// whatever it passes through.
+constexpr float TURN_SPEED = 6.2831853F;
 constexpr std::size_t MAXIMUM_BALLS = 32;
 constexpr float REST_SECONDS = 3.0F;   ///< A passive ragdoll gets up after resting this long (or at most twice that).
 constexpr float ACTIVE_SECONDS = 1.6F; ///< An active ragdoll's stagger before the animation takes over again.
@@ -241,6 +249,11 @@ struct Walker
     float along = 0.0F;     ///< The alley: where along it (x from its middle).
     float speed = 1.3F;
     float direction = 1.0F;
+    float heading = 0.0F;        ///< The way it faces (yaw), turning toward the way it walks at TURN_SPEED.
+    bool heading_known = false;  ///< Whether heading is (the first step faces the way it walks at once).
+    bool place_ragdoll = true;   ///< Its kinematic ragdoll is put at the animated pose at once at the next step (it was
+                                 ///< built at the skeleton's rest pose, left where the simulation laid it, or the walker
+                                 ///< was moved back onto its route).
     std::array<float, 3> color{};
     animation::WeightSpring hand_weight{0.06F};
     Phase phase = Phase::WALKING;
@@ -341,6 +354,16 @@ struct Example
     double animation_milliseconds = 0.0;
     gfx::Vector3 last_eye{};
 
+    /// A step's statistics, with what the example had going (the summary at the end names the slowest steps).
+    struct StepRecord
+    {
+        std::uint64_t step = 0;
+        physics::StepStatistics statistics{};
+        std::uint32_t balls = 0;   ///< Balls in the world.
+        std::uint32_t knocked = 0; ///< Characters knocked over or staggering (their ragdolls simulated).
+    };
+    std::vector<StepRecord> step_records{};
+
     // What the script checks.
     ScriptPhase phase = ScriptPhase::LOADING;
     std::uint64_t phase_frame = 0;
@@ -348,6 +371,7 @@ struct Example
     std::uint64_t done_frames = 0;
     std::uint32_t shots = 0;
     std::uint32_t script_shots = 0;     ///< Shots of the script's SHOOT phase.
+    std::uint32_t shot_interval = 45;   ///< Frames between them (--shot-interval).
     std::uint64_t last_script_shot = 0; ///< The phase's frame of its last shot.
     std::uint32_t staggers = 0;
     std::uint32_t knock_overs = 0;
@@ -362,12 +386,14 @@ struct Example
             const std::filesystem::path& root,
             asset_examples::VirtualWorldContent prepared,
             physics::PhysicsBackendKind physics_backend,
-            std::uint32_t characters)
+            physics::GpuOptimization gpu_optimizations,
+            std::uint32_t characters,
+            std::uint32_t shots_apart)
         : app{application}
         , content{std::move(prepared)}
         , jobs{std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U)}
         , physics_tasks{std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U)}
-        , world{make_world(application, physics_backend, physics_tasks)}
+        , world{make_world(application, physics_backend, gpu_optimizations, physics_tasks)}
         , backend{physics_backend}
         , virtual_world{{.device = &application.device(),
                          .color_format = application.color_format(),
@@ -383,6 +409,7 @@ struct Example
         // With the GPU backend probes and rays ask the framework's query engine (its BVH on the CPU): a query the GPU answers
         // waits for a submission.
         , probe_engine{physics_backend == physics::PhysicsBackendKind::GPU_XPBD ? physics::QueryEngine::ABSTRACTION : physics::QueryEngine::BACKEND}
+        , shot_interval{shots_apart}
     {
         for (std::size_t mesh = 0; mesh < prop_meshes.size(); ++mesh)
         {
@@ -425,6 +452,7 @@ struct Example
 
     static auto make_world(asset_examples::ExampleApplication& application,
                            physics::PhysicsBackendKind kind,
+                           physics::GpuOptimization gpu_optimizations,
                            physics::TaskScheduler& scheduler) -> std::unique_ptr<physics::PhysicsWorld>
     {
         // Steps on the world's own thread: begun at a frame's end, waited for at the next frame's start.
@@ -432,10 +460,11 @@ struct Example
 #if GFX_OPEN_WORLD_GPU_XPBD
         if (kind == physics::PhysicsBackendKind::GPU_XPBD)
         {
-            return physics::gpu_xpbd::create_physics_world(description, application.device());
+            return physics::gpu_xpbd::create_physics_world(description, application.device(), {.optimizations = gpu_optimizations});
         }
 #else
         static_cast<void>(application);
+        static_cast<void>(gpu_optimizations);
 #endif
         return physics::create_physics_world(description, kind);
     }
@@ -486,6 +515,9 @@ struct Example
     void draw(gfx::RenderingCommands& commands,
               const ExampleFrame& frame);
 
+    /// The steps' wall times (all, with characters knocked over, with balls in the world) and the slowest steps.
+    void print_physics_summary() const;
+
     auto update(const ExampleFrame& frame,
                 gfx::ui::UiFrame& ui) -> bool
     {
@@ -497,6 +529,8 @@ struct Example
             world->wait_step();
             stepping = false;
             step_milliseconds = 0.9 * step_milliseconds + 0.1 * world->statistics().wall_seconds * 1000.0;
+            const auto knocked = static_cast<std::uint32_t>(std::ranges::count_if(walkers, [](const Walker& walker) { return walker.phase == Phase::KNOCKED; }));
+            step_records.push_back(StepRecord{.step = steps, .statistics = world->statistics(), .balls = static_cast<std::uint32_t>(balls.size()), .knocked = knocked});
             contact_events();
         }
         // Streaming between steps: the physics activator creates and destroys the cells' bodies.
@@ -659,6 +693,59 @@ Example::spawn_walkers()
 }
 
 void
+Example::print_physics_summary() const
+{
+    if (step_records.empty())
+    {
+        return;
+    }
+    // Medians, 99th percentiles and maxima of the steps' wall times, over every step and over those with knocked characters
+    // or balls.
+    const auto line = [this](std::string_view what, auto&& keep) {
+        std::vector<double> times;
+        for (const StepRecord& record : step_records)
+        {
+            if (keep(record))
+            {
+                times.push_back(record.statistics.wall_seconds * 1000.0);
+            }
+        }
+        if (times.empty())
+        {
+            return;
+        }
+        std::ranges::sort(times);
+        const auto at = [&times](double fraction) { return times[std::min(times.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(times.size())))]; };
+        std::println("physics steps {}: {}, median {:.2f} ms, 99th percentile {:.2f}, slowest {:.2f}", what, times.size(), at(0.5), at(0.99), times.back());
+    };
+    line("in all", [](const StepRecord&) { return true; });
+    line("with nobody knocked over and no ball", [](const StepRecord& record) { return record.knocked == 0 && record.balls == 0; });
+    line("with balls in the world", [](const StepRecord& record) { return record.balls != 0; });
+    line("with characters knocked over", [](const StepRecord& record) { return record.knocked != 0; });
+
+    // The slowest steps, with their phases and counts.
+    std::vector<const StepRecord*> slowest;
+    for (const StepRecord& record : step_records)
+    {
+        slowest.push_back(&record);
+    }
+    const std::size_t shown = std::min<std::size_t>(8, slowest.size());
+    std::ranges::partial_sort(slowest, slowest.begin() + static_cast<std::ptrdiff_t>(shown),
+                              [](const StepRecord* left, const StepRecord* right) { return left->statistics.wall_seconds > right->statistics.wall_seconds; });
+    for (std::size_t index = 0; index < shown; ++index)
+    {
+        const StepRecord& record = *slowest[index];
+        const physics::StepStatistics& statistics = record.statistics;
+        const auto phase_ms = [&statistics](physics::StepPhase which) { return statistics.phase_seconds[std::to_underlying(which)] * 1000.0; };
+        std::println("  step {}: {:.2f} ms (edits {:.2f}, broad phase {:.2f}, narrow phase {:.2f}, solver {:.2f}, events {:.2f}); {} pairs, {} contacts, "
+                     "{} of {} bodies awake, {} joints, {} edits; {} balls, {} knocked over",
+                     record.step, statistics.wall_seconds * 1000.0, phase_ms(physics::StepPhase::EDITS), phase_ms(physics::StepPhase::BROAD_PHASE),
+                     phase_ms(physics::StepPhase::NARROW_PHASE), phase_ms(physics::StepPhase::SOLVER), phase_ms(physics::StepPhase::EVENTS), statistics.pairs,
+                     statistics.contacts, statistics.awake_bodies, statistics.rigid_bodies, statistics.joints, statistics.edits, record.balls, record.knocked);
+    }
+}
+
+void
 Example::shoot(gfx::Vector3 origin,
                gfx::Vector3 direction)
 {
@@ -744,7 +831,7 @@ Example::step_characters()
         if (walker.phase == Phase::WALKING)
         {
             gfx::Vector3 next{};
-            gfx::Quaternion facing{};
+            float walking_yaw = 0.0F;
             if (walker.route == Route::ALLEY)
             {
                 if (std::abs(walker.along + walker.direction * 0.6F) > alley_half)
@@ -753,17 +840,21 @@ Example::step_characters()
                 }
                 walker.along += walker.direction * walker.speed * STEP_SECONDS;
                 next = {.x = plan.village.x + walker.along, .z = plan.village.z + walker.lane};
-                facing = gfx::Quaternion::from_axis_angle({.y = 1.0F}, walker.direction * 1.5707964F);
+                walking_yaw = walker.direction * 1.5707964F;
             }
             else
             {
                 walker.angle += walker.direction * walker.speed / walker.radius * STEP_SECONDS;
                 next = {.x = plan.plaza.x + walker.radius * std::cos(walker.angle), .z = plan.plaza.z + walker.radius * std::sin(walker.angle)};
-                facing = gfx::Quaternion::from_axis_angle({.y = 1.0F}, -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F));
+                walking_yaw = -walker.angle + (walker.direction < 0.0F ? 3.1415927F : 0.0F);
             }
+            // Facing the way it walks, turning toward it at TURN_SPEED (the shorter way round).
+            const float turn = std::remainder(walking_yaw - walker.heading, 6.2831853F);
+            walker.heading = walker.heading_known ? walker.heading + std::clamp(turn, -TURN_SPEED * STEP_SECONDS, TURN_SPEED * STEP_SECONDS) : walking_yaw;
+            walker.heading_known = true;
             const float drawn = asset_examples::ground_height(next.x, next.z);
             next.y = probe_height(*ground, next.x, next.z, std::max(walker.world.position.y, drawn) + 1.0F).value_or(drawn);
-            walker.world = {.position = next, .orientation = facing};
+            walker.world = {.position = next, .orientation = gfx::Quaternion::from_axis_angle({.y = 1.0F}, walker.heading)};
             walker.character.set_motion({.velocity = (walker.world.position - walker.previous_world.position) * (1.0F / STEP_SECONDS)});
         }
         walker.character.set_world_transform(walker.world);
@@ -776,14 +867,23 @@ Example::step_characters()
     static_cast<void>(system.update({.time = static_cast<double>(steps) * STEP_SECONDS, .delta_seconds = STEP_SECONDS, .frame = steps, .camera_position = eye,
                                      .projection_scale = 900.0F}));
 
-    // The ragdolls: kinematic ones follow their animation; active ones are driven by their muscles.
+    // The ragdolls: kinematic ones follow their animation (put at its pose at once where the walker was moved); active ones
+    // are driven by their muscles.
     entries.clear();
     for (Walker& walker : walkers)
     {
         const std::span<const animation::SoaJointTransform> pose = walker.character.local_pose();
-        if (walker.phase == Phase::WALKING)
+        if (walker.phase == Phase::WALKING || walker.phase == Phase::GETTING_UP)
         {
-            walker.ragdoll->follow(skeleton, pose, walker.world, STEP_SECONDS);
+            if (walker.place_ragdoll)
+            {
+                walker.ragdoll->place(skeleton, pose, walker.world);
+                walker.place_ragdoll = false;
+            }
+            else
+            {
+                walker.ragdoll->follow(skeleton, pose, walker.world, STEP_SECONDS);
+            }
         }
         else if (walker.phase == Phase::KNOCKED && walker.knocked_mode == animation::RagdollMode::ACTIVE)
         {
@@ -821,6 +921,7 @@ Example::step_characters()
                     }
                 }
                 walker.ragdoll->deactivate();
+                walker.place_ragdoll = true;
                 walker.blend.deactivate();
                 walker.phase = Phase::GETTING_UP;
                 walker.phase_time = 0.0F;
@@ -829,6 +930,7 @@ Example::step_characters()
         else if (walker.phase == Phase::GETTING_UP && walker.blend.state() == animation::RagdollState::ANIMATION)
         {
             walker.phase = Phase::WALKING;
+            walker.place_ragdoll = true; // the next step puts it back onto its route
             ++walker.got_up;
         }
         walker.blend.blend(skeleton, pose, walker.ragdoll_pose, walker.shown_pose);
@@ -931,7 +1033,7 @@ Example::advance_script()
             constexpr std::uint32_t WANTED = 4;
             constexpr std::uint32_t MAXIMUM_SHOTS = 16;
             const bool enough = staggers >= WANTED && knock_overs >= WANTED;
-            if (!enough && script_shots < MAXIMUM_SHOTS && frame % 45 == 10)
+            if (!enough && script_shots < MAXIMUM_SHOTS && frame >= 10 && (frame - 10) % shot_interval == 0)
             {
                 // At a walking character's chest from about two and a half meters along the alley's axis (from the side, a ball
                 // aimed at someone beside a wall started behind it), staggers and knock-overs in turn while both are wanted (a
@@ -1178,6 +1280,18 @@ main(int argc,
         settings.detail = number_option(parsed.extra, "--detail", 7, 5, 9);
         settings.texture_size = number_option(parsed.extra, "--texture-size", 8192, 1024, 32768);
         const std::uint32_t characters = number_option(parsed.extra, "--characters", 24, 4, MAXIMUM_CHARACTERS);
+        const std::uint32_t shot_interval = number_option(parsed.extra, "--shot-interval", 45, 2, 600);
+        physics::GpuOptimization gpu_optimizations = physics::DEFAULT_GPU_OPTIMIZATIONS;
+        if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--gpu-optimizations"))
+        {
+            const std::optional<physics::GpuOptimization> chosen = gfx::from_string<physics::GpuOptimization>(*text);
+            if (!chosen)
+            {
+                std::println(std::cerr, "unknown GPU optimizations '{}' (GpuOptimization names joined by ' | ', or NONE)", *text);
+                return 2;
+            }
+            gpu_optimizations = *chosen;
+        }
         physics::PhysicsBackendKind backend = GFX_OPEN_WORLD_GPU_XPBD ? physics::PhysicsBackendKind::GPU_XPBD : physics::PhysicsBackendKind::BOX3D;
         if (const std::optional<std::string> name = asset_examples::take_option(parsed.extra, "--physics"))
         {
@@ -1217,7 +1331,7 @@ main(int argc,
                                                 .keys = KEYS,
                                                 .background = {0.50F, 0.60F, 0.72F, 1.0F}},
                                                std::move(parsed)};
-        Example example{app, root, std::move(content), backend, characters};
+        Example example{app, root, std::move(content), backend, gpu_optimizations, characters, shot_interval};
         return app.run({.update = [&](const ExampleFrame& frame, gfx::ui::UiFrame& ui) { return example.update(frame, ui); },
                         .prepare = [&](gfx::GraphicsRecorder& recorder, const ExampleFrame& frame) {
                             example.virtual_world.prepare(recorder, frame, app.camera(), {.pixel_error = example.pixel_error});
@@ -1226,6 +1340,15 @@ main(int argc,
                         .finish = [&](gfx::GraphicsRecorder& recorder, const ExampleFrame& frame) { example.virtual_world.finish(recorder, frame); },
                         .synchronize = [&](const ExampleFrame&, std::vector<gfx::TimelineSemaphoreWait>& waits, std::vector<gfx::TimelineSemaphoreSignal>&) {
                             example.virtual_world.synchronize(waits);
+                        },
+                        .summary = [&] {
+                            example.print_physics_summary();
+                            const double rate = app.options().frame_rate.value_or(0.0);
+                            asset_examples::print_resolve_latency("geometry pages", example.virtual_world.geometry().statistics(), rate);
+                            if (example.virtual_world.textures() != nullptr)
+                            {
+                                asset_examples::print_resolve_latency("texture tiles", example.virtual_world.textures()->statistics(), rate);
+                            }
                         }});
     }
     catch (const asset_examples::ExampleSkipped& skipped)

@@ -14,7 +14,7 @@
 // (pairs_gather). With mode 2 (one invocation per instance, before the trees: GpuOptimization::REACH_BOXES), each
 // instance's box grown by its own reach and half the world's speculative distance (and a guard against rounding) is
 // written for the trees: two such boxes overlap whenever within_reach() keeps their pair, so the trees find the pairs the
-// filter keeps without the others.
+// filter keeps without the others; with SWEPT_PAIRS, each instance's motion for the narrow phase (motion()).
 #extension GL_GOOGLE_include_directive : require
 #include "solver.glsl"
 
@@ -107,6 +107,28 @@ float reach(uint node, vec3 minimum, vec3 maximum)
            length(PARAMETERS.gravity.xyz) * abs(scale) * seconds * seconds;
 }
 
+// The motion of a collider of @p node bounded by the box (SWEPT_PAIRS): its body's displacement over the step at its
+// speed, and the rest of what reach() adds — its turn at the box's farthest corner and gravity's pull.
+vec4 motion(uint node, vec3 minimum, vec3 maximum)
+{
+    if (node == NO_BODY)
+    {
+        return vec4(0.0);
+    }
+    const uint flags = body_flags_of(node);
+    const Body body = load_body(node);
+    const float seconds = SOLVER.step_seconds;
+    const vec3 middle = 0.5 * (minimum + maximum);
+    const float radius = length(middle - body.center) + 0.5 * length(maximum - minimum);
+    float scale = 0.0;
+    if ((flags & BODY_DYNAMIC) != 0U)
+    {
+        scale = is_particle(node) ? gpu_vectors[PARAMETERS.soft_bodies].values[SOFT_BODY_VECTORS * particle_header(particle_of(node)).z].x
+                                  : gpu_vectors[PARAMETERS.body_inverse_inertias].values[2U * node].w;
+    }
+    return vec4(body.linear_velocity * seconds, length(body.angular_velocity) * radius * seconds + length(PARAMETERS.gravity.xyz) * abs(scale) * seconds * seconds);
+}
+
 // Whether the colliders can meet in the step: the gap between their boxes within their reaches.
 bool within_reach(uvec2 instances, Collider first, Collider second)
 {
@@ -153,11 +175,18 @@ void main()
         vec3 maximum;
         tight_box(index, minimum, maximum);
         const Collider collider = load_collider(instance_collider(index));
-        const vec3 largest = max(abs(minimum), abs(maximum));
-        const float margin = reach(collider.body, minimum, maximum) + 0.5 * SOLVER.world_speculative_distance;
-        const float grown = margin + 1.0e-6 * (1.0 + max(max(largest.x, largest.y), largest.z) + margin);
-        gpu_vectors[SOLVER.reach_boxes].values[2U * index] = vec4(minimum - vec3(grown), 0.0);
-        gpu_vectors[SOLVER.reach_boxes].values[2U * index + 1U] = vec4(maximum + vec3(grown), 0.0);
+        if ((SOLVER.motion_modes & 1U) != 0U)
+        {
+            const vec3 largest = max(abs(minimum), abs(maximum));
+            const float margin = reach(collider.body, minimum, maximum) + 0.5 * SOLVER.world_speculative_distance;
+            const float grown = margin + 1.0e-6 * (1.0 + max(max(largest.x, largest.y), largest.z) + margin);
+            gpu_vectors[SOLVER.reach_boxes].values[2U * index] = vec4(minimum - vec3(grown), 0.0);
+            gpu_vectors[SOLVER.reach_boxes].values[2U * index + 1U] = vec4(maximum + vec3(grown), 0.0);
+        }
+        if ((SOLVER.motion_modes & 2U) != 0U)
+        {
+            gpu_vectors[SOLVER.instance_motions].values[index] = motion(collider.body, minimum, maximum);
+        }
         return;
     }
     if (push.mode == 0U)

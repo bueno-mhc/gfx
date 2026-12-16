@@ -508,6 +508,14 @@ main(int argc,
                         .finish = [&](gfx::GraphicsRecorder& recorder, const ExampleFrame& frame) { example.world.finish(recorder, frame); },
                         .synchronize = [&](const ExampleFrame&, std::vector<gfx::TimelineSemaphoreWait>& waits, std::vector<gfx::TimelineSemaphoreSignal>&) {
                             example.world.synchronize(waits);
+                        },
+                        .summary = [&] {
+                            const double rate = app.options().frame_rate.value_or(0.0);
+                            asset_examples::print_resolve_latency("geometry pages", example.world.geometry().statistics(), rate);
+                            if (example.world.textures() != nullptr)
+                            {
+                                asset_examples::print_resolve_latency("texture tiles", example.world.textures()->statistics(), rate);
+                            }
                         }});
     }
     catch (const asset_examples::ExampleSkipped& skipped)

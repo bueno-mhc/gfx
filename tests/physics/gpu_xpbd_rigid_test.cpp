@@ -3,7 +3,8 @@
 // friction holding a box on a slope and dynamic friction letting one slide as Coulomb's law says, restitution bouncing a
 // ball to the height e² predicts, islands falling asleep together and waking together, every shape kind coming to rest on
 // a triangle mesh and a height field, the same steps giving the same bits, a pile large enough to overflow the first
-// step's buffers (replayed), and the contact cache of the contacts that pushed (PUSHED_CONTACT_CACHE).
+// step's buffers (replayed), the contact cache of the contacts that pushed (PUSHED_CONTACT_CACHE), and pairs searched
+// within their own motion (SWEPT_PAIRS: a fast body does not grow other pairs' searches; it meets the meshes ahead of it).
 #include "vulkan_test.hpp"
 
 import gfx.physics;
@@ -396,16 +397,18 @@ TEST_P(GpuXpbdRigidTest, IslandsFallAsleepAndWakeTogether)
     EXPECT_TRUE(take_validation_messages().empty());
 }
 
-/// A flat grid of @p cells × @p cells unit cells at y = 0, facing up.
+/// A flat grid of @p cells × @p cells cells of @p size at y = 0, facing up, centered on the origin.
 auto
-floor_mesh(std::uint32_t cells) -> std::shared_ptr<const Shape>
+floor_mesh(std::uint32_t cells,
+           float size = 1.0F) -> std::shared_ptr<const Shape>
 {
     std::vector<Vector3> vertices;
     for (std::uint32_t row = 0; row <= cells; ++row)
     {
         for (std::uint32_t column = 0; column <= cells; ++column)
         {
-            vertices.push_back({.x = static_cast<float>(column) - static_cast<float>(cells) * 0.5F, .z = static_cast<float>(row) - static_cast<float>(cells) * 0.5F});
+            vertices.push_back({.x = (static_cast<float>(column) - static_cast<float>(cells) * 0.5F) * size,
+                                .z = (static_cast<float>(row) - static_cast<float>(cells) * 0.5F) * size});
         }
     }
     std::vector<std::array<std::uint32_t, 3>> triangles;
@@ -747,7 +750,8 @@ TEST_P(GpuXpbdRigidTest, ContactsThatCannotMeetWithinAStepAreNoConstraints)
     // them; their surfaces are 25 cm apart) at rest without gravity, and a ball fired past them at 40 m/s (the step's
     // speculative distance grows by its 0.67 m a step, so every pair of neighbors gets speculative contact points, as a
     // chain's links do): the neighbors' gaps cannot close within a step, so their contacts are no constraints — the steps
-    // make far fewer of them (traced builds) — and the bodies end where they end with them all (within 0.1 mm).
+    // make far fewer of them (traced builds) — and the bodies end where they end with them all (within 0.1 mm). Both
+    // without SWEPT_PAIRS: it keeps each pair's points within its own motion, so the resting rods get no points at all.
     const auto run = [&](GpuOptimization optimizations, double& constraints) {
         Scene world = scene({.gravity = {}}, optimizations);
         std::vector<RigidBody*> bodies;
@@ -793,8 +797,9 @@ TEST_P(GpuXpbdRigidTest, ContactsThatCannotMeetWithinAStepAreNoConstraints)
     };
     double reachable_constraints = 0.0;
     double every_constraint = 0.0;
-    const std::vector<RigidBodyState> reachable = run(DEFAULT_GPU_OPTIMIZATIONS, reachable_constraints);
-    const std::vector<RigidBodyState> every = run(without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::REACHABLE_CONTACTS), every_constraint);
+    const GpuOptimization grown = without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::SWEPT_PAIRS);
+    const std::vector<RigidBodyState> reachable = run(grown, reachable_constraints);
+    const std::vector<RigidBodyState> every = run(without(grown, GpuOptimization::REACHABLE_CONTACTS), every_constraint);
     float largest = 0.0F;
     for (std::size_t index = 0; index < reachable.size(); ++index)
     {
@@ -817,7 +822,8 @@ TEST_P(GpuXpbdRigidTest, BodiesMovingTogetherAddNoColors)
     // neighbors at the sum of their speeds (0.67 m a step), so their contacts are constraints, but at their relative
     // speed (none) they cannot: with the flag they are solved in the overflow set and the steps take no colors (traced
     // builds), and the balls fly on as with them colored (within a micrometer: no contact acts). In the Jacobi mode
-    // nothing is colored either way.
+    // nothing is colored either way. Both without SWEPT_PAIRS: it keeps each pair's points within its own motion, so balls
+    // flying together get no points 5 cm apart.
     const auto run = [&](GpuOptimization optimizations, double& colors) {
         Scene world = scene({.gravity = {}}, optimizations);
         std::vector<RigidBody*> balls;
@@ -860,8 +866,9 @@ TEST_P(GpuXpbdRigidTest, BodiesMovingTogetherAddNoColors)
     };
     double relative_colors = 0.0;
     double summed_colors = 0.0;
-    const std::vector<RigidBodyState> relative = run(DEFAULT_GPU_OPTIMIZATIONS, relative_colors);
-    const std::vector<RigidBodyState> summed = run(without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::RELATIVE_SPEED_COLORING), summed_colors);
+    const GpuOptimization grown = without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::SWEPT_PAIRS);
+    const std::vector<RigidBodyState> relative = run(grown, relative_colors);
+    const std::vector<RigidBodyState> summed = run(without(grown, GpuOptimization::RELATIVE_SPEED_COLORING), summed_colors);
     float largest = 0.0F;
     for (std::size_t index = 0; index < relative.size(); ++index)
     {
@@ -1262,6 +1269,186 @@ TEST_P(GpuXpbdRigidTest, LargePilesOverflowTheFirstBuffersAndAreReplayed)
         EXPECT_GT(state.pose.position.y, 0.2F) << "a ball sank into the floor";
     }
     EXPECT_GT(world.world->statistics().contacts, 300U);
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+/// A two-sided wall of @p cells × @p cells triangle pairs of 0.1 m in the plane x = 0, centered on the origin.
+auto
+wall_mesh(std::uint32_t cells) -> std::shared_ptr<const Shape>
+{
+    std::vector<Vector3> vertices;
+    for (std::uint32_t row = 0; row <= cells; ++row)
+    {
+        for (std::uint32_t column = 0; column <= cells; ++column)
+        {
+            vertices.push_back({.y = (static_cast<float>(row) - static_cast<float>(cells) * 0.5F) * 0.1F,
+                                .z = (static_cast<float>(column) - static_cast<float>(cells) * 0.5F) * 0.1F});
+        }
+    }
+    std::vector<std::array<std::uint32_t, 3>> triangles;
+    for (std::uint32_t row = 0; row < cells; ++row)
+    {
+        for (std::uint32_t column = 0; column < cells; ++column)
+        {
+            const std::uint32_t corner = row * (cells + 1) + column;
+            triangles.push_back({corner, corner + cells + 1, corner + cells + 2});
+            triangles.push_back({corner, corner + cells + 2, corner + 1});
+        }
+    }
+    return make_shape(TriangleMeshShape{{.vertices = vertices, .triangles = triangles, .two_sided = true}});
+}
+
+TEST_P(GpuXpbdRigidTest, PairsAreSearchedWithinTheirOwnMotion)
+{
+    // SWEPT_PAIRS: sixteen balls dropped 1 mm onto a floor mesh of 0.1 m cells while another ball flies 8 m above at
+    // 60 m/s without gravity. The step's farthest motion is the flying ball's 1 m: grown by it in every direction, each
+    // resting ball's search of the floor found 1250 triangles a step (20 000 manifold slots, 26 ms of narrow phase in Debug
+    // on the RTX 5060; boxes resting there sank up to 1.4 cm in 0.3 s); within their own motion (at rest: the world's
+    // speculative distance and gravity's pull) a few dozen — the steps make far fewer manifold slots (traced builds) — and
+    // they rest where they were dropped.
+    std::vector<Vector3> dropped;
+    for (int row = 0; row < 4; ++row)
+    {
+        for (int column = 0; column < 4; ++column)
+        {
+            dropped.push_back({.x = -6.0F + 4.0F * static_cast<float>(column), .y = 0.201F, .z = -6.0F + 4.0F * static_cast<float>(row)});
+        }
+    }
+    const auto run = [&](GpuOptimization optimizations, double& slots) {
+        Scene world = scene({}, optimizations);
+        world.add({.kind = BodyKind::STATIC}, {.shape = floor_mesh(200, 0.1F)});
+        std::vector<RigidBody*> resting;
+        for (const Vector3 position : dropped)
+        {
+            resting.push_back(&world.add({.pose = {.position = position}}, {.shape = make_shape(SphereShape{.radius = 0.2F})}));
+        }
+        world.add({.pose = {.position = {.x = -9.0F, .y = 8.0F}}, .linear_velocity = {.x = 60.0F}, .gravity_scale = 0.0F},
+                  {.shape = make_shape(SphereShape{.radius = 0.1F})});
+        const std::unique_ptr<gfx::profiler::Profiler> recorder = gfx::profiler::create_profiler();
+        gfx::profiler::set_current_profiler(recorder.get());
+        const gfx::profiler::SessionHandle session = recorder->create_session({.name = "swept pairs"});
+        for (int step = 0; step < 18; ++step)
+        {
+            recorder->begin_frame(session);
+            world.world->step(STEP);
+            (void)recorder->end_frame(session);
+        }
+        const gfx::profiler::Trace trace = recorder->finalize_session(session);
+        gfx::profiler::set_current_profiler(nullptr);
+        for (const gfx::profiler::TraceFrame& frame : trace.frames())
+        {
+            for (const gfx::profiler::TraceSample& sample : frame.samples)
+            {
+                slots += trace.sites()[sample.site].name == "GPU XPBD: manifold slots" ? sample.number() : 0.0;
+            }
+        }
+        std::vector<RigidBodyState> states;
+        for (const RigidBody* body : resting)
+        {
+            states.push_back(body->state());
+        }
+        return states;
+    };
+    double swept_slots = 0.0;
+    double grown_slots = 0.0;
+    const std::vector<RigidBodyState> swept = run(DEFAULT_GPU_OPTIMIZATIONS, swept_slots);
+    const std::vector<RigidBodyState> grown = run(without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::SWEPT_PAIRS), grown_slots);
+    for (std::size_t index = 0; index < swept.size(); ++index)
+    {
+        ASSERT_TRUE(finite(swept[index]));
+        ASSERT_TRUE(finite(grown[index]));
+        const Vector3 rest = dropped[index] - Vector3{.y = 0.001F};
+        EXPECT_LT(gfx::length(swept[index].pose.position - rest), 2.0e-4F) << "ball " << index << " rests where it was dropped";
+    }
+    if constexpr (gfx::profiler::PROFILER_ENABLED)
+    {
+        EXPECT_LT(10.0 * swept_slots, grown_slots) << "the steps made " << swept_slots << " manifold slots, against " << grown_slots;
+    }
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(GpuXpbdRigidTest, FastBodiesMeetMeshesAhead)
+{
+    // SWEPT_PAIRS: each pair is searched only along its own sweep, so the sweep has to point the right way — a ball at
+    // 80 m/s (1.33 m a step) against a fixed mesh wall of 0.1 m cells, and kinematic mesh walls at 60 m/s against resting
+    // balls (the wall's motion is the pair's too), the second made after its ball so that the wall is the pair's first
+    // instance in one pair and its second in the other: the ball stops at the wall and the others are pushed.
+    Scene world = scene({.gravity = {}});
+    world.add({.kind = BodyKind::STATIC, .pose = {.position = {.x = 5.0F}}}, {.shape = wall_mesh(40)});
+    RigidBody& thrown = world.add({.pose = {.position = {.y = 0.3F}}, .linear_velocity = {.x = 80.0F}}, {.shape = make_shape(SphereShape{.radius = 0.1F})});
+    RigidBody& wall = world.add({.kind = BodyKind::KINEMATIC, .pose = {.position = {.x = -10.0F, .z = 20.0F}}, .linear_velocity = {.x = 60.0F}},
+                                {.shape = wall_mesh(40)});
+    RigidBody& resting = world.add({.pose = {.position = {.x = -4.0F, .y = -0.3F, .z = 20.0F}}}, {.shape = make_shape(SphereShape{.radius = 0.1F})});
+    RigidBody& other_resting = world.add({.pose = {.position = {.x = 4.0F, .y = -0.3F, .z = 40.0F}}}, {.shape = make_shape(SphereShape{.radius = 0.1F})});
+    RigidBody& other_wall = world.add({.kind = BodyKind::KINEMATIC, .pose = {.position = {.x = 10.0F, .z = 40.0F}}, .linear_velocity = {.x = -60.0F}},
+                                      {.shape = wall_mesh(40)});
+    world.run(0.25F);
+    const RigidBodyState ball = thrown.state();
+    ASSERT_TRUE(finite(ball));
+    EXPECT_LT(ball.pose.position.x, 5.0F) << "the ball went through the fixed wall";
+    EXPECT_LT(ball.linear_velocity.x, 1.0F) << "the ball did not stop at the fixed wall";
+    const RigidBodyState pushed = resting.state();
+    ASSERT_TRUE(finite(pushed));
+    EXPECT_GT(pushed.pose.position.x, wall.state().pose.position.x) << "the moving wall went through the ball";
+    EXPECT_GT(pushed.linear_velocity.x, 30.0F) << "the moving wall did not push the ball";
+    const RigidBodyState other_pushed = other_resting.state();
+    ASSERT_TRUE(finite(other_pushed));
+    EXPECT_LT(other_pushed.pose.position.x, other_wall.state().pose.position.x) << "the other moving wall went through its ball";
+    EXPECT_LT(other_pushed.linear_velocity.x, -30.0F) << "the other moving wall did not push its ball";
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(GpuXpbdRigidTest, AnOverflowSetThatComesAndGoesReplaysOnce)
+{
+    // RECORDED_PASSES_BY_USE records the overflow set's passes for GPU_XPBD_PASS_HOLD_STEPS steps after the last step that
+    // had one: a ball at 20 m/s without gravity overtakes a row of kinematic balls flying at 15 m/s, 1 m apart, 9 cm to its
+    // side (as a character's parts move together). Passing one, their contact is a constraint (the two could meet at the
+    // sum of their speeds) that cannot meet at their relative speed (RELATIVE_SPEED_COLORING: the overflow set; the
+    // pair's points are kept within its relative motion, 8.3 cm a step, and the world's speculative distance, 2 cm: the
+    // gap lies between them, and nothing pushes the ball), for a step or two; then none for about ten steps: the overflow
+    // set comes and goes, as fast bodies' speculative contacts do. The first step that has one replays (traced builds), the
+    // others find the passes recorded; the ball flies on untouched. In the Jacobi mode the overflow set's passes are always
+    // recorded: no replay.
+    Scene world = scene({.gravity = {}});
+    const std::shared_ptr<const Shape> sphere = make_shape(SphereShape{.radius = 0.1F});
+    for (int index = 0; index < 12; ++index)
+    {
+        world.add({.kind = BodyKind::KINEMATIC, .pose = {.position = {.x = 1.0F + static_cast<float>(index), .z = 0.29F}}, .linear_velocity = {.x = 15.0F}},
+                  {.shape = sphere});
+    }
+    RigidBody& ball = world.add({.linear_velocity = {.x = 20.0F}}, {.shape = sphere});
+    const std::unique_ptr<gfx::profiler::Profiler> recorder = gfx::profiler::create_profiler();
+    gfx::profiler::set_current_profiler(recorder.get());
+    const gfx::profiler::SessionHandle session = recorder->create_session({.name = "overflow set held"});
+    for (int step = 0; step < 150; ++step)
+    {
+        recorder->begin_frame(session);
+        world.world->step(STEP);
+        (void)recorder->end_frame(session);
+    }
+    const gfx::profiler::Trace trace = recorder->finalize_session(session);
+    gfx::profiler::set_current_profiler(nullptr);
+    double replays = 0.0;
+    double overflow = 0.0;
+    for (const gfx::profiler::TraceFrame& frame : trace.frames())
+    {
+        for (const gfx::profiler::TraceSample& sample : frame.samples)
+        {
+            const std::string_view name = trace.sites()[sample.site].name;
+            replays += name == "GPU XPBD: replay" ? 1.0 : 0.0;
+            overflow += name == "GPU XPBD: overflow constraints" ? sample.number() : 0.0;
+        }
+    }
+    const RigidBodyState flown = ball.state();
+    ASSERT_TRUE(finite(flown));
+    EXPECT_NEAR(flown.pose.position.x, 50.0F, 0.02F) << "150 steps at 20 m/s";
+    EXPECT_LT(std::abs(flown.pose.position.z), 1.0e-5F) << "the kinematic balls' contacts never pushed the ball";
+    EXPECT_LT(gfx::length(flown.linear_velocity - Vector3{.x = 20.0F}), 1.0e-4F);
+    if constexpr (gfx::profiler::PROFILER_ENABLED)
+    {
+        EXPECT_GE(overflow, 12.0) << "the kinematic balls' contacts were in the overflow set";
+        EXPECT_LE(replays, mode() == GpuSolverMode::GRAPH_COLORING ? 1.0 : 0.0) << "the overflow set's passes stayed recorded between them";
+    }
     EXPECT_TRUE(take_validation_messages().empty());
 }
 

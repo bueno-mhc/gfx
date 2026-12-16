@@ -137,6 +137,17 @@ parse_example_options(std::span<char* const> arguments,
         {
             options.capture = arguments[++index];
         }
+        else if (argument == "--frame-rate" && has_value)
+        {
+            const std::string_view text = arguments[++index];
+            double rate = 0.0;
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), rate);
+            if (error != std::errc{} || end != text.data() + text.size() || rate <= 0.0)
+            {
+                return std::unexpected(std::format("--frame-rate: '{}' is not a positive number", text));
+            }
+            options.frame_rate = rate;
+        }
         else if (argument == "--content" && has_value)
         {
             const std::string_view text = arguments[++index];
@@ -528,6 +539,16 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
     const bool blue_first = presentation.format() == gfx::Format::B8G8R8A8_SRGB || presentation.format() == gfx::Format::B8G8R8A8_UNORM;
     while (running && (!state.options.frames || presented < *state.options.frames))
     {
+        // --frame-rate: the frame starts when it is due (yields: MinGW's sleeps are 15.6 ms coarse).
+        if (state.options.frame_rate)
+        {
+            const auto due = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                         std::chrono::duration<double>(static_cast<double>(presented) / *state.options.frame_rate));
+            while (std::chrono::steady_clock::now() < due)
+            {
+                std::this_thread::yield();
+            }
+        }
         // Events (a minimized window waits for them), then input: the UI's, the camera's, the example's keys.
         const platform::EventSpan events = state.window->is_minimized() ? state.host->wait_events_timeout(50ms) : state.host->poll_events();
         state.ui_input->begin_frame();
@@ -715,6 +736,10 @@ ExampleApplication::run(const ExampleCallbacks& callbacks) -> int
         std::println("frame times over {} frames after the first {}: mean {:.2f} ms ({:.0f} a second), median {:.2f}, 95th percentile {:.2f}, "
                      "slowest {:.2f}",
                      frame_times.size(), TIMED_AFTER_FRAMES, 1000.0 * mean, 1.0 / mean, at(0.5), at(0.95), 1000.0 * frame_times.back());
+    }
+    if (callbacks.summary)
+    {
+        callbacks.summary();
     }
     std::println("{} frames presented, {} validation errors, {} of {} checks failed", presented, state.validation.count(), state.checks.failures(),
                  state.checks.count());

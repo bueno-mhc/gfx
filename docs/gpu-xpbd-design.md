@@ -1387,6 +1387,94 @@ conformance test executables were added in G9).
 comment of `source/physics/enums.cppm` changed): Debug 1453 of 1453 (980 s, 4 skipped), Release 1453 of 1453 (968 s, 19
 skipped).
 
+### Fix after G10: pairs searched within their own motion (2026-12-15)
+
+**Reported by the user**: the open world example (asset manager AM9.6: 16–24 characters on GPU XPBD, a terrain and walls of
+triangle meshes) slowed down when several balls were shot at the characters quickly, or when one was hit and staggered.
+Measured with a step summary added to the example (Debug, RTX 5060, `--script`): the slowest step took 102.8 ms, 84.3 of them
+in the narrow phase; steps with balls in the world spent 5–12 ms in the narrow phase for 2 to 30 candidate pairs, which made
+450–720 manifold slots (sub-pairs); the slowest made 8 030.
+
+**Cause.** G5 gave a step one speculative distance: the world's own plus the farthest any body or particle gets in the step
+(deviation 3: "one speculative margin per step"). The narrow phase grew every pair's search box by it in every direction (a
+convex shape's box against a mesh's or height field's triangles, a compound's children, the triangles of two meshes) and kept
+every point within it. A ball at 32 m/s adds 0.53 m; the characters' kinematic ragdolls added up to 1.96 m — their parts follow
+the animation with `RagdollInstance::follow()`, which moves each part there within the step, and the example snapped them: a
+walker turning back in one step turned its parts half round (188.5 rad/s), one getting up where its ragdoll lay moved them up to
+1.6 m (50–100 m/s), and the ragdolls built at the skeleton's rest pose swung their forearms down on the first step (74 rad/s).
+Grown by 0.5–2 m, a ball's or a ragdoll part's search of the walls (0.1 m triangles) found hundreds of triangles, and the merge
+pass joins each pair's sub-pairs in one invocation (each manifold compared with the kept ones, then a sort): milliseconds a pair.
+The same margin degraded resting contacts: 16 boxes resting on a floor mesh of 0.1 m cells while a ball flew far above at
+60 m/s sank up to 1.4 cm in 0.3 s (their face contacts lost among the deepest manifolds kept against neighboring triangles).
+
+**Fix: `GpuOptimization::SWEPT_PAIRS`** (1 << 15, default). `pairs_filter.comp` mode 2 (one invocation per instance; it wrote the
+REACH_BOXES boxes) also writes each instance's motion — its body's displacement over the step at its speed, v·T, and the rest of
+its reach, |ω|·radius·T + |g|·|gravity scale|·T² (the radius from its box's farthest corner, as `reach()`) — into a vector per
+instance (`GpuSolverParameters` 404 bytes: `instance_motions`, `motion_modes` bit 0 reach boxes, bit 1 motions).
+`GpuNarrowPhase::collide()` takes the motions (a new last parameter, `GpuSpan motions = {}`): `narrow_phase_pairs.comp` sweeps
+the searched side's box by the pair's relative displacement D = m₁ − m₂ (rotated into the other side's frame; +D for a piece of
+the pair's first instance, −D for the second's) and grows it by the world's speculative distance and both rests;
+`narrow_phase_collide.comp` keeps the points within the world's speculative distance, |D| and both rests. |D| + w₁ + w₂ is at
+most the two reaches the pair filter keeps the pair by, so a pair is never searched less far than its bodies can get. Without
+motions the narrow phase is as before (the comparisons with `physics::collide()` keep their bits). The trees and the pair filter
+are unchanged; the boxes still grow by the global distance (the tight boxes are those less it).
+
+**The example** (not the physics): `RagdollInstance::place()` (new) puts kinematic parts at a pose at once and at rest; the open
+world places a ragdoll when it is built, when it stops being simulated (its parts then follow the animation while the character
+gets up) and when the character is back on its route, and turns its walkers toward the way they walk at `TURN_SPEED` (half a turn
+in half a second). Options `--shot-interval <frames>` (the script's shots, 45 apart by default) and `--gpu-optimizations`; at its
+end the script prints the physics steps' times by what was going on (nothing, balls, characters knocked over) and the slowest
+steps' phases, pairs and contacts.
+
+**Results** (Debug, RTX 5060, the CTest world of `OpenWorldExample.Device1`, shots 4 frames apart; the same binary, the flag
+toggled with `--gpu-optimizations`):
+
+| | without SWEPT_PAIRS | with |
+|---|---|---|
+| slowest frame | 512.5 ms | 11.4 ms |
+| frames, 95th percentile | 7.90 ms | 5.52 ms |
+| steps with balls: 99th percentile, slowest | 14.3, 66.8 ms | 7.0, 10.2 ms |
+| steps with characters knocked over: 99th percentile | 16.7 ms | 7.8 ms |
+
+With the shots 45 frames apart (the CTest script), before both fixes: slowest step 102.8 ms, 99th percentile 9.5 ms; after: no
+step's narrow phase above 3 ms, the slowest step with balls 7.8 ms. Release (the same world and shots, two runs each way): the
+steps' 99th percentile 6.2–6.8 ms with the flag, 9.1 without; the slowest step with balls 7.6–7.8 against 33–34 ms; with
+characters knocked over 7.3 against 10.1–10.4 ms.
+
+**Replays.** What was left of the slow steps were replays: 29 of about 1 300 steps (Debug, shots 4 frames apart) ran twice, 23
+of them because the step had an overflow set and the previous one had none (RECORDED_PASSES_BY_USE then records no overflow
+passes), 12 because the coloring needed more rounds than the previous step (some both). The overflow set comes and goes with
+the balls: contacts kept within the speculative distance but beyond the pair's relative motion cannot meet at it
+(RELATIVE_SPEED_COLORING: the overflow set), and they come and go as bodies pass each other; the gaps between such steps were
+mostly short (12 of 24 at most 7 steps). Now the overflow set's passes, and the most coloring rounds a step needed lately,
+stay recorded for **`GPU_XPBD_PASS_HOLD_STEPS`** (16) steps after the last step that needed them (`complete_step()`:
+`overflow_hold`, `needed_rounds`, `rounds_hold`; the rounds held are those needed, not the 24 a replay records). Passes
+recorded beyond what a step uses change nothing (the same bits: `PassesRecordedForWhatTheLastStepUsedGiveTheSameBits`). Replays
+29 → 11 (Debug); Release, three rounds alternated with the binary before the hold: the steps' 99th percentile 4.0–4.3 ms against
+6.1–7.6, with balls 4.2–4.6 against 6.3–8.0, with characters knocked over 4.0–4.6 against 6.9–9.3; medians the same (2.2–2.7
+against 2.5–2.7 ms). Test `GpuXpbdRigidTest.AnOverflowSetThatComesAndGoesReplaysOnce` (a ball at 20 m/s overtaking kinematic balls
+at 15 m/s, 1 m apart, 9 cm to its side: their contacts are distant for a step or two, then none for about ten; at most one replay
+in 150 steps; without the hold 12, checked); the rounds' hold has no test of its own (the open world's rounds replays 12 → 4).
+
+**Tests.** `GpuXpbdRigidTest.PairsAreSearchedWithinTheirOwnMotion` (sixteen balls resting on a floor mesh of 0.1 m cells while
+another flies 8 m above at 60 m/s: they rest where they were dropped, and traced builds make over 10× fewer manifold slots — 1 250
+triangles a resting ball a step without the flag, 20 000 slots, 26 ms of narrow phase in Debug) and
+`GpuXpbdRigidTest.FastBodiesMeetMeshesAhead` (a ball at 80 m/s stops at a fixed mesh wall; kinematic mesh walls at 60 m/s push
+resting balls, the wall the pair's first instance in one pair and its second in the other), × 2 GPUs × 2 solver modes. Mutations
+caught: the sweep the wrong way, points kept without |D|, boxes not swept, the soup side's motion not subtracted (the last only
+with the wall the pair's second instance). `RagdollTest.PlacedPartsArriveAtOnceAndAtRest` (× Box3D, reference, GPU XPBD): placed
+as a follow, with the walk's velocities kept, or while simulated: each caught.
+
+**Found, not fixed** (another defect, independent of the flag: the same with and without it when no body moves fast): boxes of
+0.4 m dropped 1 mm onto a floor mesh of 0.1 m cells tip over on the GPU backend — on both GPUs and in both solver modes, 4 of 16
+boxes placed off the mesh's grid lines (their centers 5–6 cm up and 15–17 cm away after 0.3 s), 1 of 16 on the grid lines (Intel,
+coloring). Spheres rest. The animation example's street walkers also turn back in one step and get up where their ragdolls lie
+(the same snaps; that example is unchanged). **Also found** (while writing the replay test; not changed): a contact's normal is
+fixed for the whole step, so a fast body passing beside a corner or a sphere is pushed when its motion along that normal within
+the step exceeds the gap — a ball at 20 m/s passing 10 cm from a box's end, or 2 cm from fixed posts, was thrown 4.9–6.7 m
+sideways within a second. Box3D makes speculative points only within 2 cm; here points are kept within the pair's motion in the
+step (with or without SWEPT_PAIRS: before it, within the step's farthest motion of any body).
+
 ### Fix after G10: tall walls (2026-11-26)
 
 **Reported by the user**: in the physics comparison's wrecking scene the GPU world's wall collapsed before the ball reached it

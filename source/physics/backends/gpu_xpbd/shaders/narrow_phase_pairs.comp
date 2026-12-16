@@ -5,6 +5,9 @@
 // triangles of a mesh or a height field under its box (in their frame); two meshes or height fields meet triangle by
 // triangle (the first's under the second's box, then the second's near each). Run twice: the count pass writes each
 // pair's sub-pairs, the write pass (the counts scanned into offsets) writes them from its offset, up to the capacity.
+// The box a side is searched with is grown by the speculative distance; with the instances' motions (SWEPT_PAIRS), it is
+// swept by the pair's relative displacement over the step and grown by the speculative distance and both instances' rests
+// of reach: a pair is searched within its own motion, not within the farthest any body of the world gets.
 #extension GL_GOOGLE_include_directive : require
 #include "narrow_phase.glsl"
 
@@ -24,6 +27,8 @@ layout(push_constant) uniform Push
     uint capacity;
     uint writing;
     float speculative_distance;
+    uint motions_buffer; // per instance: its displacement over the step, the rest of its reach (INVALID_INDEX: none)
+    uint motions_first;
 } push;
 
 // ===================================================================================================== emission
@@ -32,6 +37,24 @@ uint pair_first_instance;
 uint pair_second_instance;
 uint emitted;
 uint write_base;
+
+// The pair's motion: the first instance's displacement less the second's (world), whether it is known, and the margin
+// every searched box grows by.
+vec3 pair_displacement;
+bool pair_moves;
+float pair_margin;
+
+// The box of a piece that moves with the pair's first instance (or its second), given in the frame of the other side's
+// piece posed at @p frame: swept by the piece's displacement relative to that side, grown by the pair's margin.
+Aabb searched_box(Aabb box, Pose frame, bool moves_with_first)
+{
+    if (!pair_moves)
+    {
+        return expanded(box, pair_margin);
+    }
+    const vec3 local = rotate_vector(conjugate_rotation(frame.orientation), moves_with_first ? pair_displacement : -pair_displacement);
+    return Aabb(min(box.minimum, box.minimum + local) - vec3(pair_margin), max(box.maximum, box.maximum + local) + vec3(pair_margin));
+}
 
 void emit(uint kind, uint sub_first, uint sub_second, uint shape_a, uint triangle_a, Pose pose_a, uint shape_b, uint triangle_b, Pose pose_b)
 {
@@ -179,7 +202,7 @@ void convex_triangles(uint convex, ShapeRecord convex_record, Pose convex_pose, 
                       uint soup_sub, bool flip)
 {
     const Pose relative = compose(inverse_pose(soup_pose), convex_pose);
-    SoupCursor cursor = open_soup(soup_record, expanded(convex_bounds(convex_shape(convex_record), relative), push.speculative_distance), 0U);
+    SoupCursor cursor = open_soup(soup_record, searched_box(convex_bounds(convex_shape(convex_record), relative), soup_pose, !flip), 0U);
     for (;;)
     {
         vec3 first;
@@ -209,7 +232,7 @@ void triangles_triangles(uint first, ShapeRecord first_record, Pose first_pose, 
 {
     const Pose relative = compose(inverse_pose(first_pose), second_pose);
     const Pose back = inverse_pose(relative);
-    SoupCursor outer = open_soup(first_record, expanded(shape_bounds_at(second_record, relative), push.speculative_distance), 0U);
+    SoupCursor outer = open_soup(first_record, searched_box(shape_bounds_at(second_record, relative), first_pose, false), 0U);
     for (;;)
     {
         vec3 a;
@@ -221,7 +244,7 @@ void triangles_triangles(uint first, ShapeRecord first_record, Pose first_pose, 
         {
             return;
         }
-        SoupCursor inner = open_soup(second_record, expanded(transformed(triangle_bounds(a, b, c), back), push.speculative_distance), 1U);
+        SoupCursor inner = open_soup(second_record, searched_box(transformed(triangle_bounds(a, b, c), back), second_pose, true), 1U);
         for (;;)
         {
             vec3 d;
@@ -298,7 +321,7 @@ void open_level(uint compound, ShapeRecord record, Pose pose, uint sub, bool fir
     level_partner[level] = partner;
     level_partner_pose[level] = partner_pose;
     level_partner_sub[level] = partner_sub;
-    level_box[level] = expanded(shape_bounds_at(partner_record, compose(inverse_pose(pose), partner_pose)), push.speculative_distance);
+    level_box[level] = searched_box(shape_bounds_at(partner_record, compose(inverse_pose(pose), partner_pose)), pose, !first_side);
 }
 
 // The pair (first, second): a compound opens a level; two other shapes emit their sub-pairs.
@@ -380,6 +403,16 @@ void main()
     emitted = 0U;
     write_base = push.writing != 0U ? gpu_words[push.offsets_buffer].words[index] : 0U;
     level_count = 0U;
+    pair_moves = push.motions_buffer != INVALID_INDEX;
+    pair_displacement = vec3(0.0);
+    pair_margin = push.speculative_distance;
+    if (pair_moves)
+    {
+        const vec4 first_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair_first_instance];
+        const vec4 second_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair_second_instance];
+        pair_displacement = first_motion.xyz - second_motion.xyz;
+        pair_margin = push.speculative_distance + first_motion.w + second_motion.w;
+    }
 
     // Depth first: the pair, then each child of the innermost compound with its partner.
     visit_pair(first_shape, first_pose, NO_SUB_SHAPE, second_shape, second_pose, NO_SUB_SHAPE);

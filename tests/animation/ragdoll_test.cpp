@@ -1,5 +1,6 @@
 // Ragdolls on the CPU physics backends: built at the animated pose (the pose read back equals it), kinematic bodies following
-// the animation, activation keeping the animation's velocities, a fall coming to rest on the floor with its joints holding,
+// the animation or placed at a pose at once and at rest, activation keeping the animation's velocities, a fall coming to rest
+// on the floor with its joints holding,
 // the side it lies on, hits, parts kept apart unless asked, the profile's problems named, refusals substituted.
 #include <gtest/gtest.h>
 
@@ -129,6 +130,39 @@ TEST_P(RagdollTest, KinematicPartsFollowTheAnimationAndActivationKeepsItsVelocit
     {
         EXPECT_NEAR(m_ragdoll->body(part).state().linear_velocity.x, 1.5F, 0.2F) << "part " << part;
     }
+}
+
+TEST_P(RagdollTest, PlacedPartsArriveAtOnceAndAtRest)
+{
+    // A character walking at 1.5 m/s, then turned half round and moved 3 m at once: placed, every part is at the animated
+    // pose of the new transform after the next step, at rest (followed, the parts would sweep there at 180 m/s and keep the
+    // walk's speed). A simulated ragdoll is not placed.
+    Transform world{.position = {.y = 0.02F}};
+    build(world);
+    constexpr float STEP = 1.0F / 60.0F;
+    for (int frame = 0; frame < 5; ++frame)
+    {
+        world.position.x += 1.5F * STEP;
+        m_ragdoll->follow(m_skeleton.view(), m_pose, world, STEP);
+        m_world->step(STEP);
+    }
+    const Transform moved{.position = {.x = world.position.x + 3.0F, .y = 0.02F, .z = 1.0F}, .orientation = Quaternion::from_axis_angle({.y = 1.0F}, 3.1415927F)};
+    m_ragdoll->place(m_skeleton.view(), m_pose, moved);
+    m_world->step(STEP);
+    for (std::uint32_t part = 0; part < m_ragdoll->part_count(); ++part)
+    {
+        const physics::RigidBodyState state = m_ragdoll->body(part).state();
+        const Transform expected = joint_world(m_skeleton.view(), m_pose, m_ragdoll->skeleton_joint(part), moved);
+        EXPECT_LT(length(state.pose.position - expected.position), 1.0e-4F) << "part " << part;
+        EXPECT_LT(length(state.linear_velocity), 1.0e-4F) << "part " << part;
+        EXPECT_LT(length(state.angular_velocity), 1.0e-4F) << "part " << part;
+    }
+    m_ragdoll->activate_in_place();
+    m_world->step(STEP);
+    const Vector3 simulated = m_ragdoll->body(0).state().pose.position;
+    m_ragdoll->place(m_skeleton.view(), m_pose, world);
+    m_world->step(STEP);
+    EXPECT_LT(length(m_ragdoll->body(0).state().pose.position - simulated), 0.05F) << "a simulated ragdoll was placed";
 }
 
 TEST_P(RagdollTest, AFallComesToRestOnTheFloorWithItsJointsHolding)

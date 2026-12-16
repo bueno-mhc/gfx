@@ -520,7 +520,10 @@ main(int argc,
                         .draw = [&](gfx::RenderingCommands& commands, const ExampleFrame& frame) { example.draw(commands, frame); },
                         .finish = [&](gfx::GraphicsRecorder& recorder, const ExampleFrame& frame) { example.finish(recorder, frame); },
                         .synchronize = [&](const ExampleFrame&, std::vector<gfx::TimelineSemaphoreWait>& waits, std::vector<gfx::TimelineSemaphoreSignal>&)
-                        { waits.push_back(example.sink.submissions_wait()); }});
+                        { waits.push_back(example.sink.submissions_wait()); },
+                        .summary = [&] {
+                            asset_examples::print_resolve_latency("tiles", example.provider->statistics(), app.options().frame_rate.value_or(0.0));
+                        }});
     }
     catch (const asset_examples::ExampleSkipped& skipped)
     {

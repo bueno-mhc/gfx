@@ -267,6 +267,27 @@ RagdollInstance::follow(const SkeletonView& skeleton,
 }
 
 void
+RagdollInstance::place(const SkeletonView& skeleton,
+                       std::span<const SoaJointTransform> local,
+                       const Transform& world)
+{
+    if (m_state->simulated)
+    {
+        return;
+    }
+    // Every joint's model transform in one pass, then each part put there at rest (no motion over a step).
+    std::vector<JointTransform>& model = m_state->model;
+    model.resize(skeleton.joint_count());
+    model_transforms(skeleton, local, model);
+    for (State::Part& part : m_state->parts)
+    {
+        part.body->set_pose(in_world(model[part.joint_index], world));
+        part.body->set_linear_velocity({});
+        part.body->set_angular_velocity({});
+    }
+}
+
+void
 RagdollInstance::activate(const SkeletonView& skeleton,
                           std::span<const SoaJointTransform> previous_local,
                           const Transform& previous_world,

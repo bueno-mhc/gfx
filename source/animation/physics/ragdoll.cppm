@@ -99,11 +99,21 @@ public:
     [[nodiscard]] auto simulated() const noexcept -> bool;
 
     /// @brief Kinematic bodies follow the animated pose @p local of the character at @p world over the next step of
-    ///        @p seconds (between steps).
+    ///        @p seconds (between steps): each moves there at the speed that takes it there in the step, and what it sweeps
+    ///        through on the way is pushed. A pose far from the last one (a character turned or moved at once) gives fast
+    ///        bodies: place() them instead.
     void follow(const SkeletonView& skeleton,
                 std::span<const SoaJointTransform> local,
                 const Transform& world,
                 float seconds);
+
+    /// @brief Kinematic bodies put at the animated pose @p local of the character at @p world at once, at rest (between
+    ///        steps): nothing in between is swept. For a character that was moved at once, or before it follows its
+    ///        animation again after deactivate() (the bodies lie where the simulation left them). Does nothing while the
+    ///        bodies are simulated.
+    void place(const SkeletonView& skeleton,
+               std::span<const SoaJointTransform> local,
+               const Transform& world);
 
     /// @brief Makes the bodies dynamic at the pose @p local of the character at @p world, moving as the animation moved
     ///        from @p previous_local at @p previous_world @p seconds earlier (between steps).

@@ -133,6 +133,8 @@ struct SolverParameters
     float contact_damping_ratio; // with contact_hertz: how fast an overlap is pushed out
     uint jointed;                // a word per node an active joint holds (its contacts are soft),
     uint jointed_count;          // for the nodes below this
+    uint instance_motions;       // SWEPT_PAIRS: per instance its body's displacement over the step and the rest of its reach
+    uint motion_modes;           // what pairs_filter's mode 2 writes: bit 0 the reach boxes, bit 1 the motions
 };
 
 layout(set = 0, binding = 3, std430) readonly buffer GpuSolverParameterBuffer

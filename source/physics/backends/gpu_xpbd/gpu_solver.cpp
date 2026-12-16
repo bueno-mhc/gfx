@@ -352,11 +352,15 @@ struct GpuConstraintSolver::State
     std::uint32_t recorded_joint_colors = GPU_XPBD_INITIAL_COLORS;   ///< RECORDED_PASSES_BY_USE: the joints' colors recorded.
     std::uint32_t recorded_contact_colors = GPU_XPBD_INITIAL_COLORS; ///< RECORDED_PASSES_BY_USE: the contacts' colors recorded.
     std::uint32_t recorded_rounds = GPU_XPBD_COLORING_ROUNDS;        ///< RECORDED_PASSES_BY_USE: the coloring rounds recorded.
+    std::uint32_t needed_rounds = 0;     ///< RECORDED_PASSES_BY_USE: the most rounds a step needed (and two more) lately.
+    std::uint32_t rounds_hold = 0;       ///< RECORDED_PASSES_BY_USE: steps needed_rounds stays recorded.
+    std::uint32_t overflow_hold = 0;     ///< RECORDED_PASSES_BY_USE: steps the overflow set's passes stay recorded.
     std::uint32_t previous_overflow = 0; ///< The overflow set's constraints in the last completed step.
     bool tree_refittable = false;        ///< BVH_REFIT: the moving tree was built over the moving colliders of now.
     std::uint32_t tree_age = 0;          ///< BVH_REFIT: steps since it was built.
     bool refitting = false;              ///< BVH_REFIT: this step refits it.
-    bool overflow_passes = true;         ///< The overflow set's passes and gathers are recorded (RECORDED_PASSES_BY_USE: after a step that had one).
+    bool overflow_passes = true;         ///< The overflow set's passes and gathers are recorded (RECORDED_PASSES_BY_USE: within
+                                         ///< GPU_XPBD_PASS_HOLD_STEPS steps of a step that had one).
     bool gather_lists = false;           ///< This step's gathers read the overflow lists (CHUNKED_GATHER).
     std::uint32_t island_rounds = 8;
     float substep = 0.0F;          ///< This step's substep (seconds).
@@ -402,6 +406,7 @@ struct GpuConstraintSolver::State
     GpuArray colors_second{"GPU physics: colors", sizeof(std::uint32_t)};
     GpuArray coloring_nodes{"GPU physics: coloring nodes", sizeof(GpuVector)};
     GpuArray reach_boxes{"GPU physics: reach boxes", 2 * sizeof(GpuVector)};
+    GpuArray instance_motions{"GPU physics: instance motions", sizeof(GpuVector)};
     GpuArray node_maxima{"GPU physics: coloring maxima", 8 * sizeof(std::uint32_t)};
     GpuArray color_keys{"GPU physics: color keys", sizeof(std::uint32_t)};
     GpuArray color_values{"GPU physics: color values", sizeof(std::uint32_t)};
@@ -604,6 +609,10 @@ GpuConstraintSolver::record_uploads(ComputeRecorder& recorder,
     {
         grow(state.reach_boxes, instances);
     }
+    if (has_all(state.settings.optimizations, GpuOptimization::SWEPT_PAIRS))
+    {
+        grow(state.instance_motions, instances);
+    }
     grow(state.instances, instances + state.query_regions);
     grow(state.boxes, instances);
     for (GpuArray* array : {&state.raw_pairs, &state.pair_flags, &state.pair_indices})
@@ -767,6 +776,7 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
     const auto listed = [lists](const GpuArray& array) noexcept { return lists ? array.index() : 0U; };
     const bool maxima = has_all(state.settings.optimizations, GpuOptimization::NODE_MAXIMA_COLORING);
     const bool reach = has_all(state.settings.optimizations, GpuOptimization::REACH_BOXES);
+    const bool swept = has_all(state.settings.optimizations, GpuOptimization::SWEPT_PAIRS);
     const bool held = has_all(state.settings.optimizations, GpuOptimization::PUSHED_CONTACT_CACHE);
     // Multipliers are forces × substep²: the previous step's scaled to this step's substep.
     state.substep = step.step_seconds / static_cast<float>(std::max(step.solver.sub_steps, 1U));
@@ -871,6 +881,8 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
         .contact_damping_ratio = step.solver.contact_damping_ratio,
         .jointed = state.jointed.index(),
         .jointed_count = static_cast<std::uint32_t>(state.jointed_data.size()),
+        .instance_motions = swept ? state.instance_motions.index() : 0U,
+        .motion_modes = (reach ? 1U : 0U) | (swept ? 2U : 0U),
     };
     state.parameters = parameters;
     state.collision = step.collision;
@@ -890,9 +902,10 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
             state.pass(recorder, *state.collider_poses, 0, 0, posed);
         }
         state.narrow_phase.bounds(recorder, span_of(state.instances.buffer()), span_of(state.boxes.buffer()), {.maximum = instances}, step.speculative_distance);
-        if (reach)
+        if (reach || swept)
         {
-            // The trees' boxes: each grown by its own reach (REACH_BOXES); the leaves placed by the common boxes.
+            // The trees' boxes: each grown by its own reach (REACH_BOXES); the leaves placed by the common boxes. Each
+            // instance's motion (SWEPT_PAIRS): its body's displacement over the step and the rest of its reach.
             PROFILE_GPU_SCOPE("reach boxes", recorder, state.passes);
             state.pass(recorder, *state.pairs_filter, 0, 2, instances);
         }
@@ -945,14 +958,16 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
     {
         step.timer->mark(recorder, StepPhase::NARROW_PHASE);
     }
+    // Each pair within the step's farthest motion of any body, or (SWEPT_PAIRS) within its own bodies' motion: the world's
+    // speculative distance and each instance's motion.
     CollisionSettings collision = step.collision;
-    collision.speculative_distance = step.speculative_distance;
+    collision.speculative_distance = swept ? step.collision.speculative_distance : step.speculative_distance;
     state.narrow_phase.collide(recorder, span_of(state.instances.buffer()), span_of(state.pairs.buffer()), {.maximum = state.pair_capacity, .word = state.count(CANDIDATES)},
                                {.manifolds = span_of(state.manifolds[current].buffer()),
                                 .ranges = span_of(state.pair_ranges.buffer()),
                                 .total = state.count(MANIFOLD_SLOTS),
                                 .capacity = slots},
-                               collision);
+                               collision, swept ? span_of(state.instance_motions.buffer()) : GpuSpan{});
     // The contact cache: every previous manifold, or (PUSHED_CONTACT_CACHE) the slots whose contact pushed, their count
     // read back exactly (none: no anchors kept); keys of the instances' bits (the lists did not change: the same instances).
     const bool pushed_cache = has_all(state.settings.optimizations, GpuOptimization::PUSHED_CONTACT_CACHE);
@@ -1424,7 +1439,10 @@ void
 GpuConstraintSolver::complete_step(const GpuSolverCounts& counts)
 {
     // This step's manifolds and contacts are the next one's previous; colors recorded for what this step used (and two
-    // more: a pile growing by a color does not replay), the coloring rounds it decided constraints in (and two more).
+    // more: a pile growing by a color does not replay), the coloring rounds it decided constraints in (and two more; the
+    // most of the last GPU_XPBD_PASS_HOLD_STEPS steps), the overflow set's passes within as many steps of the last
+    // overflow set (one that comes and goes, as fast bodies' speculative contacts do, would replay each time it comes
+    // back).
     State& state = *m_state;
     state.parity = 1 - state.parity;
     state.previous_capacity = state.manifold_capacity;
@@ -1433,11 +1451,29 @@ GpuConstraintSolver::complete_step(const GpuSolverCounts& counts)
     state.recorded_colors = std::clamp(counts.colors + 2, GPU_XPBD_INITIAL_COLORS, MAXIMUM_GPU_XPBD_COLORS);
     // No spare colors when the next step records the overflow set's passes anyway (OVERFLOW_NEW_COLORS: a new color's
     // constraints join it without a replay).
-    state.overflow_passes = counts.overflow_constraints > 0;
+    if (counts.overflow_constraints > 0)
+    {
+        state.overflow_hold = GPU_XPBD_PASS_HOLD_STEPS;
+    }
+    else if (state.overflow_hold > 0)
+    {
+        --state.overflow_hold;
+    }
+    state.overflow_passes = state.overflow_hold > 0;
     const std::uint32_t headroom = state.overflows_new_colors() && state.overflow_passes ? 0U : 2U;
     state.recorded_joint_colors = std::min(counts.joint_colors + headroom, MAXIMUM_GPU_XPBD_COLORS);
     state.recorded_contact_colors = std::min(counts.contact_colors + headroom, MAXIMUM_GPU_XPBD_COLORS);
-    state.recorded_rounds = std::min(counts.coloring_rounds + 2, GPU_XPBD_COLORING_ROUNDS);
+    const std::uint32_t rounds = std::min(counts.coloring_rounds + 2, GPU_XPBD_COLORING_ROUNDS);
+    if (rounds >= state.needed_rounds || state.rounds_hold == 0)
+    {
+        state.needed_rounds = rounds;
+        state.rounds_hold = GPU_XPBD_PASS_HOLD_STEPS;
+    }
+    else
+    {
+        --state.rounds_hold;
+    }
+    state.recorded_rounds = state.needed_rounds;
     if (has_all(state.settings.optimizations, GpuOptimization::RECORDED_PASSES_BY_USE))
     {
         // The islands' rounds: those this step changed labels in and two more (labels that still change in the last

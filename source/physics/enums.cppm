@@ -135,9 +135,10 @@ enum class GpuOptimization : std::uint32_t
                                    ///< either used and two more, at least GPU_XPBD_INITIAL_COLORS; the overflow set's
                                    ///< passes and gathers only after a step that had one; the coloring's rounds those the
                                    ///< previous step decided constraints in and two more, not GPU_XPBD_COLORING_ROUNDS; the
-                                   ///< islands' rounds those the previous step changed labels in and two more.
-                                   ///< Fewer empty dispatches and barriers; a step that needs more replays, as before (the
-                                   ///< same bits).
+                                   ///< islands' rounds those the previous step changed labels in and two more. The
+                                   ///< overflow set's passes and the most rounds stay recorded for GPU_XPBD_PASS_HOLD_STEPS
+                                   ///< steps after the last step that needed them. Fewer empty dispatches and barriers; a
+                                   ///< step that needs more replays, as before (the same bits).
     REACH_BOXES         = 1U << 5, ///< The broad phase's trees bound each collider by its box grown by its own reach in the
                                    ///< step (its speed, its turn, gravity's pull) and half the world's speculative distance,
                                    ///< not by the step's speculative distance (the farthest any body gets): the pairs the
@@ -187,6 +188,13 @@ enum class GpuOptimization : std::uint32_t
                                      ///< that list (a handful in swinging chains, one pass) instead of every speculative
                                      ///< manifold (two radix sorts). A contact that never pushed no longer passes on the
                                      ///< anchors it was first found with (other bits).
+    SWEPT_PAIRS = 1U << 15, ///< The narrow phase searches a pair's triangles and compound children, and keeps its speculative
+                            ///< points, within the pair's own motion: the box of one side swept by the two bodies' relative
+                            ///< displacement over the step, grown by their turns at their radii, gravity's pull and the
+                            ///< world's speculative distance — not grown in every direction by the farthest any body of the
+                            ///< world gets in the step. Without it, one fast body (a ball, a kinematic part following an
+                            ///< animation that snaps) made every pair against a mesh test hundreds of triangles a step, each
+                            ///< merged by one invocation (other bits).
 };
 
 /// @brief A part of the physics library that is not a backend: errors of the abstraction's own components name it
@@ -751,10 +759,16 @@ inline constexpr GpuOptimization DEFAULT_GPU_OPTIMIZATIONS =
                                  std::to_underlying(GpuOptimization::BVH_REFIT) | std::to_underlying(GpuOptimization::KERNEL_FUSION) |
                                  std::to_underlying(GpuOptimization::PARTIAL_SUBMISSIONS) | std::to_underlying(GpuOptimization::REACHABLE_CONTACTS) |
                                  std::to_underlying(GpuOptimization::RELATIVE_SPEED_COLORING) | std::to_underlying(GpuOptimization::OVERFLOW_NEW_COLORS) |
-                                 std::to_underlying(GpuOptimization::PUSHED_CONTACT_CACHE));
+                                 std::to_underlying(GpuOptimization::PUSHED_CONTACT_CACHE) | std::to_underlying(GpuOptimization::SWEPT_PAIRS));
 
 /// @brief Steps the GPU backend refits its moving colliders' tree before building it again (GpuOptimization::BVH_REFIT).
 inline constexpr std::uint32_t GPU_XPBD_REFIT_STEPS = 30;
+
+/// @brief Steps the passes recorded by use stay recorded after the last step that needed them
+///        (GpuOptimization::RECORDED_PASSES_BY_USE: the overflow set's passes, and the coloring rounds the steps since
+///        needed at most): an overflow set that comes and goes, or rounds that grow and shrink, would replay a step each
+///        time they come back.
+inline constexpr std::uint32_t GPU_XPBD_PASS_HOLD_STEPS = 16;
 
 /// @brief Bodies a world of the GPU backend holds at least before a step lists the bodies it reads back
 ///        (GpuOptimization::COMPACT_READBACK; and only when at most half of them may have changed in the last step):
@@ -989,6 +1003,7 @@ struct EnumerationTraits<physics::GpuOptimization>
         EnumeratorName{physics::GpuOptimization::RELATIVE_SPEED_COLORING, "RELATIVE_SPEED_COLORING"},
         EnumeratorName{physics::GpuOptimization::OVERFLOW_NEW_COLORS, "OVERFLOW_NEW_COLORS"},
         EnumeratorName{physics::GpuOptimization::PUSHED_CONTACT_CACHE, "PUSHED_CONTACT_CACHE"},
+        EnumeratorName{physics::GpuOptimization::SWEPT_PAIRS, "SWEPT_PAIRS"},
     };
 };
 

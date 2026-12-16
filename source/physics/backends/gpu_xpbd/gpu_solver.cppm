@@ -139,8 +139,12 @@ struct GpuSolverParameters
     float contact_damping_ratio = 0.0F;   ///< SolverDescription::contact_damping_ratio (with contact_hertz: the push-out).
     std::uint32_t jointed = 0;            ///< A word per node an active joint holds (1) or not (0): its contacts are soft,
     std::uint32_t jointed_count = 0;      ///< for the nodes below this.
+    std::uint32_t instance_motions = 0;   ///< SWEPT_PAIRS: per instance its body's displacement over the step and the rest of
+                                          ///< its reach (a vector: the narrow phase's pairs' sweeps and speculative distances).
+    std::uint32_t motion_modes = 0;       ///< What pairs_filter's mode 2 writes: bit 0 the reach boxes, bit 1 the motions.
 };
-static_assert(sizeof(GpuSolverParameters) == 396 && offsetof(GpuSolverParameters, jointed_count) == 392 && offsetof(GpuSolverParameters, contact_damping_ratio) == 384 && offsetof(GpuSolverParameters, held_slots) == 372 && offsetof(GpuSolverParameters, reach_boxes) == 364 && offsetof(GpuSolverParameters, maxima_coloring) == 360 && offsetof(GpuSolverParameters, gather_lists) == 348 && offsetof(GpuSolverParameters, tables) == 304 && offsetof(GpuSolverParameters, reports) == 252 && offsetof(GpuSolverParameters, trigger_results) == 300 && offsetof(GpuSolverParameters, colliders) == 60 && offsetof(GpuSolverParameters, counts) == 76 &&
+static_assert(sizeof(GpuSolverParameters) == 404 && offsetof(GpuSolverParameters, motion_modes) == 400 &&
+              offsetof(GpuSolverParameters, instance_motions) == 396 && offsetof(GpuSolverParameters, jointed_count) == 392 && offsetof(GpuSolverParameters, contact_damping_ratio) == 384 && offsetof(GpuSolverParameters, held_slots) == 372 && offsetof(GpuSolverParameters, reach_boxes) == 364 && offsetof(GpuSolverParameters, maxima_coloring) == 360 && offsetof(GpuSolverParameters, gather_lists) == 348 && offsetof(GpuSolverParameters, tables) == 304 && offsetof(GpuSolverParameters, reports) == 252 && offsetof(GpuSolverParameters, trigger_results) == 300 && offsetof(GpuSolverParameters, colliders) == 60 && offsetof(GpuSolverParameters, counts) == 76 &&
               offsetof(GpuSolverParameters, corrections) == 184 && offsetof(GpuSolverParameters, joint_count) == 188 &&
               offsetof(GpuSolverParameters, joined_pairs) == 216 && offsetof(GpuSolverParameters, overflow_counts) == 224 &&
               offsetof(GpuSolverParameters, boxes) == 232);

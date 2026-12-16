@@ -3,7 +3,9 @@
 // dispatch; a convex shape and a triangle in the triangles' frame — no contact from behind a one-sided triangle, the
 // triangle's normal for contacts on its inactive edges, each point naming the triangle, moved into the world, flipped when
 // the triangles are the pair's first; two triangles by separating axes in the first's frame, each point naming both. One
-// manifold per sub-pair, at its index (no points: no contact); the merge pass then joins each pair's.
+// manifold per sub-pair, at its index (no points: no contact); the merge pass then joins each pair's. Points are kept
+// within the speculative distance, or with the instances' motions (SWEPT_PAIRS) within the pair's own: the speculative
+// distance, the length of its relative displacement over the step and both instances' rests of reach.
 #extension GL_GOOGLE_include_directive : require
 #include "analytic.glsl"
 
@@ -17,6 +19,8 @@ layout(push_constant) uniform Push
     uint count_buffer;
     uint count_word;
     float speculative_distance;
+    uint motions_buffer; // per instance: its displacement over the step, the rest of its reach (INVALID_INDEX: none)
+    uint motions_first;
 } push;
 
 // Gives the manifold (a convex shape against the triangle, in its frame) the triangle's face normal when every point lies
@@ -127,7 +131,14 @@ void main()
         shape_second = triangle_shape(transform_point(relative, d), transform_point(relative, e), transform_point(relative, f));
         pose_second = identity_pose();
     }
-    bool found = collide_pieces(push.speculative_distance);
+    float speculative_distance = push.speculative_distance;
+    if (push.motions_buffer != INVALID_INDEX)
+    {
+        const vec4 first_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair.first_instance];
+        const vec4 second_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair.second_instance];
+        speculative_distance += length(first_motion.xyz - second_motion.xyz) + first_motion.w + second_motion.w;
+    }
+    bool found = collide_pieces(speculative_distance);
 
     // A triangle's contact: none from behind a one-sided triangle, the face normal on inactive edges, each point naming the
     // triangle, moved into the world (flipped when the triangles are the pair's first); two triangles' points naming both.

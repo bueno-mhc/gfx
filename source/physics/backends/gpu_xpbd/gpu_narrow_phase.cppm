@@ -149,7 +149,12 @@ public:
                 float expansion = 0.0F);
 
     /// @brief Records the manifolds of each of @p count pairs of @p pairs (GpuPair: instance indices into @p instances):
-    ///        the ones physics::collide() makes with @p settings, into @p output (each pair's range of slots).
+    ///        the ones physics::collide() makes with @p settings, into @p output (each pair's range of slots). With
+    ///        @p motions (a vector per instance: its displacement over the step, then the rest of its reach), a pair is
+    ///        searched within its own motion: the side whose triangles or children are searched for is swept by the pair's
+    ///        relative displacement (the first instance's less the second's) and grown by the speculative distance and both
+    ///        reaches' rests, and its points are kept within the speculative distance, the displacement's length and both
+    ///        rests; without, every pair within the speculative distance alone.
     /// @throws InvalidUsageError if shapes were added since the last upload_shapes(), the count's maximum is above
     ///         reserved_pairs(), the capacity above reserved_manifolds(), or @p settings are invalid (as collide() checks
     ///         them).
@@ -158,7 +163,8 @@ public:
                  GpuSpan pairs,
                  const GpuCount& count,
                  const GpuManifoldSpans& output,
-                 const CollisionSettings& settings = {});
+                 const CollisionSettings& settings = {},
+                 GpuSpan motions = {});
 
     /// @brief Records collide()'s mid phase alone: each of @p count pairs' sub-pairs (compound children, the triangles of
     ///        meshes and height fields under the partner's box grown by @p expansion), their total into the word

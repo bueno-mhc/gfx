@@ -6,8 +6,11 @@
 ///        pass), draw (in the pass), finish (after it) and synchronize (its submission's waits and signals).
 ///
 ///   <example> [--backend sdl3|glfw] [--device <index>] [--frames <count>] [--validation] [--script]
-///             [--capture <file.ppm>] [--capture-frame <index>] [--content <directory>] [--regenerate] [example options]
+///             [--capture <file.ppm>] [--capture-frame <index>] [--content <directory>] [--regenerate] [--frame-rate <hz>]
+///             [example options]
 ///
+/// --frame-rate paces the loop (a frame starts when it is due; presentation still paces it too): the streaming examples print
+/// their tiles' and pages' latencies in frames at the end, which then are frames at that rate.
 /// Mouse: right button turns, middle button pans, the wheel zooms; F flies (W A S D, Q E); Escape quits.
 export module asset_examples.application;
 
@@ -46,6 +49,7 @@ struct ExampleOptions
     std::optional<std::uint64_t> capture_frame{};                ///< The frame captured (default: the last one).
     std::filesystem::path content{};                             ///< Where the generated content and its pack go.
     bool regenerate = false;                                     ///< Writes and cooks the content again.
+    std::optional<double> frame_rate{};                          ///< Frames a second the loop is paced to (default: presentation's pace).
     std::vector<std::string> extra{};                            ///< Arguments the example reads itself, in order.
 };
 
@@ -135,7 +139,35 @@ struct ExampleCallbacks
     std::function<void(const ExampleFrame&, std::vector<gfx::TimelineSemaphoreWait>&, std::vector<gfx::TimelineSemaphoreSignal>&)> synchronize{};
     /// After the frame was submitted and presented.
     std::function<void(const ExampleFrame&)> submitted{};
+    /// After the last frame, beside the frame times (e.g. the streaming latencies).
+    std::function<void()> summary{};
 };
+
+/// @brief Prints within how many updates of their first request half, 95 % and 99 % of the @p what (tiles, pages) a provider
+///        loaded were resident (VirtualTextureStatistics, GeometryStreamingStatistics), and at @p frame_rate frames a second
+///        (0: unpaced) in milliseconds.
+template<class Statistics>
+void
+print_resolve_latency(std::string_view what,
+                      const Statistics& statistics,
+                      double frame_rate)
+{
+    const std::uint32_t half = statistics.resolve_percentile(0.5);
+    const std::uint32_t most = statistics.resolve_percentile(0.95);
+    const std::uint32_t nearly_all = statistics.resolve_percentile(0.99);
+    std::uint64_t resolved = 0;
+    for (const std::uint64_t count : statistics.frames_to_resolve)
+    {
+        resolved += count;
+    }
+    std::print("{} {} resident within, from their first request: half {} updates, 95 % {}, 99 % {}", resolved, what, half, most, nearly_all);
+    if (frame_rate > 0.0)
+    {
+        std::print(" ({:.0f} / {:.0f} / {:.0f} ms at {:.0f} frames a second)", 1000.0 * half / frame_rate, 1000.0 * most / frame_rate,
+                   1000.0 * nearly_all / frame_rate, frame_rate);
+    }
+    std::println("");
+}
 
 /// @brief An example's window, device and frame loop (see the file's description).
 class ExampleApplication

@@ -105,6 +105,8 @@ struct PairsPush
     std::uint32_t capacity = 0;
     std::uint32_t writing = 0;
     float speculative_distance = 0.0F;
+    std::uint32_t motions_buffer = INVALID_BINDLESS_INDEX;
+    std::uint32_t motions_first = 0;
 };
 
 struct CollidePush
@@ -117,6 +119,8 @@ struct CollidePush
     std::uint32_t count_buffer = INVALID_BINDLESS_INDEX;
     std::uint32_t count_word = 0;
     float speculative_distance = 0.0F;
+    std::uint32_t motions_buffer = INVALID_BINDLESS_INDEX;
+    std::uint32_t motions_first = 0;
 };
 
 struct MergePush
@@ -181,7 +185,8 @@ struct MatchPush
     std::uint32_t count_buffer = INVALID_BINDLESS_INDEX;
     std::uint32_t count_word = 0;
 };
-static_assert(sizeof(PairsPush) == 14 * sizeof(std::uint32_t) && sizeof(MergePush) == 12 * sizeof(std::uint32_t));
+static_assert(sizeof(PairsPush) == 16 * sizeof(std::uint32_t) && sizeof(CollidePush) == 10 * sizeof(std::uint32_t) &&
+              sizeof(MergePush) == 12 * sizeof(std::uint32_t));
 
 /// The uploads of the shape table, before the passes read it.
 constexpr GlobalMemoryBarrier TRANSFER_TO_COMPUTE{.source_stages = PipelineStage::TRANSFER,
@@ -669,7 +674,8 @@ GpuNarrowPhase::collide(ComputeRecorder& recorder,
                         GpuSpan pairs,
                         const GpuCount& count,
                         const GpuManifoldSpans& output,
-                        const CollisionSettings& settings)
+                        const CollisionSettings& settings,
+                        GpuSpan motions)
 {
     // Valid input, as collide() checks it; room for it.
     const State& state = *m_state;
@@ -706,7 +712,9 @@ GpuNarrowPhase::collide(ComputeRecorder& recorder,
                         .sub_pairs_buffer = state.sub_pairs->bindless_index().value(),
                         .capacity = output.capacity,
                         .writing = 0,
-                        .speculative_distance = settings.speculative_distance};
+                        .speculative_distance = settings.speculative_distance,
+                        .motions_buffer = motions.buffer,
+                        .motions_first = motions.first};
     {
         PROFILE_GPU_SCOPE("narrow_phase_pairs (count)", recorder, state.passes);
         record_pass(recorder, *state.pairs, mid_phase, pair_workgroups);
@@ -729,7 +737,9 @@ GpuNarrowPhase::collide(ComputeRecorder& recorder,
                             .maximum = output.capacity,
                             .count_buffer = output.total.buffer,
                             .count_word = output.total.first,
-                            .speculative_distance = settings.speculative_distance},
+                            .speculative_distance = settings.speculative_distance,
+                            .motions_buffer = motions.buffer,
+                            .motions_first = motions.first},
                 workgroups(std::max(output.capacity, 1U)));
     }
     PROFILE_GPU_SCOPE("narrow_phase_merge", recorder, state.passes);
