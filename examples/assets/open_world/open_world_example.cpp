@@ -21,6 +21,7 @@
 ///   gfx_open_world_example [common options: see asset_examples.application] [--cells <4..32>] [--detail <5..9>]
 ///                          [--texture-size <1024..32768>] [--characters <4..96>] [--physics gpu_xpbd|box3d|reference]
 ///                          [--gpu-optimizations "A | B" | NONE] [--shot-interval <2..600>]
+///                          [--knock-all <frame>] [--knock-mode stagger|fall|down] [--solver S/P/V]
 ///
 /// --gpu-optimizations: the GPU world's GpuOptimization flags (names joined by ' | ', or NONE; the library's defaults when
 /// absent). --shot-interval: frames between the script's shots (45; a few frames shoot the characters in quick succession).
@@ -29,6 +30,16 @@
 /// revives everyone (their hits forgotten, those on the ground get up). A hit character staggers on its muscles with
 /// BALANCE_PER_HIT to the power of its hits of its root assist: it walks on if it keeps its feet for ACTIVE_SECONDS, falls (a
 /// limp ragdoll) when it loses them, gets up from a fall at rest — unless it took HITS_TO_STAY_DOWN hits: then it stays down.
+/// K knocks every standing character over at once (as M says: staggering or falling), a push backward instead of a ball.
+///
+/// --knock-all <frame>: at that frame (or the first after the characters are made) every character is knocked over —
+/// --knock-mode stagger (active ragdolls, the default), fall (limp ragdolls that get up) or down (limp, down for good):
+/// many ragdolls at once, to measure them (with --frames, --characters and --trace).
+///
+/// --solver S/P/V: the world's substeps, position iterations and velocity iterations a substep. Unless given, the GPU world
+/// takes GPU_SOLVER_DEFAULT (4/3/2), the other backends the library's defaults (4/3/8): the velocity iterations were half of
+/// the GPU step with many ragdolls down (96 limp ragdolls: 6.3 ms a step at 4/3/8, 3.9 ms at 4/3/2; the 99th percentile
+/// 13 → 7.5 ms), and the script's checks hold the same.
 ///
 /// --script (frames of 1/60 s, a step each): loads around the village, watches the characters walk (feet on the ground, hands on
 /// the walls), shoots balls at them until four stagger and four are knocked over (16 shots at most), waits for every one to
@@ -84,6 +95,11 @@ constexpr std::uint32_t HITS_TO_STAY_DOWN = 3;
 /// hits it took: 0.4 after the first, 0.16 after the second — it no longer carries its weight and falls.
 constexpr float BALANCE_PER_HIT = 0.4F;
 constexpr float HAND_REACH = 0.75F;    ///< A wall within this of a walker's shoulder takes its hand.
+/// The GPU world's solver unless --solver says otherwise: substeps, position iterations, velocity iterations a substep. Two
+/// velocity iterations instead of the library's eight: the ragdolls look and rest the same, the step costs 40 % less.
+constexpr std::array<std::uint32_t, 3> GPU_SOLVER_DEFAULT{4, 3, 2};
+/// m/s: the velocity change of a character knocked over without a ball (K, --knock-all), backward.
+constexpr float KNOCK_PUSH_SPEED = 2.5F;
 constexpr float PHYSICS_LOAD_RADIUS = 96.0F;
 constexpr float PHYSICS_UNLOAD_RADIUS = 128.0F;
 constexpr physics::LayerMask RAGDOLL_LAYER = physics::LayerMask::LAYER_1;
@@ -91,7 +107,15 @@ constexpr physics::LayerMask BALL_LAYER = physics::LayerMask::LAYER_2;
 /// Ankles found this far under the physics ground count as below it (the script's check; the probes' rays end on the mesh).
 constexpr float BELOW_GROUND_DEPTH = 0.15F;
 
-constexpr std::array KEYS{gfx::platform::Key::SPACE, gfx::platform::Key::M, gfx::platform::Key::R};
+constexpr std::array KEYS{gfx::platform::Key::SPACE, gfx::platform::Key::M, gfx::platform::Key::R, gfx::platform::Key::K};
+
+/// What knocking every character over does (K, --knock-all).
+enum class KnockMode : std::uint8_t
+{
+    STAGGER, ///< Active ragdolls keeping their feet as their balance allows.
+    FALL,    ///< Limp ragdolls that get up at rest.
+    DOWN,    ///< Limp ragdolls down for good (until revived).
+};
 
 // ------------------------------------------------------------------------------------------------- the character
 
@@ -433,6 +457,9 @@ struct Example
     float deepest = 0.0F;
     std::uint64_t non_finite = 0;
     std::uint64_t balls_removed = 0;
+    std::optional<std::uint64_t> knock_all_frame{}; ///< --knock-all: the frame every character is knocked over.
+    std::string solver_label{};                     ///< The world's solver, "S/P/V" (the panel shows it).
+    KnockMode knock_all_mode = KnockMode::STAGGER;
 
     Example(asset_examples::ExampleApplication& application,
             const std::filesystem::path& root,
@@ -603,6 +630,15 @@ struct Example
         {
             revive();
         }
+        if (frame.pressed(gfx::platform::Key::K))
+        {
+            knock_everyone(shot_mode == animation::RagdollMode::ACTIVE ? KnockMode::STAGGER : KnockMode::FALL);
+        }
+        if (knock_all_frame && frames >= *knock_all_frame && !walkers.empty())
+        {
+            knock_everyone(knock_all_mode);
+            knock_all_frame.reset();
+        }
         // A step of 1/60 s when due (each frame under --script; at most one a frame: the rest of the time dropped).
         due_seconds = script ? STEP_SECONDS : std::min(due_seconds + static_cast<double>(frame.seconds), 2.0 * STEP_SECONDS);
         if (due_seconds >= STEP_SECONDS - 1.0e-6)
@@ -654,6 +690,8 @@ struct Example
 
     void revive();
     void get_up(Walker& walker);
+    /// Every walking or getting-up character knocked over at once, pushed backward (K, --knock-all).
+    void knock_everyone(KnockMode mode);
 };
 
 void
@@ -959,6 +997,54 @@ Example::get_up(Walker& walker)
     walker.blend.deactivate();
     walker.phase = Phase::GETTING_UP;
     walker.phase_time = 0.0F;
+}
+
+void
+Example::knock_everyone(KnockMode mode)
+{
+    // As a ball's hit (contact_events()) without the ball: the ragdoll takes over from the animated pose, every part the same
+    // velocity change backward; then staggering on its muscles, falling limp, or down for good.
+    for (Walker& walker : walkers)
+    {
+        if (walker.phase != Phase::WALKING && walker.phase != Phase::GETTING_UP)
+        {
+            continue;
+        }
+        ++walker.hits;
+        ++walker.knocked;
+        walker.ragdoll->activate(skeleton, walker.previous_pose, walker.previous_world, walker.character.local_pose(), walker.world, STEP_SECONDS);
+        walker.blend.activate();
+        walker.controller->recover();
+        walker.character.set_parameter("speed"_parameter, 0.0F);
+        walker.character.set_motion({});
+        const gfx::Vector3 push = gfx::rotate(walker.world.orientation, gfx::Vector3{.z = -KNOCK_PUSH_SPEED});
+        for (std::uint32_t index = 0; index < walker.ragdoll->part_count(); ++index)
+        {
+            walker.ragdoll->body(index).apply_linear_impulse(push * walker.ragdoll->part_mass(index));
+        }
+        walker.phase_time = 0.0F;
+        switch (mode)
+        {
+            case KnockMode::STAGGER:
+                walker.phase = Phase::STAGGERING;
+                walker.controller->set_mode(animation::RagdollMode::ACTIVE);
+                walker.controller->set_balance(std::pow(BALANCE_PER_HIT, static_cast<float>(walker.hits)));
+                ++staggers;
+                break;
+            case KnockMode::FALL:
+                walker.phase = Phase::FALLEN;
+                walker.controller->set_mode(animation::RagdollMode::PASSIVE);
+                ++knock_overs;
+                break;
+            case KnockMode::DOWN:
+                walker.phase = Phase::DOWN;
+                walker.hits = std::max(walker.hits, HITS_TO_STAY_DOWN);
+                walker.controller->set_mode(animation::RagdollMode::PASSIVE);
+                ++knock_overs;
+                ++downs;
+                break;
+        }
+    }
 }
 
 void
@@ -1371,7 +1457,7 @@ Example::interface(gfx::ui::UiFrame& ui)
             if (ui.collapsing_header("Physics", gfx::ui::TreeNodeFlag::DEFAULT_OPEN))
             {
                 const assets::PhysicsCellActivatorStatistics activated = physics_activator.statistics();
-                ui.text("{}: a step {:.2f} ms (its own thread)", backend, step_milliseconds);
+                ui.text("{}: a step {:.2f} ms (its own thread), solver {}", backend, step_milliseconds, solver_label);
                 ui.text("{} cells within {:.0f} m: {} colliders", activated.cells, PHYSICS_LOAD_RADIUS, activated.colliders);
                 ui.text("  ({} created, {} destroyed)", activated.created, activated.destroyed);
                 ui.text("{} balls ({} removed off the physics)", balls.size(), balls_removed);
@@ -1386,6 +1472,11 @@ Example::interface(gfx::ui::UiFrame& ui)
                 if (ui.button("Revive everyone (R)"))
                 {
                     revive();
+                }
+                ui.same_line();
+                if (ui.button("Knock everyone over (K)"))
+                {
+                    knock_everyone(shot_mode == animation::RagdollMode::ACTIVE ? KnockMode::STAGGER : KnockMode::FALL);
                 }
                 ui.checkbox("Feet on the ground (IK)", adapt);
                 ui.checkbox("Hands on the walls", hands);
@@ -1508,6 +1599,39 @@ main(int argc,
         settings.texture_size = number_option(parsed.extra, "--texture-size", 8192, 1024, 32768);
         const std::uint32_t characters = number_option(parsed.extra, "--characters", 24, 4, MAXIMUM_CHARACTERS);
         const std::uint32_t shot_interval = number_option(parsed.extra, "--shot-interval", 45, 2, 600);
+        const std::uint32_t knock_all = number_option(parsed.extra, "--knock-all", 0, 1, 10000000); // 0: not asked
+        std::optional<std::array<std::uint32_t, 3>> solver_choice{};
+        if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--solver"))
+        {
+            std::array<std::uint32_t, 3> values{};
+            const char* cursor = text->data();
+            const char* const end = text->data() + text->size();
+            bool valid = true;
+            for (std::size_t index = 0; index < values.size() && valid; ++index)
+            {
+                const auto [after, error] = std::from_chars(cursor, end, values[index]);
+                valid = error == std::errc{} && values[index] >= 1 && values[index] <= 64 && (index == 2 ? after == end : after != end && *after == '/');
+                cursor = after + 1;
+            }
+            if (!valid)
+            {
+                std::println(std::cerr, "--solver takes S/P/V: substeps, position iterations, velocity iterations a substep (1 to 64 each)");
+                return 2;
+            }
+            solver_choice = values;
+        }
+        KnockMode knock_mode = KnockMode::STAGGER;
+        if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--knock-mode"))
+        {
+            constexpr std::array<std::string_view, 3> KNOCK_MODE_NAMES{"stagger", "fall", "down"};
+            const auto found = std::ranges::find(KNOCK_MODE_NAMES, *text);
+            if (found == KNOCK_MODE_NAMES.end())
+            {
+                std::println(std::cerr, "--knock-mode takes stagger, fall or down");
+                return 2;
+            }
+            knock_mode = static_cast<KnockMode>(found - KNOCK_MODE_NAMES.begin());
+        }
         physics::GpuOptimization gpu_optimizations = physics::DEFAULT_GPU_OPTIMIZATIONS;
         if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--gpu-optimizations"))
         {
@@ -1559,6 +1683,29 @@ main(int argc,
                                                 .background = {0.50F, 0.60F, 0.72F, 1.0F}},
                                                std::move(parsed)};
         Example example{app, root, std::move(content), backend, gpu_optimizations, characters, shot_interval};
+        {
+            // The world's solver: --solver, else GPU_SOLVER_DEFAULT on the GPU backend, else the library's.
+            physics::SolverDescription solver = example.world->description().solver;
+            if (solver_choice)
+            {
+                solver.sub_steps = (*solver_choice)[0];
+                solver.position_iterations = (*solver_choice)[1];
+                solver.velocity_iterations = (*solver_choice)[2];
+            }
+            else if (backend == physics::PhysicsBackendKind::GPU_XPBD)
+            {
+                solver.sub_steps = GPU_SOLVER_DEFAULT[0];
+                solver.position_iterations = GPU_SOLVER_DEFAULT[1];
+                solver.velocity_iterations = GPU_SOLVER_DEFAULT[2];
+            }
+            example.world->set_solver_description(solver);
+            example.solver_label = std::format("{}/{}/{}", solver.sub_steps, solver.position_iterations, solver.velocity_iterations);
+        }
+        if (knock_all > 0)
+        {
+            example.knock_all_frame = knock_all;
+            example.knock_all_mode = knock_mode;
+        }
         return app.run({.update = [&](const ExampleFrame& frame, gfx::ui::UiFrame& ui) { return example.update(frame, ui); },
                         .prepare = [&](gfx::GraphicsRecorder& recorder, const ExampleFrame& frame) {
                             example.virtual_world.prepare(recorder, frame, app.camera(), {.pixel_error = example.pixel_error});

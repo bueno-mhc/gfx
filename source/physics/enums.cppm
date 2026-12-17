@@ -645,6 +645,10 @@ inline constexpr float LINEAR_SLOP = 0.005F;
 ///        collider's box leaves the grown one (Box2D's AABB margin), so bodies at rest or moving slowly cost nothing.
 inline constexpr float QUERY_TREE_MARGIN = 0.1F;
 
+/// @brief How long a query waiting for another to update the framework's query tree spins (yielding) before it sleeps on
+///        the tree's lock: the update takes tens of microseconds, a sleeping waiter woke 0.15-0.2 ms later.
+inline constexpr std::chrono::microseconds QUERY_TREE_SPIN{500};
+
 /// @brief Elements a task of the library's CPU loops takes at least (the framework's boxes and published copies, the GPU
 ///        backend's contacts read back).
 inline constexpr std::uint32_t FRAMEWORK_PARALLEL_RANGE = 1024;

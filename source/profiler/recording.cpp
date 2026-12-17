@@ -28,16 +28,19 @@ thread_local ThreadCache t_cache{};
 thread_local std::string t_thread_name{};
 
 /// Registers the calling thread with @p profiler (once per thread and profiler: the only lock and allocation of
-/// recording). Null when it cannot (memory exhausted): the record is lost.
+/// recording; the ring made before the lock, so threads recording for the first time at once do not wait for each other's).
+/// Null when it cannot (memory exhausted): the record is lost.
 auto
 attach(Profiler::Implementation& profiler) noexcept -> ThreadContext*
 {
     try
     {
+        auto context = std::make_unique<ThreadContext>(0, profiler.description.ring_capacity, t_thread_name);
         const std::scoped_lock lock{profiler.mutex};
-        const auto index = static_cast<std::uint32_t>(profiler.contexts.size());
-        profiler.contexts.push_back(std::make_unique<ThreadContext>(index, profiler.description.ring_capacity, t_thread_name));
-        t_cache = {.profiler = profiler.id, .context = profiler.contexts.back().get()};
+        context->index = static_cast<std::uint32_t>(profiler.contexts.size());
+        profiler.contexts.reserve(profiler.contexts.size() + 1);
+        t_cache = {.profiler = profiler.id, .context = context.get()};
+        profiler.contexts.push_back(std::move(context));
         return t_cache.context;
     }
     catch (...)
@@ -78,7 +81,7 @@ push(const ProfileSite& site,
 } // namespace
 
 RecordRing::RecordRing(std::uint32_t capacity)
-    : m_records{std::make_unique<ProfileRecord[]>(capacity)}
+    : m_records{std::make_unique_for_overwrite<ProfileRecord[]>(capacity)}
     , m_capacity{capacity}
     , m_mask{capacity - 1U}
 {

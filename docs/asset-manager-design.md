@@ -3084,3 +3084,25 @@ hit topples a ragdoll at balance 0.1 within 300 steps; mutation-checked: without
 RTX 5060 (Release, GPU XPBD): 12/12 checks, 0 resets, physics steps median 2.93 ms, p99 5.80, slowest 13.15 (the step that
 loads the village); with knocked characters the slowest 9.12 ms (a first version handing the whole momentum to the touched
 part tore its joints apart: steps of 1.66 s, nearly all narrow phase).
+
+### Follow-up after AM10: the ragdolls profiled (2026-12-16)
+
+User: "profile and improve the performance of the ragdoll". Measured in PERFORMANCE.md §6.6. Added to the open world: K and
+the panel's "Knock everyone over (K)" (every standing character knocked over at once, a push of `KNOCK_PUSH_SPEED` 2.5 m/s
+backward, as M says: staggering or falling), `--knock-all <frame>` + `--knock-mode stagger|fall|down` (the same, scripted, to
+measure), `--solver S/P/V` (the panel shows the solver). Found and changed:
+
+| Found | Change |
+|---|---|
+| With many ragdolls down the GPU step is half velocity iterations (contacts only, 32 a step at the library's 4/3/8): 96 limp ragdolls 6.3 ms a step, p99 13 ms | The open world's GPU world takes `GPU_SOLVER_DEFAULT` 4/3/2: 3.9 ms, p99 7.5 ms; the script's checks and the ragdolls' looks unchanged (4/3/1 measured too: 3.7 ms, kept 2 for margin) |
+| 5–30 ms "Animation: probes" frames: the profiler's rings zero-filled (32 MiB, ~4.3 ms each) under its mutex as each worker first recorded | gfx::profiler: rings made for overwrite, outside the lock; `ProfileRecord` trivially default constructible (static_assert) |
+| Probe jobs slept on the query tree's mutex 0.15–0.2 ms for a 0.04 ms update | Physics framework: `query_tree_stale` atomic, read without the lock; a waiter spins (yielding) up to `QUERY_TREE_SPIN` 500 µs, then sleeps |
+| The ragdolls' controllers: 0.3 ms a step on the jobs + 0.15 ms applied (96 active) | Kept as they are (small against the step) |
+
+Scripted run (Release, RTX 5060, GPU XPBD, 4/3/2): 12/12 checks, the downed character's pelvis 0.11 m.
+
+Found by this step's Debug suite, fixed: the world-streaming example's latency check (`WorldStreamingExample.Device1`) failed
+with the window presented at 240 Hz (4.7 ms frames: the workstation unlocked) — its limit, `LATENCY_FRAMES` 120 frames of the
+measured frame time, assumed the script's frames of 1/60 s, while the reads and the decoding take real time (p99 721 ms = 153
+such frames, in Debug and in Release; no cell entered early). The limit now counts frames of 1/60 s at least (2 000 ms there);
+measured: RTX 5060 721 ms (Release), 1 241 ms (Debug); Intel at 30 ms frames 1 644 ms (limit 3 653 ms).

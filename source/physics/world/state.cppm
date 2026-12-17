@@ -164,7 +164,9 @@ struct SteppedWorld::Implementation
     std::vector<SpatialProxyHandle> collider_proxies{}; ///< By collider slot.
     std::vector<ColliderHandle> proxy_colliders{};      ///< The collider each proxy was made for, by collider slot.
     std::mutex query_tree_mutex{};                      ///< Guards the tree's update (the first query after a step).
-    bool query_tree_stale = false;                      ///< A step was published since the tree's last update.
+    /// A step was published since the tree's last update (set under the mutex; cleared, release, once the update is done:
+    /// a query that reads it false uses the tree without the lock).
+    std::atomic<bool> query_tree_stale{false};
 
     // ------------------------------------------------------------------------------------------------ the handshake
     mutable std::atomic<bool> stepping{false};

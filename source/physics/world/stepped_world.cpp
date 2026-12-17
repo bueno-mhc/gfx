@@ -2262,17 +2262,42 @@ SteppedWorld::Implementation::publish(WorldShared& shared)
     released_triggers.clear();
     released_soft_bodies.clear();
     const std::scoped_lock lock{query_tree_mutex};
-    query_tree_stale = true;
+    query_tree_stale.store(true, std::memory_order_relaxed);
 }
 
 void
 SteppedWorld::Implementation::ensure_query_tree(const WorldSnapshot& published)
 {
-    const std::scoped_lock lock{query_tree_mutex};
-    if (query_tree_stale)
+    // Fresh (every query after a step's first): no lock.
+    if (!query_tree_stale.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    // Stale: one query updates it. The others spin until it is done rather than sleep on the mutex — the update takes tens
+    // of microseconds and a sleeping waiter woke 0.15-0.2 ms later (every worker of a parallel batch of queries, each step:
+    // the characters' ground probes) —, blocking only past QUERY_TREE_SPIN.
+    std::unique_lock lock{query_tree_mutex, std::try_to_lock};
+    if (!lock.owns_lock())
+    {
+        const auto until = std::chrono::steady_clock::now() + QUERY_TREE_SPIN;
+        while (!lock.try_lock())
+        {
+            if (!query_tree_stale.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= until)
+            {
+                lock.lock();
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    if (query_tree_stale.load(std::memory_order_relaxed))
     {
         update_query_tree(published);
-        query_tree_stale = false;
+        query_tree_stale.store(false, std::memory_order_release);
     }
 }
 

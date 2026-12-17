@@ -1509,6 +1509,17 @@ awake sags after about 45 s whatever the solver settings (Box3D's stands) — PE
 **Results**: 1 611 tests (+ 1 `WorldsReportingNoContactsPublishNone`, + 6 conformance runs), with the frame fixes and the
 scenes' own threads before them: Debug 1 611 of 1 611 (596 s), Release 1 611 of 1 611 (596 s).
 
+### Fix after PF6: a thread's first record no longer stops the others (2026-12-16)
+
+Found while profiling the open world's ragdolls (PERFORMANCE.md §6.6): frames of 5–30 ms filed under whatever scope the job
+workers had begun ("Animation: probes"). A thread's first record makes its `ThreadContext` and ring (`RecordRing`, capacity
+records: 32 MiB at the open world's 2^20), and `ProfileRecord`'s default member initializers made `make_unique<ProfileRecord[]>`
+write every record (about 4.3 ms), all under the profiler's mutex: seven workers starting at once waited for each other in
+turn. Now `ProfileRecord` has no default member initializers (a static_assert requires it trivially default constructible: a
+ring is not filled when made; only written records are read), the ring is `std::make_unique_for_overwrite`, and `attach()`
+makes the context before taking the lock (the lock only numbers it and files it). The frames' "probes" now take 0.03 ms on
+average, 0.34 ms at most.
+
 ---
 
 ## C. The API as proposed (for validation, not final code)

@@ -16,15 +16,18 @@ import :session;
 namespace gfx::profiler
 {
 
-/// One record in a thread's ring.
+/// One record in a thread's ring. No default member initializers: a ring's records are written whole before they are read,
+/// and its storage is not filled when it is made (a thread's first record made its ring; filling 2^20 records took 4 ms,
+/// one thread after another under the profiler's lock — the traced program stalled as threads first recorded).
 struct alignas(PROFILER_RECORD_SIZE) ProfileRecord
 {
-    std::int64_t time = 0;                 // steady_clock nanoseconds
-    const ProfileSite* site = nullptr;     // the site (it outlives every recording)
-    std::uint64_t value = 0;               // counter value, double bits, bytes, async token
-    RecordKind kind = RecordKind::MARKER;
+    std::int64_t time;              // steady_clock nanoseconds
+    const ProfileSite* site;        // the site (it outlives every recording)
+    std::uint64_t value;            // counter value, double bits, bytes, async token
+    RecordKind kind;
 };
 static_assert(sizeof(ProfileRecord) == PROFILER_RECORD_SIZE, "records are half a cache line");
+static_assert(std::is_trivially_default_constructible_v<ProfileRecord>, "a ring's storage is not filled when it is made");
 
 /// A single-producer single-consumer ring of records: the recording thread pushes, the thread calling end_frame()
 /// drains. No allocation after construction, no lock; the two indices live on cache lines of their own.

@@ -494,6 +494,51 @@ evaluation pass it waits for and the batch and feed passes it runs. What the CPU
 placed on the ground (a ray). Ordering mattered: the step must wait only for the animation's submission, not the frame's
 (design doc, AG7).
 
+### 6.6 Ragdolls in the open world (2026-12-16)
+
+The open world (`gfx_open_world_example`, asset manager AM9.6) after its characters were made to ragdoll properly: each
+character a 12-part ragdoll (11 joints) that follows its animation kinematically, staggers on its active ragdoll's muscles when
+hit, falls limp and gets up, or stays down. Profile build, RTX 5060, GPU XPBD, `--trace` (the workstation was locked: frame
+times are not, physics step times are, reliable). `--knock-all <frame> --knock-mode stagger|fall|down` knocks every character
+over at once to measure many ragdolls; `--solver S/P/V` sets the world's solver.
+
+**Where the time goes**, 96 characters knocked down at once (1 167 bodies, 1 056 joints, about 735 touching contacts, 8.7
+colors, 17.6 overflow constraints a step):
+
+| Part | Cost |
+|---|---|
+| GPU step at the library's 4/3/8 | 6.3 ms median (p99 10.9–13.4); velocity iterations (32 a step, 85 µs each, contacts only) about half of it, position iterations about a quarter |
+| The ragdolls' controllers on the CPU | 0.3 ms a step computed on the jobs + 0.15 ms applied serially (about 2 300 edits); 0.008 ms a frame with 24 walking characters |
+| The characters' gameplay, animation and probes | 0.4 ms a frame (24 characters) |
+
+**The solver** (96 limp ragdolls, two rounds alternated; the scripted run's checks: every character staggers, falls, gets up,
+stays down, the pelvis of the one down for good under 0.5 m):
+
+| Substeps / position / velocity iterations | Step median | 99th percentile | Scripted run |
+|---|---|---|---|
+| 4/3/8 (the library's default) | 6.31–6.47 ms | 12.6–13.4 ms | 12/12, pelvis 0.11 m |
+| **4/3/2 (the open world's GPU default since)** | 3.85–4.22 ms | 7.1–7.5 ms | 12/12, pelvis 0.11 m, knocked steps 2.42 ms |
+| 4/3/1 | 3.70–3.88 ms | 7.1–7.7 ms | 12/12, pelvis 0.10 m, knocked steps 2.31 ms |
+
+Pictures of the 96 ragdolls down at 4/3/8 and 4/3/2 look alike (every character lying on the plaza and in the alley). The
+open world's GPU world takes 4/3/2 (`GPU_SOLVER_DEFAULT`); the library's defaults stay (the user's PF5 decision). With 96
+characters staggering on their muscles at 4/3/2 the steps take 3.63 ms median, 4.15 ms at the 99th percentile (4.95 ms median
+at 4/3/8).
+
+**Two faults on the CPU found by the traces, fixed:**
+
+1. **The profiler's own cost, filed under "Animation: probes"**: 5–30 ms on frames where the probes' jobs first recorded. Each
+   thread's first record made its 32 MiB ring, filled with zeros (`ProfileRecord` had default member initializers: about
+   4.3 ms) under the profiler's mutex, so seven workers waited for each other in turn. Now the ring is not filled
+   (`std::make_unique_for_overwrite`, `ProfileRecord` trivially default constructible — a static_assert keeps it so) and
+   made before the lock: the probes' frames 0.03 ms on average, 0.34 ms at most.
+2. **Queries waiting for the query tree slept too long**: a probe job finding the framework's query tree stale slept on its
+   mutex while another thread updated it (0.04 ms) and woke 0.15–0.2 ms later. The tree's staleness is now an atomic flag (a
+   fresh tree is used without the lock); a query finding it stale spins (yielding) for at most `QUERY_TREE_SPIN` (500 µs)
+   while another updates it, then sleeps.
+
+The ragdolls' own CPU work is small (above); batching their edits would save a fraction of 0.15 ms a step, not built.
+
 ## 7. Follow-ups
 
 1. **Small and mid-size worlds on the GPU**: fewer passes per step. The velocity iterations' count is the first lever (§5;
