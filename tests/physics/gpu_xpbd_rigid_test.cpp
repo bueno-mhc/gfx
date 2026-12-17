@@ -1408,8 +1408,9 @@ TEST_P(GpuXpbdRigidTest, AnOverflowSetThatComesAndGoesReplaysOnce)
     // gap lies between them, and nothing pushes the ball), for a step or two; then none for about ten steps: the overflow
     // set comes and goes, as fast bodies' speculative contacts do. The first step that has one replays (traced builds), the
     // others find the passes recorded; the ball flies on untouched. In the Jacobi mode the overflow set's passes are always
-    // recorded: no replay.
-    Scene world = scene({.gravity = {}});
+    // recorded: no replay. Without HIT_CHECKED_CONTACTS: with it, the passing pairs make no contact at all (their pieces
+    // never come within the world's speculative distance).
+    Scene world = scene({.gravity = {}}, without(DEFAULT_GPU_OPTIMIZATIONS, GpuOptimization::HIT_CHECKED_CONTACTS));
     const std::shared_ptr<const Shape> sphere = make_shape(SphereShape{.radius = 0.1F});
     for (int index = 0; index < 12; ++index)
     {
@@ -1448,6 +1449,57 @@ TEST_P(GpuXpbdRigidTest, AnOverflowSetThatComesAndGoesReplaysOnce)
     {
         EXPECT_GE(overflow, 12.0) << "the kinematic balls' contacts were in the overflow set";
         EXPECT_LE(replays, mode() == GpuSolverMode::GRAPH_COLORING ? 1.0 : 0.0) << "the overflow set's passes stayed recorded between them";
+    }
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(GpuXpbdRigidTest, FastBodiesPassingCornersAndSpheresAreNotPushed)
+{
+    // HIT_CHECKED_CONTACTS: a contact's normal is fixed for the step, so the speculative contact of a fast ball and a post or
+    // a sphere it passes a few centimeters aside said the ball would hit it along the line between their closest points at
+    // the step's start; the solver stopped that approach and threw the ball aside. Balls at 20 m/s without gravity pass
+    // posts (boxes 0.2 m wide) and spheres (0.15 m) 3, 5, 8 and 12 cm aside: they fly on along their lines. Balls aimed 5 cm
+    // into the same posts and spheres still hit them.
+    Scene world = scene({.gravity = {}});
+    const std::shared_ptr<const Shape> ball_shape = make_shape(SphereShape{.radius = 0.1F});
+    struct Pass
+    {
+        RigidBody* ball = nullptr;
+        Vector3 start{};
+        float offset = 0.0F;
+        bool post = false;
+    };
+    std::vector<Pass> passes;
+    float z = 0.0F;
+    for (const bool post : {true, false})
+    {
+        for (const float offset : {0.03F, 0.05F, 0.08F, 0.12F, -0.05F})
+        {
+            const float half_width = post ? 0.1F : 0.15F;
+            world.add({.kind = BodyKind::STATIC, .pose = {.position = {.x = 3.0F, .z = z}}},
+                      {.shape = post ? box_shape({.x = 0.1F, .y = 1.0F, .z = 0.1F}) : make_shape(SphereShape{.radius = 0.15F})});
+            const Vector3 start{.z = z + half_width + 0.1F + offset};
+            passes.push_back({.ball = &world.add({.pose = {.position = start}, .linear_velocity = {.x = 20.0F}}, {.shape = ball_shape}),
+                              .start = start,
+                              .offset = offset,
+                              .post = post});
+            z += 2.0F;
+        }
+    }
+    world.run(0.5F);
+    for (const Pass& pass : passes)
+    {
+        const RigidBodyState state = pass.ball->state();
+        ASSERT_TRUE(finite(state));
+        const std::string_view obstacle = pass.post ? "post" : "sphere";
+        if (pass.offset < 0.0F)
+        {
+            EXPECT_GT(gfx::length(state.linear_velocity - Vector3{.x = 20.0F}), 1.0F) << "the ball aimed into the " << obstacle << " flew on";
+            continue;
+        }
+        EXPECT_LT(std::abs(state.pose.position.z - pass.start.z), 1.0e-4F) << "the ball passing the " << obstacle << " " << pass.offset << " m aside was pushed";
+        EXPECT_GT(state.pose.position.x, 9.9F) << "the ball passing the " << obstacle << " " << pass.offset << " m aside was held back";
+        EXPECT_LT(gfx::length(state.linear_velocity - Vector3{.x = 20.0F}), 1.0e-3F) << "the ball passing the " << obstacle << " " << pass.offset << " m aside";
     }
     EXPECT_TRUE(take_validation_messages().empty());
 }

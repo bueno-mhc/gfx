@@ -121,6 +121,7 @@ struct CollidePush
     float speculative_distance = 0.0F;
     std::uint32_t motions_buffer = INVALID_BINDLESS_INDEX;
     std::uint32_t motions_first = 0;
+    std::uint32_t hits_checked = 0;
 };
 
 struct MergePush
@@ -185,7 +186,7 @@ struct MatchPush
     std::uint32_t count_buffer = INVALID_BINDLESS_INDEX;
     std::uint32_t count_word = 0;
 };
-static_assert(sizeof(PairsPush) == 16 * sizeof(std::uint32_t) && sizeof(CollidePush) == 10 * sizeof(std::uint32_t) &&
+static_assert(sizeof(PairsPush) == 16 * sizeof(std::uint32_t) && sizeof(CollidePush) == 11 * sizeof(std::uint32_t) &&
               sizeof(MergePush) == 12 * sizeof(std::uint32_t));
 
 /// The uploads of the shape table, before the passes read it.
@@ -675,7 +676,8 @@ GpuNarrowPhase::collide(ComputeRecorder& recorder,
                         const GpuCount& count,
                         const GpuManifoldSpans& output,
                         const CollisionSettings& settings,
-                        GpuSpan motions)
+                        GpuSpan motions,
+                        bool hits_checked)
 {
     // Valid input, as collide() checks it; room for it.
     const State& state = *m_state;
@@ -739,7 +741,8 @@ GpuNarrowPhase::collide(ComputeRecorder& recorder,
                             .count_word = output.total.first,
                             .speculative_distance = settings.speculative_distance,
                             .motions_buffer = motions.buffer,
-                            .motions_first = motions.first},
+                            .motions_first = motions.first,
+                            .hits_checked = hits_checked && motions.buffer != INVALID_BINDLESS_INDEX ? 1U : 0U},
                 workgroups(std::max(output.capacity, 1U)));
     }
     PROFILE_GPU_SCOPE("narrow_phase_merge", recorder, state.passes);

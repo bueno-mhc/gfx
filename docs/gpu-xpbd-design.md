@@ -1387,6 +1387,54 @@ conformance test executables were added in G9).
 comment of `source/physics/enums.cppm` changed): Debug 1453 of 1453 (980 s, 4 skipped), Release 1453 of 1453 (968 s, 19
 skipped).
 
+### Fix after G10: fast bodies passing corners and spheres (2026-12-17)
+
+**Found** while writing the replay test of "pairs searched within their own motion" (below), corrected at the user's request
+("correct the remaining bugs with GPU XPBD"): a ball at 20 m/s passing a post (a box 0.2 m wide) or a sphere 3 to 12 cm aside
+was thrown aside and held back, metres off its line within a second. **Cause**: a contact's normal is fixed for the step. With
+SWEPT_PAIRS the narrow phase keeps a pair's points within its own motion — the world's speculative distance, its relative
+displacement over the step and both rests — and a point a fast ball has beside a corner or a sphere it is about to pass lies
+along the line between their closest points at the step's start, pointing back along the ball's motion. Its speculative
+constraint says the ball would close that gap in the step: the solver stopped the approach along the normal, the push went
+sideways and backwards, and the ball never touched the post. Box3D keeps speculative points within 2 cm alone (and makes fast
+bodies' contacts at their time of impact); before SWEPT_PAIRS the GPU backend kept them within the step's farthest motion of
+any body (worse).
+
+**Fix: `GpuOptimization::HIT_CHECKED_CONTACTS`** (1 << 16, default; needs SWEPT_PAIRS' motions). `narrow_phase_collide.comp`:
+a sub-pair whose points all lie beyond the world's speculative distance (kept for the pair's motion alone) runs **conservative
+advancement** along the pieces' displacements over the step (in the frame they collide in: the world for two convex pieces,
+the triangles' frame for a convex piece against a triangle — the convex piece's motion less the soup's, the pair's second
+instance when FLIPPED); the poses move linearly and the rests (turns at the boxes' farthest corners, gravity's pull) bound
+what they leave out. Each advancement moves the pieces as far as the gap along the manifold's normal allows: the gap closes
+at most by the relative displacement's part along it and the rests, so the pieces are moved until the gap may be half the
+near distance (max(world speculative distance, LINEAR_SLOP)). A gap within the near distance (less the rests of the turns so
+far) before the step ends is a **hit**: the sub-pair keeps the start's points, collided again at the start (one call site of
+`collide_pieces()` in the loop: GLSL inlines every call, and several call sites of the distance hung the NVIDIA driver in G8);
+so does a sub-pair still approaching after **`GPU_XPBD_ADVANCEMENT_STEPS`** (8, specialization constant 72) advancements. A
+gap that cannot close (no approach), the step's end reached, or pieces out of reach for the rest of the step (the world's
+distance, the remaining displacement and the rests, as the speculative distance shrinks): **no contact**. Sub-pairs within the
+near distance at the start are unchanged (Box3D's margin: robustness against motion the prediction leaves out); two triangles
+(meshes moving against meshes) as before. `GpuNarrowPhase::collide()` gained `bool hits_checked = false` after the motions
+(`CollidePush` 11 words; the solver passes the flag); without it, the old bits.
+
+The hits keep the start's points, whose normal is the start's: a real glancing hit is still linearized along the line between
+the start's closest points, as before (a contact at the time of impact needs separate anchors for its two bodies, which the
+manifold's midpoint and separation cannot hold). What changed is that a pass is no longer a hit.
+
+**Tests.** `GpuXpbdRigidTest.FastBodiesPassingCornersAndSpheresAreNotPushed` (× 2 GPUs × 2 solver modes): balls at 20 m/s
+without gravity pass posts and spheres 3, 5, 8 and 12 cm aside and fly on along their lines (z within 0.1 mm, velocity within
+1 mm/s, 10 m flown in 0.5 s); balls aimed 5 cm into the same posts and spheres still hit them. Without the flag every passing
+ball was pushed and held back. Mutations caught: every far point dropped (`FastBodiesMeetMeshesAhead`: the ball through the
+fixed wall, the moving walls through their balls), the convex piece's motion taken from the wrong instance when FLIPPED (the
+moving wall through its ball). `AnOverflowSetThatComesAndGoesReplaysOnce` now runs without the flag: its passing kinematic
+balls (9 cm aside) make no contact with it, so no overflow set comes and goes.
+
+**Cost** (the open world's CTest world, balls shot 4 frames apart, Release, RTX 5060, the workstation locked; two runs each
+way, the flag toggled with `--gpu-optimizations`): steps with balls, median 1.79 / 1.79 ms without, 1.88 / 1.91 with; 99th
+percentile 3.44 / 3.30 against 5.14 / 3.49 (the 5.14 from a cluster of slow solver steps in one run, absent from the other).
+Within the noise of a locked machine; the advancement runs only for sub-pairs whose points are all beyond the world's
+speculative distance (fast bodies near something), so the benchmark's scenes do not run it.
+
 ### Fix after G10: boxes on fine meshes (2026-12-17)
 
 **Found by** the swept-pairs fix below: its test first dropped boxes of 0.4 m onto a floor mesh of 0.1 m cells, and a
@@ -1496,7 +1544,8 @@ coloring). Spheres rest. The animation example's street walkers also turn back i
 fixed for the whole step, so a fast body passing beside a corner or a sphere is pushed when its motion along that normal within
 the step exceeds the gap — a ball at 20 m/s passing 10 cm from a box's end, or 2 cm from fixed posts, was thrown 4.9–6.7 m
 sideways within a second. Box3D makes speculative points only within 2 cm; here points are kept within the pair's motion in the
-step (with or without SWEPT_PAIRS: before it, within the step's farthest motion of any body).
+step (with or without SWEPT_PAIRS: before it, within the step's farthest motion of any body). Both fixed on 2026-12-17: "Fix after
+G10: boxes on fine meshes" and "Fix after G10: fast bodies passing corners and spheres" (above).
 
 ### Fix after G10: tall walls (2026-11-26)
 

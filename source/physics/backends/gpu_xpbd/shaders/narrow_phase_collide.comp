@@ -5,8 +5,11 @@
 // the triangles are the pair's first; two triangles by separating axes in the first's frame, each point naming both. One
 // manifold per sub-pair, at its index (no points: no contact); the merge pass then joins each pair's. Points are kept
 // within the speculative distance, or with the instances' motions (SWEPT_PAIRS) within the pair's own: the speculative
-// distance, the length of its relative displacement over the step and both instances' rests of reach.
+// distance, the length of its relative displacement over the step and both instances' rests of reach. With hits checked
+// (HIT_CHECKED_CONTACTS), a sub-pair whose points are all beyond the speculative distance keeps them only when conservative
+// advancement along the pieces' motion finds them within it before the step ends.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "analytic.glsl"
 
 layout(push_constant) uniform Push
@@ -21,7 +24,11 @@ layout(push_constant) uniform Push
     float speculative_distance;
     uint motions_buffer; // per instance: its displacement over the step, the rest of its reach (INVALID_INDEX: none)
     uint motions_first;
+    uint hits_checked; // with motions: far speculative points only where the pieces meet within the step
 } push;
+
+layout(constant_id = 67) const float LINEAR_SLOP = 0.0;
+layout(constant_id = 72) const uint ADVANCEMENT_STEPS = 0U;
 
 // Gives the manifold (a convex shape against the triangle, in its frame) the triangle's face normal when every point lies
 // on the face or on inactive edges and vertices (collide.cpp's correct_inactive_edges()).
@@ -132,13 +139,86 @@ void main()
         pose_second = identity_pose();
     }
     float speculative_distance = push.speculative_distance;
+    vec3 first_shift = vec3(0.0); // the pieces' displacements over the step, in the frame they collide in
+    vec3 second_shift = vec3(0.0);
+    float rests = 0.0; // what both may turn and fall beyond that
     if (push.motions_buffer != INVALID_INDEX)
     {
         const vec4 first_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair.first_instance];
         const vec4 second_motion = gpu_vectors[push.motions_buffer].values[push.motions_first + pair.second_instance];
         speculative_distance += length(first_motion.xyz - second_motion.xyz) + first_motion.w + second_motion.w;
+        rests = first_motion.w + second_motion.w;
+        if (kind == SUB_PAIR_CONVEX)
+        {
+            first_shift = first_motion.xyz;
+            second_shift = second_motion.xyz;
+        }
+        else if (kind == SUB_PAIR_CONVEX_TRIANGLE)
+        {
+            // The convex piece (the pair's second instance when FLIPPED) moves in the triangles' frame.
+            first_shift = rotate_vector(conjugate_rotation(pair.pose_b.orientation), (pair.kind & SUB_PAIR_FLIPPED) != 0U
+                                                                                         ? second_motion.xyz - first_motion.xyz
+                                                                                         : first_motion.xyz - second_motion.xyz);
+        }
     }
-    bool found = collide_pieces(speculative_distance);
+
+    // Hits checked (HIT_CHECKED_CONTACTS): a contact's normal is fixed for the step, so points kept only for the pair's
+    // motion (all beyond the world's speculative distance) say the pieces meet along the line between their closest points
+    // at the start: a fast body passing a corner or a sphere a few centimeters aside was thrown aside. Conservative
+    // advancement moves the pieces along their displacement (the poses' turns bounded by the rests) as far as the gap along
+    // the normal allows; within the speculative distance before the step ends, a hit: the start's points, collided again
+    // (one call site: GLSL inlines every call). Otherwise no contact. Two triangles (meshes moving against meshes) as before.
+    const bool checking = push.hits_checked != 0U && push.motions_buffer != INVALID_INDEX && kind != SUB_PAIR_TRIANGLES;
+    const float near_distance = max(push.speculative_distance, LINEAR_SLOP);
+    const vec3 closing = first_shift - second_shift;
+    const vec3 start_first = pose_first.position;
+    const vec3 start_second = pose_second.position;
+    float reach = speculative_distance;
+    float advanced = 0.0; // the step's fraction the pieces were moved through
+    bool confirming = false;
+    bool found = false;
+    [[dont_unroll]] for (uint iteration = 0U;; ++iteration)
+    {
+        if (iteration > 0U)
+        {
+            pose_first.position = start_first + advanced * first_shift;
+            pose_second.position = start_second + advanced * second_shift;
+        }
+        found = collide_pieces(reach);
+        if (!checking || !found || confirming)
+        {
+            break;
+        }
+        // The gap at the moved poses less what the pieces may have turned by then: within the near distance, the start's
+        // own points (iteration 0) or a hit; a hit too after the last step allowed.
+        const float gap = deepest_separation(result) - advanced * rests;
+        if (gap <= near_distance || iteration == ADVANCEMENT_STEPS)
+        {
+            if (iteration == 0U)
+            {
+                break;
+            }
+            advanced = 0.0;
+            reach = speculative_distance;
+            confirming = true;
+            continue;
+        }
+        // Along the normal the gap closes at most by the relative displacement's part and the rests: moved until it may
+        // be half the near distance. Not by the step's end, or out of reach for the rest of the step: no contact.
+        const float approach = dot(result.normal, closing) + rests;
+        if (!(approach > 0.0))
+        {
+            found = false;
+            break;
+        }
+        advanced += (gap - 0.5 * near_distance) / approach;
+        if (!(advanced < 1.0))
+        {
+            found = false;
+            break;
+        }
+        reach = push.speculative_distance + (1.0 - advanced) * length(closing) + rests;
+    }
 
     // A triangle's contact: none from behind a one-sided triangle, the face normal on inactive edges, each point naming the
     // triangle, moved into the world (flipped when the triangles are the pair's first); two triangles' points naming both.

@@ -108,8 +108,8 @@ struct GpuBodyReadback
 /// kinds of triangle meshes, height fields and compounds, the triangle pairs' algorithm, the static hierarchies' stack, the
 /// compounds descended at once, the triangles' edge-on tolerance; the solver's sleeping flag and colors; the joint part
 /// kinds, the absent body (the world), the joint flags; the pin part, the soft-body constraint kinds; the touching slop; the
-/// Jacobi gather's chunk; EPA's origin shift, weight tolerance and coplanar cosine.
-inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 72> SPECIALIZATION_CONSTANTS{{
+/// Jacobi gather's chunk; EPA's origin shift, weight tolerance and coplanar cosine; the hit check's advancement steps.
+inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 73> SPECIALIZATION_CONSTANTS{{
     {0, GPU_XPBD_WORKGROUP_SIZE},
     {1, std::to_underlying(GpuBodyFlag::SIMULATED)},
     {2, std::to_underlying(GpuBodyFlag::DYNAMIC)},
@@ -182,6 +182,7 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 72> SPECIAL
     {69, std::bit_cast<std::uint32_t>(EPA_ORIGIN_SHIFT)},
     {70, std::bit_cast<std::uint32_t>(EPA_WEIGHT_TOLERANCE)},
     {71, std::bit_cast<std::uint32_t>(EPA_COPLANAR_COSINE)},
+    {72, GPU_XPBD_ADVANCEMENT_STEPS},
 }};
 static_assert(MAXIMUM_EPA_VERTICES <= 256 && MAXIMUM_FACE_VERTICES <= 32,
               "the GPU's EPA packs a face's corners in 8 bits each; contact features keep 5 bits of a face's vertices");

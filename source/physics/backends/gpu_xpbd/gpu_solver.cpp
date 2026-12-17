@@ -967,7 +967,8 @@ GpuConstraintSolver::record_detection(ComputeRecorder& recorder,
                                 .ranges = span_of(state.pair_ranges.buffer()),
                                 .total = state.count(MANIFOLD_SLOTS),
                                 .capacity = slots},
-                               collision, swept ? span_of(state.instance_motions.buffer()) : GpuSpan{});
+                               collision, swept ? span_of(state.instance_motions.buffer()) : GpuSpan{},
+                               has_all(state.settings.optimizations, GpuOptimization::HIT_CHECKED_CONTACTS));
     // The contact cache: every previous manifold, or (PUSHED_CONTACT_CACHE) the slots whose contact pushed, their count
     // read back exactly (none: no anchors kept); keys of the instances' bits (the lists did not change: the same instances).
     const bool pushed_cache = has_all(state.settings.optimizations, GpuOptimization::PUSHED_CONTACT_CACHE);

@@ -195,6 +195,15 @@ enum class GpuOptimization : std::uint32_t
                             ///< world gets in the step. Without it, one fast body (a ball, a kinematic part following an
                             ///< animation that snaps) made every pair against a mesh test hundreds of triangles a step, each
                             ///< merged by one invocation (other bits).
+    HIT_CHECKED_CONTACTS = 1U << 16, ///< With SWEPT_PAIRS: a pair's points beyond the world's speculative distance (kept for
+                                     ///< its motion alone) stay only when conservative advancement along the pieces'
+                                     ///< displacement over the step (their turns and gravity's pull bounded) brings them
+                                     ///< within that distance before the step ends (GPU_XPBD_ADVANCEMENT_STEPS steps at most,
+                                     ///< then kept). A contact's normal is fixed for the step: a fast body passing a corner or
+                                     ///< a sphere a few centimeters aside had a contact along the line between their closest
+                                     ///< points, and the solver threw it aside (a ball at 20 m/s, 3–12 cm from a post or a
+                                     ///< sphere, metres off its line). Hits keep the start's points. Fewer constraints (other
+                                     ///< bits).
 };
 
 /// @brief A part of the physics library that is not a backend: errors of the abstraction's own components name it
@@ -777,7 +786,8 @@ inline constexpr GpuOptimization DEFAULT_GPU_OPTIMIZATIONS =
                                  std::to_underlying(GpuOptimization::BVH_REFIT) | std::to_underlying(GpuOptimization::KERNEL_FUSION) |
                                  std::to_underlying(GpuOptimization::PARTIAL_SUBMISSIONS) | std::to_underlying(GpuOptimization::REACHABLE_CONTACTS) |
                                  std::to_underlying(GpuOptimization::RELATIVE_SPEED_COLORING) | std::to_underlying(GpuOptimization::OVERFLOW_NEW_COLORS) |
-                                 std::to_underlying(GpuOptimization::PUSHED_CONTACT_CACHE) | std::to_underlying(GpuOptimization::SWEPT_PAIRS));
+                                 std::to_underlying(GpuOptimization::PUSHED_CONTACT_CACHE) | std::to_underlying(GpuOptimization::SWEPT_PAIRS) |
+                                 std::to_underlying(GpuOptimization::HIT_CHECKED_CONTACTS));
 
 /// @brief Steps the GPU backend refits its moving colliders' tree before building it again (GpuOptimization::BVH_REFIT).
 inline constexpr std::uint32_t GPU_XPBD_REFIT_STEPS = 30;
@@ -787,6 +797,10 @@ inline constexpr std::uint32_t GPU_XPBD_REFIT_STEPS = 30;
 ///        needed at most): an overflow set that comes and goes, or rounds that grow and shrink, would replay a step each
 ///        time they come back.
 inline constexpr std::uint32_t GPU_XPBD_PASS_HOLD_STEPS = 16;
+
+/// @brief Conservative advancement steps a far speculative contact's hit check takes at most before keeping the contact
+///        (GpuOptimization::HIT_CHECKED_CONTACTS).
+inline constexpr std::uint32_t GPU_XPBD_ADVANCEMENT_STEPS = 8;
 
 /// @brief Bodies a world of the GPU backend holds at least before a step lists the bodies it reads back
 ///        (GpuOptimization::COMPACT_READBACK; and only when at most half of them may have changed in the last step):
@@ -1022,6 +1036,7 @@ struct EnumerationTraits<physics::GpuOptimization>
         EnumeratorName{physics::GpuOptimization::OVERFLOW_NEW_COLORS, "OVERFLOW_NEW_COLORS"},
         EnumeratorName{physics::GpuOptimization::PUSHED_CONTACT_CACHE, "PUSHED_CONTACT_CACHE"},
         EnumeratorName{physics::GpuOptimization::SWEPT_PAIRS, "SWEPT_PAIRS"},
+        EnumeratorName{physics::GpuOptimization::HIT_CHECKED_CONTACTS, "HIT_CHECKED_CONTACTS"},
     };
 };
 
