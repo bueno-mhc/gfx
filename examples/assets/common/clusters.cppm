@@ -134,6 +134,19 @@ public:
               ClusterView view,
               const ClusterMaterial* material = nullptr) const;
 
+    /// @brief In the scene's pass, after draw(): the same clusters' triangle edges over them (a debug view), dark lines tested
+    ///        against the depth they wrote, pulled toward the camera so the edges win. Nothing when the device has no
+    ///        DeviceFeature::FILL_MODE_NON_SOLID (has_wireframe()).
+    void draw_wireframe(gfx::RenderingCommands& commands,
+                        std::uint64_t gpu_frame,
+                        std::uint32_t table) const;
+
+    /// @brief Whether draw_wireframe() draws (the device draws polygons as lines).
+    [[nodiscard]] auto has_wireframe() const noexcept -> bool
+    {
+        return m_wireframe != nullptr;
+    }
+
     /// @brief After the passes: this frame's counts copied for the CPU.
     void record_counts(gfx::GraphicsRecorder& recorder,
                        std::uint64_t gpu_frame);
@@ -176,6 +189,7 @@ private:
     std::unique_ptr<gfx::ShaderModule> m_vertex_module{};
     std::unique_ptr<gfx::ShaderModule> m_fragment_module{};
     std::unique_ptr<gfx::GraphicsPipeline> m_pipeline{};
+    std::unique_ptr<gfx::GraphicsPipeline> m_wireframe{};
     std::unique_ptr<gfx::Sampler> m_sampler{};
     std::array<FrameBuffers, FRAMES_IN_FLIGHT> m_frames{};
     std::vector<ClusterInstance> m_instances{};

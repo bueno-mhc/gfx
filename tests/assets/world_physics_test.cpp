@@ -183,6 +183,16 @@ TEST(PhysicsCellActivatorTest, CellsGetCollidersAtTheirInstancesRelativeToTheOri
         EXPECT_EQ(statistics.created, 24U);
         EXPECT_EQ(statistics.scaled, 12U);
         EXPECT_EQ(statistics.missing_shapes, 12U);
+        // visit_colliders(): every collider held, once, with its cell's body (the open world's debug view draws them).
+        std::vector<physics::ColliderHandle> visited;
+        rig.activator->visit_colliders([&](std::uint32_t cell, const physics::RigidBody& body, const physics::Collider& collider) {
+            EXPECT_EQ(body.handle(), rig.activator->cell_body(cell));
+            EXPECT_EQ(rig.activator->instance_of(body.handle(), collider.handle()).value_or(CellInstance{.cell = std::numeric_limits<std::uint32_t>::max()}).cell, cell);
+            visited.push_back(collider.handle());
+        });
+        EXPECT_EQ(visited.size(), 24U);
+        std::ranges::sort(visited);
+        EXPECT_EQ(std::ranges::adjacent_find(visited), visited.end()) << "a collider visited twice";
         std::vector<std::array<float, 3>> found;
         for (const std::uint32_t cell : cells)
         {
@@ -219,6 +229,9 @@ TEST(PhysicsCellActivatorTest, CellsGetCollidersAtTheirInstancesRelativeToTheOri
         EXPECT_EQ(gone.cells, 0U);
         EXPECT_EQ(gone.colliders, 0U);
         EXPECT_EQ(gone.destroyed, gone.created);
+        std::uint32_t left_over = 0;
+        rig.activator->visit_colliders([&](std::uint32_t, const physics::RigidBody&, const physics::Collider&) { ++left_over; });
+        EXPECT_EQ(left_over, 0U);
         EXPECT_FALSE(hit_below(*rig.physics_world, 32.0F + 8.0F, 32.0F + 8.0F));
         EXPECT_FALSE(rig.activator->cell_body(cells.front()));
     }

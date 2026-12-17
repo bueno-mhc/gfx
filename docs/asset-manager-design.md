@@ -3101,6 +3101,29 @@ measure), `--solver S/P/V` (the panel shows the solver). Found and changed:
 
 Scripted run (Release, RTX 5060, GPU XPBD, 4/3/2): 12/12 checks, the downed character's pelvis 0.11 m.
 
+### Follow-up after AM10: the open world's debug views (2026-12-16)
+
+User: "add toggles to enable debug view for geometry, physics, virtual texturing, virtual geometry, etc." The panel's View
+combo became a **Debug views** section (and `--views <names|all>`, `--surfaces <name>` at start):
+
+| View | What it draws | How |
+|---|---|---|
+| Surfaces: clusters, cluster levels, pages (virtual geometry); texture levels, texture fallbacks (virtual texturing) | each surface's color by what streamed it | the virtual world's `WorldView` modes, moved here |
+| Triangles (wireframe) | the drawn clusters' triangle edges over them | `ClusterRenderer::draw_wireframe()`: the same indirect draw through a second pipeline (polygons as lines, depth tested, not written, biased toward the camera; `cluster.frag` flag bit 5 = edge color); only when the device has `FILL_MODE_NON_SOLID` (`has_wireframe()`) |
+| Streamed cells: drawing, physics | each streamer's cells as boxes colored by state (requested blue, loading cyan, loaded yellow, active green, deactivating red) | `physics::DebugLines` boxes from `WorldStreamer::cell_state()` |
+| Colliders, collider boxes | the cells' colliders within 40 m of the camera, every ragdoll part and ball (kinematic, awake, asleep colors) | edges made once per shape (`tessellate()` edges kept per shape), placed each frame; new `PhysicsCellActivator::visit_colliders()` (gfx::assets_physics) |
+| Contacts, ragdoll joints | the ragdolls' and balls' manifolds (points, normals); each joint as a line from parent to child with a cross | `contacts_of()` between steps, `DebugLines::add_contacts()` |
+
+Lines go through a new `LineRenderer` (examples/assets/common: line.vert/line.frag, vertex pulling from a transient buffer,
+`DEBUG_LINE_VERTICES` 2^20 a frame). Every view on at once in the village asked for more than its first room (262 144 lines:
+the cells' terrain patches, rocks and walls are meshes of thousands of triangles); the lines are now gathered ragdolls and
+balls first, then the cells' colliders nearest first while the room lasts (the panel counts the colliders left out). The
+script turns every view on while it topples a character and checks that they drew within the room (up to 500 982 lines a
+frame). Cost (Release, RTX 5060, 16 characters, the window at 240 Hz): every view on 6.3–6.5 ms a frame, none 4.16 ms (the
+display's rate), colliders alone 6.2–7.2 ms, the wireframe alone at the display's rate. Test: `PhysicsCellActivatorTest.
+CellsGetCollidersAtTheirInstancesRelativeToTheOrigin` checks `visit_colliders()` (every collider once, with its cell's body;
+none after the cells go).
+
 Found by this step's Debug suite, fixed: the world-streaming example's latency check (`WorldStreamingExample.Device1`) failed
 with the window presented at 240 Hz (4.7 ms frames: the workstation unlocked) — its limit, `LATENCY_FRAMES` 120 frames of the
 measured frame time, assumed the script's frames of 1/60 s, while the reads and the decoding take real time (p99 721 ms = 153

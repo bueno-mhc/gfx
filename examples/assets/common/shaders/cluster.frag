@@ -61,6 +61,13 @@ float value_noise(vec3 p)
 
 void main()
 {
+    if ((push.flags & 32u) != 0u)
+    {
+        // The wireframe view: the triangles' edges, dark.
+        const vec3 edge = vec3(0.012, 0.014, 0.02);
+        out_color = vec4((push.flags & 1u) != 0u ? to_srgb(edge) : edge, 1.0);
+        return;
+    }
     vec3 normal = normalize(world_normal);
     if (!gl_FrontFacing)
     {

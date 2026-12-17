@@ -210,10 +210,12 @@ public:
                  const gfx::camera::Camera& camera,
                  const ClusterSettings& settings);
 
-    /// @brief In the scene's pass: the clusters, the terrain textured (its fragments writing feedback).
+    /// @brief In the scene's pass: the clusters, the terrain textured (its fragments writing feedback); with @p wireframe,
+    ///        their triangles' edges over them (ClusterRenderer::draw_wireframe()).
     void draw(gfx::RenderingCommands& commands,
               const ExampleFrame& frame,
-              WorldView view) const;
+              WorldView view,
+              bool wireframe = false) const;
 
     /// @brief After the passes: the feedback and the traversal's counts copied for the CPU.
     void finish(gfx::GraphicsRecorder& recorder,

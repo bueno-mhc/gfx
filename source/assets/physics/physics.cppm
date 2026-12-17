@@ -143,6 +143,10 @@ public:
     /// @brief What it did and holds.
     [[nodiscard]] auto statistics() const noexcept -> PhysicsCellActivatorStatistics;
 
+    /// @brief Calls @p visitor with each cell's index, body and colliders it holds now (a debug view drawing them), cell after
+    ///        cell in no particular order. On the streamer's thread.
+    void visit_colliders(const std::function<void(std::uint32_t cell, const physics::RigidBody& body, const physics::Collider& collider)>& visitor) const;
+
 private:
     struct State;
     std::unique_ptr<State> m_state;

@@ -98,7 +98,8 @@ foreach(_gfx_program IN LISTS _gfx_asset_example_programs)
         NAMESPACE asset_examples::shaders
         INCLUDE_DIRECTORIES ${GFX_ASSETS_SHADER_INCLUDE_DIRECTORIES}
         DEPENDS ${GFX_ASSETS_SHADER_DEPENDENCIES}
-        SHADERS common/shaders/mesh.vert common/shaders/mesh.frag ${_gfx_shaders_${_gfx_program}})
+        SHADERS common/shaders/mesh.vert common/shaders/mesh.frag common/shaders/line.vert common/shaders/line.frag
+                ${_gfx_shaders_${_gfx_program}})
 
     # The HUD's font: an atlas built here from a fetched OFL font (Noto Sans), embedded into the module asset_examples.font.
     gfx_add_ui_atlas(${_gfx_program}

@@ -1111,7 +1111,8 @@ VirtualWorld::prepare(gfx::GraphicsRecorder& recorder,
 void
 VirtualWorld::draw(gfx::RenderingCommands& commands,
                    const ExampleFrame& frame,
-                   WorldView view) const
+                   WorldView view,
+                   bool wireframe) const
 {
     const State& state = *m_state;
     const ClusterView cluster_view = view == WorldView::CLUSTERS ? ClusterView::CLUSTERS
@@ -1133,6 +1134,10 @@ VirtualWorld::draw(gfx::RenderingCommands& commands,
                                    .fog = {0.50F, 0.60F, 0.72F, 1.5F / std::max(state.description.load_radius, 1.0F)}};
     }
     state.clusters.draw(commands, frame.gpu_frame, state.sink.shader_index(state.geometry.current_page_table()), cluster_view, material ? &*material : nullptr);
+    if (wireframe)
+    {
+        state.clusters.draw_wireframe(commands, frame.gpu_frame, state.sink.shader_index(state.geometry.current_page_table()));
+    }
 }
 
 void

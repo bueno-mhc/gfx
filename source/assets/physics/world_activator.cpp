@@ -225,6 +225,22 @@ PhysicsCellActivator::instance_of(physics::RigidBodyHandle body,
     return std::nullopt;
 }
 
+void
+PhysicsCellActivator::visit_colliders(const std::function<void(std::uint32_t, const physics::RigidBody&, const physics::Collider&)>& visitor) const
+{
+    for (const auto& [cell, bodies] : m_state->cells)
+    {
+        if (bodies.body == nullptr)
+        {
+            continue;
+        }
+        for (const std::unique_ptr<physics::Collider>& collider : bodies.colliders)
+        {
+            visitor(cell, *bodies.body, *collider);
+        }
+    }
+}
+
 auto
 PhysicsCellActivator::statistics() const noexcept -> PhysicsCellActivatorStatistics
 {

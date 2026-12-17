@@ -1,5 +1,5 @@
 /// @file mesh_renderer.cpp
-/// @brief The asset examples' mesh renderer: one pipeline, a push-constant block per submesh.
+/// @brief The asset examples' mesh renderer: one pipeline, a push-constant block per submesh; the debug views' lines.
 module asset_examples.mesh_renderer;
 
 import std;
@@ -296,6 +296,106 @@ MeshRenderer::draw_instances(gfx::RenderingCommands& commands,
 
 auto
 MeshRenderer::statistics() const noexcept -> MeshRendererStatistics
+{
+    return m_state->statistics;
+}
+
+namespace
+{
+
+/// line.vert's push constants.
+struct LinePush
+{
+    gfx::Matrix4 view_projection{};
+    std::uint32_t line_buffer = 0;
+    std::uint32_t line_word = 0;
+    std::uint32_t flags = 0; ///< Bit 0: the target is sRGB.
+};
+
+static_assert(sizeof(LineVertex) == 16, "line.vert reads four words per vertex");
+
+} // namespace
+
+struct LineRenderer::State
+{
+    std::unique_ptr<gfx::ShaderModule> vertex{};
+    std::unique_ptr<gfx::ShaderModule> fragment{};
+    std::unique_ptr<gfx::GraphicsPipeline> pipeline{};
+    std::unique_ptr<gfx::TransientBufferAllocator> vertices{};
+    std::uint32_t maximum_vertices = 0;
+    std::uint32_t used_vertices = 0;
+    bool srgb = false;
+    gfx::Matrix4 view_projection{};
+    LineRendererStatistics statistics{};
+};
+
+LineRenderer::LineRenderer(gfx::Device& device,
+                           gfx::Format color_format,
+                           std::uint32_t maximum_vertices)
+    : m_state{std::make_unique<State>()}
+{
+    // Lines tested against the scene's reversed depth, not written; the vertices' region per frame in flight.
+    State& state = *m_state;
+    state.maximum_vertices = std::max(maximum_vertices, 2U);
+    state.srgb = gfx::format_properties(color_format).numeric_type == gfx::FormatNumericType::SRGB;
+    state.vertex = device.create_shader_module(shaders::line_vert);
+    state.fragment = device.create_shader_module(shaders::line_frag);
+    const std::array formats{color_format};
+    state.pipeline = device.create_graphics_pipeline(
+        {.vertex_shader = state.vertex->handle(),
+         .fragment_shader = state.fragment->handle(),
+         .color_formats = formats,
+         .depth_format = gfx::Format::D32_SFLOAT,
+         .state = {.topology = gfx::PrimitiveTopology::LINE_LIST,
+                   .rasterization = {.cull_mode = gfx::CullMode::NONE},
+                   .depth_stencil = {.depth_test = true, .depth_write = false, .depth_compare = gfx::CompareOperation::GREATER_OR_EQUAL},
+                   .debug_name = "asset example debug lines"}});
+    state.vertices = std::make_unique<gfx::TransientBufferAllocator>(device, std::uint64_t{state.maximum_vertices} * sizeof(LineVertex), FRAMES_IN_FLIGHT,
+                                                                     gfx::BufferUsage::STORAGE, gfx::MemoryLocation::HOST_UPLOAD,
+                                                                     "asset example debug lines");
+}
+
+LineRenderer::~LineRenderer() = default;
+
+void
+LineRenderer::begin(std::uint64_t gpu_frame,
+                    const gfx::Matrix4& view_projection)
+{
+    State& state = *m_state;
+    state.vertices->begin_frame(gpu_frame);
+    state.view_projection = view_projection;
+    state.used_vertices = 0;
+    state.statistics = {};
+}
+
+void
+LineRenderer::draw(gfx::RenderingCommands& commands,
+                   std::span<const LineVertex> vertices)
+{
+    // Whole segments that fit in what is left of the frame's region, copied there, then one draw.
+    State& state = *m_state;
+    const auto room = static_cast<std::size_t>(state.maximum_vertices - state.used_vertices) / 2 * 2;
+    const std::size_t drawn = std::min(vertices.size() / 2 * 2, room);
+    state.statistics.skipped += static_cast<std::uint32_t>((vertices.size() / 2 * 2 - drawn) / 2);
+    if (drawn == 0)
+    {
+        return;
+    }
+    const gfx::TransientAllocation allocation = state.vertices->allocate(drawn * sizeof(LineVertex), sizeof(LineVertex));
+    std::memcpy(allocation.memory.data(), vertices.data(), drawn * sizeof(LineVertex));
+    state.used_vertices += static_cast<std::uint32_t>(drawn);
+    commands.bind_pipeline(state.pipeline->handle());
+    commands.push_constants(LinePush{.view_projection = state.view_projection,
+                                     .line_buffer = allocation.buffer_index.value(),
+                                     .line_word = static_cast<std::uint32_t>(allocation.offset / 4),
+                                     .flags = state.srgb ? 1U : 0U});
+    commands.draw({.vertex_count = static_cast<std::uint32_t>(drawn)});
+    state.statistics.lines += static_cast<std::uint32_t>(drawn / 2);
+    ++state.statistics.draws;
+}
+
+auto
+LineRenderer::statistics() const noexcept -> LineRendererStatistics
 {
     return m_state->statistics;
 }

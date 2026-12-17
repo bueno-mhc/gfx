@@ -129,6 +129,23 @@ ClusterRenderer::ClusterRenderer(gfx::Device& device,
          .state = {.rasterization = {.cull_mode = gfx::CullMode::NONE},
                    .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = gfx::CompareOperation::GREATER_OR_EQUAL},
                    .debug_name = "geometry clusters"}});
+    // Their edges (the wireframe view): polygons as lines, depth tested not written, biased toward the camera (reversed depth:
+    // greater is nearer).
+    if (device.enabled(gfx::DeviceFeature::FILL_MODE_NON_SOLID))
+    {
+        m_wireframe = device.create_graphics_pipeline(
+            {.vertex_shader = m_vertex_module->handle(),
+             .fragment_shader = m_fragment_module->handle(),
+             .color_formats = formats,
+             .depth_format = asset_examples::DEPTH_FORMAT,
+             .state = {.rasterization = {.polygon_mode = gfx::PolygonMode::LINE,
+                                         .cull_mode = gfx::CullMode::NONE,
+                                         .depth_bias = true,
+                                         .depth_bias_constant = 2.0F,
+                                         .depth_bias_slope = 1.0F},
+                       .depth_stencil = {.depth_test = true, .depth_write = false, .depth_compare = gfx::CompareOperation::GREATER_OR_EQUAL},
+                       .debug_name = "geometry cluster edges"}});
+    }
     // A virtual texture's pools have one level and borders: linear filtering, clamped to the slot's edge by the coordinates.
     m_sampler = device.create_sampler({.mipmap_mode = gfx::SamplerMipmapMode::NEAREST,
                                        .address_mode_u = gfx::SamplerAddressMode::CLAMP_TO_EDGE,
@@ -366,6 +383,28 @@ ClusterRenderer::draw(gfx::RenderingCommands& commands,
         push.fog = material->fog;
     }
     commands.bind_pipeline(m_pipeline->handle());
+    commands.push_constants(push);
+    commands.draw_indirect({.buffer = buffers.scratch->handle(), .offset = std::uint64_t{DRAW_ARGUMENTS} * 4});
+}
+
+void
+ClusterRenderer::draw_wireframe(gfx::RenderingCommands& commands,
+                                std::uint64_t gpu_frame,
+                                std::uint32_t table) const
+{
+    // The same indirect draw, the fragments their edge color (cluster.frag's flag bit 5).
+    if (m_wireframe == nullptr)
+    {
+        return;
+    }
+    const FrameBuffers& buffers = m_frames[gpu_frame % m_frames.size()];
+    const ClusterPush push{.table = table,
+                           .scratch = buffers.scratch->bindless_index().value(),
+                           .instances = buffers.instances->bindless_index().value(),
+                           .view = buffers.view->bindless_index().value(),
+                           .mode = 0,
+                           .flags = (m_encode_srgb ? 1U : 0U) | 32U};
+    commands.bind_pipeline(m_wireframe->handle());
     commands.push_constants(push);
     commands.draw_indirect({.buffer = buffers.scratch->handle(), .offset = std::uint64_t{DRAW_ARGUMENTS} * 4});
 }

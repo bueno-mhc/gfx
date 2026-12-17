@@ -21,10 +21,17 @@
 ///   gfx_open_world_example [common options: see asset_examples.application] [--cells <4..32>] [--detail <5..9>]
 ///                          [--texture-size <1024..32768>] [--characters <4..96>] [--physics gpu_xpbd|box3d|reference]
 ///                          [--gpu-optimizations "A | B" | NONE] [--shot-interval <2..600>]
+///                          [--views <names, comma separated, or all>] [--surfaces <name>]
 ///                          [--knock-all <frame>] [--knock-mode stagger|fall|down] [--solver S/P/V]
 ///
 /// --gpu-optimizations: the GPU world's GpuOptimization flags (names joined by ' | ', or NONE; the library's defaults when
 /// absent). --shot-interval: frames between the script's shots (45; a few frames shoot the characters in quick succession).
+/// --views turns debug views on at start (the panel's "Debug views" section toggles them): wireframe (the clusters'
+/// triangles), cells (the drawing streamer's cells by state), physics-cells (the physics streamer's), colliders (wireframes
+/// of the colliders within 40 m of the camera, the ragdolls' and the balls'), boxes (their world boxes), contacts (the ragdolls'
+/// and balls' contact points and normals), joints (the ragdolls' joints). --surfaces picks how surfaces are colored: shaded,
+/// clusters, levels (virtual geometry's), pages (its pages), texture-levels (virtual texturing's level read), texture-fallbacks
+/// (where a coarser level stands in).
 ///
 /// Space shoots a ball where the camera looks; M switches what balls do (stagger: active ragdolls; knock over: passive ones); R
 /// revives everyone (their hits forgotten, those on the ground get up). A hit character staggers on its muscles with
@@ -43,9 +50,9 @@
 ///
 /// --script (frames of 1/60 s, a step each): loads around the village, watches the characters walk (feet on the ground, hands on
 /// the walls), shoots balls at them until four stagger and four are knocked over (16 shots at most), waits for every one to
-/// stand again, shoots one character until it is down for good and checks it stays on the ground, revives everyone, travels to
-/// the world's far corner and back (the village's physics stays; the camera's cells come and go), and checks that nothing
-/// failed.
+/// stand again, shoots one character until it is down for good (every debug view on meanwhile) and checks it stays on the
+/// ground, revives everyone, travels to the world's far corner and back (the village's physics stays; the camera's cells come
+/// and go), and checks that nothing failed.
 #include <gfx/profiler.hpp>
 import std;
 import gfx.profiler;
@@ -116,6 +123,134 @@ enum class KnockMode : std::uint8_t
     FALL,    ///< Limp ragdolls that get up at rest.
     DOWN,    ///< Limp ragdolls down for good (until revived).
 };
+
+// ------------------------------------------------------------------------------------------------- the debug views
+
+/// Which debug views are on (the panel's "Debug views", --views).
+struct DebugViews
+{
+    bool wireframe = false;     ///< The clusters' triangles over them (virtual geometry).
+    bool drawing_cells = false; ///< The drawing streamer's cells, colored by state (world streaming).
+    bool physics_cells = false; ///< The physics streamer's cells, colored by state.
+    bool colliders = false;     ///< Colliders' wireframes: the cells' within COLLIDER_VIEW_DISTANCE, every ragdoll part, every ball.
+    bool boxes = false;         ///< The same colliders' world boxes.
+    bool contacts = false;      ///< The ragdolls' and balls' contact points and normals.
+    bool joints = false;        ///< The ragdolls' joints: each part's joint to its parent's, a cross at the anchor.
+
+    [[nodiscard]] auto any_physics() const noexcept -> bool
+    {
+        return colliders || boxes || contacts || joints;
+    }
+};
+
+/// --views' names, in DebugViews' order.
+constexpr std::array<std::string_view, 7> DEBUG_VIEW_NAMES{"wireframe", "cells", "physics-cells", "colliders", "boxes", "contacts", "joints"};
+
+/// --surfaces' names, in WorldView's order.
+constexpr std::array<std::string_view, 6> SURFACE_NAMES{"shaded", "clusters", "levels", "pages", "texture-levels", "texture-fallbacks"};
+
+/// Meters from the camera within which the cells' colliders are drawn (their triangle meshes are dense).
+constexpr float COLLIDER_VIEW_DISTANCE = 40.0F;
+/// Line vertices a frame can draw (the line renderer's room, per frame in flight): two per line. The cells' colliders take what
+/// the rest leaves, nearest first — a cell's terrain patch, rocks and walls are meshes of thousands of triangles, and every view
+/// on at once in the village asked for more than 262 144 lines a frame.
+constexpr std::uint32_t DEBUG_LINE_VERTICES = 1U << 20U;
+
+/// The views' colors (sRGB): cells by state, colliders by motion, boxes, contacts, joints.
+constexpr physics::DebugColor CELL_REQUESTED{.red = 90, .green = 140, .blue = 255};
+constexpr physics::DebugColor CELL_LOADING{.red = 0, .green = 200, .blue = 255};
+constexpr physics::DebugColor CELL_LOADED{.red = 255, .green = 210, .blue = 0};
+constexpr physics::DebugColor CELL_ACTIVE{.red = 60, .green = 220, .blue = 80};
+constexpr physics::DebugColor CELL_DEACTIVATING{.red = 255, .green = 70, .blue = 60};
+constexpr physics::DebugColor STATIC_COLLIDER{.red = 205, .green = 205, .blue = 210};
+constexpr physics::DebugColor KINEMATIC_COLLIDER{.red = 120, .green = 180, .blue = 255};
+constexpr physics::DebugColor AWAKE_COLLIDER{.red = 255, .green = 150, .blue = 40};
+constexpr physics::DebugColor ASLEEP_COLLIDER{.red = 170, .green = 110, .blue = 230};
+constexpr physics::DebugColor BOX_COLOR{.red = 255, .green = 230, .blue = 0};
+constexpr physics::DebugColor CONTACT_COLOR{.red = 255, .green = 40, .blue = 40};
+constexpr physics::DebugColor JOINT_COLOR{.red = 80, .green = 255, .blue = 140};
+
+/// Sets the views @p text names (comma separated; "all" for every one).
+auto
+parse_debug_views(std::string_view text) -> std::expected<DebugViews, std::string>
+{
+    DebugViews views{};
+    const std::array<bool*, 7> flags{&views.wireframe, &views.drawing_cells, &views.physics_cells, &views.colliders, &views.boxes, &views.contacts, &views.joints};
+    for (const auto part : std::views::split(text, ','))
+    {
+        const std::string_view name{part.begin(), part.end()};
+        if (name == "all")
+        {
+            for (bool* flag : flags)
+            {
+                *flag = true;
+            }
+            continue;
+        }
+        const auto found = std::ranges::find(DEBUG_VIEW_NAMES, name);
+        if (found == DEBUG_VIEW_NAMES.end())
+        {
+            return std::unexpected{std::format("unknown debug view '{}' (wireframe, cells, physics-cells, colliders, boxes, contacts, joints or all)", name)};
+        }
+        *flags[static_cast<std::size_t>(found - DEBUG_VIEW_NAMES.begin())] = true;
+    }
+    return views;
+}
+
+/// A shape's edges in its frame (two points each), kept with the shape (the cache must not outlive the shapes it names).
+struct ShapeEdges
+{
+    std::shared_ptr<const physics::Shape> shape{};
+    std::vector<gfx::Vector3> edges{};
+};
+
+/// @p shape's triangle edges, once each (debug tessellation, 12 segments around).
+auto
+shape_edges(const physics::Shape& shape) -> std::vector<gfx::Vector3>
+{
+    const physics::DebugMesh mesh = physics::tessellate(shape, {.segments = 12});
+    std::set<std::array<std::uint32_t, 6>> seen;
+    std::vector<gfx::Vector3> edges;
+    const auto key = [](gfx::Vector3 point) { return std::array{std::bit_cast<std::uint32_t>(point.x), std::bit_cast<std::uint32_t>(point.y), std::bit_cast<std::uint32_t>(point.z)}; };
+    for (std::size_t corner = 0; corner + 2 < mesh.indices.size(); corner += 3)
+    {
+        for (std::size_t side = 0; side < 3; ++side)
+        {
+            const gfx::Vector3 from = mesh.vertices[mesh.indices[corner + side]].position;
+            const gfx::Vector3 to = mesh.vertices[mesh.indices[corner + (side + 1) % 3]].position;
+            const std::array first = key(from);
+            const std::array second = key(to);
+            const auto [low, high] = std::minmax(first, second);
+            if (seen.insert({low[0], low[1], low[2], high[0], high[1], high[2]}).second)
+            {
+                edges.push_back(from);
+                edges.push_back(to);
+            }
+        }
+    }
+    return edges;
+}
+
+/// The color of a cell in @p state (nullopt: not drawn).
+auto
+cell_color(assets::WorldCellState state) -> std::optional<physics::DebugColor>
+{
+    switch (state)
+    {
+        case assets::WorldCellState::REQUESTED:
+            return CELL_REQUESTED;
+        case assets::WorldCellState::LOADING:
+            return CELL_LOADING;
+        case assets::WorldCellState::LOADED:
+            return CELL_LOADED;
+        case assets::WorldCellState::ACTIVE:
+            return CELL_ACTIVE;
+        case assets::WorldCellState::DEACTIVATING:
+            return CELL_DEACTIVATING;
+        default:
+            return std::nullopt;
+    }
+}
 
 // ------------------------------------------------------------------------------------------------- the character
 
@@ -385,7 +520,21 @@ struct Example
     assets::StreamingSourceHandle physics_camera{};
     assets::StreamingSourceHandle physics_village{};
     asset_examples::MeshRenderer meshes;
+    asset_examples::LineRenderer lines;
     std::array<assets::AssetReference<assets::MeshAsset>, 3> prop_meshes{};
+
+    // The debug views: what is on, the frame's lines (made between steps: contacts are queried then), the shapes' edges.
+    DebugViews debug_views{};
+    physics::DebugLines debug_lines{};
+    std::vector<asset_examples::LineVertex> line_vertices{};
+    std::unordered_map<const physics::Shape*, ShapeEdges> edge_cache{};
+    std::array<physics::ContactInfo, 32> contact_buffer{};
+    std::uint64_t debug_lines_most = 0; ///< The most lines a frame drew (the script checks the views drew).
+    std::uint64_t debug_lines_skipped = 0;
+    std::uint32_t colliders_cut = 0;    ///< The cells' colliders whose edges did not fit in the lines' room (the last capture).
+    /// The cells' colliders near the camera, nearest first (the capture's scratch list).
+    std::vector<std::tuple<float, const physics::RigidBody*, const physics::Collider*>> nearby_colliders{};
+    DebugViews script_views{};          ///< The views asked for, while the script's TOPPLE turns every one on.
 
     // The animation.
     animation::AnimationLibrary library{};
@@ -482,6 +631,7 @@ struct Example
                          .register_types = [](assets::AssetManager& manager) { manager.register_type<assets::PhysicsAsset>(); }}}
         , physics_activator{{.manager = &virtual_world.manager(), .world = world.get(), .cell_size = asset_examples::WORLD_CELL_SIZE}}
         , meshes{application.device(), application.color_format(), virtual_world.sink()}
+        , lines{application.device(), application.color_format(), DEBUG_LINE_VERTICES}
         , system{library, {.scheduler = &jobs}}
         , ragdolls{&jobs}
         , character_count{characters}
@@ -639,6 +789,8 @@ struct Example
             knock_everyone(knock_all_mode);
             knock_all_frame.reset();
         }
+        // The debug views' lines from the last step's state (contacts_of() refuses while a step runs).
+        capture_debug_lines();
         // A step of 1/60 s when due (each frame under --script; at most one a frame: the rest of the time dropped).
         due_seconds = script ? STEP_SECONDS : std::min(due_seconds + static_cast<double>(frame.seconds), 2.0 * STEP_SECONDS);
         if (due_seconds >= STEP_SECONDS - 1.0e-6)
@@ -692,6 +844,19 @@ struct Example
     void get_up(Walker& walker);
     /// Every walking or getting-up character knocked over at once, pushed backward (K, --knock-all).
     void knock_everyone(KnockMode mode);
+
+    /// The debug views' physics and streaming lines, between steps (contacts_of() answers only then).
+    void capture_debug_lines();
+    /// @p collider's edges at @p body_pose (only those within COLLIDER_VIEW_DISTANCE of the camera when @p near_only), while
+    /// the lines are fewer than @p room.
+    /// @return Whether every edge wanted was added.
+    auto add_collider_edges(const physics::Collider& collider,
+                            const gfx::Transform& body_pose,
+                            physics::DebugColor color,
+                            bool near_only,
+                            std::size_t room = DEBUG_LINE_VERTICES / 2) -> bool;
+    /// The parts the ragdolls are built from (their parents for the joints' view).
+    std::vector<animation::RagdollPartDescription> ragdoll_parts{};
 };
 
 void
@@ -740,8 +905,8 @@ Example::spawn_walkers()
 {
     PROFILE_SCOPE("Open world: characters made");
     const asset_examples::WorldPlan& plan = content.plan;
-    const std::vector<animation::RagdollPartDescription> parts =
-        animation::humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
+    ragdoll_parts = animation::humanoid_ragdoll_parts(0, 1, 3, 5, {7, 8, 9}, {11, 12, 13}, {14, 15, 16}, {18, 19, 20});
+    const std::vector<animation::RagdollPartDescription>& parts = ragdoll_parts;
     const animation::ActiveRagdollDescription active{.root_assist_force = 3000.0F, .root_assist_torque = 1200.0F};
     const std::vector<animation::SoaJointTransform> build_pose = ragdoll_build_pose(skeleton);
     std::mt19937 generator{7};
@@ -793,6 +958,158 @@ Example::spawn_walkers()
     entries.reserve(walkers.size());
     std::println("{} characters in the village ({} physics cells, {} colliders)", walkers.size(), physics_activator.statistics().cells,
                  physics_activator.statistics().colliders);
+}
+
+auto
+Example::add_collider_edges(const physics::Collider& collider,
+                            const gfx::Transform& body_pose,
+                            physics::DebugColor color,
+                            bool near_only,
+                            std::size_t room) -> bool
+{
+    // The shape's edges (made once per shape, kept with it), placed; a dense mesh's only near the camera.
+    const std::shared_ptr<const physics::Shape>& shape = collider.shape();
+    if (edge_cache.size() > 1024)
+    {
+        edge_cache.clear();
+    }
+    auto [entry, made] = edge_cache.try_emplace(shape.get());
+    if (made)
+    {
+        entry->second = {.shape = shape, .edges = shape_edges(*shape)};
+    }
+    const gfx::Transform pose = body_pose * collider.description().pose;
+    const gfx::Vector3 eye = app.camera().position();
+    const std::vector<gfx::Vector3>& edges = entry->second.edges;
+    for (std::size_t index = 0; index + 1 < edges.size(); index += 2)
+    {
+        const gfx::Vector3 from = gfx::transform_point(pose, edges[index]);
+        const gfx::Vector3 to = gfx::transform_point(pose, edges[index + 1]);
+        if (near_only && gfx::length((from + to) * 0.5F - eye) > COLLIDER_VIEW_DISTANCE)
+        {
+            continue;
+        }
+        if (debug_lines.line_count() >= room)
+        {
+            return false;
+        }
+        debug_lines.add_line(from, to, color);
+    }
+    return true;
+}
+
+void
+Example::capture_debug_lines()
+{
+    PROFILE_SCOPE("Open world: debug views");
+    debug_lines.clear();
+    // The streamed cells: each cell's footprint at its instances' heights, the physics streamer's half a meter inside.
+    const auto add_cells = [this](const assets::WorldStreamer& streamer, float inset) {
+        const assets::WorldView& cells = streamer.world();
+        for (std::uint32_t index = 0; index < cells.cell_count(); ++index)
+        {
+            const std::optional<physics::DebugColor> color = cell_color(streamer.cell_state(index));
+            if (!color)
+            {
+                continue;
+            }
+            const assets::WorldCell cell = cells.cell(index);
+            const float size = cells.cell_size();
+            const gfx::Vector3 corner{.x = static_cast<float>(cell.coordinates.x) * size, .z = static_cast<float>(cell.coordinates.z) * size};
+            debug_lines.add_box(physics::Aabb{.minimum = {.x = corner.x + inset, .y = cell.bounds.minimum[1] + inset, .z = corner.z + inset},
+                                              .maximum = {.x = corner.x + size - inset, .y = cell.bounds.maximum[1] - inset, .z = corner.z + size - inset}},
+                                *color);
+        }
+    };
+    if (debug_views.drawing_cells && virtual_world.streamer() != nullptr)
+    {
+        add_cells(*virtual_world.streamer(), 0.0F);
+    }
+    if (debug_views.physics_cells && physics_streamer)
+    {
+        add_cells(*physics_streamer, 0.5F);
+    }
+    if (!debug_views.any_physics() || stepping)
+    {
+        return;
+    }
+
+    // The ragdolls' parts and the balls first: every one (they are few), colored by how they move; their contacts; the joints.
+    const auto add_body = [&](const physics::RigidBody& body, const physics::Collider& collider, bool simulated) {
+        const physics::RigidBodyState state = body.state();
+        if (debug_views.colliders)
+        {
+            add_collider_edges(collider, state.pose, !simulated ? KINEMATIC_COLLIDER : state.awake ? AWAKE_COLLIDER : ASLEEP_COLLIDER, false);
+        }
+        if (debug_views.boxes)
+        {
+            debug_lines.add_box(collider.world_bounds(), BOX_COLOR);
+        }
+        if (debug_views.contacts && simulated)
+        {
+            const physics::QueryResult<std::span<physics::ContactInfo>> contacts = world->contacts_of(body.handle(), contact_buffer);
+            if (contacts)
+            {
+                for (const physics::ContactInfo& contact : *contacts)
+                {
+                    debug_lines.add_contacts(contact.manifold, CONTACT_COLOR, 0.08F, 0.3F);
+                }
+            }
+        }
+    };
+    for (const Walker& walker : walkers)
+    {
+        const animation::RagdollInstance& ragdoll = *walker.ragdoll;
+        const bool simulated = ragdoll.simulated();
+        for (std::uint32_t part = 0; part < ragdoll.part_count(); ++part)
+        {
+            add_body(ragdoll.body(part), ragdoll.collider(part), simulated);
+            if (debug_views.joints && part < ragdoll_parts.size() && ragdoll_parts[part].parent != animation::NO_RAGDOLL_PART)
+            {
+                const gfx::Vector3 anchor = ragdoll.body(part).state().pose.position;
+                debug_lines.add_line(ragdoll.body(ragdoll_parts[part].parent).state().pose.position, anchor, JOINT_COLOR);
+                debug_lines.add_cross(anchor, 0.06F, JOINT_COLOR);
+            }
+        }
+    }
+    for (const Ball& ball : balls)
+    {
+        add_body(*ball.body, *ball.collider, true);
+    }
+
+    // Then the cells' colliders near the camera, nearest first, as long as the lines' room lasts (what does not fit is
+    // counted: the panel says how many).
+    colliders_cut = 0;
+    if (!debug_views.colliders && !debug_views.boxes)
+    {
+        return;
+    }
+    const gfx::Vector3 eye = app.camera().position();
+    nearby_colliders.clear();
+    physics_activator.visit_colliders([&](std::uint32_t, const physics::RigidBody& body, const physics::Collider& collider) {
+        const physics::Aabb box = collider.world_bounds();
+        const gfx::Vector3 closest{.x = std::clamp(eye.x, box.minimum.x, box.maximum.x),
+                                   .y = std::clamp(eye.y, box.minimum.y, box.maximum.y),
+                                   .z = std::clamp(eye.z, box.minimum.z, box.maximum.z)};
+        const float distance = gfx::length(closest - eye);
+        if (distance <= COLLIDER_VIEW_DISTANCE)
+        {
+            nearby_colliders.emplace_back(distance, &body, &collider);
+        }
+    });
+    std::ranges::sort(nearby_colliders, std::less{}, [](const auto& entry) { return std::get<0>(entry); });
+    constexpr std::size_t room = DEBUG_LINE_VERTICES / 2;
+    for (const auto& [distance, body, collider] : nearby_colliders)
+    {
+        if (debug_views.boxes && debug_lines.line_count() + 12 <= room)
+        {
+            debug_lines.add_box(collider->world_bounds(), BOX_COLOR);
+        }
+        if (debug_views.colliders && !add_collider_edges(*collider, body->state().pose, STATIC_COLLIDER, true, room))
+        {
+            ++colliders_cut;
+        }
+    }
 }
 
 void
@@ -1342,6 +1659,11 @@ Example::advance_script()
                 topple_shots = 0;
                 down_frame = 0;
                 app.aim(walkers[topple_target].world.position + gfx::Vector3{.y = 1.0F}, 9.0F, 0.8F, -0.3F);
+                // Every debug view on meanwhile (their lines drawn under the validation layers); back as asked after.
+                script_views = debug_views;
+                debug_views = {.wireframe = true, .drawing_cells = true, .physics_cells = true, .colliders = true, .boxes = true, .contacts = true, .joints = true};
+                debug_lines_most = 0;
+                debug_lines_skipped = 0;
             }
             Walker& target = walkers[topple_target];
             if (target.phase != Phase::DOWN && target.hits < HITS_TO_STAY_DOWN && topple_shots < 12 && frame >= 30 && (frame - 30) % 50 == 0)
@@ -1365,6 +1687,9 @@ Example::advance_script()
                              std::format("a character hit {} times by {} balls went down and stayed down for 5 s: its pelvis {:.2f} m above the ground "
                                          "({} staggered characters fell after losing their balance)",
                                          target.hits, topple_shots, above, falls));
+                checks.check(debug_lines_most > 1000 && debug_lines_skipped == 0,
+                             std::format("every debug view drew: at most {} lines a frame, {} past the frames' room", debug_lines_most, debug_lines_skipped));
+                debug_views = script_views;
                 revive();
                 enter(ScriptPhase::REVIVE);
             }
@@ -1486,9 +1811,32 @@ Example::interface(gfx::ui::UiFrame& ui)
                     shot_mode = active ? animation::RagdollMode::ACTIVE : animation::RagdollMode::PASSIVE;
                 }
             }
+            if (ui.collapsing_header("Debug views"))
+            {
+                ui.combo("Surfaces", view, asset_examples::WORLD_VIEW_NAMES);
+                ui.text("clusters, levels, pages: virtual geometry;");
+                ui.text("texture levels, fallbacks: virtual texturing");
+                if (virtual_world.clusters().has_wireframe())
+                {
+                    ui.checkbox("Triangles (wireframe)", debug_views.wireframe);
+                }
+                ui.checkbox("Streamed cells: drawing", debug_views.drawing_cells);
+                ui.checkbox("Streamed cells: physics", debug_views.physics_cells);
+                ui.text("  requested blue, loading cyan, loaded yellow,");
+                ui.text("  active green, deactivating red");
+                ui.checkbox("Colliders (cells' within 40 m)", debug_views.colliders);
+                ui.checkbox("Collider boxes", debug_views.boxes);
+                ui.checkbox("Contacts", debug_views.contacts);
+                ui.checkbox("Ragdoll joints", debug_views.joints);
+                const asset_examples::LineRendererStatistics drawn = lines.statistics();
+                ui.text("{} lines{}", drawn.lines, drawn.skipped > 0 ? std::format(" ({} past the frame's room)", drawn.skipped) : std::string{});
+                if (colliders_cut > 0)
+                {
+                    ui.text("{} farther colliders left out (room for {} lines)", colliders_cut, DEBUG_LINE_VERTICES / 2);
+                }
+            }
             if (ui.collapsing_header("View"))
             {
-                ui.combo("View", view, asset_examples::WORLD_VIEW_NAMES);
                 ui.slider("Pixel error", pixel_error, 0.5F, 16.0F, "{:.1f}");
                 if (ui.button("Back to the village"))
                 {
@@ -1508,7 +1856,19 @@ void
 Example::draw(gfx::RenderingCommands& commands,
               const ExampleFrame& frame)
 {
-    virtual_world.draw(commands, frame, static_cast<WorldView>(view));
+    virtual_world.draw(commands, frame, static_cast<WorldView>(view), debug_views.wireframe);
+    // The debug views' lines (made between steps), over the world.
+    lines.begin(frame.gpu_frame, app.camera().view_projection());
+    if (!debug_lines.vertices().empty())
+    {
+        line_vertices.resize(debug_lines.vertices().size());
+        std::ranges::transform(debug_lines.vertices(), line_vertices.begin(), [](const physics::DebugLineVertex& vertex) {
+            return asset_examples::LineVertex{.position = vertex.position, .color = vertex.color.packed()};
+        });
+        lines.draw(commands, line_vertices);
+        debug_lines_most = std::max<std::uint64_t>(debug_lines_most, lines.statistics().lines);
+        debug_lines_skipped += lines.statistics().skipped;
+    }
     // What moves: the characters' bones and the balls, plain meshes from the props' scene.
     const assets::AssetManager& manager = virtual_world.manager();
     if (manager.state(prop_meshes[0]) != assets::AssetState::READY || manager.state(prop_meshes[1]) != assets::AssetState::READY)
@@ -1599,6 +1959,28 @@ main(int argc,
         settings.texture_size = number_option(parsed.extra, "--texture-size", 8192, 1024, 32768);
         const std::uint32_t characters = number_option(parsed.extra, "--characters", 24, 4, MAXIMUM_CHARACTERS);
         const std::uint32_t shot_interval = number_option(parsed.extra, "--shot-interval", 45, 2, 600);
+        DebugViews views{};
+        if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--views"))
+        {
+            const std::expected<DebugViews, std::string> chosen = parse_debug_views(*text);
+            if (!chosen)
+            {
+                std::println(std::cerr, "{}", chosen.error());
+                return 2;
+            }
+            views = *chosen;
+        }
+        std::size_t surfaces = 0;
+        if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--surfaces"))
+        {
+            const auto found = std::ranges::find(SURFACE_NAMES, *text);
+            if (found == SURFACE_NAMES.end())
+            {
+                std::println(std::cerr, "--surfaces takes shaded, clusters, levels, pages, texture-levels or texture-fallbacks");
+                return 2;
+            }
+            surfaces = static_cast<std::size_t>(found - SURFACE_NAMES.begin());
+        }
         const std::uint32_t knock_all = number_option(parsed.extra, "--knock-all", 0, 1, 10000000); // 0: not asked
         std::optional<std::array<std::uint32_t, 3>> solver_choice{};
         if (const std::optional<std::string> text = asset_examples::take_option(parsed.extra, "--solver"))
@@ -1683,6 +2065,8 @@ main(int argc,
                                                 .background = {0.50F, 0.60F, 0.72F, 1.0F}},
                                                std::move(parsed)};
         Example example{app, root, std::move(content), backend, gpu_optimizations, characters, shot_interval};
+        example.debug_views = views;
+        example.view = surfaces;
         {
             // The world's solver: --solver, else GPU_SOLVER_DEFAULT on the GPU backend, else the library's.
             physics::SolverDescription solver = example.world->description().solver;

@@ -2137,8 +2137,12 @@ that virtualized world, with physics on the GPU (GPU XPBD by default, `--physics
 second streamer loads them around the camera and the village (a static body per cell, a triangle-mesh collider per instance),
 and animated characters in the village (`--characters`, 24): their feet placed on the physics ground by the adaptive layers'
 inverse kinematics, their hands on the alley's walls, and balls (Space) that make them stagger as active ragdolls or knock
-them over as passive ones (M switches) before they get up and walk on. `--script` checks the feet, the hands, eight shots,
-every character up again, a trip to the world's far corner and back (`OpenWorldExample.Device0`, `.Device1`); it runs at the
+them over as passive ones (M switches) before they get up and walk on; a third hit fells a character for good (R revives
+everyone, K knocks everyone over). The panel's **Debug views** color the surfaces by virtual geometry's clusters, levels or
+pages or by virtual texturing's levels or fallbacks, and draw the clusters' triangles, both streamers' cells by state, the
+colliders, their boxes, the contacts and the ragdolls' joints (`--views all`, `--surfaces <name>` at start). `--script`
+checks the feet, the hands, eight shots, a character down for good, every view drawn, every character up again, a trip to
+the world's far corner and back (`OpenWorldExample.Device0`, `.Device1`); it runs at the
 display's rate in Release, and its Debug launch configuration has the validation layers (see
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11 for what they cost with the GPU physics and why).
 

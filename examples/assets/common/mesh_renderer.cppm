@@ -3,7 +3,7 @@
 ///        asset manager uploaded (GraphicsGpuSink), their vertices pulled by the vertex shader from the vertex buffer's bindless
 ///        index whatever attributes the cooker kept, each submesh with its material's base color and base color texture,
 ///        lit by one directional light. No vertex input, no descriptor set but the bindless table: one push-constant block
-///        and one indexed draw per submesh.
+///        and one indexed draw per submesh. Also the debug views' line renderer (LineRenderer).
 export module asset_examples.mesh_renderer;
 
 export import gfx;
@@ -110,6 +110,56 @@ public:
 
     /// @brief What the frame drew so far.
     [[nodiscard]] auto statistics() const noexcept -> MeshRendererStatistics;
+
+private:
+    struct State;
+    std::unique_ptr<State> m_state;
+};
+
+/// @brief An end of a debug line (LineRenderer): a world position and a color packed as RGBA8, red in the lowest byte,
+///        sRGB-encoded (gfx::physics::DebugColor::packed()'s layout).
+struct LineVertex
+{
+    gfx::Vector3 position{};
+    std::uint32_t color = 0xFFFFFFFFU;
+};
+
+/// What a frame's lines drew.
+struct LineRendererStatistics
+{
+    std::uint32_t lines = 0;   ///< Segments drawn.
+    std::uint32_t skipped = 0; ///< Segments past the frame's room (not drawn).
+    std::uint32_t draws = 0;   ///< Draw calls.
+};
+
+/// @brief The debug views' lines: segments of two LineVertex each, depth tested against the scene but not written (lines
+///        behind surfaces hidden), one draw per call, their vertices pulled by the vertex shader from this frame's region of a
+///        host-visible buffer through the bindless table.
+class LineRenderer
+{
+public:
+    /// @param device           The device.
+    /// @param color_format     The scene pass's color format (sRGB: the lines' encoded colors are converted to linear).
+    /// @param maximum_vertices Line vertices a frame can draw (16 bytes each, per frame in flight); more are skipped (counted).
+    LineRenderer(gfx::Device& device,
+                 gfx::Format color_format,
+                 std::uint32_t maximum_vertices = 1U << 19U);
+    ~LineRenderer();
+
+    LineRenderer(const LineRenderer&) = delete;
+    auto operator=(const LineRenderer&) -> LineRenderer& = delete;
+
+    /// @brief Starts frame @p gpu_frame's lines (ExampleFrame::gpu_frame: its region is reused FRAMES_IN_FLIGHT frames later),
+    ///        seen through @p view_projection; statistics cleared.
+    void begin(std::uint64_t gpu_frame,
+               const gfx::Matrix4& view_projection);
+
+    /// @brief Draws @p vertices as segments (two each; a last odd one ignored); those past the frame's room are skipped.
+    void draw(gfx::RenderingCommands& commands,
+              std::span<const LineVertex> vertices);
+
+    /// @brief What the frame drew so far.
+    [[nodiscard]] auto statistics() const noexcept -> LineRendererStatistics;
 
 private:
     struct State;
