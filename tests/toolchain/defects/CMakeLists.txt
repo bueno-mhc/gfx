@@ -24,6 +24,22 @@ set_target_properties(gfx_toolchain_defect_last_write_time PROPERTIES CXX_SCAN_F
 add_test(NAME StandardLibraryDefect.LastWriteTimeHasWholeSeconds COMMAND gfx_toolchain_defect_last_write_time
          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+# GCC replaces a compiled module file by writing "<file>~", deleting "<file>" and renaming: on Windows, while another
+# process holds the old file open (as a compiler reading it does), the rename fails — "failed to write compiled module: File
+# exists" — and the build stops. The program compiles a module, holds its compiled file, compiles it again: exits 0 while
+# that fails with the message. Workaround: gfx_compile_launcher (cmake/tools/compile_launcher.cpp, GfxCompileLauncher.cmake),
+# which runs the compile again while the message comes back; its test holds the file for 0.6 s and expects a retried success.
+add_executable(gfx_toolchain_defect_module_write module_write_held_file.cpp)
+target_compile_features(gfx_toolchain_defect_module_write PRIVATE cxx_std_23)
+set_target_properties(gfx_toolchain_defect_module_write PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+add_test(NAME CompilerDefect.ModuleWriteFailsWhileTheOldFileIsHeld
+         COMMAND gfx_toolchain_defect_module_write --defect ${CMAKE_CXX_COMPILER} unused ${CMAKE_CURRENT_BINARY_DIR}/module_write)
+if(GFX_COMPILE_LAUNCHER_PROGRAM)
+    add_test(NAME CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld
+             COMMAND gfx_toolchain_defect_module_write --launcher ${CMAKE_CXX_COMPILER} ${GFX_COMPILE_LAUNCHER_PROGRAM}
+                     ${CMAKE_CURRENT_BINARY_DIR}/module_write)
+endif()
+
 # Workaround: -Wl,--allow-multiple-definition in cmake/GfxProjectOptions.cmake.
 gfx_add_compilation_failure_test(ImportStdDuplicatesStaticLocals
     SOURCES import_std_first_formatter.cpp import_std_second_formatter.cpp

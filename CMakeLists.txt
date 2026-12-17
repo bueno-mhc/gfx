@@ -90,6 +90,8 @@ set_property(CACHE GFX_SIMD_INSTRUCTION_SET PROPERTY STRINGS SSE2 AVX2 NATIVE)
 
 include(GfxToolchainRequirements)
 include(GfxProjectOptions)
+include(GfxCompileLauncher)  # Windows + GCC: compiled-module writes a held file refused are retried (toolchain defect 20)
+gfx_prepare_compile_launcher()
 include(GfxShaders)       # gfx_add_shaders(): GLSL / HLSL -> SPIR-V at build time
 
 add_subdirectory(source)
