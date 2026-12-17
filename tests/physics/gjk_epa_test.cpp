@@ -214,4 +214,60 @@ TEST(GjkEpaTest, ShallowOverlapsOfALargeBoxAreOverlaps)
     }
 }
 
+TEST(GjkEpaTest, OriginsOnAnEdgeOfTheStartFindTheFaceBelow)
+{
+    // A box of 0.4 m resting 0.01 mm deep on a triangle of a floor mesh of 0.1 m cells (found by GPU XPBD's boxes, which
+    // tipped over on such floors; the CPU's narrow phase gave the same contact). GJK stopped with the origin on an edge of
+    // its simplex that crosses the box's bottom; the octahedron of the axes' support points collapsed on the box's corners
+    // (support ties), and EPA kept making faces through that edge until its storage was full, with a diagonal normal: the
+    // manifold's reference face was the box's side, its points 0.35 to 0.39 m deep. EPA now measures from a point moved
+    // into its start. The poses are exact (hex floats); the triangle's corners are the mesh's (cell index times 0.1).
+    const BoxShape box{.half_extents = {.x = 0.2F, .y = 0.2F, .z = 0.2F}};
+    const Transform box_pose{.position = {.x = 0x1.066684p+1F, .y = 0x1.999716p-3F, .z = -0x1.f3331ap+0F},
+                             .orientation = {.x = 0x1.027844p-18F, .y = 0x1.295f2cp-25F, .z = -0x1.28519cp-17F, .w = 0x1.fffffep-1F}};
+    const TriangleShape triangle{.first = {.x = 18.0F * 0.1F, .z = -22.0F * 0.1F},
+                                 .second = {.x = 19.0F * 0.1F, .z = -21.0F * 0.1F},
+                                 .third = {.x = 19.0F * 0.1F, .z = -22.0F * 0.1F}};
+    const GjkResult closest = gjk(box, box_pose, triangle, AT_ORIGIN);
+    ASSERT_EQ(closest.status, GjkStatus::OVERLAPPING);
+    const EpaResult deepest = epa(box, box_pose, triangle, AT_ORIGIN, closest);
+    EXPECT_LT(deepest.depth, 1e-4F);
+    EXPECT_TRUE(approximately_equal(deepest.normal, {.y = -1}, 1e-3F)) << describe(deepest.normal);
+    const std::optional<ContactManifold> manifold = collide_convex(box, box_pose, triangle, AT_ORIGIN);
+    ASSERT_TRUE(manifold.has_value());
+    EXPECT_TRUE(approximately_equal(manifold->normal, {.y = -1}, 1e-3F)) << describe(manifold->normal);
+    for (const ContactPoint& point : manifold->contacts())
+    {
+        EXPECT_GT(point.separation, -1e-4F) << "a point of the box's bottom on the triangle";
+        EXPECT_NEAR(point.position.y, 0.0F, 1e-4F);
+    }
+}
+
+TEST(GjkEpaTest, ExpansionsRemoveOnlyFacesJoinedToTheExpandedOne)
+{
+    // The same box touching a triangle of that floor with its bottom corner only (found the same way, a few steps later on
+    // the Intel GPU): one expansion found two faces that saw the new point but shared no edge (a face between them did not,
+    // by the visibility tolerance); the faces made around both holes broke the polytope, its nearest face fell behind the
+    // origin, and EPA kept an inner face's diagonal normal (0.49, -0.62, 0.62): the manifold's reference face was the box's
+    // side, its points 0.4 m deep. Faces now join the removed region only across an edge: the box's bottom, 0.03 mm deep.
+    const BoxShape box{.half_extents = {.x = 0.2F, .y = 0.2F, .z = 0.2F}};
+    const Transform box_pose{.position = {.x = -0x1.7fffc4p+2F, .y = 0x1.99920ap-3F, .z = 0x1.000006p+1F},
+                             .orientation = {.x = 0x1.4f3c3ep-20F, .y = -0x1.12a24ep-19F, .z = -0x1.31116cp-15F, .w = 1.0F}};
+    const TriangleShape triangle{.first = {.x = -58.0F * 0.1F, .z = 18.0F * 0.1F},
+                                 .second = {.x = -57.0F * 0.1F, .z = 19.0F * 0.1F},
+                                 .third = {.x = -57.0F * 0.1F, .z = 18.0F * 0.1F}};
+    const GjkResult closest = gjk(box, box_pose, triangle, AT_ORIGIN);
+    ASSERT_EQ(closest.status, GjkStatus::OVERLAPPING);
+    const EpaResult deepest = epa(box, box_pose, triangle, AT_ORIGIN, closest);
+    EXPECT_LT(deepest.depth, 1e-4F);
+    EXPECT_GT(std::max({deepest.normal.x, -deepest.normal.y, -deepest.normal.z}), 0.99F)
+        << "a face of the corner (+x, -y or -z), not " << describe(deepest.normal);
+    const std::optional<ContactManifold> manifold = collide_convex(box, box_pose, triangle, AT_ORIGIN);
+    ASSERT_TRUE(manifold.has_value());
+    for (const ContactPoint& point : manifold->contacts())
+    {
+        EXPECT_GT(point.separation, -1e-4F) << "a point where the corner touches the triangle; normal " << describe(manifold->normal);
+    }
+}
+
 } // namespace

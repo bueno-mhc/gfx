@@ -86,6 +86,24 @@ struct Polytope
     }
 };
 
+/// Whether the faces @p first and @p second share an edge (wound opposite ways, as neighbors on the polytope are).
+[[nodiscard]] constexpr auto
+share_edge(const Face& first,
+           const Face& second) noexcept -> bool
+{
+    for (std::uint32_t corner = 0; corner < 3; ++corner)
+    {
+        for (std::uint32_t other = 0; other < 3; ++other)
+        {
+            if (first.vertex[corner] == second.vertex[(other + 1) % 3] && first.vertex[(corner + 1) % 3] == second.vertex[other])
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// The barycentric coordinates of @p point in the triangle (a, b, c).
 [[nodiscard]] constexpr auto
 barycentric(Vector3 point,
@@ -108,6 +126,62 @@ barycentric(Vector3 point,
     }
     const float v = (d11 * d20 - d01 * d21) / denominator;
     const float w = (d00 * d21 - d01 * d20) / denominator;
+    return {1.0F - v - w, v, w};
+}
+
+/// The barycentric coordinates of the point of the triangle (a, b, c) closest to @p point (Ericson, Real-Time Collision
+/// Detection 5.1.5): within the triangle whatever the rounding, where barycentric() of a thin face's plane point may lie
+/// far outside it.
+[[nodiscard]] constexpr auto
+closest_weights(Vector3 point,
+                Vector3 a,
+                Vector3 b,
+                Vector3 c) noexcept -> std::array<float, 3>
+{
+    const Vector3 ab = b - a;
+    const Vector3 ac = c - a;
+    const Vector3 ap = point - a;
+    const float d1 = dot(ab, ap);
+    const float d2 = dot(ac, ap);
+    if (d1 <= 0.0F && d2 <= 0.0F)
+    {
+        return {1.0F, 0.0F, 0.0F};
+    }
+    const Vector3 bp = point - b;
+    const float d3 = dot(ab, bp);
+    const float d4 = dot(ac, bp);
+    if (d3 >= 0.0F && d4 <= d3)
+    {
+        return {0.0F, 1.0F, 0.0F};
+    }
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0F && d1 >= 0.0F && d3 <= 0.0F)
+    {
+        const float v = d1 / (d1 - d3);
+        return {1.0F - v, v, 0.0F};
+    }
+    const Vector3 cp = point - c;
+    const float d5 = dot(ab, cp);
+    const float d6 = dot(ac, cp);
+    if (d6 >= 0.0F && d5 <= d6)
+    {
+        return {0.0F, 0.0F, 1.0F};
+    }
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0F && d2 >= 0.0F && d6 <= 0.0F)
+    {
+        const float w = d2 / (d2 - d6);
+        return {1.0F - w, 0.0F, w};
+    }
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0F && d4 - d3 >= 0.0F && d5 - d6 >= 0.0F)
+    {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return {0.0F, 1.0F - w, w};
+    }
+    const float scale = 1.0F / (va + vb + vc);
+    const float v = vb * scale;
+    const float w = vc * scale;
     return {1.0F - v - w, v, w};
 }
 
@@ -159,6 +233,32 @@ start_from_axes(const Difference& difference,
     }
     polytope = candidate;
     return true;
+}
+
+/// Where EPA measures from when the origin is on the boundary of the start tetrahedron @p polytope (its first four
+/// vertices and their faces) and the axes' octahedron does not hold it: a point moved from the origin toward the
+/// tetrahedron's centroid by EPA_ORIGIN_SHIFT × @p extent (at most halfway), strictly inside it. std::nullopt when the
+/// origin is outside a face by more than the start's tolerance (no point between them is surely inside).
+[[nodiscard]] constexpr auto
+origin_shift(const Polytope& polytope,
+             float extent) noexcept -> std::optional<Vector3>
+{
+    const float tolerance = 1e-5F * extent;
+    for (std::uint32_t index = 0; index < polytope.face_count; ++index)
+    {
+        if (polytope.faces[index].alive && polytope.faces[index].distance < -tolerance)
+        {
+            return std::nullopt;
+        }
+    }
+    const Vector3 centroid =
+        (polytope.vertices[0].difference + polytope.vertices[1].difference + polytope.vertices[2].difference + polytope.vertices[3].difference) * 0.25F;
+    const float reach = length(centroid);
+    if (!(reach > 0.0F))
+    {
+        return std::nullopt;
+    }
+    return centroid * std::min(0.5F, EPA_ORIGIN_SHIFT * extent / reach);
 }
 
 } // namespace epa_detail
@@ -268,15 +368,35 @@ epa(const First& first,
     polytope.add_face(c, 3, 0);
 
     // The origin on the start's boundary (GJK stops as soon as its simplex reaches the origin): the octahedron of the
-    // axes' support points starts instead when it holds the origin.
+    // axes' support points starts instead when it holds the origin. When it does not (ties of a box aligned with the axes
+    // collapse it; an origin just inside a face is rarely inside it), EPA measures from a point moved into the tetrahedron
+    // (epa_detail::origin_shift): faces through an edge that holds the origin otherwise keep coming back, and a box resting
+    // 0.01 mm deep on a triangle got a diagonal normal and 0.39 m of depth.
     float extent = 0.0F;
     for (const SupportPoint& point : tetrahedron)
     {
         extent = std::max(extent, length(point.difference));
     }
-    if (const std::uint32_t closest_face = polytope.nearest(); closest_face < MAXIMUM_EPA_FACES && polytope.faces[closest_face].distance <= 1e-5F * extent)
+    Vector3 shift{};
+    bool shifted = false;
+    if (const std::uint32_t closest_face = polytope.nearest();
+        closest_face < MAXIMUM_EPA_FACES && polytope.faces[closest_face].distance <= 1e-5F * extent && !epa_detail::start_from_axes(difference, polytope))
     {
-        epa_detail::start_from_axes(difference, polytope);
+        if (const std::optional<Vector3> moved = epa_detail::origin_shift(polytope, extent))
+        {
+            // Every distance from the moved point: the vertices moved by -shift, the faces made again.
+            shift = *moved;
+            shifted = true;
+            polytope.face_count = 0;
+            for (std::uint32_t index = 0; index < polytope.vertex_count; ++index)
+            {
+                polytope.vertices[index].difference -= shift;
+            }
+            polytope.add_face(0, b, c);
+            polytope.add_face(0, 3, b);
+            polytope.add_face(b, 3, c);
+            polytope.add_face(c, 3, 0);
+        }
     }
 
     // Expand: the nearest face's support point; stop when it adds (almost) nothing.
@@ -299,7 +419,8 @@ epa(const First& first,
     for (result.iterations = 0; result.iterations < MAXIMUM_EPA_VERTICES && nearest < MAXIMUM_EPA_FACES; ++result.iterations)
     {
         const epa_detail::Face face = polytope.faces[nearest];
-        const SupportPoint point = difference.support(face.normal);
+        SupportPoint point = difference.support(face.normal);
+        point.difference -= shift; // from the moved point (no shift: unchanged)
         const float reach = dot(point.difference, face.normal);
         const float tolerance = std::max(1e-4F * std::abs(reach), 1e-6F);
         if (reach - face.distance <= tolerance)
@@ -315,14 +436,39 @@ epa(const First& first,
         const auto added = static_cast<std::uint16_t>(polytope.vertex_count);
         polytope.vertices[polytope.vertex_count++] = point;
 
-        // The faces the new point sees go (the expanded one always; the others clearly in front of it, so that faces it is
-        // almost in the plane of do not make the visible region ragged); their edges seen once form the horizon.
+        // The faces the new point sees go: the expanded one always; the others clearly in front of it (so that faces it is
+        // almost in the plane of do not make the visible region ragged) when an edge joins them to the region. A face
+        // seeing the point across faces that do not (tolerances) made a second hole, and the faces made around both broke
+        // the polytope: its nearest face fell behind the origin. The region's edges seen once form the horizon.
         const float visibility = 1e-5F * std::max(1.0F, std::abs(reach));
+        std::array<bool, MAXIMUM_EPA_FACES> region{};
+        region[nearest] = true;
+        for (bool grown = true; grown;)
+        {
+            grown = false;
+            for (std::uint32_t index = 0; index < polytope.face_count; ++index)
+            {
+                const epa_detail::Face& candidate = polytope.faces[index];
+                if (region[index] || !candidate.alive || dot(candidate.normal, point.difference - polytope.vertices[candidate.vertex[0]].difference) <= visibility)
+                {
+                    continue;
+                }
+                for (std::uint32_t other = 0; other < polytope.face_count; ++other)
+                {
+                    if (region[other] && epa_detail::share_edge(candidate, polytope.faces[other]))
+                    {
+                        region[index] = true;
+                        grown = true;
+                        break;
+                    }
+                }
+            }
+        }
         std::uint32_t edge_count = 0;
         for (std::uint32_t index = 0; index < polytope.face_count; ++index)
         {
             epa_detail::Face& visible = polytope.faces[index];
-            if (!visible.alive || (index != nearest && dot(visible.normal, point.difference - polytope.vertices[visible.vertex[0]].difference) <= visibility))
+            if (!region[index])
             {
                 continue;
             }
@@ -372,11 +518,48 @@ epa(const First& first,
         return result;
     }
 
-    // The best face's point closest to the origin, in barycentric coordinates: the cores' deepest points.
-    const std::array<float, 3> weights = epa_detail::barycentric(best.normal * best.distance, best_corners[0].difference, best_corners[1].difference,
-                                                                 best_corners[2].difference);
+    // The depth from the origin: from a moved point, the face's distance plus the shift along its normal (exact when the
+    // face nearest the moved point is the origin's, a face resting on a face; within twice the shift otherwise).
+    const float distance = shifted ? best.distance + dot(best.normal, shift) : best.distance;
+
+    // The cores' deepest points: the support points' barycentric combination at the projection of the point EPA measured
+    // from onto the best face. Outside the face, a flat side of the difference split into coplanar faces (ties choose any;
+    // the weights extrapolate exactly there) or a thin face on a curved side (they extrapolate rounding: a cone's deepest
+    // point came 1.4 m from a contact 2 cm deep): a face in the best one's plane, within EPA's tolerance, holding its own
+    // projection gives the points; without one, the best face's closest point does.
+    const auto within = [](const std::array<float, 3>& candidate) {
+        return std::ranges::all_of(candidate, [](float weight) { return weight >= -EPA_WEIGHT_TOLERANCE && weight <= 1.0F + EPA_WEIGHT_TOLERANCE; });
+    };
+    std::array<float, 3> weights = epa_detail::barycentric(best.normal * best.distance, best_corners[0].difference, best_corners[1].difference,
+                                                           best_corners[2].difference);
+    if (!within(weights))
+    {
+        const float tolerance = std::max(1e-4F * std::abs(best.distance), 1e-6F);
+        for (std::uint32_t index = 0; index < polytope.face_count; ++index)
+        {
+            const epa_detail::Face& face = polytope.faces[index];
+            if (!face.alive || dot(face.normal, best.normal) < EPA_COPLANAR_COSINE || std::abs(face.distance - best.distance) > tolerance)
+            {
+                continue;
+            }
+            const std::array<SupportPoint, 3> corners{polytope.vertices[face.vertex[0]], polytope.vertices[face.vertex[1]], polytope.vertices[face.vertex[2]]};
+            const std::array<float, 3> candidate =
+                epa_detail::barycentric(face.normal * face.distance, corners[0].difference, corners[1].difference, corners[2].difference);
+            if (within(candidate))
+            {
+                weights = candidate;
+                best_corners = corners;
+                break;
+            }
+        }
+        if (!within(weights))
+        {
+            weights = epa_detail::closest_weights(best.normal * best.distance, best_corners[0].difference, best_corners[1].difference,
+                                                  best_corners[2].difference);
+        }
+    }
     result.normal = best.normal;
-    result.depth = std::max(best.distance, 0.0F);
+    result.depth = std::max(distance, 0.0F);
     result.point_first = best_corners[0].first * weights[0] + best_corners[1].first * weights[1] + best_corners[2].first * weights[2];
     result.point_second = best_corners[0].second * weights[0] + best_corners[1].second * weights[1] + best_corners[2].second * weights[2];
     return result;

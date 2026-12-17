@@ -626,6 +626,20 @@ inline constexpr std::uint32_t MAXIMUM_EPA_VERTICES = 64;
 /// @brief Faces an EPA polytope holds at most.
 inline constexpr std::uint32_t MAXIMUM_EPA_FACES = 128;
 
+/// @brief When GJK leaves the origin on the boundary of EPA's start and the axes' octahedron does not hold it, EPA measures
+///        from a point moved into the start toward its centroid by this fraction of the start's extent (the depth found is
+///        the origin's: exact for faces resting on faces, within twice the move otherwise).
+inline constexpr float EPA_ORIGIN_SHIFT = 1.0e-3F;
+
+/// @brief EPA's deepest points are its best face's barycentric combination of the support points; weights further than
+///        this outside [0, 1] look for a face in the same plane holding the projection (EPA_COPLANAR_COSINE), else take
+///        the best face's closest point.
+inline constexpr float EPA_WEIGHT_TOLERANCE = 1.0e-3F;
+
+/// @brief Faces of EPA's polytope whose normals' cosine is at least this, at the same distance within EPA's tolerance, are
+///        in one plane: a flat side of the difference split into triangles, or a curved side's thin faces.
+inline constexpr float EPA_COPLANAR_COSINE = 0.999F;
+
 /// @brief Mesh triangles that meet within about 5° are flat for active edges (TriangleMeshDescription::active_edge_cosine).
 inline constexpr float DEFAULT_ACTIVE_EDGE_COSINE = 0.996F;
 

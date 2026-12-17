@@ -1495,6 +1495,55 @@ TEST_P(GpuXpbdRigidMeasurementTest, StepTimeIsMeasured)
     EXPECT_TRUE(take_validation_messages().empty());
 }
 
+TEST_P(GpuXpbdRigidTest, BoxesRestOnAFineTriangleMesh)
+{
+    // Sixteen boxes of 0.4 m dropped 1 mm onto a floor mesh of 0.1 m cells: on its grid lines, between them, and turned.
+    // Two failures of EPA (the CPU's too) made boxes jump 4 to 7 cm and topple within 0.3 s, a quarter of them, on both
+    // GPUs and in both modes: (1) GJK left the origin on an edge of its simplex across the box's bottom, the octahedron of
+    // the axes' support points collapsed on the box's corners (ties), and EPA kept making faces through that edge until
+    // its storage was full: a diagonal normal and a contact 0.39 m deep along x; (2) a box's corner touching a triangle
+    // made EPA remove two faces with no edge in common, and the faces made around both holes broke the polytope: another
+    // diagonal normal, and the box's side clipped as the reference, 0.4 m deep. EPA now measures from a point moved into
+    // its start (EPA_ORIGIN_SHIFT) and removes only faces joined to the expanded one. Boxes aligned with the grid rest
+    // still; turned ones may rock within the contacts' slop (the reference backend's too) but never topple.
+    constexpr std::array<std::pair<float, float>, 4> LAYOUTS{{{0.0F, 0.0F}, {0.05F, 0.0F}, {0.023F, 0.0F}, {0.0F, 0.37F}}};
+    for (const auto& [offset, turn] : LAYOUTS)
+    {
+        Scene world = scene();
+        world.add({.kind = BodyKind::STATIC}, {.shape = floor_mesh(200, 0.1F)});
+        std::vector<RigidBody*> boxes;
+        std::vector<Vector3> dropped;
+        for (int row = 0; row < 4; ++row)
+        {
+            for (int column = 0; column < 4; ++column)
+            {
+                dropped.push_back({.x = -6.0F + 4.0F * static_cast<float>(column) + offset, .y = 0.201F, .z = -6.0F + 4.0F * static_cast<float>(row) + offset});
+                const Quaternion yaw = Quaternion::from_axis_angle({.y = 1}, turn * static_cast<float>(row * 4 + column));
+                boxes.push_back(&world.add({.pose = {.position = dropped.back(), .orientation = yaw}}, {.shape = box_shape({.x = 0.2F, .y = 0.2F, .z = 0.2F})}));
+            }
+        }
+        for (int step = 0; step < 60; ++step)
+        {
+            world.world->step(STEP);
+        }
+
+        // Aligned: still. Turned: a tilt within the slop across the box (LINEAR_SLOP / 0.4 m radians: |q.xz| half that,
+        // allowed twice), a few millimeters of creep.
+        const bool aligned = turn == 0.0F;
+        for (std::size_t index = 0; index < boxes.size(); ++index)
+        {
+            const RigidBodyState state = boxes[index]->state();
+            const Vector3 moved = state.pose.position - dropped[index];
+            const std::string label = std::format("box {} (offset {}, turned {} rad)", index, offset, turn * static_cast<float>(index));
+            EXPECT_LT(gfx::length(Vector3{.x = moved.x, .z = moved.z}), aligned ? 1.0e-3F : 5.0e-3F) << label << " slid";
+            EXPECT_NEAR(state.pose.position.y, 0.2F, LINEAR_SLOP) << label << " jumped or sank";
+            EXPECT_LT(gfx::length(Vector3{.x = state.pose.orientation.x, .z = state.pose.orientation.z}), aligned ? 1.0e-4F : LINEAR_SLOP / 0.4F)
+                << label << " tipped";
+            EXPECT_LT(gfx::length(state.angular_velocity), 0.05F) << label << " turns";
+        }
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Gpu,
                          GpuXpbdRigidMeasurementTest,
                          testing::Combine(testing::ValuesIn(physical_devices()), testing::Values(GpuSolverMode::GRAPH_COLORING, GpuSolverMode::JACOBI)),

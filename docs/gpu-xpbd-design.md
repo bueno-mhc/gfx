@@ -1387,6 +1387,29 @@ conformance test executables were added in G9).
 comment of `source/physics/enums.cppm` changed): Debug 1453 of 1453 (980 s, 4 skipped), Release 1453 of 1453 (968 s, 19
 skipped).
 
+### Fix after G10: boxes on fine meshes (2026-12-17)
+
+**Found by** the swept-pairs fix below: its test first dropped boxes of 0.4 m onto a floor mesh of 0.1 m cells, and a
+quarter of them jumped 4 to 7 cm and toppled within 0.3 s, on both GPUs and in both modes, with or without the flag (the
+test used balls instead). The user asked for it to be fixed after the asset manager's last step.
+
+**Cause: EPA, the CPU's too.** Exact poses dumped from the GPU world and handed to both narrow phases gave the same
+manifolds bit for bit: the GPU's port is faithful, the algorithm failed. Two failures on a box resting 0.01 mm deep, both
+described in physics-design.md §B "Follow-up after PH8: EPA from an origin on its start's boundary": GJK's simplex left the
+origin on an edge across the box's bottom, the axes' octahedron collapsed on the box's corners, and faces through that edge
+filled EPA's storage with a diagonal normal (a contact 0.39 m deep along x); and an expansion removed two faces with no
+edge in common, so the faces made around both holes broke the polytope (a corner contact 0.4 m deep). Fixed in both: EPA
+measures from a point moved into its start when the octahedron fails (`EPA_ORIGIN_SHIFT`, specialization constant 69), and
+removes only faces joined to the expanded one across edges (the region a bit per face, `REGION_WORDS` words; `centroid` is
+a GLSL reserved word). The agreement test then found EPA's deepest points fragile on cones (barycentric weights of the best
+face extrapolating: exactly on a flat side split into coplanar triangles, rounding on a curved side's thin faces, 1.4 m on
+Intel): weights outside the face now take a face of the same plane holding its projection, else the face's closest point
+(`EPA_WEIGHT_TOLERANCE`, `EPA_COPLANAR_COSINE`, constants 70–71).
+
+**Results.** Sixteen boxes rest on the mesh for 3 s on every configuration, on the grid lines and between them; turned ones
+rock within the contacts' slop like the reference backend's. The narrow phase's agreement tests against the CPU hold.
+Tests: `GpuXpbdRigidTest.BoxesRestOnAFineTriangleMesh` (× 2 GPUs × 2 modes) and the CPU's two EPA regressions.
+
 ### Fix after G10: pairs searched within their own motion (2026-12-15)
 
 **Reported by the user**: the open world example (asset manager AM9.6: 16–24 characters on GPU XPBD, a terrain and walls of

@@ -1,7 +1,7 @@
 // EPA from GJK's final simplex around the origin: the penetration depth, the normal (first to second) and the cores'
 // deepest points. A port of physics::epa() (epa.cppm): the tetrahedron grown from the simplex, the octahedron of the axes'
-// support points when the origin is on the start's boundary, horizon edges, the best face kept, fixed storage
-// (MAXIMUM_EPA_VERTICES, MAXIMUM_EPA_FACES).
+// support points when the origin is on the start's boundary (else a point moved into the tetrahedron by EPA_ORIGIN_SHIFT),
+// horizon edges, the best face kept, fixed storage (MAXIMUM_EPA_VERTICES, MAXIMUM_EPA_FACES).
 #ifndef GPU_XPBD_EPA_GLSL
 #define GPU_XPBD_EPA_GLSL
 
@@ -22,12 +22,37 @@ uint horizon_edges[3U * MAXIMUM_EPA_FACES];
 SupportPoint tetrahedron[4];
 uint tetrahedron_count;
 
+// The faces an expansion removes: a bit per face.
+const uint REGION_WORDS = (MAXIMUM_EPA_FACES + 31U) / 32U;
+uint region_faces[REGION_WORDS];
+
+bool in_region(uint face)
+{
+    return (region_faces[face >> 5U] & (1U << (face & 31U))) != 0U;
+}
+
 const vec3 EPA_AXES[6] = vec3[6](vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0),
                                  vec3(0.0, 0.0, -1.0));
 
 uint face_corner(uint face, uint corner)
 {
     return (polytope_corners[face] >> (8U * corner)) & 0xFFU;
+}
+
+// Whether the faces first and second share an edge (wound opposite ways, as neighbors on the polytope are).
+bool faces_share_edge(uint first, uint second)
+{
+    for (uint corner = 0U; corner < 3U; ++corner)
+    {
+        for (uint other = 0U; other < 3U; ++other)
+        {
+            if (face_corner(first, corner) == face_corner(second, (other + 1U) % 3U) && face_corner(first, (corner + 1U) % 3U) == face_corner(second, other))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Adds the face (a, b, c) in the first dead slot, else after the others; false when the storage is full.
@@ -91,9 +116,65 @@ vec3 barycentric(vec3 point, vec3 a, vec3 b, vec3 c)
     return vec3(1.0 - v - w, v, w);
 }
 
+// Whether barycentric weights are within their face (EPA_WEIGHT_TOLERANCE).
+bool weights_within(vec3 weights)
+{
+    return all(greaterThanEqual(weights, vec3(-EPA_WEIGHT_TOLERANCE))) && all(lessThanEqual(weights, vec3(1.0 + EPA_WEIGHT_TOLERANCE)));
+}
+
+// The barycentric coordinates of the point of the triangle (a, b, c) closest to point (epa_detail::closest_weights).
+vec3 closest_weights(vec3 point, vec3 a, vec3 b, vec3 c)
+{
+    const vec3 ab = b - a;
+    const vec3 ac = c - a;
+    const vec3 ap = point - a;
+    const float d1 = dot(ab, ap);
+    const float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0)
+    {
+        return vec3(1.0, 0.0, 0.0);
+    }
+    const vec3 bp = point - b;
+    const float d3 = dot(ab, bp);
+    const float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3)
+    {
+        return vec3(0.0, 1.0, 0.0);
+    }
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+    {
+        const float v = d1 / (d1 - d3);
+        return vec3(1.0 - v, v, 0.0);
+    }
+    const vec3 cp = point - c;
+    const float d5 = dot(ab, cp);
+    const float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6)
+    {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+    {
+        const float w = d2 / (d2 - d6);
+        return vec3(1.0 - w, 0.0, w);
+    }
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+    {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return vec3(0.0, 1.0 - w, w);
+    }
+    const float scale = 1.0 / (va + vb + vc);
+    const float v = vb * scale;
+    const float w = vc * scale;
+    return vec3(1.0 - v - w, v, w);
+}
+
 // Replaces the polytope with the octahedron of the six axes' support points when that holds the origin strictly inside
-// and is convex (epa_detail::start_from_axes); keeps it otherwise.
-void start_from_axes()
+// and is convex (epa_detail::start_from_axes): true; keeps it otherwise: false.
+bool start_from_axes()
 {
     // The tetrahedron's polytope, kept to restore.
     SupportPoint kept_vertices[4];
@@ -153,7 +234,7 @@ void start_from_axes()
     }
     if (usable)
     {
-        return;
+        return true;
     }
     polytope_vertex_count = kept_vertex_count;
     polytope_face_count = kept_face_count;
@@ -165,6 +246,7 @@ void start_from_axes()
         polytope_distances[index] = kept_distances[index];
         polytope_alive[index] = kept_alive[index];
     }
+    return false;
 }
 
 // Adds the support point along direction to the tetrahedron unless it repeats one.
@@ -271,16 +353,45 @@ EpaResult epa(GjkResult start)
     add_face(b, 3U, c);
     add_face(c, 3U, 0U);
 
-    // The origin on the start's boundary: the octahedron of the axes' support points starts instead when it holds it.
+    // The origin on the start's boundary: the octahedron of the axes' support points starts instead when it holds it,
+    // else a point moved into the tetrahedron toward its centroid (epa_detail::origin_shift).
     float extent = 0.0;
     for (uint index = 0U; index < 4U; ++index)
     {
         extent = max(extent, vector_length(tetrahedron[index].difference));
     }
+    vec3 shift = vec3(0.0);
+    bool shifted = false;
     const uint closest = nearest_face();
-    if (closest < MAXIMUM_EPA_FACES && polytope_distances[closest] <= 1e-5 * extent)
+    if (closest < MAXIMUM_EPA_FACES && polytope_distances[closest] <= 1e-5 * extent && !start_from_axes())
     {
-        start_from_axes();
+        // Moved only when the origin is inside every face up to the start's tolerance.
+        bool inside = true;
+        for (uint index = 0U; index < polytope_face_count; ++index)
+        {
+            if (polytope_alive[index] && polytope_distances[index] < -1e-5 * extent)
+            {
+                inside = false;
+            }
+        }
+        const vec3 middle_point =
+            (polytope_vertices[0].difference + polytope_vertices[1].difference + polytope_vertices[2].difference + polytope_vertices[3].difference) * 0.25;
+        const float reach = vector_length(middle_point);
+        if (inside && reach > 0.0)
+        {
+            // Every distance from the moved point: the vertices moved by -shift, the faces made again.
+            shift = middle_point * min(0.5, EPA_ORIGIN_SHIFT * extent / reach);
+            shifted = true;
+            polytope_face_count = 0U;
+            for (uint index = 0U; index < polytope_vertex_count; ++index)
+            {
+                polytope_vertices[index].difference -= shift;
+            }
+            add_face(0U, b, c);
+            add_face(0U, 3U, b);
+            add_face(b, 3U, c);
+            add_face(c, 3U, 0U);
+        }
     }
 
     // Expand the nearest face toward its support point until it adds (almost) nothing; the best face so far stands
@@ -304,7 +415,8 @@ EpaResult epa(GjkResult start)
     {
         const vec3 face_normal = polytope_normals[nearest];
         const float face_distance = polytope_distances[nearest];
-        const SupportPoint point = minkowski_support(face_normal);
+        SupportPoint point = minkowski_support(face_normal);
+        point.difference -= shift; // from the moved point (no shift: unchanged)
         const float reach = dot(point.difference, face_normal);
         const float tolerance = max(1e-4 * abs(reach), 1e-6);
         if (reach - face_distance <= tolerance)
@@ -318,14 +430,40 @@ EpaResult epa(GjkResult start)
         const uint added = polytope_vertex_count;
         polytope_vertices[polytope_vertex_count++] = point;
 
-        // The faces the new point sees go (the expanded one always; the others clearly in front of it); their edges seen
+        // The faces the new point sees go: the expanded one always; the others clearly in front of it when an edge joins
+        // them to the region (a face cut off from it made a second hole that broke the polytope). The region's edges seen
         // once form the horizon.
         const float visibility = 1e-5 * max(1.0, abs(reach));
+        for (uint word = 0U; word < REGION_WORDS; ++word)
+        {
+            region_faces[word] = 0U;
+        }
+        region_faces[nearest >> 5U] |= 1U << (nearest & 31U);
+        for (bool grown = true; grown;)
+        {
+            grown = false;
+            for (uint index = 0U; index < polytope_face_count; ++index)
+            {
+                if (in_region(index) || !polytope_alive[index] ||
+                    dot(polytope_normals[index], point.difference - polytope_vertices[face_corner(index, 0U)].difference) <= visibility)
+                {
+                    continue;
+                }
+                for (uint other = 0U; other < polytope_face_count; ++other)
+                {
+                    if (in_region(other) && faces_share_edge(index, other))
+                    {
+                        region_faces[index >> 5U] |= 1U << (index & 31U);
+                        grown = true;
+                        break;
+                    }
+                }
+            }
+        }
         uint edge_count = 0U;
         for (uint index = 0U; index < polytope_face_count; ++index)
         {
-            if (!polytope_alive[index] ||
-                (index != nearest && dot(polytope_normals[index], point.difference - polytope_vertices[face_corner(index, 0U)].difference) <= visibility))
+            if (!in_region(index))
             {
                 continue;
             }
@@ -377,10 +515,41 @@ EpaResult epa(GjkResult start)
         return result;
     }
 
-    // The best face's point closest to the origin, in barycentric coordinates: the cores' deepest points.
-    const vec3 weights = barycentric(best_normal * best_distance, best_corners[0].difference, best_corners[1].difference, best_corners[2].difference);
+    // The best face's point closest to the origin (or to the moved point), in barycentric coordinates: the cores' deepest
+    // points (from a moved point, the origin's distance to the face's plane is its distance plus the shift along the normal).
+    const float distance = shifted ? best_distance + dot(best_normal, shift) : best_distance;
+    vec3 weights = barycentric(best_normal * best_distance, best_corners[0].difference, best_corners[1].difference, best_corners[2].difference);
+    if (!weights_within(weights))
+    {
+        // The projection outside the best face: a face in its plane holding its own projection gives the points.
+        const float tolerance = max(1e-4 * abs(best_distance), 1e-6);
+        for (uint index = 0U; index < polytope_face_count; ++index)
+        {
+            if (!polytope_alive[index] || dot(polytope_normals[index], best_normal) < EPA_COPLANAR_COSINE ||
+                abs(polytope_distances[index] - best_distance) > tolerance)
+            {
+                continue;
+            }
+            const vec3 candidate = barycentric(polytope_normals[index] * polytope_distances[index], polytope_vertices[face_corner(index, 0U)].difference,
+                                               polytope_vertices[face_corner(index, 1U)].difference, polytope_vertices[face_corner(index, 2U)].difference);
+            if (weights_within(candidate))
+            {
+                weights = candidate;
+                for (uint corner = 0U; corner < 3U; ++corner)
+                {
+                    best_corners[corner] = polytope_vertices[face_corner(index, corner)];
+                }
+                break;
+            }
+        }
+        if (!weights_within(weights))
+        {
+            // None: the best face's closest point.
+            weights = closest_weights(best_normal * best_distance, best_corners[0].difference, best_corners[1].difference, best_corners[2].difference);
+        }
+    }
     result.normal = best_normal;
-    result.depth = max(best_distance, 0.0);
+    result.depth = max(distance, 0.0);
     result.point_first = best_corners[0].first * weights.x + best_corners[1].first * weights.y + best_corners[2].first * weights.z;
     result.point_second = best_corners[0].second * weights.x + best_corners[1].second * weights.y + best_corners[2].second * weights.z;
     return result;

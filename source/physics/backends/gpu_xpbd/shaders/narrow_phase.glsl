@@ -40,6 +40,9 @@ layout(constant_id = 42) const uint ALGORITHM_TRIANGLE_TRIANGLE = 0U;
 layout(constant_id = 43) const uint STATIC_BVH_DEPTH = 2U;   // StaticBvh::MAXIMUM_DEPTH: a static hierarchy's traversal stack
 layout(constant_id = 44) const uint COMPOUND_LEVELS = 2U;    // compounds being descended at once: GPU_XPBD_COMPOUND_DEPTH per side
 layout(constant_id = 45) const float TRIANGLE_FACE_TOLERANCE = 0.0;
+layout(constant_id = 69) const float EPA_ORIGIN_SHIFT = 0.0;
+layout(constant_id = 70) const float EPA_WEIGHT_TOLERANCE = 0.0;
+layout(constant_id = 71) const float EPA_COPLANAR_COSINE = 2.0;
 
 // Points a manifold holds (the GpuManifold layout's: the C++ side checks MAXIMUM_MANIFOLD_POINTS against it).
 const uint MANIFOLD_POINTS = 4U;

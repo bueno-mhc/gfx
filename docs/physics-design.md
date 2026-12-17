@@ -1269,6 +1269,59 @@ BodiesMoveInTheSameStep` (two rods hinged, moved 10 m and turned a quarter befor
 within 2 cm and turn about the moved axis; fails on all six backend configurations with the old frames) and
 `ActiveRagdollTest.ARagdollPlacedBeforeItsFirstStepKeepsItsJointsTogether` (fails on GPU XPBD with them).
 
+### Follow-up after PH8: EPA from an origin on its start's boundary (2026-12-17, found by GPU XPBD's boxes on fine meshes)
+
+Boxes of 0.4 m dropped 1 mm onto a floor mesh of 0.1 m cells jumped 4 to 7 cm and toppled within 0.3 s on GPU XPBD, a
+quarter of them, on both GPUs and in both solver modes (balls rested; found while testing the swept-pairs fix, which then
+used balls). The GPU's narrow phase ports the CPU's operation by operation, and the CPU's made the same contacts at the
+same poses (exact poses dumped from the GPU world): two failures of EPA on a box resting about 0.01 mm deep on the
+triangles. The reference backend's boxes rested only because its poses differed.
+
+**The origin on an edge of the start.** GJK stops as soon as its simplex reaches the origin: here a triangle whose edge,
+between two bottom corners of the box minus two corners of the triangle, passed within 1e-6 m of the origin. Every face
+EPA made through that edge passed as close, so the nearest face was always one of them, each expansion made another, and
+the polytope filled its storage (CAPACITY_REACHED) with a diagonal normal (0.58, -0.58, -0.58). PH4's remedy for an origin
+on the start's boundary, the octahedron of the axes' support points, collapsed: a box aligned with the axes has ties along
+them, and its points fell on the same corners. Clipping along that normal took the box's side as the reference face, its
+points 0.35 to 0.39 m deep along x, and the solver threw the box. When the octahedron fails and the origin is inside the
+start up to its tolerance, EPA now measures from a point moved toward the tetrahedron's centroid by `EPA_ORIGIN_SHIFT`
+(1e-3) of the start's extent, at most halfway (`epa_detail::origin_shift()`): every face of the start is then clearly in
+front of it, the expansion finds the box's bottom, and the depth from the origin is the face's distance plus the shift
+along its normal. That is exact when the face nearest the moved point is also the origin's (a face resting on a face),
+within twice the shift otherwise.
+
+**Two holes in one expansion.** A few steps later on the Intel GPU, a box's corner touched a triangle beside it: an
+expansion found two faces that saw the new point but shared no edge (the face between them saw it by less than the
+visibility tolerance, 1e-5). The horizon was then two loops around one point, the faces made around both broke the
+polytope (its nearest face fell 0.5 mm behind the measuring point), and EPA kept an inner face's diagonal normal (0.49,
+-0.62, 0.62); clipping took the box's side again, 0.4 m deep. A face now joins the removed region only across an edge of a
+face already in it, grown from the expanded face until nothing joins (`epa_detail::share_edge()`). The faces are still
+visited in their order, so an expansion whose region was joined gives the same bits as before.
+
+**Deepest points from a face that holds the projection.** The shift made EPA take other paths, and the GPU narrow phase's
+agreement test (random pairs against the CPU's) found what the barycentric weights of a face can do. EPA's deepest points
+are its best face's barycentric combination of the support points at the projection of the measuring point onto the
+face's plane. On a cone's flat base, split into coplanar triangles, the nearest of equals need not hold the projection: the
+weights extrapolate (1.98, 2.04, -3.02), exactly, since the side is flat. On a cone's curved side, EPA's last faces are thin,
+and the weights extrapolate rounding: the GPU's deepest point of a contact 2 cm deep came 1.4 m away. Weights more than
+`EPA_WEIGHT_TOLERANCE` (1e-3) outside the face now take a face in the same plane (normals within `EPA_COPLANAR_COSINE`
+0.999, distance within EPA's tolerance) that holds its own projection, else the best face's closest point (Ericson's
+regions: `epa_detail::closest_weights()`). Weights within the face keep their bits. Clamping alone moved the flat base's
+point 9 cm onto a triangle's edge (NVIDIA disagreed with the CPU on one pair); without the clamping fallback the curved side's
+point stayed 1.4 m off (Intel disagreed on another).
+
+All three changes are in `epa()` (`epa.cppm`) and its port (`epa.glsl`; the constants as specialization constants 69–71).
+Boxes turned on such a floor rock within the contacts' slop, as on the reference backend (tilts up to 0.7°: a 0.4 m box
+tilted by LINEAR_SLOP / 0.4 m sinks one edge by the slop; 1 to 3 mm of creep in 3 s), but no longer topple.
+
+Tests (+ 6): `GjkEpaTest.OriginsOnAnEdgeOfTheStartFindTheFaceBelow` and `GjkEpaTest.ExpansionsRemoveOnlyFacesJoinedTo
+TheExpandedOne` (the exact poses: EPA's normal and depth, the manifold's points), and `GpuXpbdRigidTest.BoxesRestOnAFine
+TriangleMesh` (2 GPUs × 2 modes: sixteen boxes on the grid lines, between them and turned, for 1 s; aligned boxes still,
+turned ones within the slop). Mutation-checked: without the shift both CPU tests and the four GPU runs fail; with the
+region grown across any face that sees the point, the corner test and the Intel Jacobi run fail. The deepest points are
+covered by `GpuNarrowPhaseTest.ManifoldsAreTheCpusOnEveryPairOfConvexShapes` (each half of the choice failed it without the
+other, above).
+
 ---
 
 ## C. The API as proposed (for validation, not final code)
