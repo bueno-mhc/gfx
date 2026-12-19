@@ -16,6 +16,9 @@
 /// a step uses are exported too: GpuPrimitives (scans, reductions, sorts, compactions), GpuBvh (Karras trees of boxes,
 /// treelets, four-wide nodes, pairs, rays) and GpuNarrowPhase (the shape table, instance boxes, contact manifolds as
 /// physics::collide() makes them, the contact cache).
+///
+/// Its worlds may hold water too (docs/water-design.md): create_water() makes rivers and lakes — shallow water on a grid
+/// of cells — that move with the world's steps.
 export module gfx.physics.gpu_xpbd;
 
 import std;
@@ -28,6 +31,7 @@ export import :settings;
 export import :primitives;
 export import :bvh;
 export import :narrow_phase;
+export import :water;
 
 export namespace gfx::physics::gpu_xpbd
 {
@@ -73,6 +77,14 @@ export namespace gfx::physics::gpu_xpbd
 
 /// @brief The GPU world services of @p world (a world of this backend), or null for another backend's world.
 [[nodiscard]] auto gpu_world_services(PhysicsWorld& world) noexcept -> GpuWorldServices*;
+
+/// @brief A water in @p world: rivers and lakes as shallow water on a grid of cells (docs/water-design.md), moving inside
+///        the world's steps until the returned object is destroyed. Call between steps.
+/// @throws PhysicsError if @p description is invalid (every problem named).
+/// @throws BackendCapabilityError if @p world is not a GPU world, or its device lacks what the water needs beyond the
+///         world's (GpuWorldServices::create_water()).
+[[nodiscard]] auto create_water(PhysicsWorld& world,
+                                const WaterDescription& description) -> std::unique_ptr<Water>;
 
 /// @brief What the GPU worlds made on @p device with GpuOptimization::SHARED_PIPELINES share now: how many hold the
 ///        device's pipelines, how many pipelines were made, whether they came from a cache file.

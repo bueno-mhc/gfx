@@ -1,0 +1,167 @@
+// What the water's passes share (docs/water-design.md): the constants of gfx.physics.enums, the layouts of gpu_water.cpp,
+// the tile pool's arrays, the velocity of shallow water. A tile holds TILE_CELLS x TILE_CELLS cells and HALO_CELLS ghost
+// cells around them: TILE_VALUES values per plane, row by row (a row along x, rows along z).
+#ifndef GPU_XPBD_WATER_GLSL
+#define GPU_XPBD_WATER_GLSL
+
+#define GPU_XPBD_LOCAL_SIZE 256
+#include "common.glsl"
+
+// ===================================================================================================== constants
+layout(constant_id = 73) const uint TILE_CELLS = 32U;   // WATER_TILE_CELLS
+layout(constant_id = 74) const uint HALO_CELLS = 2U;    // WATER_HALO_CELLS
+layout(constant_id = 75) const float BED_QUANTUM = 1.0; // WATER_BED_QUANTUM
+
+const uint ROW_VALUES = TILE_CELLS + 2U * HALO_CELLS; // values of a row of a plane
+const uint TILE_VALUES = ROW_VALUES * ROW_VALUES;     // values of a plane
+const uint INTERIOR_CELLS = TILE_CELLS * TILE_CELLS;  // a tile's own cells
+
+// Planes of a state buffer (the water: three per tile).
+const uint DEPTH = 0U;
+const uint MOMENTUM_X = 1U;
+const uint MOMENTUM_Z = 2U;
+const uint STATE_PLANES = 3U;
+
+// Planes of the fields buffer (what the water flows over: four per tile).
+const uint BED = 0U;          // the bathymetry
+const uint SOLID_BED = 1U;    // the bed raised by the obstacles standing on it
+const uint DISPLACEMENT = 2U; // the submerged thickness of the bodies
+const uint OPEN_SHARE = 3U;   // 1: open water; less: the share of the width posts leave open
+const uint FIELD_PLANES = 4U;
+
+// Sides of a tile, and what lies beyond each (WaterTile.sides: 8 bits per side).
+const uint SIDE_LOW_X = 0U;
+const uint SIDE_HIGH_X = 1U;
+const uint SIDE_LOW_Z = 2U;
+const uint SIDE_HIGH_Z = 3U;
+const uint BEYOND_WALL = 0U;
+const uint BEYOND_SAME_LEVEL = 1U;
+
+// Words of a tile's summary (GpuWaterSummary).
+const uint SUMMARY_WORDS = 16U;
+const uint SUMMARY_WET_CELLS = 0U;
+const uint SUMMARY_NON_FINITE_CELLS = 1U;
+const uint SUMMARY_MINIMUM_SURFACE = 2U;
+const uint SUMMARY_MAXIMUM_SURFACE = 3U;
+const uint SUMMARY_DEPTH_SUM = 4U;
+const uint SUMMARY_MAXIMUM_SPEED = 5U;
+const uint SUMMARY_FIRST_RATE = 6U;
+const uint SUMMARY_MAXIMUM_RATE = 7U;
+const uint SUMMARY_CLAMPED_CELLS = 8U;
+
+// ===================================================================================================== layouts
+// GpuWaterParameters in gpu_water.cpp.
+struct WaterParameters
+{
+    float minimum_x;        // the domain's minimum x and z
+    float minimum_z;
+    float finest_cell_size; // of level 0
+    float gravity;          // downward, positive
+    float update_seconds;   // a water update
+    float dry_depth;        // shallower cells are dry
+    float maximum_speed;    // faster water is slowed to it
+    float default_bed;      // where no bathymetry covers
+    float manning;          // Manning's coefficient
+    float wind_x;           // wind stress over the density
+    float wind_z;
+    uint flux;              // WaterFlux
+    uint finest_cells_x;    // the domain in cells of level 0
+    uint finest_cells_z;
+    uint active_count;      // active tiles
+    uint tiles;             // bindless indices: the tiles' headers (by slot),
+    uint active_tiles;      // the active slots,
+    uint fields;            // the fields,
+    uint summaries;         // the summaries,
+    uint bathymetries;      // the bathymetries' records,
+    uint heights;           // and heights
+    uint reserved[11];
+};
+
+// GpuWaterTile in gpu_water.cpp.
+struct WaterTile
+{
+    uint x;                // the tile's place among those of its level
+    uint z;
+    uint level;            // its cells: finest_cell_size * 2^level
+    uint sides;            // what lies beyond each side (8 bits each)
+    uint neighbors[8];     // two slots per side (the second only beyond a finer side)
+    uint reserved[4];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer GpuWaterParameterBuffer
+{
+    WaterParameters parameters;
+} gpu_water_parameters[];
+
+layout(set = 0, binding = 3, std430) readonly buffer GpuWaterTileBuffer
+{
+    WaterTile tiles[];
+} gpu_water_tiles[];
+
+layout(set = 0, binding = 3, std430) buffer GpuFloatBuffer
+{
+    float values[];
+} gpu_floats[];
+
+layout(push_constant) uniform Push
+{
+    uint parameters; // bindless index of the water's parameters
+    uint source;     // of the state read
+    uint target;     // of the state written
+    uint mode;
+    uint list;       // of a list of tiles or points,
+    uint first;      // its first entry,
+    uint count;      // and how many (points; or the bathymetries laid over the bed)
+    float level;     // a fill's surface
+    float velocity_x;
+    float velocity_z;
+} push;
+
+#define WATER gpu_water_parameters[push.parameters].parameters
+
+// ===================================================================================================== places
+
+// A value's place in a plane (x and z count from the halo's corner).
+uint value_index(uint x, uint z)
+{
+    return z * ROW_VALUES + x;
+}
+
+// The place of a tile's own cell (0 to INTERIOR_CELLS - 1) in a plane.
+uint interior_index(uint cell)
+{
+    return value_index(cell % TILE_CELLS + HALO_CELLS, cell / TILE_CELLS + HALO_CELLS);
+}
+
+uint state_word(uint slot, uint plane, uint value)
+{
+    return (slot * STATE_PLANES + plane) * TILE_VALUES + value;
+}
+
+uint field_word(uint slot, uint plane, uint value)
+{
+    return (slot * FIELD_PLANES + plane) * TILE_VALUES + value;
+}
+
+float cell_size_of(uint level)
+{
+    return WATER.finest_cell_size * float(1U << level);
+}
+
+// ===================================================================================================== water
+
+// The velocity of water of a depth and a momentum (per unit of density and area): zero when dry, bounded where the depth
+// nears the dry depth (Kurganov and Petrova 2007), the momentum over the depth elsewhere.
+vec2 water_velocity(float depth, vec2 momentum, float dry_depth)
+{
+    if (depth <= dry_depth)
+    {
+        return vec2(0.0);
+    }
+    const float floor_depth = 2.0 * dry_depth;
+    precise const float scale = 2.0 * depth / (depth * depth + max(depth * depth, floor_depth * floor_depth));
+    precise const vec2 velocity = momentum * scale;
+    return velocity;
+}
+
+#endif

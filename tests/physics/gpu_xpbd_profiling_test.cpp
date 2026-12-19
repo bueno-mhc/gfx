@@ -69,6 +69,9 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
         GTEST_SKIP() << "the profiler is compiled out in this build (GFX_PROFILER off)";
     }
     gfx::tests::ProfiledScene profiled = scene();
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(*profiled.world, {.domain = {.minimum_x = 50.0F, .size_x = 16.0F, .size_z = 8.0F}, .coarsest_level = 0});
+    water->set_bathymetry({.minimum_x = 50.0F, .spacing = 16.0F, .count_x = 2, .count_z = 2, .heights = {0.0F, 0.5F, 0.0F, 0.5F}});
+    water->fill({.level = 1.0F});
     const gfx::profiler::Trace trace = gfx::tests::trace_steps(profiled, 3, "GPU XPBD");
     const std::vector<std::string> framework = gfx::profiler::missing_stages(trace, gfx::tests::FRAMEWORK_STAGES);
     const std::vector<std::string> backend = gfx::profiler::missing_stages(trace, gpu::stage_coverage());

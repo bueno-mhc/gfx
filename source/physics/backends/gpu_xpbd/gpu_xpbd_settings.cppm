@@ -8,6 +8,7 @@ import gfx.handles;
 import gfx.interface;
 import gfx.physics.enums;
 import gfx.physics.handles;
+import :water;
 
 export namespace gfx::physics::gpu_xpbd
 {
@@ -89,6 +90,12 @@ public:
     /// @brief The world's timeline semaphore and the value its last step signaled: work reading the batch's results waits
     ///        for it.
     [[nodiscard]] virtual auto step_signal() const noexcept -> TimelineSemaphoreWait = 0;
+
+    /// @brief A water that moves with the world's steps until it is destroyed (gpu_xpbd::create_water()). Call between steps.
+    /// @throws PhysicsError if @p description is invalid (every problem named).
+    /// @throws BackendCapabilityError if the device lacks what the water needs beyond the world's (workgroups of
+    ///         WATER_WORKGROUP_SIZE invocations, WATER_STORAGE_BUFFERS free bindless storage buffers).
+    [[nodiscard]] virtual auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> = 0;
 };
 
 /// @brief The backend's own settings (those PhysicsWorldDescription has no place for); worlds made by the factory use

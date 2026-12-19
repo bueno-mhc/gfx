@@ -102,6 +102,14 @@ constexpr std::array STAGES{
     profiler::StageCoverage{"contact velocities by color", FUSED_IN, "velocity iteration", "a scope per iteration, not per color"},
     profiler::StageCoverage{"joint forces and breaking", RECORDED, "joint_forces", {}},
     profiler::StageCoverage{"sleep check", RECORDED, "sleep", {}},
+    profiler::StageCoverage{"phase: water", RECORDED, "GPU XPBD: water", {}},
+    profiler::StageCoverage{"water: uploads", RECORDED, "water uploads", {}},
+    profiler::StageCoverage{"water: tiles started", RECORDED, "water_tiles (activate)", {}},
+    profiler::StageCoverage{"water: bed sampled", RECORDED, "water_tiles (bed)", {}},
+    profiler::StageCoverage{"water: areas filled", RECORDED, "water_tiles (fill)", {}},
+    profiler::StageCoverage{"water: ghost cells", RECORDED, "water_ghosts", {}},
+    profiler::StageCoverage{"water: reconstruction, fluxes, sources", RECORDED, "water_update", {}},
+    profiler::StageCoverage{"water: tiles summarized", RECORDED, "water_summaries", {}},
     profiler::StageCoverage{"phase: events", RECORDED, "GPU XPBD: events", {}},
     profiler::StageCoverage{"touching contacts reported", RECORDED, "contacts_report", {}},
     profiler::StageCoverage{"triggers overlapped", RECORDED, "triggers", {}},
@@ -224,6 +232,19 @@ gpu_world_services(PhysicsWorld& world) noexcept -> GpuWorldServices*
 {
     auto* stepped = dynamic_cast<SteppedWorld*>(&world);
     return stepped != nullptr ? dynamic_cast<GpuWorldServices*>(&stepped->world_backend()) : nullptr;
+}
+
+auto
+create_water(PhysicsWorld& world,
+             const WaterDescription& description) -> std::unique_ptr<Water>
+{
+    GpuWorldServices* services = gpu_world_services(world);
+    if (services == nullptr)
+    {
+        throw_unsupported(world.backend(), "gpu_xpbd::create_water", PhysicsCapability::WATER, "water is simulated by the GPU backend's worlds only",
+                          "make the world with gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD");
+    }
+    return services->create_water(description);
 }
 
 auto

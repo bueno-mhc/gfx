@@ -1,0 +1,145 @@
+#version 460
+// What edits do to tiles (a workgroup per tile of the list, the cells shared by its invocations), by mode:
+//   0 ACTIVATE: the tile starts dry and open, without displacement; its bed is sampled (count bathymetries);
+//   1 BED: its bed is sampled again (the water above it stays: its depth does not change);
+//   2 FILL: the cells whose centers are in a polygon (points list[first], count of them; none: everywhere) are filled to a
+//     surface, at a velocity.
+// The bed of a cell is the mean of its level-0 cells' (each sampled at its center from the last bathymetry covering it,
+// bilinearly, and rounded to BED_QUANTUM), so a cell's bed is the same whichever tile computes it, and a coarse cell's
+// is the mean of the fine ones it covers. Places are computed from whole cell numbers: the same bits in every tile.
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+const uint ACTIVATE = 0U;
+const uint SAMPLE_BED = 1U;
+const uint FILL = 2U;
+
+// GpuBathymetry in gpu_water.cpp: a grid of heights.
+const uint BATHYMETRY_WORDS = 8U;
+
+vec2 cell_center(ivec2 finest_cell)
+{
+    precise const vec2 center = vec2(WATER.minimum_x, WATER.minimum_z) + (vec2(finest_cell) + 0.5) * WATER.finest_cell_size;
+    return center;
+}
+
+// The bathymetry at the center of a level-0 cell.
+float finest_bed(ivec2 finest_cell)
+{
+    const vec2 center = cell_center(finest_cell);
+    float bed = WATER.default_bed;
+    for (int index = int(push.count) - 1; index >= 0; --index)
+    {
+        const uint record = uint(index) * BATHYMETRY_WORDS;
+        const vec2 minimum = uintBitsToFloat(uvec2(gpu_words[WATER.bathymetries].words[record], gpu_words[WATER.bathymetries].words[record + 1U]));
+        const float spacing = uintBitsToFloat(gpu_words[WATER.bathymetries].words[record + 2U]);
+        const ivec2 counts = ivec2(gpu_words[WATER.bathymetries].words[record + 3U], gpu_words[WATER.bathymetries].words[record + 4U]);
+        const uint first = gpu_words[WATER.bathymetries].words[record + 5U];
+        precise const vec2 place = (center - minimum) / spacing;
+        if (any(lessThan(place, vec2(-0.5))) || any(greaterThan(place, vec2(counts) - 0.5)))
+        {
+            continue;
+        }
+        const vec2 inside = clamp(place, vec2(0.0), vec2(counts - 1));
+        const ivec2 low = min(ivec2(inside), max(counts - 2, ivec2(0)));
+        const ivec2 high = min(low + 1, counts - 1);
+        const vec2 share = inside - vec2(low);
+        const float height_00 = gpu_floats[WATER.heights].values[first + uint(low.y * counts.x + low.x)];
+        const float height_10 = gpu_floats[WATER.heights].values[first + uint(low.y * counts.x + high.x)];
+        const float height_01 = gpu_floats[WATER.heights].values[first + uint(high.y * counts.x + low.x)];
+        const float height_11 = gpu_floats[WATER.heights].values[first + uint(high.y * counts.x + high.x)];
+        precise const float interpolated = mix(mix(height_00, height_10, share.x), mix(height_01, height_11, share.x), share.y);
+        bed = interpolated;
+        break;
+    }
+    precise const float rounded = floor(bed / BED_QUANTUM + 0.5) * BED_QUANTUM;
+    return rounded;
+}
+
+// The cell of a level a ghost cell beyond the domain's edge mirrors (others: themselves).
+int mirrored(int cell, int count)
+{
+    return cell < 0 ? -1 - cell : (cell >= count ? 2 * count - 1 - cell : cell);
+}
+
+float bed_of(ivec2 cell, uint level)
+{
+    const ivec2 count = ivec2(WATER.finest_cells_x, WATER.finest_cells_z) >> int(level);
+    const ivec2 inside = ivec2(mirrored(cell.x, count.x), mirrored(cell.y, count.y));
+    const int finer = 1 << int(level);
+    const ivec2 first = inside * finer;
+    precise float sum = 0.0;
+    for (int z = 0; z < finer; ++z)
+    {
+        for (int x = 0; x < finer; ++x)
+        {
+            sum += finest_bed(first + ivec2(x, z));
+        }
+    }
+    precise const float mean = sum / float(finer * finer);
+    return mean;
+}
+
+// Whether a point is inside the polygon of the push constants (crossings of a ray toward +x).
+bool inside_polygon(vec2 point)
+{
+    if (push.count == 0U)
+    {
+        return true;
+    }
+    bool inside = false;
+    for (uint index = 0U; index < push.count; ++index)
+    {
+        const uint next = index + 1U < push.count ? index + 1U : 0U;
+        const vec2 from = vec2(gpu_floats[push.list].values[2U * (push.first + index)], gpu_floats[push.list].values[2U * (push.first + index) + 1U]);
+        const vec2 to = vec2(gpu_floats[push.list].values[2U * (push.first + next)], gpu_floats[push.list].values[2U * (push.first + next) + 1U]);
+        if ((from.y > point.y) != (to.y > point.y) && point.x < from.x + (point.y - from.y) * (to.x - from.x) / (to.y - from.y))
+        {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+void main()
+{
+    const uint slot = push.mode == FILL ? gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x]
+                                        : gpu_words[push.list].words[push.first + gl_WorkGroupID.x];
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const ivec2 origin = ivec2(tile.x, tile.z) * int(TILE_CELLS) - int(HALO_CELLS);
+    if (push.mode == FILL)
+    {
+        const float cell_size = cell_size_of(tile.level);
+        for (uint cell = gl_LocalInvocationIndex; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
+        {
+            const uint value = interior_index(cell);
+            const vec2 place = vec2(origin + ivec2(value % ROW_VALUES, value / ROW_VALUES));
+            precise const vec2 center = vec2(WATER.minimum_x, WATER.minimum_z) + (place + 0.5) * cell_size;
+            if (!inside_polygon(center))
+            {
+                continue;
+            }
+            precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                                      gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+            precise const float depth = max(push.level - bed, 0.0);
+            gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = depth;
+            gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = depth * push.velocity_x;
+            gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = depth * push.velocity_z;
+        }
+        return;
+    }
+    for (uint value = gl_LocalInvocationIndex; value < TILE_VALUES; value += gl_WorkGroupSize.x)
+    {
+        const float bed = bed_of(origin + ivec2(value % ROW_VALUES, value / ROW_VALUES), tile.level);
+        gpu_floats[WATER.fields].values[field_word(slot, BED, value)] = bed;
+        gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] = bed;
+        if (push.mode == ACTIVATE)
+        {
+            gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)] = 0.0;
+            gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)] = 1.0;
+            gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = 0.0;
+            gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = 0.0;
+            gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = 0.0;
+        }
+    }
+}

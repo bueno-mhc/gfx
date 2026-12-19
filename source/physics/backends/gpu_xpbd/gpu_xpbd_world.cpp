@@ -746,6 +746,12 @@ GpuXpbdBackend::~GpuXpbdBackend()
     {
         // A lost device: nothing waits any more.
     }
+
+    // The waters of the world that outlive it hold nothing of its device any more.
+    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    {
+        water->detach();
+    }
 }
 
 auto
@@ -1515,11 +1521,21 @@ GpuXpbdBackend::simulate(float seconds,
     }
     const auto body_count = static_cast<std::uint32_t>(pending.rigid_bodies.size());
     const bool soft_bodies = std::ranges::any_of(pending.soft_bodies, [](const SoftBodyRecord& record) { return record.handle.is_valid(); });
+    const std::uint32_t substeps = std::max(pending.configuration.solver.sub_steps, 1U);
+    std::erase_if(m_waters, [](const std::shared_ptr<GpuWater>& water) { return water->released(); });
+    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    {
+        water->begin_step(seconds / static_cast<float>(substeps), -pending.configuration.gravity.y);
+    }
     if (body_count == 0 && !soft_bodies && m_particle_count == 0)
     {
         // Nothing touches (the list is the backend's to replace: replaces_contacts()).
         m_body_count = 0;
         pending.contacts.clear();
+        if (!m_waters.empty())
+        {
+            step_water_alone(substeps, pending);
+        }
         return;
     }
 
@@ -1527,7 +1543,7 @@ GpuXpbdBackend::simulate(float seconds,
     // without the GPU: every body stays asleep, every pair is carried over, no event (what a step on the GPU would give).
     const bool edited = std::exchange(m_edited, false);
     if (has_all(m_capabilities.optimizations, GpuOptimization::RESTING_STEPS) && m_rested && !edited && !m_layouts_dirty && m_body_count == body_count && m_feed.capacity == 0 &&
-        m_particle_count == 0 && !soft_bodies && std::ranges::none_of(m_triggers, [](const TriggerEntry& trigger) { return trigger.handle.is_valid(); }))
+        m_particle_count == 0 && !soft_bodies && m_waters.empty() && std::ranges::none_of(m_triggers, [](const TriggerEntry& trigger) { return trigger.handle.is_valid(); }))
     {
         PROFILE_SCOPE("GPU XPBD: a resting step");
         if (m_batch.capacity > 0)
@@ -1553,7 +1569,6 @@ GpuXpbdBackend::simulate(float seconds,
 
     // Graphics failures (a lost device, memory exhausted when a buffer grows) become a PhysicsError naming the stage,
     // the graphics error nested.
-    const std::uint32_t substeps = std::max(pending.configuration.solver.sub_steps, 1U);
     std::string_view stage = "recording the step";
     try
     {
@@ -1577,8 +1592,9 @@ GpuXpbdBackend::simulate(float seconds,
         m_substep_seconds = seconds / static_cast<float>(substeps);
 
         // The step, replayed from its start while a buffer or the recorded passes overflowed (each time with room for
-        // what was counted).
+        // what was counted), or while a water got too fast for its updates (with more of them).
         GpuSolverCounts counts{};
+        std::uint32_t overflows = 0;
         for (std::uint32_t attempt = 0;; ++attempt)
         {
             stage = "recording the step";
@@ -1593,12 +1609,15 @@ GpuXpbdBackend::simulate(float seconds,
             run_commands(m_step_commands);
             m_gpu_timer.finish_frame();
             counts = read_counts();
-            if (!m_solver.overflowed(counts))
+            const bool overflowed = m_solver.overflowed(counts);
+            stage = "advancing the water";
+            const bool water_accepted = accept_water();
+            if (!overflowed && water_accepted)
             {
                 break;
             }
             PROFILE_MARKER("GPU XPBD: replay");
-            if (attempt == GPU_XPBD_MAXIMUM_REPLAYS)
+            if (overflowed && overflows++ == GPU_XPBD_MAXIMUM_REPLAYS)
             {
                 throw PhysicsError({.backend = identity(),
                                     .operation = "PhysicsWorld::step",
@@ -1725,6 +1744,10 @@ GpuXpbdBackend::simulate(float seconds,
         }
         m_query_tree_current = m_solver.trigger_capacity() > 0 || m_batch.capacity > 0;
         m_solver.complete_step(counts);
+        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        {
+            water->complete_step();
+        }
         m_lists_changed = false;
         pending.statistics.pairs = counts.candidates;
         pending.statistics.contacts = counts.touching_points + kept_points;
@@ -1739,6 +1762,108 @@ GpuXpbdBackend::simulate(float seconds,
                                              .problem = std::format("the GPU failed while {}: {}", stage, error.what()),
                                              .suggestion = "the world's state is that of the last completed step; a lost device needs a new world"}));
     }
+}
+
+auto
+GpuXpbdBackend::accept_water() -> bool
+{
+    // Every water's figures are read (each may need more updates).
+    bool accepted = true;
+    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    {
+        accepted = water->accept_step() && accepted;
+    }
+    return accepted;
+}
+
+void
+GpuXpbdBackend::step_water_alone(std::uint32_t substeps,
+                                 WorldSnapshot& pending)
+{
+    PROFILE_SCOPE("GPU XPBD: step the water alone");
+    const auto start = std::chrono::steady_clock::now();
+    std::string_view stage = "recording the water's step";
+    try
+    {
+        for (bool replay = false;; replay = true)
+        {
+            stage = "recording the water's step";
+            m_command_pool->reset();
+            {
+                ComputeRecorder recorder{*m_command_buffer};
+                m_gpu_timer.begin_frame(recorder);
+                m_phases.mark(recorder, StepPhase::WATER);
+                for (const std::shared_ptr<GpuWater>& water : m_waters)
+                {
+                    water->record_begin(recorder, replay, m_retired);
+                    for (std::uint32_t substep = 0; substep < substeps; ++substep)
+                    {
+                        water->record_substep(recorder);
+                    }
+                    water->record_end(recorder);
+                }
+                m_phases.end(recorder);
+            }
+            stage = "running the water's step on the GPU";
+            run_commands();
+            m_gpu_timer.finish_frame();
+            stage = "advancing the water";
+            if (accept_water())
+            {
+                break;
+            }
+            PROFILE_MARKER("GPU XPBD: replay");
+        }
+        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        {
+            water->complete_step();
+        }
+        if (m_phases.enabled())
+        {
+            m_phases.read(pending.statistics.phase_seconds);
+        }
+        else
+        {
+            pending.statistics.phase_seconds[phase(StepPhase::WATER)] = seconds_between(start, std::chrono::steady_clock::now());
+        }
+        m_retired.clear();
+        (void)m_device.deleter().collect();
+    }
+    catch (const gfx::Error& error)
+    {
+        std::throw_with_nested(PhysicsError({.backend = identity(),
+                                             .operation = "PhysicsWorld::step",
+                                             .problem = std::format("the GPU failed while {}: {}", stage, error.what()),
+                                             .suggestion = "the world's state is that of the last completed step; a lost device needs a new world"}));
+    }
+}
+
+void
+GpuXpbdBackend::run_between_steps(const std::function<void(ComputeRecorder&)>& record)
+{
+    const std::scoped_lock lock{m_query_mutex};
+    m_query_pool->reset();
+    {
+        ComputeRecorder recorder{*m_query_commands};
+        record(recorder);
+    }
+    run_commands(m_query_commands.get());
+}
+
+auto
+GpuXpbdBackend::create_water(const WaterDescription& description) -> std::unique_ptr<Water>
+{
+    PipelineLibraryScope library{m_pipeline_library.get()};
+    auto water = std::make_shared<GpuWater>(m_device, m_capabilities, description,
+                                            [this](const std::function<void(ComputeRecorder&)>& record) { run_between_steps(record); });
+    library.end();
+    if (m_pipeline_library != nullptr)
+    {
+        m_pipeline_library->save();
+    }
+    water->set_timer(&m_gpu_timer);
+    m_waters.push_back(water);
+    return std::make_unique<Water>(std::move(water));
 }
 
 void
@@ -1940,6 +2065,21 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     const std::uint32_t iterations = std::max(position_iterations, m_soft_bodies.iterations());
     for (std::uint32_t substep = 0; substep < parameters.substeps; ++substep)
     {
+        // The water moves first, over the bodies as the last substep left them.
+        if (!m_waters.empty())
+        {
+            m_phases.mark(recorder, StepPhase::WATER);
+            for (const std::shared_ptr<GpuWater>& water : m_waters)
+            {
+                if (substep == 0)
+                {
+                    water->record_begin(recorder, replay, m_retired);
+                }
+                water->record_substep(recorder);
+            }
+            m_phases.mark(recorder, StepPhase::SOLVER);
+        }
+
         // The bodies' prediction, then the particles' (they may follow a body); each iteration the soft constraints, then
         // the joints and contacts (soft bodies may ask for more iterations than the world's, rigid ones fewer). The soft
         // bodies' passes timed apart.
@@ -1995,6 +2135,15 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     }
     substeps_scope.end();
     PROFILE_SCOPE("GPU XPBD: record the events and readback");
+    if (!m_waters.empty())
+    {
+        m_phases.mark(recorder, StepPhase::WATER);
+        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        {
+            water->record_end(recorder);
+        }
+        m_phases.mark(recorder, StepPhase::SOLVER);
+    }
     m_solver.record_joint_forces(recorder);
     m_solver.record_sleep(recorder);
     m_phases.mark(recorder, StepPhase::EVENTS);

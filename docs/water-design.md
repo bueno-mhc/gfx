@@ -602,3 +602,78 @@ validation (W1 included); each is committed when built and tested, then the next
 
 Filled phase by phase: what was built, the decisions taken without the user, the deviations from §A–§C, the tests and the
 measurements.
+
+### W1 as built (2026-12-19): foundations on one level
+
+**Built.** `Water` (exported partition `:water`, gpu_water.cppm) with its descriptions, `GpuWorldServices::create_water()`
+and the free `gpu_xpbd::create_water(world, description)`; the component `GpuWater` shared by the application's object and
+the world (internal partition `:water_state`, gpu_water.cpp); four passes (`water_tiles`, `water_ghosts`, `water_update`,
+`water_summaries`) and their include `water.glsl`; `StepPhase::WATER`, `WaterFlux`, `PhysicsCapability::WATER` and the
+`WATER_*` constants in enums.cppm; the stages of §A5 of the profiler's design in `stage_coverage()`.
+
+One step of a water:
+
+```mermaid
+flowchart LR
+    edits[edits of the application] --> plan[CPU: updates planned from the last step's rate]
+    plan --> begin[uploads, tiles started, beds sampled, areas filled]
+    begin --> loop
+    subgraph loop [each substep, k times]
+        direction TB
+        ghosts[water_ghosts] --> update[water_update]
+    end
+    loop --> summaries[water_summaries, copied back]
+    summaries --> check{CFL number at most 0.9?}
+    check -->|yes| done[the last state written becomes the step's start]
+    check -->|no| again[the step run again with more updates]
+    again --> loop
+```
+
+**Decisions** (what §A left open, or changed):
+
+1. **Three state buffers take turns** instead of a step-start copy: the step's start is only read, the updates alternate on
+   the other two, so a replay starts again from the first without a copy; the last one written is the next step's start.
+   The same buffers will serve the refinement operators (W3).
+2. **Planes in a few buffers**: a state buffer holds the depth and the two momenta of every tile (3 planes of 36 × 36
+   values), the fields buffer the bed, the raised bed, the displacement and the open share (4 planes). A water uses 11
+   bindless storage buffers, checked when it is created (`WATER_STORAGE_BUFFERS` 24): `GPU_XPBD_STORAGE_BUFFERS` stays 192 —
+   worlds without water need no more than before. Memory: 66 KiB a tile.
+3. **The update is one workgroup per quarter of a tile** (256 invocations, one per cell; 20 × 20 cells gathered in shared
+   memory, 8 KiB): a device without workgroups of 256 refuses water (both GPUs here take 1024 and more).
+4. **Second order in time by Hancock's predictor** (the faces' states moved half an update along the face's axis) rather
+   than two stages: no second pass, no ghost corners. It works on the surface and the velocities, so water at rest stays at
+   rest exactly.
+5. **HLL on the momentum flux less the hydrostatic pressure of one side**, and the velocity along the face carried by the
+   side the water leaves. Both are exact at rest; the second keeps a shear layer sharper than HLL's average (an HLLC contact).
+6. **Heights are rounded to 2⁻¹² m** (`WATER_BED_QUANTUM`, 0.24 mm: beds and fill levels): depth = level − bed and
+   surface = bed + depth are then exact in floats, and a lake at rest is at rest **to the last bit**, not to 1e-6 m.
+7. **Beds are sampled on the GPU** from the uploaded grids (the last one covering a cell wins), at the level-0 cells'
+   centers; a coarse cell's bed is the mean of its fine ones — the same bits whichever tile computes it.
+8. **The CFL number is Δt/cs (|u| + |v| + 2 √(g h))**, both axes together: the sum every face of a cell may take from it in
+   an update. Planned 0.45 with a growth of 1.25; above 0.9 the step is run again. At most 32 updates a substep
+   (`WATER_MAXIMUM_UPDATES`), then a `PhysicsError` naming the remedy.
+9. **The speed limit** `WaterDescription::maximum_speed` (30 m/s): thin sheets down a fall would otherwise set the updates of
+   the whole water.
+10. **The water moves before the bodies in each substep**, over the bodies as the last substep left them (§A8's order).
+11. **A world that holds only water steps the water alone** (no solver pass); a world with water takes no resting step.
+12. `WaterPoint {x, z}` instead of `Vector2` in the API (the plane is x–z: a y there would mislead); `WaterParameters` in the
+    description (the default region's; regions follow in W2); `Water::read_tiles()` reads every cell back, for saves and tests.
+
+**Deviations**: the pool has no coarser or finer tiles yet (W3); the obstacles' planes hold the bed and 1 until W4; the
+`GPU_XPBD_STORAGE_BUFFERS` of §C1 is not raised (decision 2).
+
+**Measured** (tests/physics/gpu_xpbd_water_test.cpp, 11 tests, 10 of them on both GPUs, validation layers on):
+
+| Case | Result |
+|---|---|
+| Lake of 3 m over hills with dry islands, 10 000 updates | every bit unchanged, speed exactly 0 |
+| Dam break on a dry bed (Ritter; 2 m, 0.25 m cells, 2 s) | depth error 0.45 % of the volume (bound 3 %); front 1 cell off where the water is 5 cm deep |
+| Dam break on 0.5 m of water (Stoker, 2.5 s) | depth error 0.31 %; shock within 2 cells, speed behind it within 5 % |
+| Along x and along z | the same errors to the printed digits |
+| Closed basins after the waves came back from the walls | volume kept to 1e-5; a square column's picture symmetric to 1e-6 m |
+| The same steps twice; the same cells as level 0 or as level 2 of a finest cell a quarter as large | the same bits |
+
+The film ahead of the dry front lags Ritter's: 6 cells at 2 cm of depth, 13 at 2 mm (a model of the scheme in double
+precision gives the same numbers, and another slope limiter moves them by one cell: it is a trait of finite volumes at a
+front whose exact depth falls to zero with no slope, and a rough bed holds real fronts back further). The front is therefore
+compared where the water is a fortieth of the reservoir's depth.

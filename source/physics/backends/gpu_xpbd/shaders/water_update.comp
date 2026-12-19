@@ -1,0 +1,261 @@
+#version 460
+// One water update (docs/water-design.md A3): the shallow-water equations over a tile's cells, a quarter of the tile per
+// workgroup, an invocation per cell. The block's cells and two beyond it are gathered in shared memory, then each cell:
+//   1. its and its neighbors' states at their faces: slopes of the surface, the depth and the velocities limited (minmod;
+//      none beside a dry cell), moved half an update ahead along the axis (Hancock's predictor, on the surface and the
+//      velocities: water at rest stays exactly at rest);
+//   2. the fluxes through its four faces: hydrostatic reconstruction (Audusse et al. 2004: the depths above the higher of
+//      the two beds), HLL with Einfeldt's speeds (or Rusanov's), the velocity along the face carried by the side the water
+//      leaves; a face's blocked share (porosity) is a wall;
+//   3. its new depth and momentum, the wind, Manning's friction (semi-implicit), the speed limit.
+// Both cells of a face compute its flux from the same bits by the same operations (precise: no fused multiply-add), so
+// what leaves one enters the other, in one tile or across two.
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+const uint BLOCK_CELLS = TILE_CELLS / 2U;
+const uint SPAN = BLOCK_CELLS + 2U * HALO_CELLS;
+const uint SPAN_VALUES = SPAN * SPAN;
+const uint RUSANOV = 1U; // WaterFlux
+
+// The gathered cells: surface (bed, displacement and depth), depth, velocity along x and z; their open shares.
+shared vec4 cells[SPAN_VALUES];
+shared float open_shares[SPAN_VALUES];
+shared uint fastest; // the block's largest rate (bits: positive floats order as their bits do)
+
+// The water on one side of a face.
+struct FaceState
+{
+    float surface;
+    float depth;
+    float across; // velocity across the face (along the axis)
+    float along;  // velocity along the face
+};
+
+// What passes a face: the mass, the momentum across it as each side sees it (less the hydrostatic pressure of that side's
+// depth above the face), and the momentum along it.
+struct FaceFlux
+{
+    float mass;
+    float across_low;  // for the cell before the face
+    float across_high; // for the cell after it
+    float along;
+};
+
+float minmod(float a, float b)
+{
+    return a * b <= 0.0 ? 0.0 : (abs(a) < abs(b) ? a : b);
+}
+
+// A cell's states at its two faces along an axis (stride: the next cell's place) and its surface's slope (its difference
+// across the cell).
+void face_states(uint place, uint stride, bool along_x, float half_ratio, out FaceState low, out FaceState high, out float surface_slope)
+{
+    const vec4 before = along_x ? cells[place - stride].xyzw : cells[place - stride].xywz;
+    const vec4 here = along_x ? cells[place].xyzw : cells[place].xywz;
+    const vec4 after = along_x ? cells[place + stride].xyzw : cells[place + stride].xywz;
+    precise vec4 slope = vec4(0.0);
+    if (min(here.y, min(before.y, after.y)) > WATER.dry_depth)
+    {
+        precise const vec4 from_before = here - before;
+        precise const vec4 to_after = after - here;
+        slope = vec4(minmod(from_before.x, to_after.x), minmod(from_before.y, to_after.y), minmod(from_before.z, to_after.z),
+                     minmod(from_before.w, to_after.w));
+    }
+    precise const float low_depth = here.y - 0.5 * slope.y;
+    precise const float high_depth = here.y + 0.5 * slope.y;
+    precise const float low_across = here.z - 0.5 * slope.z;
+    precise const float high_across = here.z + 0.5 * slope.z;
+    precise const float rise = -half_ratio * (high_depth * high_across - low_depth * low_across);
+    precise const float across_change = -half_ratio * (here.z * slope.z + WATER.gravity * slope.x);
+    precise const float along_change = -half_ratio * (here.z * slope.w);
+    precise const float low_surface = here.x - 0.5 * slope.x + rise;
+    precise const float high_surface = here.x + 0.5 * slope.x + rise;
+    precise const float low_after = max(low_depth + rise, 0.0);
+    precise const float high_after = max(high_depth + rise, 0.0);
+    precise const float low_across_after = low_across + across_change;
+    precise const float high_across_after = high_across + across_change;
+    precise const float low_along = here.w - 0.5 * slope.w + along_change;
+    precise const float high_along = here.w + 0.5 * slope.w + along_change;
+    low = FaceState(low_surface, low_after, low_across_after, low_along);
+    high = FaceState(high_surface, high_after, high_across_after, high_along);
+    surface_slope = slope.x;
+}
+
+// The flux through the face between two states (low: before the face along the axis).
+FaceFlux face_flux(FaceState low, FaceState high, float open_share)
+{
+    const float g = WATER.gravity;
+    precise const float face_bed = max(low.surface - low.depth, high.surface - high.depth);
+    precise const float low_depth = max(0.0, low.surface - face_bed);
+    precise const float high_depth = max(0.0, high.surface - face_bed);
+    if (low_depth <= 0.0 && high_depth <= 0.0)
+    {
+        return FaceFlux(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // The fastest waves to each side.
+    precise const float low_wave = sqrt(g * low_depth);
+    precise const float high_wave = sqrt(g * high_depth);
+    precise float slowest_speed;
+    precise float fastest_speed;
+    if (high_depth <= 0.0)
+    {
+        slowest_speed = low.across - low_wave;
+        fastest_speed = low.across + 2.0 * low_wave;
+    }
+    else if (low_depth <= 0.0)
+    {
+        slowest_speed = high.across - 2.0 * high_wave;
+        fastest_speed = high.across + high_wave;
+    }
+    else
+    {
+        precise const float low_root = sqrt(low_depth);
+        precise const float high_root = sqrt(high_depth);
+        precise const float mean_speed = (low_root * low.across + high_root * high.across) / (low_root + high_root);
+        precise const float mean_wave = sqrt(0.5 * g * (low_depth + high_depth));
+        slowest_speed = min(low.across - low_wave, mean_speed - mean_wave);
+        fastest_speed = max(high.across + high_wave, mean_speed + mean_wave);
+    }
+    if (WATER.flux == RUSANOV)
+    {
+        fastest_speed = max(abs(low.across) + low_wave, abs(high.across) + high_wave);
+        slowest_speed = -fastest_speed;
+    }
+    slowest_speed = min(slowest_speed, 0.0);
+    fastest_speed = max(fastest_speed, 0.0);
+    precise const float spread = fastest_speed - slowest_speed;
+    if (spread <= 0.0)
+    {
+        return FaceFlux(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // HLL on the mass and the momentum across the face less the pressure g low_depth^2 / 2 (zero at rest, exactly).
+    precise const float low_mass = low_depth * low.across;
+    precise const float high_mass = high_depth * high.across;
+    precise const float pressure_step = 0.5 * g * (high_depth - low_depth) * (high_depth + low_depth);
+    precise const float low_momentum = low_mass * low.across;
+    precise const float high_momentum = high_mass * high.across + pressure_step;
+    precise const float speeds = slowest_speed * fastest_speed;
+    precise const float mass = (fastest_speed * low_mass - slowest_speed * high_mass + speeds * (high_depth - low_depth)) / spread;
+    precise const float across = (fastest_speed * low_momentum - slowest_speed * high_momentum + speeds * (high_mass - low_mass)) / spread;
+    precise const float open_mass = open_share * mass;
+    precise const float across_low = open_share * across;
+    precise const float across_high = open_share * (across - pressure_step);
+    precise const float along = open_mass * (mass >= 0.0 ? low.along : high.along);
+    return FaceFlux(open_mass, across_low, across_high, along);
+}
+
+// What a cell's two faces along an axis change in an update: the depth, the momentum along the axis and the other one.
+vec3 axis_change(uint place, uint stride, bool along_x, float ratio)
+{
+    FaceState before_low;
+    FaceState before_high;
+    FaceState here_low;
+    FaceState here_high;
+    FaceState after_low;
+    FaceState after_high;
+    float before_slope;
+    float slope;
+    float after_slope;
+    const float half_ratio = 0.5 * ratio;
+    face_states(place - stride, stride, along_x, half_ratio, before_low, before_high, before_slope);
+    face_states(place, stride, along_x, half_ratio, here_low, here_high, slope);
+    face_states(place + stride, stride, along_x, half_ratio, after_low, after_high, after_slope);
+    const FaceFlux low = face_flux(before_high, here_low, min(open_shares[place - stride], open_shares[place]));
+    const FaceFlux high = face_flux(here_high, after_low, min(open_shares[place], open_shares[place + stride]));
+    precise const float within = 0.5 * WATER.gravity * (here_low.depth + here_high.depth) * slope;
+    precise const vec3 change = vec3(-ratio * (high.mass - low.mass), -ratio * ((high.across_low - low.across_high) + within), -ratio * (high.along - low.along));
+    return change;
+}
+
+void main()
+{
+    const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x / 4U];
+    const uint quarter = gl_WorkGroupID.x % 4U;
+    const uvec2 corner = uvec2(quarter & 1U, quarter >> 1U) * BLOCK_CELLS;
+    const float dry = WATER.dry_depth;
+
+    // The block's cells and those two beyond its sides.
+    if (gl_LocalInvocationIndex == 0U)
+    {
+        fastest = 0U;
+    }
+    for (uint place = gl_LocalInvocationIndex; place < SPAN_VALUES; place += gl_WorkGroupSize.x)
+    {
+        const uint value = value_index(corner.x + place % SPAN, corner.y + place / SPAN);
+        const float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
+        const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],
+                                   gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)]);
+        precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                                  gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+        precise const float surface = bed + depth;
+        cells[place] = vec4(surface, depth, water_velocity(depth, momentum, dry));
+        open_shares[place] = gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)];
+    }
+    barrier();
+
+    // This cell.
+    const uvec2 cell = uvec2(gl_LocalInvocationIndex % BLOCK_CELLS, gl_LocalInvocationIndex / BLOCK_CELLS);
+    const uint place = (cell.y + HALO_CELLS) * SPAN + cell.x + HALO_CELLS;
+    const vec4 here = cells[place];
+    const float cell_size = cell_size_of(gpu_water_tiles[WATER.tiles].tiles[slot].level);
+    const float seconds = WATER.update_seconds;
+    const float ratio = seconds / cell_size;
+    if (here.y > dry)
+    {
+        const float rate = (abs(here.z) + abs(here.w) + 2.0 * sqrt(WATER.gravity * here.y)) / cell_size;
+        atomicMax(fastest, floatBitsToUint(rate));
+    }
+
+    // The faces' fluxes along both axes.
+    const vec3 change_x = axis_change(place, 1U, true, ratio);
+    const vec3 change_z = axis_change(place, SPAN, false, ratio);
+    precise float depth = here.y + (change_x.x + change_z.x);
+    precise vec2 momentum = here.y * here.zw + vec2(change_x.y + change_z.z, change_x.z + change_z.y);
+    if (depth < 0.0)
+    {
+        // More water left than there was (above half the CFL limit, or rounding): counted when it is more than rounding.
+        if (depth < -1e-6)
+        {
+            atomicAdd(gpu_words[WATER.summaries].words[slot * SUMMARY_WORDS + SUMMARY_CLAMPED_CELLS], 1U);
+        }
+        depth = 0.0;
+    }
+
+    // Wind, friction, the speed limit.
+    if (depth > dry)
+    {
+        momentum += seconds * vec2(WATER.wind_x, WATER.wind_z);
+        vec2 velocity = water_velocity(depth, momentum, dry);
+        const float speed = length(velocity);
+        const float friction = WATER.gravity * WATER.manning * WATER.manning * speed / (depth * pow(depth, 1.0 / 3.0));
+        velocity /= 1.0 + seconds * friction;
+        const float slowed = length(velocity);
+        if (slowed > WATER.maximum_speed)
+        {
+            velocity *= WATER.maximum_speed / slowed;
+        }
+        momentum = depth * velocity;
+    }
+    else
+    {
+        momentum = vec2(0.0);
+    }
+    const uint value = value_index(corner.x + cell.x + HALO_CELLS, corner.y + cell.y + HALO_CELLS);
+    gpu_floats[push.target].values[state_word(slot, DEPTH, value)] = depth;
+    gpu_floats[push.target].values[state_word(slot, MOMENTUM_X, value)] = momentum.x;
+    gpu_floats[push.target].values[state_word(slot, MOMENTUM_Z, value)] = momentum.y;
+
+    // The block's largest rate (velocity and waves over the cell size, both axes) into the tile's summary.
+    barrier();
+    if (gl_LocalInvocationIndex == 0U && fastest != 0U)
+    {
+        if (push.mode == 0U)
+        {
+            atomicMax(gpu_words[WATER.summaries].words[slot * SUMMARY_WORDS + SUMMARY_FIRST_RATE], fastest);
+        }
+        atomicMax(gpu_words[WATER.summaries].words[slot * SUMMARY_WORDS + SUMMARY_MAXIMUM_RATE], fastest);
+    }
+}

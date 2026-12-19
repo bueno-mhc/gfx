@@ -194,6 +194,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_primitives.cppm
                 backends/gpu_xpbd/gpu_bvh.cppm
                 backends/gpu_xpbd/gpu_narrow_phase.cppm
+                backends/gpu_xpbd/gpu_water.cppm
         PRIVATE
             FILE_SET backend_modules TYPE CXX_MODULES
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
@@ -202,6 +203,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_resources.cppm
                 backends/gpu_xpbd/gpu_solver.cppm
                 backends/gpu_xpbd/gpu_soft_bodies.cppm
+                backends/gpu_xpbd/gpu_water_state.cppm
                 backends/gpu_xpbd/gpu_xpbd_backend.cppm
         PRIVATE
             backends/gpu_xpbd/gpu_xpbd.cpp
@@ -213,6 +215,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/gpu_solver.cpp
             backends/gpu_xpbd/gpu_joints.cpp
             backends/gpu_xpbd/gpu_soft_bodies.cpp
+            backends/gpu_xpbd/gpu_water.cpp
             backends/gpu_xpbd/gpu_events.cpp
             backends/gpu_xpbd/gpu_queries.cpp
             backends/gpu_xpbd/gpu_xpbd_world.cpp)
@@ -276,6 +279,10 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/shaders/contacts_report.comp
             backends/gpu_xpbd/shaders/triggers_filter.comp
             backends/gpu_xpbd/shaders/query.comp
+            backends/gpu_xpbd/shaders/water_tiles.comp
+            backends/gpu_xpbd/shaders/water_ghosts.comp
+            backends/gpu_xpbd/shaders/water_update.comp
+            backends/gpu_xpbd/shaders/water_summaries.comp
         INCLUDE_DIRECTORIES backends/gpu_xpbd/shaders)
     gfx_require_decoupled(gfx_physics_gpu_xpbd FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
 endif()

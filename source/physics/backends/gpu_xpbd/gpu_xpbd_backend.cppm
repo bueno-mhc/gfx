@@ -20,6 +20,8 @@ import :settings;
 import :resources;
 import :solver;
 import :soft_bodies;
+import :water;
+import :water_state;
 
 namespace gfx::physics::gpu_xpbd
 {
@@ -453,7 +455,17 @@ private:
     void wait_before_next_step(TimelineSemaphoreHandle semaphore,
                                std::uint64_t value) noexcept override;
     [[nodiscard]] auto step_signal() const noexcept -> TimelineSemaphoreWait override;
+    [[nodiscard]] auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> override;
 
+    /// Records @p record's commands with the queries' command buffer and runs them (between steps), waiting for them.
+    void run_between_steps(const std::function<void(ComputeRecorder&)>& record);
+
+    /// The step of a world that holds water and nothing else the GPU moves.
+    void step_water_alone(std::uint32_t substeps,
+                          WorldSnapshot& pending);
+
+    /// Reads whether every water's updates were short enough (GpuWater::accept_step()); false: the step is run again.
+    [[nodiscard]] auto accept_water() -> bool;
 
     /// Reads the @p reported contacts of the step: the touching pairs and their contacts into @p pending (with last step's
     /// pairs whose bodies all rest: the GPU skipped them), BEGIN and HIT for the pairs that began, END for those that ended.
@@ -587,6 +599,7 @@ private:
     HostBuffer m_batch_template{"query batch template", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     std::optional<TimelineSemaphoreWait> m_next_step_wait{};
     GpuBodyFeedDescription m_feed{}; ///< The body feed (AG5).
+    std::vector<std::shared_ptr<GpuWater>> m_waters{}; ///< Those whose Water lives (dropped at the step after it goes).
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};

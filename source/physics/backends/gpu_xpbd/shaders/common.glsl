@@ -13,7 +13,12 @@
 
 // ===================================================================================================== constants
 // Their values come from the C++ side; the defaults make a forgotten one visible (nothing is simulated, nothing summed).
+// (The water's passes run workgroups of their own size: GPU_XPBD_LOCAL_SIZE defined before this file is included.)
+#ifdef GPU_XPBD_LOCAL_SIZE
+layout(local_size_x = GPU_XPBD_LOCAL_SIZE) in;
+#else
 layout(local_size_x_id = 0) in;
+#endif
 layout(constant_id = 1) const uint BODY_SIMULATED = 0U;
 layout(constant_id = 2) const uint BODY_DYNAMIC = 0U;
 layout(constant_id = 3) const uint BODY_KINEMATIC = 0U;

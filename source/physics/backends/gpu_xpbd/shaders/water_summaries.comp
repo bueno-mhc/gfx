@@ -1,0 +1,71 @@
+#version 460
+// Each active tile's summary at the step's end (a workgroup per tile, four cells per invocation): its wet cells, the range
+// of their surface, the sum of the depths (its volume over a cell's area), the fastest water, the cells that are not
+// finite. The sum is a tree over the invocations: the same order, so the same bits, every time.
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+shared vec4 partial[gl_WorkGroupSize.x];  // the lowest surface, the highest, the fastest speed, the depths' sum
+shared uvec2 counted[gl_WorkGroupSize.x]; // wet cells, cells that are not finite
+
+bool finite(float value)
+{
+    return (floatBitsToUint(value) & 0x7F800000U) != 0x7F800000U;
+}
+
+void main()
+{
+    const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x];
+    const uint index = gl_LocalInvocationIndex;
+    vec4 found = vec4(infinity(), -infinity(), 0.0, 0.0);
+    uvec2 counts = uvec2(0U);
+    for (uint cell = index; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
+    {
+        const uint value = interior_index(cell);
+        const float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
+        const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],
+                                   gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)]);
+        if (!finite(depth) || !finite(momentum.x) || !finite(momentum.y))
+        {
+            ++counts.y;
+            continue;
+        }
+        precise const float sum = found.w + depth;
+        found.w = sum;
+        if (depth > WATER.dry_depth)
+        {
+            precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                                      gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+            precise const float surface = bed + depth;
+            ++counts.x;
+            found.x = min(found.x, surface);
+            found.y = max(found.y, surface);
+            found.z = max(found.z, length(water_velocity(depth, momentum, WATER.dry_depth)));
+        }
+    }
+    partial[index] = found;
+    counted[index] = counts;
+    barrier();
+    for (uint half_size = gl_WorkGroupSize.x / 2U; half_size > 0U; half_size /= 2U)
+    {
+        if (index < half_size)
+        {
+            const vec4 mine = partial[index];
+            const vec4 other = partial[index + half_size];
+            precise const float sum = mine.w + other.w;
+            partial[index] = vec4(min(mine.x, other.x), max(mine.y, other.y), max(mine.z, other.z), sum);
+            counted[index] += counted[index + half_size];
+        }
+        barrier();
+    }
+    if (index == 0U)
+    {
+        const uint first = slot * SUMMARY_WORDS;
+        gpu_words[WATER.summaries].words[first + SUMMARY_WET_CELLS] = counted[0].x;
+        gpu_words[WATER.summaries].words[first + SUMMARY_NON_FINITE_CELLS] = counted[0].y;
+        gpu_words[WATER.summaries].words[first + SUMMARY_MINIMUM_SURFACE] = floatBitsToUint(partial[0].x);
+        gpu_words[WATER.summaries].words[first + SUMMARY_MAXIMUM_SURFACE] = floatBitsToUint(partial[0].y);
+        gpu_words[WATER.summaries].words[first + SUMMARY_DEPTH_SUM] = floatBitsToUint(partial[0].w);
+        gpu_words[WATER.summaries].words[first + SUMMARY_MAXIMUM_SPEED] = floatBitsToUint(partial[0].z);
+    }
+}

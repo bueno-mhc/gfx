@@ -242,6 +242,7 @@ enum class PhysicsCapability : std::uint8_t
     POSED_HEIGHT_FIELDS,           ///< Height fields at a pose other than their body's frame.
     WIDE_JOINT_LIMITS,             ///< Hinge and twist limits beyond the backend's range (Box3D: ±0.99π).
     USER_CONSTRAINTS,              ///< Constraints the application defines (UserConstraint).
+    WATER,                         ///< Rivers and lakes (gpu_xpbd::create_water()).
 };
 
 /// @brief How a rigid body moves.
@@ -497,6 +498,14 @@ enum class StepPhase : std::uint8_t
     SOLVER,       ///< Solving constraints and integrating rigid bodies.
     SOFT_BODIES,  ///< Simulating soft bodies.
     EVENTS,       ///< Gathering events and the state getters show.
+    WATER,        ///< Simulating water (gpu_xpbd::Water; 0 on the other backends).
+};
+
+/// @brief How the GPU backend's water (gpu_xpbd::Water) computes what passes between two cells.
+enum class WaterFlux : std::uint8_t
+{
+    HLL,     ///< Harten, Lax and van Leer's two waves with Einfeldt's speeds.
+    RUSANOV, ///< One wave of the fastest speed both ways: more diffusive (comparisons, debugging).
 };
 
 /// @brief A constraint between soft-body particles.
@@ -847,6 +856,48 @@ inline constexpr std::uint32_t GPU_XPBD_FEED_HEADER_BYTES = 16;
 inline constexpr std::uint32_t GPU_XPBD_FEED_ENTRY_BYTES = 128;
 inline constexpr std::uint32_t GPU_XPBD_FEED_STATE_BYTES = 64;
 
+/// @brief Cells along a side of a tile of the GPU backend's water (gpu_xpbd::Water), whatever its level.
+inline constexpr std::uint32_t WATER_TILE_CELLS = 32;
+
+/// @brief Ghost cells beyond each side of a water tile (what a second-order flux through its last face reads).
+inline constexpr std::uint32_t WATER_HALO_CELLS = 2;
+
+/// @brief Invocations of a workgroup of the water's passes (a quarter of a tile's cells); devices without workgroups this
+///        large cannot run water.
+inline constexpr std::uint32_t WATER_WORKGROUP_SIZE = 256;
+
+/// @brief The coarsest level of a water's tiles at most (cells 2^7 times the finest).
+inline constexpr std::uint32_t WATER_MAXIMUM_LEVEL = 7;
+
+/// @brief Tiles of a water's pool at most (its largest buffer within GPU_XPBD_STORAGE_BUFFER_RANGE).
+inline constexpr std::uint32_t WATER_MAXIMUM_TILES = 6144;
+
+/// @brief Depth, in meters, up to which a water cell is dry by default: its water does not flow.
+inline constexpr float WATER_DEFAULT_DRY_DEPTH = 0.001F;
+
+/// @brief What a water's bed and fills are rounded to, in meters (2^-12): depth = level - bed and back are then exact, so a
+///        lake filled at rest stays at rest to the last bit.
+inline constexpr float WATER_BED_QUANTUM = 1.0F / 4096.0F;
+
+/// @brief The CFL number a water's updates are planned for: the share of a cell the fastest water and waves cross in an
+///        update, summed over both axes (up to one half, no cell gives more water than it has).
+inline constexpr float WATER_PLANNED_CFL = 0.45F;
+
+/// @brief How much faster than in the last step water may get before its plan is too coarse.
+inline constexpr float WATER_CFL_GROWTH = 1.25F;
+
+/// @brief The CFL number above which a step is replayed with more water updates.
+inline constexpr float WATER_MAXIMUM_CFL = 0.9F;
+
+/// @brief Water updates in a substep of the world at most (beyond: PhysicsError; cells far too small for the depth).
+inline constexpr std::uint32_t WATER_MAXIMUM_UPDATES = 32;
+
+/// @brief The density of fresh water, in kg/m³.
+inline constexpr float WATER_DENSITY = 1000.0F;
+
+/// @brief Bindless storage buffers a water needs free in its device's table.
+inline constexpr std::uint32_t WATER_STORAGE_BUFFERS = 24;
+
 } // namespace gfx::physics
 
 export namespace gfx::camera
@@ -1081,6 +1132,7 @@ struct EnumerationTraits<physics::PhysicsCapability>
         EnumeratorName{physics::PhysicsCapability::POSED_HEIGHT_FIELDS, "POSED_HEIGHT_FIELDS"},
         EnumeratorName{physics::PhysicsCapability::WIDE_JOINT_LIMITS, "WIDE_JOINT_LIMITS"},
         EnumeratorName{physics::PhysicsCapability::USER_CONSTRAINTS, "USER_CONSTRAINTS"},
+        EnumeratorName{physics::PhysicsCapability::WATER, "WATER"},
     };
 };
 
@@ -1420,6 +1472,17 @@ struct EnumerationTraits<physics::StepPhase>
         EnumeratorName{physics::StepPhase::SOLVER, "SOLVER"},
         EnumeratorName{physics::StepPhase::SOFT_BODIES, "SOFT_BODIES"},
         EnumeratorName{physics::StepPhase::EVENTS, "EVENTS"},
+        EnumeratorName{physics::StepPhase::WATER, "WATER"},
+    };
+};
+
+template<>
+struct EnumerationTraits<physics::WaterFlux>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{physics::WaterFlux::HLL, "HLL"},
+        EnumeratorName{physics::WaterFlux::RUSANOV, "RUSANOV"},
     };
 };
 
@@ -1630,6 +1693,7 @@ static_assert(verify<physics::ContactEventKind>(), "EnumerationTraits<physics::C
 static_assert(verify<physics::JointEventKind>(), "EnumerationTraits<physics::JointEventKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::SleepEventKind>(), "EnumerationTraits<physics::SleepEventKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::StepPhase>(), "EnumerationTraits<physics::StepPhase>::NAMES is out of sync with the enumeration");
+static_assert(verify<physics::WaterFlux>(), "EnumerationTraits<physics::WaterFlux>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::SoftBodyConstraintKind>(), "EnumerationTraits<physics::SoftBodyConstraintKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::AxisPlane>(), "EnumerationTraits<physics::AxisPlane>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::MotionLock>(), "EnumerationTraits<physics::MotionLock>::NAMES is out of sync with the enumeration");

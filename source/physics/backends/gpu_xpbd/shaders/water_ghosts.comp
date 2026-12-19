@@ -1,0 +1,48 @@
+#version 460
+// The ghost cells of the active tiles (a workgroup per tile, an invocation per cell of the two layers beyond each side),
+// before each update: copied from the neighbor's cells; beyond the domain's edge, the tile's own cells mirrored, the
+// momentum across the edge reversed (no water crosses it: the two states of the edge's face are mirror images).
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+void main()
+{
+    const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x];
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const uint index = gl_LocalInvocationIndex;
+    const uint layers = TILE_CELLS * HALO_CELLS;
+    const uint side = index / layers;
+    if (side > SIDE_HIGH_Z)
+    {
+        return;
+    }
+    const uint along = index % TILE_CELLS + HALO_CELLS;
+    const uint layer = (index % layers) / TILE_CELLS; // 0: beside the edge
+
+    // The ghost cell, the cell it mirrors, and the one it copies in a neighbor of the same level.
+    const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
+    const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
+    const uint first = HALO_CELLS;
+    const uint last = HALO_CELLS + TILE_CELLS - 1U;
+    const uint ghost = high ? last + 1U + layer : first - 1U - layer;
+    const uint mirrored = high ? last - layer : first + layer;
+    const uint copied = high ? first + layer : last - layer;
+    const uint ghost_value = across_x ? value_index(ghost, along) : value_index(along, ghost);
+
+    const uint beyond = (tile.sides >> (8U * side)) & 0xFFU;
+    uint from_slot = slot;
+    uint from_value = across_x ? value_index(mirrored, along) : value_index(along, mirrored);
+    float across = -1.0;
+    if (beyond == BEYOND_SAME_LEVEL)
+    {
+        from_slot = tile.neighbors[2U * side];
+        from_value = across_x ? value_index(copied, along) : value_index(along, copied);
+        across = 1.0;
+    }
+    const float depth = gpu_floats[push.source].values[state_word(from_slot, DEPTH, from_value)];
+    const float momentum_x = gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_X, from_value)];
+    const float momentum_z = gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_Z, from_value)];
+    gpu_floats[push.source].values[state_word(slot, DEPTH, ghost_value)] = depth;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, ghost_value)] = across_x ? across * momentum_x : momentum_x;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, ghost_value)] = across_x ? momentum_z : across * momentum_z;
+}
