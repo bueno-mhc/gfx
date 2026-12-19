@@ -1,0 +1,604 @@
+# gfx physics: shallow water on the GPU, coupled to GPU XPBD — architecture, decisions and plan
+
+Status: **accepted 2026-12-19: every answer of §D as recommended.** The user, the same day: "Always accept everything as
+recommended. After each step, commit the changes and proceed. Do not wait for user input. Register every important decision
+and diagram if necessary." So the phases W1–W8 run through one after another, each committed when built and tested; the
+decisions taken without the user and the deviations from this document are recorded in each phase's "as built" section
+(§E).
+
+The request (2026-12-17): a real-time **shallow-water simulator** for rivers and lakes, entirely in compute passes of the
+GPU XPBD backend: depth-averaged finite volumes on a **block quadtree** whose resolution follows potential colliders (not the
+camera); static geometry that borders or pierces the surface (baked bathymetry, rasterized obstacles, sub-grid porosity and
+form drag, flood-aware tile lifetime); river flow maps, lakes, inflow/outflow, weirs; **two-way coupling** with XPBD rigid
+bodies (buoyancy, drag, added mass, displacement and wakes); render data; **debug views** behind independent toggles that
+never change the simulation; a test scene; GPU timings within 2 ms for about 50 finest tiles and 50 bodies.
+
+This document follows the shape of [gpu-xpbd-design.md](gpu-xpbd-design.md): §0 where the request meets the code, §A the
+architecture and decisions, §B the plan, §C the API as proposed, §D questions.
+
+---
+
+## 0. Where the request meets the existing project
+
+| # | Request | Situation in the code | Recommendation |
+|---|---|---|---|
+| 1 | "Extend the GPU XPBD engine", "a subsystem of the physics engine" | The physics interface (`gfx.physics.interface`) is backend-agnostic: every backend implements it or throws. GPU-only features of GPU XPBD are reached through **`gpu_world_services(world)`** (`GpuWorldServices`: query batches, body feed), never through `PhysicsWorld` | **A water object made by the GPU world's services** (`GpuWorldServices::create_water()`), in the `gfx.physics.gpu_xpbd` module (exported partition `:water`). Box3D and the reference backend have no GPU: `create_water()` does not exist for them, and `gpu_xpbd::create_water(PhysicsWorld&, …)` throws `BackendCapabilityError` naming the world's backend. The physics interface is unchanged except one `StepPhase` (row 26). |
+| 2 | "Reuse the body representation: positions, orientations, velocities, inverse mass, shape parameters" | GPU XPBD keeps bodies by slot as arrays (center of mass with the inverse mass in w, orientation, velocities with damping in w, inertias, flags); **shapes are not on bodies**: a body owns colliders (`GpuCollider`, 80 bytes: pose about the center of mass, shape index, flags, filter, material), shapes sit in the narrow phase's shape table | **The water works per collider** (shape, pose, filter) and sums per body. A body of several colliders (a compound of colliders, a ragdoll part) gets each collider's buoyancy and drag. |
+| 3 | "A force/torque accumulator buffer written by the water and consumed by the XPBD solve" | `body_forces`/`body_torques` are **cleared when a step starts**, filled by the CPU's edits (patches) and the body feed, and added by **every substep's** `xpbd_integrate` | **Two arrays of the water's own** (`water_forces`, `water_torques`), rewritten by the water's coupling pass **each substep** and added by `xpbd_integrate` (one more read there). The step's forces stay the application's. Positions are never touched by the water. |
+| 4 | "A static collider buffer, same layout, tagged `STATIC`, with `[y_min, y_max]`" | The world already holds **static and kinematic colliders** (moving and static lists, a static tree rebuilt only when it changes, a box per collider instance each step) | **No second buffer**: the water reads the world's colliders, filtered by a layer mask (`WaterDescription::obstacle_layers`). Static colliders are rasterized when they or the surface classification change; **kinematic colliders are the request's "moving static colliders"**, rasterized every step. Vertical extents come from each shape's column intervals (§A6), finer than a box. |
+| 5 | "Fixed-timestep scheduler" | The world's step (`step()`, `begin_step()`/`wait_step()` asynchronous), substeps from `SolverDescription::sub_steps` (default 4 at 60 Hz: 4.17 ms) | The water advances **inside the world's substeps** (k ≥ 1 water updates per XPBD substep, §A4), so coupling forces change every substep. |
+| 6 | "No CPU readbacks per frame" | GPU XPBD **reads back once per step by design** (G0 §0 row 7: the interface's getters, events and contacts need it) | **No readback of the water's own**: its per-tile summaries (a few words per tile), statistics and query answers ride the step's existing copy. Nothing waits that did not already. |
+| 7 | 2D `R32F`/`RG32F` textures (or texture-backed buffers) | The GPU backend uses bindless **storage buffers** only (G0: nothing in a step is image-shaped); its arrays grow through `GpuArray` | **Storage buffers in a tile pool** (structure of arrays: one array per field, tiles at fixed slots, halos included, §A2) — the "texture-backed buffers" the request allows. A height texture for the renderer is the renderer's choice (§A9). |
+| 8 | `modeMask` (R8) per tile: LAKE / RIVER / DRY / BOUNDARY | Regions in a real scene do not follow tile edges | **A region index per cell** (8 bits, packed with the cell's flags) into a table of regions (mode, flow, friction, relaxation time, wind); boundaries are segments with their own records; DRY and INACTIVE are **tile states** the LOD manager owns, not authored modes. |
+| 9 | Momentum equation `∇·(φ h u⊗u + ½ g h² I)` and "face flux × min(φ_L, φ_R)" | With φ on the convective flux only, or on the whole flux, a lake at rest over varying φ is **not** at rest (the pressure fluxes of a cell's faces no longer cancel) | **Porosity as partial walls** (§A3): a face's open share min(φ_L, φ_R) carries the Riemann flux, its blocked share acts as a wall on each side (pressure ½ g h*² of that side, no mass). Conservative, well-balanced at any φ, and the conveyance drops by exactly the open share. φ is a conveyance porosity (the water's storage is not reduced: posts and fences hold no volume worth tracking). |
+| 10 | "No-slip wall condition on the wet faces" | A depth-averaged inviscid model has no boundary layer; a finite-volume wall is reflective (no normal flux), i.e. free-slip | **Walls are reflective**, and "no-slip" becomes a **sidewall friction** source on wet cells beside solid faces (Manning on the wetted wall height), so flow slows along banks and rock faces. |
+| 11 | "Boundary cells sample the coarser neighbor by averaging the two adjacent coarse cells; the coarse side applies a flux correction" | That describes the coarse–fine interface backwards: a fine ghost cell lies inside **one** coarse cell; a coarse ghost cell covers **four** fine cells | **Fine ghosts from the coarse cell with a limited slope of η** (lake at rest kept), **coarse ghosts as the average of four fine cells**, and **refluxing**: the coarse face's flux is replaced by the sum of the two fine fluxes, so mass is conserved to rounding (Berger–Colella). 2:1 balance as requested; the "wall that opens" shortcut is not needed. |
+| 12 | Substep count from a global CFL pass on the GPU | The command buffer is recorded on the CPU before the GPU knows the step's wave speeds | **One time step for every level** (no per-level subcycling), **k water updates per XPBD substep**: k planned from the last step's CFL with margin; the GPU checks the hard limit and a step that breaks it is **replayed** with more (the solver's overflow replay, G5). At the defaults k = 1 almost always (§A4). |
+| 13 | Quadtree "GPU-side tile selection, CPU-side pool management only for allocation" | GPU XPBD keeps an **exact CPU mirror** of every body, read back each step, and knows every collider on the CPU | **LOD decisions on the CPU** from the mirror (positions and velocities: predicted influence), the colliders, the regions and **per-tile summaries** the GPU writes (wet, shoreline, piercing obstacle, η range) that ride the step's readback; **the GPU does the data work** (activation, refinement, coarsening, ghosts). Deterministic slot assignment, no GPU allocator, a fast body entering an inactive tile activates it at the next step. |
+| 14 | Body → water: "a volume source/sink pushing water out of the volume the body occupies (conserving mass)" | A mass source/sink needs a matching sink elsewhere to conserve mass, and moves the surface the buoyancy then reads | **The body as a moving bed raise of its submerged thickness d** (§A8): the pressure term sees the surface e + h + d, mass (h) is never added or removed, water flows out from under the body and back as it moves — waves and wakes for free. Buoyancy reads the total surface e + h + d (the undisturbed level near a body), so Archimedes holds. |
+| 15 | "Momentum source imparting the body's velocity to the displaced water" | — | **The reaction of the drag** the body received: −F_drag/ρ spread over the body's footprint cells. Body and water exchange momentum exactly (Newton's third law), and the request's "do not double-count the current" holds. |
+| 16 | "Added mass: scale the body's inverse mass by the submerged fraction" | Contacts, joints and the CPU mirror use each body's inverse mass; changing it on the GPU would make contacts see a heavier body and the mirror disagree with the GPU | **Added mass through the water force**: the force written makes the body accelerate under gravity plus water forces as a body of mass m + m_added would (F' = m (F + m g)/(m + m_a) − m g; the same for torques), while contacts see its true mass. |
+| 17 | Submerged volume "analytically from the shape and local water level" | The local surface under a large body is not a plane | **Exact clip against the local plane** (fitted to the surface at the collider's footprint) for colliders up to two cells across; **column quadrature** (each cell's water column against the shape's vertical interval) for larger ones, whose error shrinks with their size (§A8). |
+| 18 | Shapes: sphere, capsule, box, convex | GPU XPBD shapes: sphere, capsule, cylinder, cone, box (+ radius), hull (+ radius), triangle mesh, height field, compound | **Every convex kind** (rounded boxes and hulls by their margin) and **compounds through their children**; triangle meshes and height fields on moving bodies get no buoyancy (listed in the statistics). |
+| 19 | Atomics for body splatting ("atomic adds or a per-tile reduction") | GPU XPBD guarantees **bit-identical** results for identical inputs (no floating-point atomics anywhere) | **Gathers, never scatters**: per-tile lists of overlapping colliders (count, scan, write, sorted by slot), each cell sums its colliders in that order; each collider sums its cells in order. Bit-identical, as the rest of the backend. |
+| 20 | `dt_sub ≤ CFL · min(cs / (|u| + √(g h)))` with the world's gravity | The world's gravity is a vector (default (0, −9.81, 0)); y is up | **g = −gravity.y**; the water is horizontal in x and z. A gravity with horizontal components moves bodies as before; the water ignores those components (documented). |
+| 21 | Workgroup = T×T (1024) | GPU XPBD requires 16 KiB of shared memory and 64-invocation workgroups for its own passes | **Tiles of 32 × 32 cells, 2-cell halos, workgroups of 256** (each invocation 2 × 2 cells); the update keeps h, hu, hv of a tile and its halo in shared memory (36 × 36 × 3 × 4 B = 15.2 KiB, within the 16 KiB the backend already requires). |
+| 22 | "Minimal renderer hooks", "the renderer consumes h and u" | gfx has **no renderer library**: renderers are the examples' modules (`SceneRenderer`, `MeshRenderer`, `ClusterRenderer`, `LineRenderer`) | **The water writes render data** (per active tile: surface heights, normals, flow, foam inputs; a draw list; waterfall curtains) into buffers the application reads by bindless index, with a GLSL include describing them; **the test scene's renderer draws them** (§A9). |
+| 23 | Debug toggles "UI flags, console variables or an ImGui-style panel — match the engine" | The open world's convention: a panel section "Debug views" in gfx.ui + `--views <names>`; enumerations have `to_string`/`from_string` | **`WaterDebugView` (a 64-bit bitmask enumeration)**, `Water::set_debug_view(view, on)`; names through `from_string` (console-style toggling by name); the test scene's panel and `--views` (§A10). |
+| 24 | `setDebugToggle(name, bool)` and independent toggles, "all off → no dispatch" | — | As requested; **heatmaps are shown one at a time** (the first enabled one in the enumeration's order, the panel a radio group); lines, arrows, markers and readouts combine freely. Passes of a heatmap not shown are not dispatched. |
+| 25 | `queryHeight(x, z)`, `queryVelocity(x, z)` asynchronous or GPU-side | The AG3 **query batch** (requests written by GPU passes or the CPU, answered at the step's end, no CPU work) | **A water query batch** in the same form (`WaterQueryBatchDescription`), plus **`Water::request_samples(points)`** for CPU code: answered with the next step's readback (a ticket, `samples(ticket)`). |
+| 26 | Water timings in the engine's profiling | Step statistics have one time per `StepPhase` (EDITS … EVENTS); the backend times phases (`PhaseTimer`) and passes (`PassTimer`) on a `GpuTimer`; `gpu_xpbd::stage_coverage()` lists every pass | **`StepPhase::WATER`** (other backends report 0), passes under "GPU XPBD: water …", stage coverage extended. |
+| 27 | The equations, names `setBathymetry`, `setMaterialParams(cd, n, wind, C_form)`, `C_form`, `n`, `modeMask` | Project rules: full words, `snake_case` functions, `SCREAMING_SNAKE_CASE` enumerators and constants **in `source/physics/enums.cppm` only**, no names that are platform macros | `set_bathymetry`, `add_region`/`update_region` with `manning_coefficient`, `form_drag_coefficient`, `wind`; body drag and added-mass coefficients per collider (`set_collider_water_parameters`). New enumerations and constants in `source/physics/enums.cppm` (§C1). |
+| 28 | Conservation "within 0.1 % per step" at seams | — | **To rounding**: every face flux is added to one side and subtracted from the other with the same bits, refluxing makes coarse–fine faces match. Tested: drift ≤ 1e-6 of the total per 1000 steps in float32 (§B). |
+| 29 | Layered SWE, overhangs, caves, pressurized flow | — | **Not built** (as the request says). Obstacles touching the surface without reaching the bed are approximated (§A6: they narrow the conveyance, they do not pressurize the flow below). |
+| 30 | "Code for everything", a test scene, deliverables | Project rules: step by step; compiled and tested on both GPUs (RTX 5060 Laptop, Intel UHD) in Debug and Release before each report; Doxygen on public interfaces | **Phases W1–W8** (§B). The test scene is a new example program `gfx_water_example` beside the physics sandbox (§B W7). |
+
+---
+
+## A. Architecture and design decisions
+
+### A1. Where it lives and what it reads
+
+The water is a component of the GPU XPBD backend, like its soft bodies: it owns its GPU arrays, records its passes into
+the world's step, reads the world's bodies and colliders, and writes the forces the world's integration adds. It lives in
+the `gfx.physics.gpu_xpbd` module (internal partitions; the public API in the exported partition `:water`), so the GLSL
+records it shares with the backend (`Collider`, shape table, step parameters) stay private, as they are today.
+
+```mermaid
+flowchart LR
+    subgraph application [Application]
+        code[game code]
+        renderer[renderer]
+    end
+    subgraph water [Water object]
+        edits[edits queue]
+        lod[LOD manager on the CPU]
+        passes[water passes]
+    end
+    subgraph world [GPU XPBD world]
+        step[record_step]
+        mirror[CPU mirror of bodies]
+        colliders[colliders and shapes]
+        readback[step readback]
+    end
+    code -->|bathymetry, regions, boundaries, debug views| edits
+    edits --> lod
+    mirror --> lod
+    colliders --> lod
+    readback -->|tile summaries, statistics, samples| lod
+    lod -->|tile commands| passes
+    step -->|step start, each substep| passes
+    passes -->|water forces and torques| step
+    passes -->|render data, debug lines| renderer
+```
+
+- **Creation**: `GpuWorldServices::create_water(WaterDescription)` → `std::unique_ptr<Water>` (RAII; destroying it detaches
+  it from the world at the next step and frees its arrays then). Several water objects per world are allowed (separate
+  domains: a lake far from a river); each is simulated and coupled on its own.
+- **Edits** (bathymetry, regions, boundaries, fills, parameters, debug views) can be called **any time** and take effect at
+  the next step's start, as the physics interface's edits do (a mutex-protected queue; `Water` is thread-safe for edits and
+  reads of the last step's results).
+- **Hooks into the step** (gpu_xpbd_world.cpp `record_step()`): at the step's start (after the patches and the body feed):
+  the water's uploads, tile commands, obstacle rasterization, body–tile lists, CFL check; in each substep **before
+  `xpbd_integrate`**: the water's k updates and the coupling; after the substeps: render data, debug data, summaries and
+  statistics into the readback. A replayed step (solver overflow) restores the water's state from its step-start copy.
+- **Decoupling** unchanged: graphics enters only through this backend's target, as today.
+
+### A2. Domain, tiles and storage
+
+- **Domain**: a rectangle in x and z (`WaterDescription::domain`), the **finest cell size** `cs0` (default 0.25 m), the
+  **coarsest level** `L_max` (default 4: 4 m cells). A tile at level L covers 32 × 32 cells of `cs0 · 2^L`; the domain is a
+  grid of coarsest tiles (the quadtree's roots), each subdivided by the LOD manager down to level 0.
+- **Pool**: `maximum_tiles` slots (default 1024), allocated at creation, never per frame. Per slot, one array per field,
+  each tile 36 × 36 values (32 + 2 × 2 halo):
+  - state: `h`, `hu`, `hv` (float), and their **step-start copies** (replays, refinement sources);
+  - bed: `b` (the bathymetry averaged to the tile's level), `e` (the effective bed: b raised by bed-reaching obstacles,
+    §A6), `d` (bodies' displacement, §A8), `φ` (porosity), a packed word (region index 8 bits, cell flags 8 bits: solid,
+    porous, suspended obstacle, sponge, inflow, outflow, weir faces);
+  - per tile: a 64-byte header (origin, level, state, neighbor slots per side — up to two finer ones —, the tile's region
+    span) and a 64-byte **summary** written each step (wet cells, shoreline, piercing obstacle, η minimum and maximum, the
+    largest speed and wave speed, mass, wet cells on each border).
+  - flux registers for coarse–fine faces (per side, 32 fine faces × 3 values).
+  About 50 KiB per slot: 1024 tiles ≈ 52 MiB. Debug and render buffers are separate and exist only while used.
+- **Bathymetry source**: the application's height map (`set_bathymetry`: a grid of heights at any spacing, any part of
+  the domain), kept on the CPU and averaged into a tile's `b` when the tile is activated or refined, and into active tiles
+  when it changes. A helper **`bake_bathymetry(world, area, spacing, layers)`** samples the world's own static terrain
+  (height fields, meshes) with downward rays, so the water's bed and the colliders agree (§D10).
+
+### A3. The numerical scheme
+
+Depth-averaged shallow-water equations, conservative form, porosity as partial walls (§0 row 9):
+
+```
+∂h/∂t     + ∇·(h u)                    = 0                       (mass: never a source)
+∂(h u)/∂t + ∇·(h u ⊗ u + ½ g h² I)     = − g h ∇(e + d) + S_relax + S_friction + S_form + S_wall + S_wind + S_bodies
+```
+
+Discretized per tile with finite volumes, one fused kernel per tile per water update:
+
+1. **Reconstruction** (MUSCL, minmod, on η = e + d + h, u, v; first order next to dry cells and at coarse–fine faces when
+   the limiter asks): left/right states at each face.
+2. **Hydrostatic reconstruction** (Audusse et al. 2004) with the bed e + d: face depths h* = max(0, η − max(z_L, z_R)),
+   which keeps a lake at rest **exactly** at rest over any bed (the request's 10 000-step test) and keeps depths
+   non-negative.
+3. **Riemann flux**: **HLL** (wave speeds from Einfeldt's estimates); Rusanov kept as a debug option. A face's flux is
+   φ_face · F_HLL + (1 − φ_face) · F_wall(side), φ_face = min(φ_L, φ_R), F_wall = (0, ½ g h*² n) on each side.
+4. **Update**: h, hu, hv from the faces' fluxes and the bed term's hydrostatic correction; then the **sources** in the same
+   kernel: river relaxation (h/τ)(u_target − u), wind stress, form drag, sidewall friction, the bodies' drag reaction; then
+   **Manning friction semi-implicit** (u ← u / (1 + Δt g n² |u| / h^{4/3}): no stiffness at small depths).
+5. **Wetting and drying**: h < h_dry (default 1 mm) is dry (velocity 0, momentum renormalized from the clamped depth);
+   velocities desingularized (Kurganov–Petrova: u = 2h(hu)/(h² + max(h², ε²))). Positivity holds at CFL ≤ ½ with the
+   hydrostatic reconstruction; the planned CFL is 0.45 (§A4).
+6. **Boundaries**: walls (domain edges, solid cells) reflective; inflow segments (discharge Q or level + velocity), outflow
+   segments (level, or free); a **sponge** band at open boundaries relaxes h and hu toward the prescribed state over its
+   width (no reflections from a hard cut).
+
+A tile's boundary faces are computed by both tiles from identical halo values — same bits on both sides — so the flux each
+tile applies matches its neighbor's.
+
+### A4. Time stepping and the CFL condition
+
+- **One time step for all levels**: coarse tiles take the fine tiles' Δt (no subcycling): conservation across levels is then
+  a matter of matching fluxes, not of time interpolation, and coarse tiles are few.
+- **k water updates per XPBD substep** (h = Δt_step / S). Δt_water = h / k. The CFL number of the step is
+  max(|u| + √(g h)) · Δt_water / cs over every active cell (a reduction into the summaries).
+- **Planning on the CPU**: k = the smallest count keeping the **last** step's CFL ≤ 0.45 with 25 % growth margin; the GPU
+  computes this step's value; above the **hard limit 0.9** the step is **replayed** with a larger k (as the solver's overflow
+  replay, G5; the water's state and the bodies are restored). Wave speeds change smoothly, so a replay is rare.
+- **Defaults**: at 60 Hz with 4 substeps (h = 4.17 ms) and 0.25 m cells, CFL 0.45 allows |u| + √(g h) ≤ 27 m/s — 70 m of
+  depth at rest, or a 15 m/s waterfall lip over 2 m: **k = 1 in practice**.
+
+### A5. The adaptive quadtree
+
+- **Levels and balance**: tiles from level 0 (cs0) to L_max; neighbors differ by one level at most (2:1), enforced on the
+  CPU after every change.
+- **Refinement triggers** (each tile's need = the finest level any trigger asks for):
+  1. a dynamic body's box, grown by its speed × the look-ahead (`lod_look_ahead`, 0.5 s) and `influence_cells` (k = 8 cells
+     of level 0), from the CPU mirror;
+  2. a kinematic obstacle's box, grown the same way;
+  3. the **shoreline band and piercing obstacles** (§2.3 of the request): tiles whose summary reports wet/dry transitions or
+     an obstacle crossing the surface are **forced to `shoreline_level`** (default 0, as the request asks) and never
+     coarsened below it;
+  4. regions flagged high detail (channels, weirs, waterfall bases, inlets and outlets): `WaterRegionDescription::level`.
+- **Coarsening** after `coarsen_delay` (1 s) without any trigger (hysteresis); the LOD update runs every `lod_interval`
+  steps (8), **body triggers every step** (a fast body refines ahead of itself in time).
+- **Operators** (GPU, from the step-start copies):
+  - **refine** (one tile → four): η reconstructed with a limited slope, h_child = max(η_child − e_child, 0), then scaled so the
+    children hold the parent's volume exactly; velocity from the parent (momentum scaled the same way);
+  - **coarsen** (four → one): h and hu averaged (exact), b averaged;
+  - since shorelines and piercing obstacles stay at `shoreline_level`, a coarse tile is wholly wet or wholly dry, where
+    both operators keep a lake at rest.
+- **Ghost cells** (each update, before the fused kernel): same level copied; coarse → fine by the limited slope of η
+  (h = max(η − e, 0), velocity from the coarse cell); fine → coarse by averaging four fine cells.
+- **Refluxing** after the update: each coarse cell beside finer tiles is corrected by the difference between its own face
+  flux and the sum of the two fine fluxes (written by the fine tiles into the flux registers).
+- **Activation and tile lifetime** (§2.5 of the request): a tile is **INACTIVE** only when it is dry, no collider within the
+  water's layers intersects the **flood envelope** over it, and no finer tile's influence reaches it. The flood envelope is
+  max(current η, the authored maximum stage: `set_flood_stage` per region or as a height map). An inactive tile **beside a
+  tile whose border cells are wet**, with a bed below their surface, is activated at the next step (a flood front moves
+  0.7 m in an 8-step LOD period at 5 m/s, against a 8 m tile at level 0). A tile dry because a rock stands above the water
+  keeps its obstacle in the envelope and stays active.
+
+### A6. Static geometry and obstacles
+
+**Column intervals.** For a collider and a vertical line (a cell's center or sub-sample), the shape gives the interval
+[y_bottom, y_top] where the line is inside it — analytic for every convex kind (sphere, capsule, cylinder, cone, box, hull
+by its face planes, rounded kinds by their margin), compounds by their children. This one routine serves the obstacles,
+the bodies' displacement and the large bodies' buoyancy.
+
+**Classification** of a collider at a column with bed b and surface η (re-evaluated at every LOD update and whenever a
+static collider changes; kinematic ones every step):
+
+```mermaid
+flowchart TB
+    start[collider's interval at a column] --> reach{bottom within clearance of the bed?}
+    reach -->|yes| wide{covers the cell's center?}
+    wide -->|yes| raise[effective bed raised to its top]
+    wide -->|no: narrower than a cell| porous[porosity and form drag]
+    reach -->|no| above{bottom above the surface?}
+    above -->|yes| ignore[ignored: a bridge deck]
+    above -->|no| suspended[conveyance narrowed by the share of the column it blocks, form drag]
+```
+
+- **Bed raise** (piers, rocks, walls): e = max(b, top). A rock above the surface makes its cells dry and solid (the
+  hydrostatic reconstruction blocks the faces); a submerged rock makes the water shallower, flow passes over it. The **same
+  rule** splits a channel around a rock, keeps a pier in the flow, and lets a flood overtop the rock without any
+  reclassification. h is never changed by a raise: a rock appearing in water lifts the water above it, which then drains
+  (mass conserved).
+- **Porosity** (posts, thin blades, fences): φ = 1 − the blocked share of the cell's width, from the collider's horizontal
+  extent at the column's mid-depth (its support in ±x and ±z, clipped to the cell; the larger of the two shares), summed
+  over colliders, clamped to [φ_minimum = 0.05, 1]; plus the request's form drag
+  S_form = −½ C_form φ (1 − φ) |u| u / cs. Cleared to 1 before each rasterization.
+- **Suspended obstacles** (a deck dipping into a flood, a log fixed above the bed): the column's open share
+  1 − (min(top, η) − bottom)/h multiplies φ, plus form drag. The flow below is not pressurized (out of scope, §0 row 29).
+- **Above the surface**: ignored. A deck that floods starts narrowing the flow at the next classification.
+- **Forced refinement**: a tile where an obstacle crosses the surface is a shoreline tile (§A5 trigger 3): a rock piercing
+  the surface in a coarse tile refines it.
+- **What is baked and what is rasterized**: terrain and permanent beds are bathymetry (the application's height map or
+  `bake_bathymetry`); obstacles are the world's static and kinematic colliders in `obstacle_layers` (rocks that may break,
+  props moved in an editor). A collider removed from the world disappears from the next rasterization.
+
+### A7. Rivers, lakes, boundaries and weirs
+
+- **Regions** (`add_region`): an area (a polygon in x, z), a mode, and parameters: Manning coefficient, wind stress, form
+  drag coefficient, relaxation time τ, the finest level wanted. Cells take the last region containing their center; the
+  default region is a lake with the description's parameters.
+- **LAKE**: gravity, bathymetry, friction, optional wind stress (small, for ripples).
+- **RIVER**: the target velocity from a **flow map** (a grid of 2D vectors over the region, sampled bilinearly) applied as
+  the relaxation (h/τ)(u_target − u); **without a flow map**, the target is seeded along the downhill direction of the
+  smoothed surface, scaled to the speed a Manning-uniform flow would have there (gravity-driven rivers).
+- **Inflow and outflow** (`add_boundary`): a segment on a domain edge or inside it (a spring, a drain), with a discharge or a
+  level (and velocity), and a sponge width.
+- **Weirs**: SWE with hydrostatic reconstruction already resolve transcritical flow over a step; faces marked **WEIR** (by a
+  boundary record along the crest) use the critical-flow discharge q = C_weir · √g · H^{3/2} (H the head above the crest)
+  where the drop is steeper than the grid resolves. The falling sheet is visual only (§A9).
+
+### A8. Coupling with XPBD bodies
+
+Per XPBD substep, before `xpbd_integrate`, from the bodies' poses at the substep's start:
+
+1. **Body–tile lists** (once per step, from boxes grown by the step's motion): for each tile, the colliders over it
+   (count, scan, write; sorted by slot). Colliders over inactive tiles have activated them already (§A5).
+2. **Displacement** (`water_bodies`, per tile): each cell's d = the colliders' submerged thickness there, summed in slot
+   order: large colliders by their column interval at the cell's center clipped to the surface; small ones (≤ 2 cells
+   across) by their analytic submerged volume spread over the four nearest cells with bilinear weights (Σ d · A = V_sub).
+3. **Water updates** (k times): the bed term sees e + d, so water leaves the space a body enters and returns behind it.
+4. **Coupling** (`water_couple`, per collider): the surface S = e + h + d around it (the undisturbed level next to a body),
+   then:
+   - **submerged volume and centroid**: small colliders exactly, clipped by the plane fitted to S at their footprint
+     (spherical caps; capsules as a cylinder and two caps; boxes and hulls clipped polyhedra; cylinders and cones by their
+     analytic segments); large colliders by column quadrature over the cells they cover (volume, centroid);
+   - **buoyancy** ρ g V_sub, up, at the centroid (the righting torque);
+   - **drag** −½ ρ C_d A_proj |u_rel| u_rel with u_rel = v_body(centroid) − u_water (the cells' velocity under the
+     submerged part, area-weighted), A_proj = the shape's projected area along u_rel × the submerged fraction; **integrated
+     over the substep** for its linearized coefficient (the relative velocity decays, never reverses: light bodies in fast
+     water stay stable); angular drag from the columns' relative velocities (large colliders) or a rotational coefficient
+     (small);
+   - **added mass** m_a = C_a ρ V_sub (C_a per shape kind: sphere 0.5, others 0.5–1, overridable) through the force (§0 row
+     16);
+   - writes the body's `water_forces`/`water_torques` (summed over its colliders in slot order) and the **drag reaction**
+     per footprint cell for the next substep's update (§0 row 15).
+5. **Sleep**: a sleeping body whose water force changes by more than the world's sleep thresholds would allow is woken (the
+   coupling pass sets the wake flag); a body resting afloat in still water may sleep.
+6. **Current carry**: nothing but the drag against u_water — a body in a river drifts at the speed drag and its inertia
+   give it (the request's test 3).
+
+Particles (cloth, soft bodies) are not coupled in this plan (a follow-up: their spheres are colliders already).
+
+### A9. Render data
+
+Written at the step's end into **two alternating copies** (the renderer reads the last complete one while the next step
+writes the other; its index and the step's timeline value come with the step's signal):
+
+- per active tile: 33 × 33 vertices: the surface height (average of the wet cells around the vertex; under the bed where
+  dry), the normal (from η's differences, octahedral), the velocity (half floats), depth, Froude number, a shoreline value
+  (distance to the nearest dry cell or piercing obstacle, in cells, capped);
+- a draw list (instances = tiles with origin, level, slot) and its count for an indirect draw of a shared 32 × 32 grid mesh;
+  vertices of a fine tile's edge beside a coarser tile are snapped onto the coarse edge (no cracks);
+- **waterfall curtains**: one instance per weir face or bed drop with flow over it (position, width, height, flow speed) for
+  a visual sheet that never feeds back;
+- a GLSL include `gfx/physics/water.glsl` describing the layouts (as `gfx/assets/geometry.glsl` does for virtual geometry).
+
+The test scene draws the surface (finest available level, normals from the simulation — ripples are the simulation's — a
+flow-map texture scrolled by u in two phases, foam where Fr is high or the water is shallow near shore, the contact band at
+piercing obstacles), the curtains, and the debug overlays. Reflections and refraction: a flat color with a Fresnel term.
+
+### A10. Debug views
+
+- **`WaterDebugView`** (64-bit bitmask; the request's 26 toggles, §C1) and a **master switch** (`set_debug_enabled`): off →
+  no debug pass is recorded, no debug buffer exists. Names through `from_string` ("QUADTREE", "VELOCITY", …).
+- **CPU layers** (from the LOD manager, no GPU work): quadtree, LOD levels (tile fills), seams, refinement triggers, tile
+  activity, flood envelope — `gfx::physics::DebugLines` and tile quads the renderer draws.
+- **GPU layers**: per-cell scalars written by one pass into a heatmap buffer (h, η, Froude, wet/dry, CFL, porosity, form
+  drag, obstacle classes, body sources, well-balanced residual, non-finite cells), drawn on the surface with a palette;
+  **one heatmap at a time** (§0 row 24); line layers (velocity arrows, boundary markers, forces on bodies, submerged volumes,
+  vertical-overlap markers, seam flux imbalance) written into a GPU line buffer with an indirect count.
+- **Readouts** (CFL, Δt_water, k, mass and its change, seam imbalance, well-balanced residual, per-body submerged fraction
+  and added mass): reductions into a statistics block **copied with the step's readback** — `Water::statistics()` and
+  `Water::body_statistics()` show the last step, no extra wait.
+- **Never changes the simulation**: debug passes read the state and write only debug buffers; a test runs the acceptance
+  scenes with every view on and off and compares the state's bytes (request §9.12).
+
+### A11. Queries
+
+- **`WaterQueryBatchDescription`** (as `GpuQueryBatchDescription`): requests (x, z) in a buffer the application's passes
+  or CPU write, answered at the step's end into a result buffer (η, h, u, v, region, flags), no CPU work.
+- **`Water::request_samples(points) → ticket`**, answered with the next step's readback (`samples(ticket)`), for gameplay
+  code on the CPU (a fishing float, a footstep splash).
+
+### A12. One step, its passes
+
+```mermaid
+flowchart LR
+    subgraph start [Step start]
+        direction TB
+        cpu[CPU: edits, LOD update, k planned]
+        up[uploads: bathymetry, regions, tile commands]
+        tiles[water_tiles: activate, refine, coarsen]
+        raster[water_obstacles: effective bed, porosity]
+        lists[water_lists: colliders over tiles]
+        cpu --> up --> tiles --> raster --> lists
+    end
+    subgraph sub [Each XPBD substep]
+        direction TB
+        disp[water_bodies: displacement]
+        subgraph upd [k times]
+            direction TB
+            ghosts[water_ghosts]
+            update[water_update: fluxes, sources, friction]
+            reflux[water_reflux]
+            ghosts --> update --> reflux
+        end
+        couple[water_couple: forces, torques, reactions]
+        integrate[xpbd_integrate and the solver]
+        disp --> upd --> couple --> integrate
+    end
+    subgraph finish [Step end]
+        direction TB
+        summary[water_summaries, statistics, CFL check]
+        render[water_render]
+        debug[water_debug when enabled]
+        copy[readback copy]
+        summary --> render --> debug --> copy
+    end
+    start --> sub --> finish
+```
+
+About 6 dispatches at the step's start (rasterization only when it is due), 5 + 3k per substep, 3–4 at the end: about 40
+dispatches a step with 4 substeps and k = 1, each over the active tiles only.
+
+### A13. Determinism
+
+The backend's guarantee extends to the water: identical inputs give **bit-identical** water states, forces and statistics on
+the same device, driver and variant set. No floating-point atomics; gathers in slot order; reductions as fixed trees; tile
+slots assigned by the CPU in a deterministic order; debug views write only their own buffers. Tested: every scene twice,
+byte for byte, and with debug views on and off.
+
+### A14. Threading, edits, errors, RAII
+
+- Edits and queries from any thread; edits applied at the next step's start; results of the last step after `wait_step()`
+  (or the world's handshake), as the physics interface does.
+- Errors: descriptions checked at the call (`PhysicsError` naming every problem); a capacity exceeded at run time (tiles,
+  lists) is reported in the statistics and the LOD manager **coarsens the farthest triggers first** rather than failing;
+  creating water on a non-GPU world → `BackendCapabilityError` naming the backend; device limits (shared memory, storage
+  buffers: the water needs about 30 more bindless storage buffers, `GPU_XPBD_STORAGE_BUFFERS` 192 → 224) checked at creation.
+- RAII: `Water` owns its arrays (deferred destruction through the device deleter); destroying the world first leaves the
+  `Water` inert (its calls throw, as other objects of a destroyed world do).
+
+### A15. Performance budget (estimate, to be measured in W7)
+
+50 finest tiles = 51 200 cells, plus coarse tiles (≈ 50 more). The fused update reads 36² × 3 floats per tile and does about
+300 floating-point operations per cell: ≈ 15 MFLOP and 1.5 MB per update — tens of microseconds on the RTX 5060 Laptop. The
+cost is in dispatches and barriers (≈ 40 a step, 5–15 µs each on NVIDIA, 10–40 µs on Intel UHD): **0.4–0.8 ms on the RTX
+5060, 1.5–3 ms on Intel UHD** estimated. The 2 ms target is held on the RTX 5060 Laptop (the "mid-range GPU"); the Intel UHD
+is measured and reported (§D17). Render data and debug views are timed apart.
+
+### A16. Modules, files, naming
+
+- `source/physics/backends/gpu_xpbd/`: `gpu_water.cppm` (exported partition `:water`: `Water`, descriptions, statistics),
+  `gpu_water_state.cppm` (internal: arrays, pipelines, tile pool), `gpu_water.cpp` (object, edits, step hooks),
+  `gpu_water_lod.cpp` (quadtree, triggers, balance, commands), `gpu_water_obstacles.cpp`, `gpu_water_coupling.cpp`,
+  `gpu_water_render.cpp`, `gpu_water_debug.cpp`; shaders `water.glsl` (layouts, reconstruction, fluxes), `water_columns.glsl`
+  (column intervals, submerged volumes), `water_tiles.comp`, `water_obstacles.comp`, `water_lists.comp`, `water_bodies.comp`,
+  `water_ghosts.comp`, `water_update.comp`, `water_reflux.comp`, `water_couple.comp`, `water_summaries.comp`,
+  `water_render.comp`, `water_debug.comp`, `water_query.comp`; the include `shaders/include/gfx/physics/water.glsl`.
+- `xpbd_integrate.comp` adds the water forces (the only change to an existing pass, a no-op without water).
+- Enumerations and constants in `source/physics/enums.cppm` (§C1); `StepPhase::WATER`.
+
+---
+
+## B. Plan
+
+Each phase is built, tested in Debug and Release on both GPUs (RTX 5060 Laptop, Intel UHD) with validation layers, reported
+and validated before the next (or run through, §D18).
+
+| Phase | Content | Checked by |
+|---|---|---|
+| **W1 Foundations, one level** | enumerations and constants, `:water` partition, `create_water`, tile pool, bathymetry upload, all tiles at one level over the domain, ghosts, the fused update (HLL, hydrostatic reconstruction, MUSCL, wet/dry, semi-implicit Manning), walls, CFL plan + replay, summaries and statistics through the readback, `StepPhase::WATER`, timings | **lake at rest** 10 000 steps over a bumpy bed with dry islands (η unchanged to 1e-6 m, velocities < 1e-6 m/s); **dam break** on a dry bed against Ritter's solution and on a wet bed against Stoker's (L1 depth error < 3 % at 0.25 m cells, front position within 2 cells); mass to rounding; bit-identical twice |
+| **W2 Rivers, lakes, boundaries** | regions, flow maps and relaxation, gravity-seeded rivers, wind, inflow/outflow segments with sponges, weir faces | a channel with a given discharge reaches a steady state (outflow = inflow within 1 %, the outlet level held); weir discharge against the formula; a wave leaving through a sponge reflects < 5 % of its height |
+| **W3 Adaptive quadtree** | LOD manager on the CPU (triggers, hysteresis, 2:1 balance, tile commands), refine/coarsen operators, ghosts across levels, refluxing, activation/deactivation, flood envelope | lake at rest across levels and while tiles refine and coarsen; seams conserve mass to rounding (request §9.5); a dam break crossing a seam against the one-level result; a moving trigger refines ahead of itself without a mass change; a flood front activates dry tiles before it reaches them (§9.10) |
+| **W4 Static obstacles** | column intervals of every convex kind, obstacle rasterization (bed raise, porosity, suspended), form drag, sidewall friction, forced refinement, re-rasterization on flooding, kinematic obstacles | **rock** splitting a river: refinement, acceleration around it, a wake, no flux through it, mass conserved (§9.8); **bridge**: deck above the water changes nothing (bitwise), piers give their form drag (§9.9); **flood over a rock** (§9.10); **fence** of posts narrower than a cell: conveyance reduced by the open share within 5 %, no refinement (§9.11) |
+| **W5 Coupling** | the step hooks, body–tile lists, displacement, submerged volumes (exact small, columns large), buoyancy, drag integrated over the substep, angular drag, added mass, drag reaction, wake, sleep, water forces in `xpbd_integrate` | spheres of density 0.5 float half submerged (volume within 1 %) and of 2.0 sink; a tilted box rights itself; a box in the W2 channel drifts at the speed drag and inertia predict (§9.3, §9.4); momentum exchanged body ↔ water to rounding; 60 s of bodies dropped at shorelines and in rivers without NaN or tunneling (§9.6); both solver modes |
+| **W6 Render data, debug views, queries** | render data (two copies), curtains, the GLSL include; every debug view (CPU and GPU layers), master switch, readouts through the readback; the water query batch and CPU samples; profiler stage coverage | every toggle alone and all together; all off records no debug pass (command statistics); **bit-identical state with every view on and off** (§9.12); queries against the readback's cells |
+| **W7 Test scene and performance** | `gfx_water_example` (beside the physics sandbox: lake, river with inlet and outlet, protruding and submerged rocks, bridge with piers, a fence of thin posts, a weir with its curtain, floating and sinking bodies, shooting and dragging bodies, the panel's every toggle, `--views`, `--script` checks, CTest on both platforms, launch configurations Debug and Release); measurements with GPU timestamps | the script's checks under CTest; the §8 budget on the RTX 5060 Laptop (≤ 2 ms: 50 finest tiles, 50 bodies, 300 static colliders), Intel UHD reported; the tuning constants of the acceptance tests documented |
+| **W8 Documentation** | README section "Water on the GPU" (snippet compiled and run), architecture.md section with diagrams, PERFORMANCE.md section, this document "as built" | snippets compiled, diagrams rendered in Mermaid 10.9.1 and 11.4.1 |
+
+The request's acceptance criteria and where each is checked: 1 lake at rest — W1 (and W3 across levels); 2 dam break — W1;
+3 river and drifting box — W2, W5; 4 buoyancy — W5; 5 LOD without mass spikes — W3; 6 coupling stability — W5; 7 performance
+— W7; 8 rock — W4; 9 bridge — W4; 10 flood reactivation — W3, W4; 11 porosity — W4; 12 debug toggles — W6.
+
+---
+
+## C. The API as proposed (for validation, not final code)
+
+### C1. `source/physics/enums.cppm` (additions)
+
+```cpp
+enum class StepPhase : std::uint8_t { EDITS, BROAD_PHASE, NARROW_PHASE, SOLVER, SOFT_BODIES, EVENTS, WATER };
+
+enum class WaterRegionMode : std::uint8_t { LAKE, RIVER };
+enum class WaterBoundaryKind : std::uint8_t { INFLOW_DISCHARGE, INFLOW_LEVEL, OUTFLOW_LEVEL, OUTFLOW_FREE, WEIR };
+enum class WaterFlux : std::uint8_t { HLL, RUSANOV };
+enum class WaterTileState : std::uint8_t { INACTIVE, ACTIVE, REFINING, COARSENING };
+enum class WaterObstacleClass : std::uint8_t { NONE, BED_RAISE, POROUS, SUSPENDED, ABOVE };
+enum class WaterDebugView : std::uint64_t
+{
+    NONE = 0,
+    QUADTREE = 1ULL << 0, LOD_LEVELS = 1ULL << 1, LOD_SEAMS = 1ULL << 2, LOD_REFINEMENT_TRIGGERS = 1ULL << 3,
+    TILE_ACTIVITY = 1ULL << 4, OBSTACLE_FLAGS = 1ULL << 5, POROSITY = 1ULL << 6, FORM_DRAG = 1ULL << 7,
+    VERTICAL_OVERLAP = 1ULL << 8, FLOOD_ENVELOPE = 1ULL << 9, HEIGHT = 1ULL << 10, SURFACE = 1ULL << 11,
+    VELOCITY = 1ULL << 12, FROUDE = 1ULL << 13, WET_DRY = 1ULL << 14, BOUNDARY_CONDITIONS = 1ULL << 15, CFL = 1ULL << 16,
+    BUOYANCY_FORCES = 1ULL << 17, SUBMERGED_VOLUME = 1ULL << 18, BODY_SOURCES = 1ULL << 19, ADDED_MASS = 1ULL << 20,
+    MASS_CONSERVATION = 1ULL << 21, LEVEL_SEAM_FLUX = 1ULL << 22, WELL_BALANCED_RESIDUAL = 1ULL << 23,
+    NAN_OVERLAY = 1ULL << 24,
+};
+
+inline constexpr std::uint32_t WATER_TILE_CELLS = 32;          // cells along a tile's side
+inline constexpr std::uint32_t WATER_HALO_CELLS = 2;           // ghost cells along each side
+inline constexpr std::uint32_t WATER_MAXIMUM_LEVELS = 8;
+inline constexpr float WATER_DEFAULT_DRY_DEPTH = 0.001F;       // h_dry, meters
+inline constexpr float WATER_PLANNED_CFL = 0.45F;
+inline constexpr float WATER_MAXIMUM_CFL = 0.9F;               // above: the step is replayed
+inline constexpr float WATER_MINIMUM_POROSITY = 0.05F;
+inline constexpr float WATER_DENSITY = 1000.0F;                // kg/m³
+inline constexpr std::uint32_t GPU_XPBD_STORAGE_BUFFERS = 224; // was 192
+```
+
+### C2. `gfx.physics.gpu_xpbd` — the water object
+
+```cpp
+struct WaterDomain { float minimum_x = 0, minimum_z = 0, size_x = 0, size_z = 0; };
+
+struct WaterDescription
+{
+    WaterDomain domain{};
+    float finest_cell_size = 0.25F;          // cs0
+    std::uint32_t coarsest_level = 4;        // L_max
+    std::uint32_t shoreline_level = 0;       // the level shorelines and piercing obstacles are forced to
+    std::uint32_t maximum_tiles = 1024;      // the pool
+    std::uint32_t influence_cells = 8;       // k: refinement around bodies, in finest cells
+    float lod_look_ahead = 0.5F;             // seconds of a body's motion refined ahead
+    std::uint32_t lod_interval = 8;          // steps between LOD updates (bodies: every step)
+    float coarsen_delay = 1.0F;              // seconds without a trigger before coarsening
+    LayerMask obstacle_layers = LayerMask::ALL;   // static and kinematic colliders that are obstacles
+    LayerMask body_layers = LayerMask::ALL;       // dynamic colliders coupled with the water
+    float density = WATER_DENSITY;
+    float buoyancy_scale = 1.0F;
+    float dry_depth = WATER_DEFAULT_DRY_DEPTH;
+    WaterFlux flux = WaterFlux::HLL;
+    WaterRegionParameters lake{};            // the default region's parameters
+    std::string debug_name{};
+};
+
+struct WaterRegionParameters
+{
+    float manning_coefficient = 0.03F;       // n, s/m^(1/3)
+    float form_drag_coefficient = 1.0F;      // C_form
+    Vector2 wind_stress{};                   // N/m², along x and z
+    float relaxation_time = 0.5F;            // τ, rivers
+};
+
+class Water
+{
+public:
+    void set_bathymetry(const Bathymetry& heights);              // a grid over part of the domain
+    void set_flood_stage(const Bathymetry& stage);               // the flood envelope's authored maximum
+    auto add_region(const WaterRegionDescription& region) -> WaterRegionHandle;
+    void update_region(WaterRegionHandle region, const WaterRegionDescription& description);
+    void remove_region(WaterRegionHandle region);
+    auto add_boundary(const WaterBoundaryDescription& boundary) -> WaterBoundaryHandle;
+    void remove_boundary(WaterBoundaryHandle boundary);
+    void fill(const WaterFillDescription& fill);                 // set a level over an area (initial lakes)
+    void set_collider_water_parameters(ColliderHandle collider, const ColliderWaterParameters& parameters);
+    void set_query_batch(const WaterQueryBatchDescription& batch);
+    [[nodiscard]] auto request_samples(std::span<const Vector2> points) -> WaterSampleTicket;
+    [[nodiscard]] auto samples(WaterSampleTicket ticket) const -> std::optional<std::span<const WaterSample>>;
+    void set_debug_enabled(bool enabled);
+    void set_debug_view(WaterDebugView view, bool enabled);
+    [[nodiscard]] auto statistics() const -> WaterStatistics;            // the last step's
+    [[nodiscard]] auto body_statistics() const -> std::span<const WaterBodyStatistics>;
+    [[nodiscard]] auto render_data() const -> WaterRenderData;           // buffers, copy index, timeline value
+    [[nodiscard]] auto debug_lines() const -> const DebugLines&;         // the CPU layers
+    [[nodiscard]] auto debug_data() const -> WaterDebugData;             // the GPU layers' buffers
+};
+
+// GpuWorldServices gains:
+[[nodiscard]] virtual auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> = 0;
+// and gfx.physics.gpu_xpbd a free function that refuses other backends:
+[[nodiscard]] auto create_water(PhysicsWorld& world, const WaterDescription& description) -> std::unique_ptr<Water>;
+```
+
+### C3. Usage (application code)
+
+```cpp
+auto world = gpu_xpbd::create_physics_world(world_description, device);
+auto water = gpu_xpbd::create_water(*world, {.domain = {.minimum_x = -256, .minimum_z = -256, .size_x = 512, .size_z = 512},
+                                             .obstacle_layers = ROCKS | PROPS,
+                                             .debug_name = "valley"});
+water->set_bathymetry(gpu_xpbd::bake_bathymetry(*world, {-256, -256, 512, 512}, 0.25F, TERRAIN));
+water->add_region({.mode = WaterRegionMode::RIVER, .area = river_banks, .flow_map = river_flow});
+water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {-250, 10}, .second = {-250, 30}, .discharge = 40});
+water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {250, -5}, .second = {250, 15}, .level = 1.5F});
+water->fill({.area = lake_shore, .level = 3.0F});
+for (;;)
+{
+    world->step(1.0F / 60.0F);
+    const WaterStatistics statistics = water->statistics(); // mass, CFL, tiles, timings: the last step's
+    // ... draw water->render_data() after waiting for its timeline value
+}
+```
+
+---
+
+## D. Questions
+
+Each has a recommendation; "as recommended" answers them all.
+
+**Answered 2026-12-19: every question as recommended**, and for question 18 the user went further: no phase waits for a
+validation (W1 included); each is committed when built and tested, then the next starts.
+
+1. **Where it lives**: a water object of the GPU world (`GpuWorldServices::create_water()`, in `gfx.physics.gpu_xpbd`),
+   rather than (b) a separate target over a public "step extension" interface exposing the backend's GPU layouts, or (c) a
+   world object of the backend-agnostic interface that Box3D and the reference backend refuse (§0 row 1)? *Recommended: the
+   GPU world's object.*
+2. **Storage**: a tile pool of storage buffers (SoA, halos inside) instead of textures (§0 row 7, §A2)? *Recommended: yes.*
+3. **Time stepping**: one Δt for every level, k water updates per XPBD substep planned from the last step's CFL, the step
+   replayed above the hard limit (§0 row 12, §A4)? *Recommended: yes.*
+4. **LOD decisions on the CPU** (the body mirror, the colliders, per-tile summaries riding the step's readback), the GPU
+   doing the data work — instead of tile selection on the GPU (§0 row 13, §A5)? *Recommended: CPU.*
+5. **Bodies → water as a moving bed raise of their submerged thickness** (mass exactly conserved, waves and wakes from the
+   pressure), and the drag's reaction as the momentum source — instead of a mass source/sink (§0 rows 14–15, §A8)?
+   *Recommended: yes.*
+6. **Buoyancy**: exact clip against the local plane for colliders up to two cells across, column quadrature for larger ones
+   (§0 row 17)? *Recommended: yes.*
+7. **Added mass through the water force** (contacts see the true mass, the CPU mirror stays exact) rather than a scaled
+   inverse mass (§0 row 16)? *Recommended: through the force.*
+8. **Obstacles**: the world's static and kinematic colliders in a layer mask (no second collider buffer); bed-reaching
+   ones raise the effective bed (one rule for piercing and submerged rocks and floods over them), thin ones become porosity,
+   suspended ones narrow the conveyance (§0 row 4, §A6)? *Recommended: yes.*
+9. **Porosity as partial walls** (well-balanced, conservative; conveyance only, no storage porosity) and **sidewall friction
+   for "no-slip"** (§0 rows 9–10)? *Recommended: yes.*
+10. **Bathymetry**: the application's height map plus `bake_bathymetry()` sampling the world's static terrain colliders
+    (§A2)? *Recommended: both.*
+11. **Shorelines at the finest level** as the request asks (`shoreline_level` = 0 by default), knowing a large lake's whole
+    shoreline then refines (perimeter / 8 m tiles: a 500 m lake ≈ 200 tiles, past the 50-tile budget)? Or a coarser default
+    shoreline level away from bodies? *Recommended: level 0 by default as requested, the setting documented with its cost.*
+12. **Debug heatmaps shown one at a time**, lines/markers/readouts combined freely (§0 row 24)? *Recommended: yes.*
+13. **Determinism**: bit-identical like the rest of the backend (gathers, no float atomics; §A13)? *Recommended: yes.*
+14. **`StepPhase::WATER`** added to the physics interface's enumeration (other backends report 0; §0 row 26)?
+    *Recommended: yes.*
+15. **Edits** callable any time, applied at the next step (as the interface's edits) rather than "between steps only" (as
+    the body feed)? *Recommended: any time.*
+16. **Particles** (cloth, soft bodies) not coupled in this plan, a follow-up after W8 (§A8)? *Recommended: yes.*
+17. **Performance target** held on the RTX 5060 Laptop (the request's mid-range GPU), Intel UHD measured and reported but not
+    held to 2 ms (§A15)? *Recommended: yes.*
+18. **Process**: validate this design, then W1 (the scheme everything else stands on); then run W2–W8 through, each built,
+    tested on both GPUs in Debug and Release, committed and pushed (as the asset manager was) — or validate every phase (the
+    project's default rule)? *Recommended: validate W1, then run through.*
+
+---
+
+## E. As built
+
+Filled phase by phase: what was built, the decisions taken without the user, the deviations from §A–§C, the tests and the
+measurements.
