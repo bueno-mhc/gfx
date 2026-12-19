@@ -1,0 +1,145 @@
+#version 460
+// What the regions and the boundaries make of a tile's cells (a workgroup per tile of the list), when one changed or the
+// tile starts (docs/water-design.md A7): each cell's region (the last whose area holds the cell's center), the velocity its
+// flow map gives there, the boundary acting on it and how (BOUNDARY_SHARE), and the weirs its faces toward +x and +z
+// cross. Ghost cells beyond the domain's edge name the boundary lying on it there. Everything follows from whole cell
+// places and the segments: two tiles agree on the cells they share.
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+// A river's flow map at a point: bilinear, held beyond its grid.
+vec2 flow_velocity(WaterRegion region, vec2 point)
+{
+    const ivec2 counts = ivec2(region.flow_count_x, region.flow_count_z);
+    const vec2 place = clamp((point - vec2(region.flow_minimum_x, region.flow_minimum_z)) / region.flow_spacing, vec2(0.0), vec2(counts - 1));
+    const ivec2 low = min(ivec2(place), max(counts - 2, ivec2(0)));
+    const ivec2 high = min(low + 1, counts - 1);
+    const vec2 share = place - vec2(low);
+    const vec2 velocity_00 = gpu_points[WATER.points].points[region.first_velocity + uint(low.y * counts.x + low.x)];
+    const vec2 velocity_10 = gpu_points[WATER.points].points[region.first_velocity + uint(low.y * counts.x + high.x)];
+    const vec2 velocity_01 = gpu_points[WATER.points].points[region.first_velocity + uint(high.y * counts.x + low.x)];
+    const vec2 velocity_11 = gpu_points[WATER.points].points[region.first_velocity + uint(high.y * counts.x + high.x)];
+    return mix(mix(velocity_00, velocity_10, share.x), mix(velocity_01, velocity_11, share.x), share.y);
+}
+
+// The share of a segment inside a cell (its low sides included, its high ones not: the cells of a level share it out).
+float share_in_cell(vec2 first, vec2 second, vec2 minimum, vec2 maximum)
+{
+    const vec2 along = second - first;
+    float enters = 0.0;
+    float leaves = 1.0;
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        if (along[axis] == 0.0)
+        {
+            if (first[axis] < minimum[axis] || first[axis] >= maximum[axis])
+            {
+                return 0.0;
+            }
+            continue;
+        }
+        const float at_minimum = (minimum[axis] - first[axis]) / along[axis];
+        const float at_maximum = (maximum[axis] - first[axis]) / along[axis];
+        enters = max(enters, min(at_minimum, at_maximum));
+        leaves = min(leaves, max(at_minimum, at_maximum));
+    }
+    return max(leaves - enters, 0.0);
+}
+
+float distance_to_segment(vec2 point, vec2 first, vec2 second, float inverse_length)
+{
+    const vec2 along = second - first;
+    const float share = clamp(dot(point - first, along) * inverse_length * inverse_length, 0.0, 1.0);
+    return length(point - first - share * along);
+}
+
+// Twice the signed area of a triangle.
+float side_of(vec2 a, vec2 b, vec2 point)
+{
+    precise const float area = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+    return area;
+}
+
+// Whether a segment crosses the link between two neighboring cells' centers.
+bool crosses(vec2 first, vec2 second, vec2 from, vec2 to)
+{
+    return (side_of(first, second, from) >= 0.0) != (side_of(first, second, to) >= 0.0) && (side_of(from, to, first) >= 0.0) != (side_of(from, to, second) >= 0.0);
+}
+
+void main()
+{
+    const uint slot = gpu_words[push.list].words[push.first + gl_WorkGroupID.x];
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const ivec2 origin = ivec2(tile.x, tile.z) * int(TILE_CELLS) - int(HALO_CELLS);
+    const ivec2 cells = ivec2(WATER.finest_cells_x, WATER.finest_cells_z) >> int(tile.level);
+    const float cell_size = cell_size_of(tile.level);
+    for (uint value = gl_LocalInvocationIndex; value < TILE_VALUES; value += gl_WorkGroupSize.x)
+    {
+        const ivec2 cell = origin + ivec2(value % ROW_VALUES, value / ROW_VALUES);
+        const vec2 center = center_of(cell, cell_size);
+        const bool inside = all(greaterThanEqual(cell, ivec2(0))) && all(lessThan(cell, cells));
+
+        // The region.
+        uint region_index = 0U;
+        for (uint index = WATER.region_count - 1U; index > 0U; --index)
+        {
+            const WaterRegion region = gpu_water_regions[WATER.regions].regions[index];
+            if (inside_polygon(center, WATER.points, region.first_corner, region.corner_count))
+            {
+                region_index = index;
+                break;
+            }
+        }
+        const WaterRegion region = gpu_water_regions[WATER.regions].regions[region_index];
+        const vec2 velocity = region.flow_count_x > 0U ? flow_velocity(region, center) : vec2(0.0);
+
+        // The boundary and the weirs (the last of each).
+        uint boundary_mark = 0U;
+        uint weir_x = 0U;
+        uint weir_z = 0U;
+        float share = 0.0;
+        for (uint index = 0U; index < WATER.boundary_count; ++index)
+        {
+            const WaterBoundary boundary = gpu_water_boundaries[WATER.boundaries].boundaries[index];
+            const vec2 first = vec2(boundary.first_x, boundary.first_z);
+            const vec2 second = vec2(boundary.second_x, boundary.second_z);
+            if (boundary.kind == WEIR)
+            {
+                weir_x = crosses(first, second, center, center_of(cell + ivec2(1, 0), cell_size)) ? index + 1U : weir_x;
+                weir_z = crosses(first, second, center, center_of(cell + ivec2(0, 1), cell_size)) ? index + 1U : weir_z;
+                continue;
+            }
+            if (!inside)
+            {
+                // Beyond the edge the boundary lies on, beside its segment.
+                const uint side = boundary.edge - 1U;
+                const bool beyond_x = side == SIDE_LOW_X ? cell.x < 0 : (side == SIDE_HIGH_X && cell.x >= cells.x);
+                const bool beyond_z = side == SIDE_LOW_Z ? cell.y < 0 : (side == SIDE_HIGH_Z && cell.y >= cells.y);
+                const bool beside = beyond_x ? center.y >= min(first.y, second.y) && center.y < max(first.y, second.y)
+                                             : beyond_z && center.x >= min(first.x, second.x) && center.x < max(first.x, second.x);
+                boundary_mark = boundary.edge != 0U && boundary.kind != INFLOW_DISCHARGE && beside ? index + 1U : boundary_mark;
+                continue;
+            }
+            const float crossed = boundary.edge != 0U && boundary.kind != INFLOW_DISCHARGE ? 0.0 : share_in_cell(first, second, center - 0.5 * cell_size, center + 0.5 * cell_size);
+            if (crossed > 0.0)
+            {
+                boundary_mark = index + 1U;
+                share = boundary.kind == INFLOW_DISCHARGE ? crossed : BOUNDARY_HELD;
+            }
+            else if (boundary.sponge_width > 0.0)
+            {
+                // The sponge: from nothing at its inner edge, as the square of the way to the segment.
+                const float depth = 1.0 - distance_to_segment(center, first, second, boundary.inverse_length) / boundary.sponge_width;
+                if (depth > 0.0)
+                {
+                    boundary_mark = index + 1U;
+                    share = 9.0 * depth * depth / boundary.sponge_width;
+                }
+            }
+        }
+        gpu_words[WATER.marks].words[mark_word(slot, MARK, value)] = region_index | boundary_mark << 8U | weir_x << 16U | weir_z << 24U;
+        gpu_floats[WATER.marks].values[mark_word(slot, TARGET_X, value)] = velocity.x;
+        gpu_floats[WATER.marks].values[mark_word(slot, TARGET_Z, value)] = velocity.y;
+        gpu_floats[WATER.marks].values[mark_word(slot, BOUNDARY_SHARE, value)] = share;
+    }
+}

@@ -1,7 +1,9 @@
 #version 460
 // The ghost cells of the active tiles (a workgroup per tile, an invocation per cell of the two layers beyond each side),
 // before each update: copied from the neighbor's cells; beyond the domain's edge, the tile's own cells mirrored, the
-// momentum across the edge reversed (no water crosses it: the two states of the edge's face are mirror images).
+// momentum across the edge reversed (no water crosses it: the two states of the edge's face are mirror images) — or, where
+// a boundary lies on the edge, the water outside as it describes it: its level and its velocity (none given: that of the
+// water inside), or what runs out of the domain, unhindered.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
 
@@ -19,30 +21,57 @@ void main()
     const uint along = index % TILE_CELLS + HALO_CELLS;
     const uint layer = (index % layers) / TILE_CELLS; // 0: beside the edge
 
-    // The ghost cell, the cell it mirrors, and the one it copies in a neighbor of the same level.
+    // The ghost cell, the cell it mirrors, and the one it copies in a neighbor of the same level. (The domain may end
+    // inside the tile: its ghost cells are then beside its last cells.)
     const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
     const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
+    const uint beyond = (tile.sides >> (8U * side)) & 0xFFU;
     const uint first = HALO_CELLS;
-    const uint last = HALO_CELLS + TILE_CELLS - 1U;
+    const uint last = HALO_CELLS + (across_x ? tile.cells_x : tile.cells_z) - 1U;
     const uint ghost = high ? last + 1U + layer : first - 1U - layer;
     const uint mirrored = high ? last - layer : first + layer;
-    const uint copied = high ? first + layer : last - layer;
+    const uint copied = high ? first + layer : HALO_CELLS + TILE_CELLS - 1U - layer;
     const uint ghost_value = across_x ? value_index(ghost, along) : value_index(along, ghost);
 
-    const uint beyond = (tile.sides >> (8U * side)) & 0xFFU;
-    uint from_slot = slot;
-    uint from_value = across_x ? value_index(mirrored, along) : value_index(along, mirrored);
-    float across = -1.0;
     if (beyond == BEYOND_SAME_LEVEL)
     {
-        from_slot = tile.neighbors[2U * side];
-        from_value = across_x ? value_index(copied, along) : value_index(along, copied);
-        across = 1.0;
+        const uint from_slot = tile.neighbors[2U * side];
+        const uint from_value = across_x ? value_index(copied, along) : value_index(along, copied);
+        for (uint plane = 0U; plane < STATE_PLANES; ++plane)
+        {
+            gpu_floats[push.source].values[state_word(slot, plane, ghost_value)] = gpu_floats[push.source].values[state_word(from_slot, plane, from_value)];
+        }
+        return;
     }
-    const float depth = gpu_floats[push.source].values[state_word(from_slot, DEPTH, from_value)];
-    const float momentum_x = gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_X, from_value)];
-    const float momentum_z = gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_Z, from_value)];
+
+    // Beyond the edge: the mirror image of the water inside.
+    const uint from_value = across_x ? value_index(mirrored, along) : value_index(along, mirrored);
+    float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, from_value)];
+    const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, from_value)],
+                               gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, from_value)]);
+    vec2 ghost_momentum = across_x ? vec2(-momentum.x, momentum.y) : vec2(momentum.x, -momentum.y);
+
+    // Or the boundary's.
+    const uint mark = (gpu_words[WATER.marks].words[mark_word(slot, MARK, ghost_value)] >> 8U) & 0xFFU;
+    if (mark != 0U)
+    {
+        const WaterBoundary boundary = gpu_water_boundaries[WATER.boundaries].boundaries[mark - 1U];
+        if (boundary.kind == OUTFLOW_FREE)
+        {
+            const float outward = high ? 1.0 : -1.0;
+            ghost_momentum = across_x ? vec2(outward * max(outward * momentum.x, 0.0), momentum.y) : vec2(momentum.x, outward * max(outward * momentum.y, 0.0));
+        }
+        else
+        {
+            precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, ghost_value)] +
+                                      gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, ghost_value)];
+            precise const float outside = max(boundary.level - bed, 0.0);
+            const vec2 velocity = boundary.velocity_given != 0U ? vec2(boundary.velocity_x, boundary.velocity_z) : water_velocity(depth, momentum, WATER.dry_depth);
+            depth = outside;
+            ghost_momentum = outside * velocity;
+        }
+    }
     gpu_floats[push.source].values[state_word(slot, DEPTH, ghost_value)] = depth;
-    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, ghost_value)] = across_x ? across * momentum_x : momentum_x;
-    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, ghost_value)] = across_x ? momentum_z : across * momentum_z;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, ghost_value)] = ghost_momentum.x;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, ghost_value)] = ghost_momentum.y;
 }

@@ -12,6 +12,7 @@ import gfx.enums;
 import gfx.interface;
 import gfx.profiler.graphics;
 import gfx.physics.enums;
+import gfx.physics.handles;
 import :settings;
 import :resources;
 import :water;
@@ -46,6 +47,15 @@ public:
     [[nodiscard]] auto description() const noexcept -> const WaterDescription&;
     void set_bathymetry(const Bathymetry& bathymetry);
     void fill(const WaterFillDescription& fill);
+    [[nodiscard]] auto domain() const noexcept -> WaterDomain;
+    auto add_region(const WaterRegionDescription& region) -> WaterRegionHandle;
+    void update_region(WaterRegionHandle handle,
+                       const WaterRegionDescription& region);
+    void remove_region(WaterRegionHandle handle);
+    auto add_boundary(const WaterBoundaryDescription& boundary) -> WaterBoundaryHandle;
+    void update_boundary(WaterBoundaryHandle handle,
+                         const WaterBoundaryDescription& boundary);
+    void remove_boundary(WaterBoundaryHandle handle);
     [[nodiscard]] auto statistics() const -> WaterStatistics;
     [[nodiscard]] auto read_tiles() -> std::vector<WaterTileContents>;
 

@@ -6,14 +6,17 @@
 /// auto water = gpu_xpbd::create_water(*world, {.domain = {.minimum_x = -64, .minimum_z = -64, .size_x = 128, .size_z = 128}});
 /// water->set_bathymetry(valley);        // the bed's heights
 /// water->fill({.level = 3.0F});         // a lake
+/// water->add_region({.mode = WaterRegionMode::RIVER, .area = banks});
+/// water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {-64, 10}, .second = {-64, 20}, .discharge = 25});
+/// water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {64, -5}, .second = {64, 5}, .level = 1.5F});
 /// world->step(1.0F / 60.0F);            // the water moves with the world
 /// const WaterStatistics now = water->statistics();
 /// @endcode
 export module gfx.physics.gpu_xpbd:water;
 
 import std;
-import gfx.core.types;
 import gfx.physics.enums;
+import gfx.physics.handles;
 
 namespace gfx::physics::gpu_xpbd
 {
@@ -35,7 +38,8 @@ struct WaterPoint
     constexpr bool operator==(const WaterPoint&) const = default;
 };
 
-/// @brief The rectangle a water covers. It is grown along +x and +z to whole tiles of the coarsest level; its edges are walls.
+/// @brief The rectangle a water covers. It is grown along +x and +z to an even number of cells of the coarsest level
+///        (Water::domain()); its edges are walls, but where a boundary lies on them.
 struct WaterDomain
 {
     float minimum_x = 0.0F; ///< Its smallest x.
@@ -46,12 +50,57 @@ struct WaterDomain
     constexpr bool operator==(const WaterDomain&) const = default;
 };
 
-/// @brief How water flows over its bed and under the wind.
+/// @brief How water flows over its bed, under the wind and down a river.
 struct WaterParameters
 {
     float manning_coefficient = 0.03F; ///< The bed's roughness n, in s/m^(1/3): 0 none, 0.01 glass, 0.03 a clean river, 0.1
                                        ///< one full of weeds.
     WaterPoint wind_stress{};          ///< The wind's drag on the surface, in N/m² along x and z (a strong wind: about 1).
+    float relaxation_time = 0.5F;      ///< A river's: the seconds in which its water takes its target velocity.
+};
+
+/// @brief Velocities of a river on a grid: `velocities[z * count_x + x]` at (minimum_x + x spacing, minimum_z + z spacing),
+///        interpolated between them, the nearest one's beyond them.
+struct WaterFlowMap
+{
+    float minimum_x = 0.0F;               ///< Of the first column.
+    float minimum_z = 0.0F;               ///< Of the first row.
+    float spacing = 1.0F;                 ///< Meters between neighboring velocities.
+    std::uint32_t count_x = 0;            ///< Velocities of a row (0: no flow map).
+    std::uint32_t count_z = 0;            ///< Rows.
+    std::vector<WaterPoint> velocities{}; ///< In m/s along x and z, row by row (a row along x).
+};
+
+/// @brief An area whose water has its own parameters. A cell belongs to the last region added whose area holds its center
+///        (none: WaterDescription::parameters, a lake).
+struct WaterRegionDescription
+{
+    WaterRegionMode mode = WaterRegionMode::LAKE; ///< What moves the water.
+    std::vector<WaterPoint> area{};               ///< A polygon (its corners in order); empty: the whole domain.
+    WaterParameters parameters{};                 ///< Roughness, wind, a river's relaxation time.
+    WaterFlowMap flow_map{};                      ///< A river's target velocities; none: those at which the slope of its
+                                                  ///< surface and its friction balance (Manning), pulled to no harder than
+                                                  ///< gravity pulls down that slope.
+};
+
+/// @brief Water running in or out along a segment, or a weir across it. On the domain's edge (both ends within a cell of
+///        it) an inflow or outflow opens the wall there; inside the domain it acts on the cells it crosses.
+struct WaterBoundaryDescription
+{
+    WaterBoundaryKind kind = WaterBoundaryKind::INFLOW_DISCHARGE; ///< What it does.
+    WaterPoint first{};                  ///< The segment's ends (the same point: a spring or a drain of one cell).
+    WaterPoint second{};
+    float discharge = 0.0F;              ///< INFLOW_DISCHARGE: in m³/s.
+    float level = 0.0F;                  ///< INFLOW_LEVEL, OUTFLOW_LEVEL: the height of the surface outside; WEIR: of the crest.
+    std::optional<WaterPoint> velocity{}; ///< Of the water running in or standing outside, in m/s; without one, a discharge runs
+                                          ///< straight in from the edge at the speed its depth gives (a spring inside the domain:
+                                          ///< still), and the water outside a level runs as the water inside does (a river's
+                                          ///< outlet: waves partly come back. Waves leave toward water whose velocity is given:
+                                          ///< a lake open to a wider one has {0, 0}).
+    float sponge_width = 0.0F;           ///< INFLOW_LEVEL, OUTFLOW_LEVEL: meters over which the surface is pulled to the level (and
+                                         ///< the velocity to the one given), the more the nearer, so that waves fade before they
+                                         ///< meet the edge. Without a velocity, only waves shorter than it do.
+    float weir_coefficient = WATER_WEIR_COEFFICIENT; ///< WEIR: C in C √g H^(3/2), H the head above the crest.
 };
 
 /// @brief What create_water() makes.
@@ -61,13 +110,13 @@ struct WaterDescription
     float finest_cell_size = 0.25F;               ///< Meters of a side of a cell of level 0.
     std::uint32_t coarsest_level = 4;             ///< The level of the largest tiles: their cells are 2^level times the finest
                                                   ///< (WATER_MAXIMUM_LEVEL at most). 0: one grid of the finest cells.
-    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 75 KiB
+    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 90 KiB
                                                   ///< each; WATER_MAXIMUM_TILES at most).
     float bed = 0.0F;                             ///< The bed's height where no bathymetry is set.
     float dry_depth = WATER_DEFAULT_DRY_DEPTH;    ///< Shallower water does not flow.
     float maximum_speed = 30.0F;                  ///< Faster water is slowed to it, in m/s (thin sheets down a fall).
     WaterFlux flux = WaterFlux::HLL;              ///< What passes between two cells.
-    WaterParameters parameters{};                 ///< Roughness and wind.
+    WaterParameters parameters{};                 ///< Roughness and wind where no region is (a lake).
     std::string debug_name{};                     ///< Names its GPU objects.
 };
 
@@ -101,6 +150,7 @@ struct WaterStatistics
     std::uint32_t wet_cells = 0;          ///< Cells deeper than the dry depth.
     double volume = 0.0;                  ///< Cubic meters of water (the dry cells' films included).
     double volume_change = 0.0;           ///< What the last step added (negative: removed).
+    double boundary_volume = 0.0;         ///< Of it, what the boundaries gave (the rest: this step's fills, or rounding).
     float minimum_surface = 0.0F;         ///< The lowest surface of the wet cells (0 when none is wet).
     float maximum_surface = 0.0F;         ///< The highest.
     float maximum_speed = 0.0F;           ///< The fastest water, in m/s.
@@ -120,6 +170,8 @@ struct WaterTileContents
     float minimum_x = 0.0F;          ///< Its smallest x.
     float minimum_z = 0.0F;          ///< Its smallest z.
     float cell_size = 0.0F;          ///< Meters of a side of its cells.
+    std::uint32_t cells_x = 0;       ///< Its cells inside the domain, along x
+    std::uint32_t cells_z = 0;       ///< and z (the others, beyond the domain's high edges, are dry).
     std::vector<float> beds{};       ///< The bed's heights.
     std::vector<float> depths{};     ///< The water's depths.
     std::vector<float> momenta_x{};  ///< Depth times velocity along x.
@@ -148,6 +200,9 @@ public:
     /// @brief What it was made from.
     [[nodiscard]] auto description() const noexcept -> const WaterDescription&;
 
+    /// @brief The rectangle it covers: the description's domain, grown to an even number of cells of the coarsest level.
+    [[nodiscard]] auto domain() const noexcept -> WaterDomain;
+
     /// @brief Lays @p bathymetry over the bed. The water above a changed bed keeps its depth: its surface moves with the bed.
     /// @throws PhysicsError if the grid is empty, its spacing not positive, the heights not count_x × count_z finite numbers.
     void set_bathymetry(const Bathymetry& bathymetry);
@@ -155,6 +210,34 @@ public:
     /// @brief Fills an area to a level.
     /// @throws PhysicsError if the area has one or two corners, or a value is not finite.
     void fill(const WaterFillDescription& fill);
+
+    /// @brief Gives an area its own parameters, over the regions added before.
+    /// @throws PhysicsError if the area has one or two corners, a parameter is invalid, the flow map is not count_x × count_z
+    ///         finite velocities or not a river's, or the water has WATER_MAXIMUM_REGIONS regions.
+    auto add_region(const WaterRegionDescription& region) -> WaterRegionHandle;
+
+    /// @brief Changes a region (its place in the order stays).
+    /// @throws PhysicsError as add_region(), and if @p handle names no region of this water.
+    void update_region(WaterRegionHandle handle,
+                       const WaterRegionDescription& region);
+
+    /// @brief Removes a region.
+    /// @throws PhysicsError if @p handle names no region of this water.
+    void remove_region(WaterRegionHandle handle);
+
+    /// @brief Opens the water along a segment, or puts a weir across it. Where boundaries meet, the last one added acts.
+    /// @throws PhysicsError if a value is not finite or negative where it may not be, the segment does not touch the domain,
+    ///         a weir or an edge's boundary has no length, or the water has WATER_MAXIMUM_BOUNDARIES boundaries.
+    auto add_boundary(const WaterBoundaryDescription& boundary) -> WaterBoundaryHandle;
+
+    /// @brief Changes a boundary (a discharge that swells, a gate's level).
+    /// @throws PhysicsError as add_boundary(), and if @p handle names no boundary of this water.
+    void update_boundary(WaterBoundaryHandle handle,
+                         const WaterBoundaryDescription& boundary);
+
+    /// @brief Removes a boundary (the domain's edge is a wall again there).
+    /// @throws PhysicsError if @p handle names no boundary of this water.
+    void remove_boundary(WaterBoundaryHandle handle);
 
     /// @brief The last completed step's figures.
     [[nodiscard]] auto statistics() const -> WaterStatistics;

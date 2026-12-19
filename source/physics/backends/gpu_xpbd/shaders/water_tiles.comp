@@ -17,16 +17,10 @@ const uint FILL = 2U;
 // GpuBathymetry in gpu_water.cpp: a grid of heights.
 const uint BATHYMETRY_WORDS = 8U;
 
-vec2 cell_center(ivec2 finest_cell)
-{
-    precise const vec2 center = vec2(WATER.minimum_x, WATER.minimum_z) + (vec2(finest_cell) + 0.5) * WATER.finest_cell_size;
-    return center;
-}
-
 // The bathymetry at the center of a level-0 cell.
 float finest_bed(ivec2 finest_cell)
 {
-    const vec2 center = cell_center(finest_cell);
+    const vec2 center = center_of(finest_cell, WATER.finest_cell_size);
     float bed = WATER.default_bed;
     for (int index = int(push.count) - 1; index >= 0; --index)
     {
@@ -80,27 +74,6 @@ float bed_of(ivec2 cell, uint level)
     return mean;
 }
 
-// Whether a point is inside the polygon of the push constants (crossings of a ray toward +x).
-bool inside_polygon(vec2 point)
-{
-    if (push.count == 0U)
-    {
-        return true;
-    }
-    bool inside = false;
-    for (uint index = 0U; index < push.count; ++index)
-    {
-        const uint next = index + 1U < push.count ? index + 1U : 0U;
-        const vec2 from = vec2(gpu_floats[push.list].values[2U * (push.first + index)], gpu_floats[push.list].values[2U * (push.first + index) + 1U]);
-        const vec2 to = vec2(gpu_floats[push.list].values[2U * (push.first + next)], gpu_floats[push.list].values[2U * (push.first + next) + 1U]);
-        if ((from.y > point.y) != (to.y > point.y) && point.x < from.x + (point.y - from.y) * (to.x - from.x) / (to.y - from.y))
-        {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
 void main()
 {
     const uint slot = push.mode == FILL ? gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x]
@@ -113,9 +86,8 @@ void main()
         for (uint cell = gl_LocalInvocationIndex; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
         {
             const uint value = interior_index(cell);
-            const vec2 place = vec2(origin + ivec2(value % ROW_VALUES, value / ROW_VALUES));
-            precise const vec2 center = vec2(WATER.minimum_x, WATER.minimum_z) + (place + 0.5) * cell_size;
-            if (!inside_polygon(center))
+            const vec2 center = center_of(origin + ivec2(value % ROW_VALUES, value / ROW_VALUES), cell_size);
+            if (!in_domain(tile, cell) || !inside_polygon(center, push.list, push.first, push.count))
             {
                 continue;
             }

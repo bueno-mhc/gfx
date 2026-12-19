@@ -501,6 +501,23 @@ enum class StepPhase : std::uint8_t
     WATER,        ///< Simulating water (gpu_xpbd::Water; 0 on the other backends).
 };
 
+/// @brief What moves the water of a region (gpu_xpbd::WaterRegionDescription).
+enum class WaterRegionMode : std::uint8_t
+{
+    LAKE,  ///< Gravity, the bed's friction and the wind.
+    RIVER, ///< Pulled too toward a velocity: its flow map's, else the one its slope gives it.
+};
+
+/// @brief What a boundary of a water does along its segment (gpu_xpbd::WaterBoundaryDescription).
+enum class WaterBoundaryKind : std::uint8_t
+{
+    INFLOW_DISCHARGE, ///< Gives a discharge (an inlet on the domain's edge, a spring inside it).
+    INFLOW_LEVEL,     ///< Water outside at a level, running in at a velocity; inside the domain: the water held at the level.
+    OUTFLOW_LEVEL,    ///< Water outside at a level; inside the domain: a drain of what is above the level.
+    OUTFLOW_FREE,     ///< What reaches it leaves (a fall at the domain's edge, a hole inside it).
+    WEIR,             ///< A wall the water passes over, by the discharge of a weir.
+};
+
 /// @brief How the GPU backend's water (gpu_xpbd::Water) computes what passes between two cells.
 enum class WaterFlux : std::uint8_t
 {
@@ -891,6 +908,16 @@ inline constexpr float WATER_MAXIMUM_CFL = 0.9F;
 
 /// @brief Water updates in a substep of the world at most (beyond: PhysicsError; cells far too small for the depth).
 inline constexpr std::uint32_t WATER_MAXIMUM_UPDATES = 32;
+
+/// @brief Regions of a water at most.
+inline constexpr std::uint32_t WATER_MAXIMUM_REGIONS = 255;
+
+/// @brief Boundaries of a water at most (weirs included).
+inline constexpr std::uint32_t WATER_MAXIMUM_BOUNDARIES = 255;
+
+/// @brief The discharge coefficient of a broad crest, (2/3)^(3/2): a weir passes C √g H^(3/2) m³/s per meter, H the head
+///        above its crest (a sharp crest: about 0.6).
+inline constexpr float WATER_WEIR_COEFFICIENT = 0.544F;
 
 /// @brief The density of fresh water, in kg/m³.
 inline constexpr float WATER_DENSITY = 1000.0F;
@@ -1477,6 +1504,29 @@ struct EnumerationTraits<physics::StepPhase>
 };
 
 template<>
+struct EnumerationTraits<physics::WaterRegionMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{physics::WaterRegionMode::LAKE, "LAKE"},
+        EnumeratorName{physics::WaterRegionMode::RIVER, "RIVER"},
+    };
+};
+
+template<>
+struct EnumerationTraits<physics::WaterBoundaryKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{physics::WaterBoundaryKind::INFLOW_DISCHARGE, "INFLOW_DISCHARGE"},
+        EnumeratorName{physics::WaterBoundaryKind::INFLOW_LEVEL, "INFLOW_LEVEL"},
+        EnumeratorName{physics::WaterBoundaryKind::OUTFLOW_LEVEL, "OUTFLOW_LEVEL"},
+        EnumeratorName{physics::WaterBoundaryKind::OUTFLOW_FREE, "OUTFLOW_FREE"},
+        EnumeratorName{physics::WaterBoundaryKind::WEIR, "WEIR"},
+    };
+};
+
+template<>
 struct EnumerationTraits<physics::WaterFlux>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1693,6 +1743,8 @@ static_assert(verify<physics::ContactEventKind>(), "EnumerationTraits<physics::C
 static_assert(verify<physics::JointEventKind>(), "EnumerationTraits<physics::JointEventKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::SleepEventKind>(), "EnumerationTraits<physics::SleepEventKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::StepPhase>(), "EnumerationTraits<physics::StepPhase>::NAMES is out of sync with the enumeration");
+static_assert(verify<physics::WaterRegionMode>(), "EnumerationTraits<physics::WaterRegionMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<physics::WaterBoundaryKind>(), "EnumerationTraits<physics::WaterBoundaryKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::WaterFlux>(), "EnumerationTraits<physics::WaterFlux>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::SoftBodyConstraintKind>(), "EnumerationTraits<physics::SoftBodyConstraintKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::AxisPlane>(), "EnumerationTraits<physics::AxisPlane>::NAMES is out of sync with the enumeration");

@@ -12,11 +12,13 @@ import gfx.profiler;
 import gfx.profiler.graphics;
 
 import std;
+import gfx.core.handles;
 import gfx.enums;
 import gfx.handles;
 import gfx.interface;
 import gfx.physics.enums;
 import gfx.physics.errors;
+import gfx.physics.handles;
 import gfx.physics.gpu_xpbd.shaders;
 import :settings;
 import :probing;
@@ -37,10 +39,12 @@ constexpr std::uint32_t TILE_ROW = WATER_TILE_CELLS + 2 * WATER_HALO_CELLS;
 constexpr std::uint32_t TILE_VALUES = TILE_ROW * TILE_ROW;
 constexpr std::uint64_t PLANE_BYTES = std::uint64_t{TILE_VALUES} * sizeof(float);
 /// Planes of the water's state (depth, momentum along x and z) and of what it flows over (bed, bed raised by obstacles,
-/// the bodies' displacement, the open share).
+/// the bodies' displacement, the open share), and of what regions and boundaries make of its cells (marks, the flow map's
+/// velocity, the boundary's share).
 constexpr std::uint64_t STATE_TILE_BYTES = 3 * PLANE_BYTES;
 constexpr std::uint64_t FIELD_TILE_BYTES = 4 * PLANE_BYTES;
-static_assert(WATER_MAXIMUM_TILES * FIELD_TILE_BYTES <= GPU_XPBD_STORAGE_BUFFER_RANGE, "a water's buffers must be addressable on every device");
+constexpr std::uint64_t MARK_TILE_BYTES = 4 * PLANE_BYTES;
+static_assert(WATER_MAXIMUM_TILES * std::max(FIELD_TILE_BYTES, MARK_TILE_BYTES) <= GPU_XPBD_STORAGE_BUFFER_RANGE, "a water's buffers must be addressable on every device");
 
 /// What every pass of a water reads (WaterParameters in water.glsl).
 struct GpuWaterParameters
@@ -53,22 +57,25 @@ struct GpuWaterParameters
     float dry_depth = 0.0F;
     float maximum_speed = 0.0F;
     float default_bed = 0.0F;      ///< Where no bathymetry covers.
-    float manning = 0.0F;          ///< Roughness.
-    float wind_x = 0.0F;           ///< Wind stress over the density.
-    float wind_z = 0.0F;
     std::uint32_t flux = 0;        ///< WaterFlux.
     std::uint32_t finest_cells_x = 0; ///< The domain in cells of level 0.
     std::uint32_t finest_cells_z = 0;
     std::uint32_t active_count = 0;   ///< Active tiles.
+    std::uint32_t region_count = 0;   ///< Regions (the first: the description's parameters).
+    std::uint32_t boundary_count = 0;
     std::uint32_t tiles = 0;          ///< Bindless indices: the headers,
     std::uint32_t active_tiles = 0;   ///< the active slots,
     std::uint32_t fields = 0;         ///< the fields,
+    std::uint32_t marks = 0;          ///< the marks,
     std::uint32_t summaries = 0;      ///< the summaries,
     std::uint32_t bathymetries = 0;   ///< the bathymetries' records,
-    std::uint32_t heights = 0;        ///< and heights.
-    std::array<std::uint32_t, 11> reserved{};
+    std::uint32_t heights = 0;        ///< and heights,
+    std::uint32_t regions = 0;        ///< the regions' records,
+    std::uint32_t points = 0;         ///< their corners and flow velocities,
+    std::uint32_t boundaries = 0;     ///< the boundaries' records.
+    std::array<std::uint32_t, 8> reserved{};
 };
-static_assert(sizeof(GpuWaterParameters) == 128 && offsetof(GpuWaterParameters, tiles) == 60);
+static_assert(sizeof(GpuWaterParameters) == 128 && offsetof(GpuWaterParameters, tiles) == 56);
 
 /// What lies beyond a side of a tile (WaterTile.sides, 8 bits per side: low x, high x, low z, high z).
 enum class Beyond : std::uint32_t
@@ -85,9 +92,54 @@ struct GpuWaterTile
     std::uint32_t level = 0;                  ///< Its level.
     std::uint32_t sides = 0;                  ///< Beyond each side.
     std::array<std::uint32_t, 8> neighbors{}; ///< Two slots per side.
-    std::array<std::uint32_t, 4> reserved{};
+    std::uint32_t cells_x = WATER_TILE_CELLS; ///< Its cells inside the domain.
+    std::uint32_t cells_z = WATER_TILE_CELLS;
+    std::uint32_t flags = 0;                  ///< TILE_HAS_BOUNDARY.
+    std::uint32_t reserved = 0;
 };
 static_assert(sizeof(GpuWaterTile) == 64);
+
+/// GpuWaterTile::flags: a boundary (or its sponge) may reach the tile.
+constexpr std::uint32_t TILE_HAS_BOUNDARY = 1;
+
+/// A region's record (WaterRegion in water.glsl).
+struct GpuWaterRegion
+{
+    std::uint32_t mode = 0;           ///< WaterRegionMode.
+    float manning = 0.0F;             ///< Roughness.
+    float wind_x = 0.0F;              ///< Wind stress over the density.
+    float wind_z = 0.0F;
+    float form_drag = 0.0F;           ///< The posts' drag coefficient.
+    float relaxation_rate = 0.0F;     ///< A river's, per second (a lake: 0).
+    std::uint32_t first_corner = 0;   ///< Its polygon, among the points.
+    std::uint32_t corner_count = 0;
+    float flow_minimum_x = 0.0F;      ///< Its flow map.
+    float flow_minimum_z = 0.0F;
+    float flow_spacing = 1.0F;
+    std::uint32_t flow_count_x = 0;
+    std::uint32_t flow_count_z = 0;
+    std::uint32_t first_velocity = 0; ///< Among the points.
+    std::array<std::uint32_t, 2> reserved{};
+};
+static_assert(sizeof(GpuWaterRegion) == 64);
+
+/// A boundary's record (WaterBoundary in water.glsl).
+struct GpuWaterBoundary
+{
+    std::uint32_t kind = 0;           ///< WaterBoundaryKind.
+    std::uint32_t edge = 0;           ///< The side of the domain it lies on + 1 (0: inside).
+    WaterPoint first{};               ///< Its segment inside the domain.
+    WaterPoint second{};
+    float level = 0.0F;               ///< Rounded as beds are.
+    float discharge = 0.0F;           ///< m³/s; a weir: its C, less what the steps of its faces add to its length.
+    float unit_discharge = 0.0F;      ///< m²/s.
+    WaterPoint velocity{};            ///< Given, or the direction into the domain.
+    std::uint32_t velocity_given = 0;
+    float sponge_width = 0.0F;
+    float inverse_length = 0.0F;      ///< 0 for a point.
+    std::array<std::uint32_t, 2> reserved{};
+};
+static_assert(sizeof(GpuWaterBoundary) == 64);
 
 /// A bathymetry's record (water_tiles.comp).
 struct GpuBathymetry
@@ -114,7 +166,8 @@ struct GpuWaterSummary
     float first_rate = 0.0F;   ///< The largest share of a cell crossed per second, in the step's first update,
     float maximum_rate = 0.0F; ///< in all of them.
     std::uint32_t clamped_cells = 0;
-    std::array<std::uint32_t, 7> reserved{};
+    std::array<float, 4> exchanged{}; ///< The depth the boundaries gave the cells of each quarter.
+    std::array<std::uint32_t, 3> reserved{};
 };
 static_assert(sizeof(GpuWaterSummary) == 64);
 
@@ -171,13 +224,59 @@ throw_problems(std::string_view operation,
     throw PhysicsError({.backend = PhysicsBackendKind::GPU_XPBD, .operation = std::string{operation}, .problem = std::move(text), .suggestion = std::string{suggestion}});
 }
 
-/// The coarsest tiles along an extent of @p size meters.
+/// The cells of the coarsest level along an extent of @p size meters: an even number (a tile's ghost cells beyond the
+/// domain's edge mirror two of its own).
+[[nodiscard]] auto
+coarsest_cells(float size,
+               const WaterDescription& description) noexcept -> double
+{
+    const double cell = static_cast<double>(description.finest_cell_size) * static_cast<double>(1U << description.coarsest_level);
+    return 2.0 * std::ceil(static_cast<double>(size) / (2.0 * cell) - 1e-6);
+}
+
+/// The tiles of the coarsest level along an extent of @p size meters.
 [[nodiscard]] auto
 coarsest_tiles(float size,
                const WaterDescription& description) noexcept -> double
 {
-    const double tile = static_cast<double>(description.finest_cell_size) * WATER_TILE_CELLS * static_cast<double>(1U << description.coarsest_level);
-    return std::ceil(static_cast<double>(size) / tile - 1e-6);
+    return std::ceil(coarsest_cells(size, description) / WATER_TILE_CELLS);
+}
+
+/// What is wrong with @p parameters.
+[[nodiscard]] auto
+parameter_problems(const WaterParameters& parameters,
+                   WaterRegionMode mode) -> std::vector<std::string>
+{
+    std::vector<std::string> problems;
+    if (!std::isfinite(parameters.manning_coefficient) || parameters.manning_coefficient < 0.0F)
+    {
+        problems.push_back(std::format("a Manning coefficient of {}", parameters.manning_coefficient));
+    }
+    if (!std::isfinite(parameters.wind_stress.x) || !std::isfinite(parameters.wind_stress.z))
+    {
+        problems.emplace_back("a wind stress that is not finite");
+    }
+    if (mode == WaterRegionMode::RIVER && (!std::isfinite(parameters.relaxation_time) || parameters.relaxation_time <= 0.0F))
+    {
+        problems.push_back(std::format("a relaxation time of {} s", parameters.relaxation_time));
+    }
+    return problems;
+}
+
+/// What is wrong with a polygon of @p corners (none: everywhere).
+[[nodiscard]] auto
+area_problems(std::span<const WaterPoint> corners) -> std::vector<std::string>
+{
+    std::vector<std::string> problems;
+    if (!corners.empty() && corners.size() < 3)
+    {
+        problems.push_back(std::format("an area of {} corners", corners.size()));
+    }
+    if (!std::ranges::all_of(corners, [](const WaterPoint& corner) { return std::isfinite(corner.x) && std::isfinite(corner.z); }))
+    {
+        problems.emplace_back("a corner that is not finite");
+    }
+    return problems;
 }
 
 /// @p description, checked.
@@ -210,10 +309,7 @@ checked(const WaterDescription& description) -> const WaterDescription&
     require(std::isfinite(description.bed), "a bed that is not a finite height");
     require(std::isfinite(description.dry_depth) && description.dry_depth > 0.0F, std::format("a dry depth of {} m", description.dry_depth));
     require(std::isfinite(description.maximum_speed) && description.maximum_speed > 0.0F, std::format("a maximum speed of {} m/s", description.maximum_speed));
-    const WaterParameters& parameters = description.parameters;
-    require(std::isfinite(parameters.manning_coefficient) && parameters.manning_coefficient >= 0.0F,
-            std::format("a Manning coefficient of {}", parameters.manning_coefficient));
-    require(std::isfinite(parameters.wind_stress.x) && std::isfinite(parameters.wind_stress.z), "a wind stress that is not finite");
+    problems.append_range(parameter_problems(description.parameters, WaterRegionMode::LAKE));
     throw_problems(CREATE_WATER, problems, "give a domain and cells of a positive size, a pool that holds the domain's coarsest tiles, and finite values");
     return description;
 }
@@ -265,6 +361,96 @@ covers(const Bathymetry& newer,
     return within(older.minimum_x, older.count_x, newer.minimum_x, newer.count_x) && within(older.minimum_z, older.count_z, newer.minimum_z, newer.count_z);
 }
 
+/// @p region, checked.
+[[nodiscard]] auto
+checked(std::string_view operation,
+        const WaterRegionDescription& region) -> const WaterRegionDescription&
+{
+    std::vector<std::string> problems = area_problems(region.area);
+    problems.append_range(parameter_problems(region.parameters, region.mode));
+    const WaterFlowMap& map = region.flow_map;
+    if (map.count_x > 0 || map.count_z > 0 || !map.velocities.empty())
+    {
+        if (region.mode != WaterRegionMode::RIVER)
+        {
+            problems.emplace_back("a flow map in a lake");
+        }
+        if (map.velocities.empty() || map.velocities.size() != std::size_t{map.count_x} * map.count_z)
+        {
+            problems.push_back(std::format("{} velocities for a flow map of {} x {}", map.velocities.size(), map.count_x, map.count_z));
+        }
+        if (!(map.spacing > 0.0F) || !std::isfinite(map.spacing) || !std::isfinite(map.minimum_x) || !std::isfinite(map.minimum_z) ||
+            !std::ranges::all_of(map.velocities, [](const WaterPoint& velocity) { return std::isfinite(velocity.x) && std::isfinite(velocity.z); }))
+        {
+            problems.emplace_back("a flow map whose place, spacing or velocities are not finite");
+        }
+    }
+    throw_problems(operation, problems, "give three corners at least (or none: the whole domain), finite parameters, and a flow map to rivers only");
+    return region;
+}
+
+/// The regions, or the boundaries, of a water: in the order they were added, each named by a handle.
+template<class Description, class Tag>
+class Described : private HandleIssuer
+{
+public:
+    /// Adds @p description, last.
+    auto add(const Description& description) -> Handle<Tag>
+    {
+        std::uint32_t slot = 0;
+        if (m_free.empty())
+        {
+            slot = static_cast<std::uint32_t>(m_generations.size());
+            m_generations.push_back(1);
+        }
+        else
+        {
+            slot = m_free.front();
+            m_free.pop_front();
+        }
+        const auto handle = Handle<Tag>::create(handle_key(), slot, m_generations[slot]);
+        m_entries.push_back({.handle = handle, .description = description});
+        return handle;
+    }
+
+    /// The description @p handle names, or null.
+    [[nodiscard]] auto find(Handle<Tag> handle) noexcept -> Description*
+    {
+        const auto found = std::ranges::find(m_entries, handle, &Entry::handle);
+        return found != m_entries.end() ? &found->description : nullptr;
+    }
+
+    /// Removes what @p handle names (it names nothing afterwards).
+    void remove(Handle<Tag> handle)
+    {
+        const std::uint32_t slot = handle.index(handle_key());
+        std::erase_if(m_entries, [handle](const Entry& entry) { return entry.handle == handle; });
+        m_generations[slot] = m_generations[slot] % MAXIMUM_HANDLE_GENERATION + 1;
+        m_free.push_back(slot);
+    }
+
+    [[nodiscard]] auto count() const noexcept -> std::size_t
+    {
+        return m_entries.size();
+    }
+
+    /// The descriptions, in order.
+    [[nodiscard]] auto descriptions() const -> std::vector<Description>
+    {
+        return m_entries | std::views::transform(&Entry::description) | std::ranges::to<std::vector>();
+    }
+
+private:
+    struct Entry
+    {
+        Handle<Tag> handle{};
+        Description description{};
+    };
+    std::vector<Entry> m_entries{};
+    std::vector<std::uint32_t> m_generations{}; ///< By slot.
+    std::deque<std::uint32_t> m_free{};         ///< Slots to reuse, the one freed longest ago first.
+};
+
 } // namespace
 
 // ===================================================================================================== GpuWater::State
@@ -281,6 +467,7 @@ struct GpuWater::State
         , device{&checked(target_device, capabilities)}
         , between_steps{std::move(run)}
         , tiles_pass{make_pipeline(target_device, shaders::water_tiles_comp, modules)}
+        , marks_pass{make_pipeline(target_device, shaders::water_marks_comp, modules)}
         , ghosts_pass{make_pipeline(target_device, shaders::water_ghosts_comp, modules)}
         , update_pass{make_pipeline(target_device, shaders::water_update_comp, modules)}
         , summaries_pass{make_pipeline(target_device, shaders::water_summaries_comp, modules)}
@@ -291,6 +478,9 @@ struct GpuWater::State
     const WaterDescription description;
     mutable std::mutex mutex{};         ///< Protects the edits, the published figures and `gone`.
     std::vector<Edit> edits{};          ///< In the order they were made.
+    Described<WaterRegionDescription, WaterRegionTag> regions{};
+    Described<WaterBoundaryDescription, WaterBoundaryTag> boundaries{};
+    bool layout_edited = true;          ///< Regions or boundaries changed since the last step began.
     WaterStatistics published{};        ///< Of the last completed step.
     bool gone = false;                  ///< The world was destroyed.
     std::atomic<bool> released{false};  ///< The application's object was destroyed.
@@ -300,16 +490,21 @@ struct GpuWater::State
     BetweenSteps between_steps;
     std::vector<std::unique_ptr<ShaderModule>> modules{};
     std::shared_ptr<ComputePipeline> tiles_pass{};
+    std::shared_ptr<ComputePipeline> marks_pass{};
     std::shared_ptr<ComputePipeline> ghosts_pass{};
     std::shared_ptr<ComputePipeline> update_pass{};
     std::shared_ptr<ComputePipeline> summaries_pass{};
     std::array<std::unique_ptr<Buffer>, 3> states{}; ///< The water: one is the step's start, the updates alternate on the others.
     std::unique_ptr<Buffer> fields{};
+    std::unique_ptr<Buffer> marks{};
     std::unique_ptr<Buffer> tile_headers{};
     std::unique_ptr<Buffer> active_slots{};          ///< The active slots, then the activated ones.
     std::unique_ptr<Buffer> summaries{};
     GpuArray bathymetries{"GPU physics: water bathymetries", sizeof(GpuBathymetry)};
     GpuArray heights{"GPU physics: water bathymetry heights", sizeof(float)};
+    GpuArray region_records{"GPU physics: water regions", sizeof(GpuWaterRegion)};
+    GpuArray region_points{"GPU physics: water region corners and flows", sizeof(WaterPoint)};
+    GpuArray boundary_records{"GPU physics: water boundaries", sizeof(GpuWaterBoundary)};
     HostBuffer parameters{"GPU physics: water parameters", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     HostBuffer corners{"GPU physics: water fill corners", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     HostBuffer upload{"GPU physics: water upload", MemoryLocation::HOST_UPLOAD, BufferUsage::TRANSFER_SOURCE};
@@ -326,6 +521,10 @@ struct GpuWater::State
     std::vector<std::uint32_t> first_heights{};  ///< Where each one's heights begin.
     std::uint32_t uploaded_bathymetries = 0;     ///< Of `laid`, on the GPU,
     std::uint32_t uploaded_heights = 0;          ///< and their heights.
+    bool marks_changed = true;                   ///< The regions and boundaries must be uploaded, the marks made again.
+    std::vector<GpuWaterRegion> region_data{};   ///< This step's regions (the first: the description's parameters),
+    std::vector<WaterPoint> point_data{};        ///< their corners and flow velocities,
+    std::vector<GpuWaterBoundary> boundary_data{}; ///< and boundaries.
     std::vector<Edit> step_edits{};              ///< This step's.
     std::uint32_t start = 0;                     ///< The state the step starts from,
     std::uint32_t source = 0;                    ///< the one the next update reads,
@@ -390,6 +589,23 @@ struct GpuWater::State
         return static_cast<std::uint32_t>(std::clamp(needed, 1.0F, static_cast<float>(WATER_MAXIMUM_UPDATES)));
     }
 
+    /// The rectangle the water covers.
+    [[nodiscard]] auto domain() const noexcept -> WaterDomain
+    {
+        return {.minimum_x = description.domain.minimum_x,
+                .minimum_z = description.domain.minimum_z,
+                .size_x = static_cast<float>(finest_cells[0]) * description.finest_cell_size,
+                .size_z = static_cast<float>(finest_cells[1]) * description.finest_cell_size};
+    }
+
+    /// The record of @p boundary: its segment clipped to the domain, the edge it lies on.
+    /// @throws PhysicsError of @p operation when it cannot be.
+    [[nodiscard]] auto boundary_record(std::string_view operation,
+                                       const WaterBoundaryDescription& boundary) const -> GpuWaterBoundary;
+
+    /// Takes the regions and boundaries of the application (`mutex` held).
+    void take_layout();
+
     /// Lays the domain out in tiles and makes the pool.
     void make_tiles();
 
@@ -412,10 +628,11 @@ struct GpuWater::State
 void
 GpuWater::State::make_tiles()
 {
-    // The domain in whole tiles of the coarsest level, all active.
+    // The domain in cells, and in tiles of the coarsest level, all active.
+    finest_cells = {static_cast<std::uint32_t>(coarsest_cells(description.domain.size_x, description)) << description.coarsest_level,
+                    static_cast<std::uint32_t>(coarsest_cells(description.domain.size_z, description)) << description.coarsest_level};
     const auto count_x = static_cast<std::uint32_t>(coarsest_tiles(description.domain.size_x, description));
     const auto count_z = static_cast<std::uint32_t>(coarsest_tiles(description.domain.size_z, description));
-    finest_cells = {(count_x * WATER_TILE_CELLS) << description.coarsest_level, (count_z * WATER_TILE_CELLS) << description.coarsest_level};
     for (std::uint32_t z = 0; z < count_z; ++z)
     {
         for (std::uint32_t x = 0; x < count_x; ++x)
@@ -439,6 +656,7 @@ GpuWater::State::make_tiles()
         state = buffer("state", pool * STATE_TILE_BYTES);
     }
     fields = buffer("fields", pool * FIELD_TILE_BYTES);
+    marks = buffer("marks", pool * MARK_TILE_BYTES);
     tile_headers = buffer("tiles", pool * sizeof(GpuWaterTile));
     active_slots = buffer("active tiles", std::max<std::uint64_t>(2 * pool * sizeof(std::uint32_t), 64));
     summaries = buffer("summaries", pool * sizeof(GpuWaterSummary));
@@ -471,6 +689,20 @@ GpuWater::State::write_headers(std::span<GpuWaterTile> headers) const
                 header.sides |= std::to_underlying(Beyond::SAME_LEVEL) << (8 * side);
             }
         }
+        header.cells_x = std::min(WATER_TILE_CELLS, (finest_cells[0] >> place.level) - place.x * WATER_TILE_CELLS);
+        header.cells_z = std::min(WATER_TILE_CELLS, (finest_cells[1] >> place.level) - place.z * WATER_TILE_CELLS);
+
+        // Whether a boundary may reach it: the box of its segment, grown by its sponge and a cell, meets the tile.
+        const float cell = cell_size(place.level);
+        const float size = cell * WATER_TILE_CELLS;
+        const float minimum_x = description.domain.minimum_x + static_cast<float>(place.x) * size;
+        const float minimum_z = description.domain.minimum_z + static_cast<float>(place.z) * size;
+        const bool reached = std::ranges::any_of(boundary_data, [&](const GpuWaterBoundary& boundary) {
+            const float reach = boundary.sponge_width + cell;
+            return std::min(boundary.first.x, boundary.second.x) - reach <= minimum_x + size && std::max(boundary.first.x, boundary.second.x) + reach >= minimum_x &&
+                   std::min(boundary.first.z, boundary.second.z) - reach <= minimum_z + size && std::max(boundary.first.z, boundary.second.z) + reach >= minimum_z;
+        });
+        header.flags = reached ? TILE_HAS_BOUNDARY : 0U;
         headers[slot] = header;
     }
 }
@@ -478,7 +710,6 @@ GpuWater::State::write_headers(std::span<GpuWaterTile> headers) const
 void
 GpuWater::State::write_parameters()
 {
-    const WaterParameters& flow = description.parameters;
     const GpuWaterParameters values{
         .minimum_x = description.domain.minimum_x,
         .minimum_z = description.domain.minimum_z,
@@ -488,22 +719,164 @@ GpuWater::State::write_parameters()
         .dry_depth = description.dry_depth,
         .maximum_speed = description.maximum_speed,
         .default_bed = description.bed,
-        .manning = flow.manning_coefficient,
-        .wind_x = flow.wind_stress.x / WATER_DENSITY,
-        .wind_z = flow.wind_stress.z / WATER_DENSITY,
         .flux = std::to_underlying(description.flux),
         .finest_cells_x = finest_cells[0],
         .finest_cells_z = finest_cells[1],
         .active_count = active_count(),
+        .region_count = static_cast<std::uint32_t>(region_data.size()),
+        .boundary_count = static_cast<std::uint32_t>(boundary_data.size()),
         .tiles = tile_headers->bindless_index().value(),
         .active_tiles = active_slots->bindless_index().value(),
         .fields = fields->bindless_index().value(),
+        .marks = marks->bindless_index().value(),
         .summaries = summaries->bindless_index().value(),
         .bathymetries = bathymetries.index(),
         .heights = heights.index(),
+        .regions = region_records.index(),
+        .points = region_points.index(),
+        .boundaries = boundary_records.index(),
     };
     std::memcpy(parameters.bytes().data(), &values, sizeof(values));
     parameters.buffer().flush_mapped_range();
+}
+
+auto
+GpuWater::State::boundary_record(std::string_view operation,
+                                 const WaterBoundaryDescription& boundary) const -> GpuWaterBoundary
+{
+    // Its figures.
+    std::vector<std::string> problems;
+    const auto require = [&problems](bool holds, std::string problem) {
+        if (!holds)
+        {
+            problems.push_back(std::move(problem));
+        }
+    };
+    const bool leveled = boundary.kind != WaterBoundaryKind::INFLOW_DISCHARGE && boundary.kind != WaterBoundaryKind::OUTFLOW_FREE;
+    const bool sponged = boundary.kind == WaterBoundaryKind::INFLOW_LEVEL || boundary.kind == WaterBoundaryKind::OUTFLOW_LEVEL;
+    const bool placed = std::isfinite(boundary.first.x) && std::isfinite(boundary.first.z) && std::isfinite(boundary.second.x) && std::isfinite(boundary.second.z);
+    require(placed, "a segment whose ends are not finite");
+    require(boundary.kind != WaterBoundaryKind::INFLOW_DISCHARGE || (std::isfinite(boundary.discharge) && boundary.discharge >= 0.0F),
+            std::format("a discharge of {} m³/s", boundary.discharge));
+    require(!leveled || std::isfinite(boundary.level), "a level that is not finite");
+    require(std::isfinite(boundary.sponge_width) && boundary.sponge_width >= 0.0F && (sponged || boundary.sponge_width == 0.0F),
+            std::format("a sponge of {} m on a boundary {}", boundary.sponge_width, sponged ? "with a level" : "without a level outside"));
+    require(boundary.kind != WaterBoundaryKind::WEIR || (std::isfinite(boundary.weir_coefficient) && boundary.weir_coefficient > 0.0F),
+            std::format("a weir coefficient of {}", boundary.weir_coefficient));
+    require(!boundary.velocity || (std::isfinite(boundary.velocity->x) && std::isfinite(boundary.velocity->z)), "a velocity that is not finite");
+    constexpr std::string_view SUGGESTION = "give a segment in the domain or on its edge, and finite figures of its kind";
+    throw_problems(operation, problems, SUGGESTION);
+
+    // The edge it lies on: both ends within a finest cell of it (of the one described, or of the one the domain is grown to),
+    // moved onto it.
+    const WaterDomain whole = domain();
+    const float cell = description.finest_cell_size;
+    const float maximum_x = whole.minimum_x + whole.size_x;
+    const float maximum_z = whole.minimum_z + whole.size_z;
+    const std::array nearest{whole.minimum_x - cell, whole.minimum_x + description.domain.size_x - cell, whole.minimum_z - cell,
+                             whole.minimum_z + description.domain.size_z - cell};
+    const std::array farthest{whole.minimum_x + cell, maximum_x + cell, whole.minimum_z + cell, maximum_z + cell};
+    GpuWaterBoundary record{.kind = std::to_underlying(boundary.kind),
+                            .first = boundary.first,
+                            .second = boundary.second,
+                            .level = rounded_height(boundary.level),
+                            .discharge = boundary.discharge,
+                            .velocity = boundary.velocity.value_or(WaterPoint{}),
+                            .velocity_given = boundary.velocity ? 1U : 0U,
+                            .sponge_width = boundary.sponge_width};
+    const bool opens = boundary.kind != WaterBoundaryKind::WEIR && !(boundary.first == boundary.second);
+    const float inside = 0.25F * cell; // an inflow's cells are those its segment crosses: just inside the edge
+    const std::array edges{whole.minimum_x + inside, maximum_x - inside, whole.minimum_z + inside, maximum_z - inside};
+    constexpr std::array<WaterPoint, 4> INTO{{{.x = 1.0F}, {.x = -1.0F}, {.z = 1.0F}, {.z = -1.0F}}};
+    for (std::uint32_t side = 0; side < edges.size() && opens && record.edge == 0; ++side)
+    {
+        const bool across_x = side < 2;
+        const float from = across_x ? boundary.first.x : boundary.first.z;
+        const float to = across_x ? boundary.second.x : boundary.second.z;
+        if (std::min(from, to) >= nearest[side] && std::max(from, to) <= farthest[side])
+        {
+            record.edge = side + 1;
+            (across_x ? record.first.x : record.first.z) = edges[side];
+            (across_x ? record.second.x : record.second.z) = edges[side];
+            record.velocity = boundary.velocity.value_or(INTO[side]);
+        }
+    }
+
+    // Its part in the domain (Liang and Barsky).
+    float enters = 0.0F;
+    float leaves = 1.0F;
+    const WaterPoint along{.x = record.second.x - record.first.x, .z = record.second.z - record.first.z};
+    for (const auto& [from, step, minimum, maximum] : {std::tuple{record.first.x, along.x, whole.minimum_x, maximum_x}, std::tuple{record.first.z, along.z, whole.minimum_z, maximum_z}})
+    {
+        if (step == 0.0F)
+        {
+            leaves = from >= minimum && from < maximum ? leaves : -1.0F;
+            continue;
+        }
+        const float at_minimum = (minimum - from) / step;
+        const float at_maximum = (maximum - from) / step;
+        enters = std::max(enters, std::min(at_minimum, at_maximum));
+        leaves = std::min(leaves, std::max(at_minimum, at_maximum));
+    }
+    const bool point = along == WaterPoint{};
+    require(leaves > enters || (point && leaves >= enters),
+            std::format("a segment from ({}, {}) to ({}, {}) outside the domain", boundary.first.x, boundary.first.z, boundary.second.x, boundary.second.z));
+    require(boundary.kind != WaterBoundaryKind::WEIR || !point, "a weir of no length");
+    require(record.edge == 0 || !point, "a segment across the domain's edge, within a cell of it");
+    throw_problems(operation, problems, SUGGESTION);
+    const WaterPoint from = record.first;
+    record.first = {.x = from.x + enters * along.x, .z = from.z + enters * along.z};
+    record.second = leaves >= 1.0F ? record.second : WaterPoint{.x = from.x + leaves * along.x, .z = from.z + leaves * along.z};
+    const float length_x = std::abs(record.second.x - record.first.x);
+    const float length_z = std::abs(record.second.z - record.first.z);
+    const float length = std::hypot(length_x, length_z);
+    record.inverse_length = length > 0.0F ? 1.0F / length : 0.0F;
+    record.unit_discharge = length > 0.0F ? boundary.discharge / length : 0.0F;
+    if (boundary.kind == WaterBoundaryKind::WEIR)
+    {
+        // The faces it crosses go around it in steps: longer than it by (|dx| + |dz|) / length.
+        record.discharge = boundary.weir_coefficient * length / (length_x + length_z);
+    }
+    return record;
+}
+
+void
+GpuWater::State::take_layout()
+{
+    // The description's parameters first: they hold where no region is.
+    region_data.clear();
+    point_data.clear();
+    const auto add = [this](const WaterRegionDescription& region) {
+        const WaterParameters& flow = region.parameters;
+        GpuWaterRegion record{.mode = std::to_underlying(region.mode),
+                              .manning = flow.manning_coefficient,
+                              .wind_x = flow.wind_stress.x / WATER_DENSITY,
+                              .wind_z = flow.wind_stress.z / WATER_DENSITY,
+                              .relaxation_rate = region.mode == WaterRegionMode::RIVER ? 1.0F / flow.relaxation_time : 0.0F,
+                              .first_corner = static_cast<std::uint32_t>(point_data.size()),
+                              .corner_count = static_cast<std::uint32_t>(region.area.size()),
+                              .flow_minimum_x = region.flow_map.minimum_x,
+                              .flow_minimum_z = region.flow_map.minimum_z,
+                              .flow_spacing = region.flow_map.spacing,
+                              .flow_count_x = region.flow_map.count_x,
+                              .flow_count_z = region.flow_map.count_z};
+        point_data.append_range(region.area);
+        record.first_velocity = static_cast<std::uint32_t>(point_data.size());
+        point_data.append_range(region.flow_map.velocities);
+        region_data.push_back(record);
+    };
+    add({.parameters = description.parameters});
+    for (const WaterRegionDescription& region : regions.descriptions())
+    {
+        add(region);
+    }
+    boundary_data.clear();
+    for (const WaterBoundaryDescription& boundary : boundaries.descriptions())
+    {
+        boundary_data.push_back(boundary_record("PhysicsWorld::step", boundary));
+    }
+    layout_edited = false;
+    marks_changed = true;
 }
 
 void
@@ -549,18 +922,28 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     }
     (void)bathymetries.reserve(*device, recorder, std::max(static_cast<std::uint32_t>(laid.size()), 1U), uploaded_bathymetries, retired);
     (void)heights.reserve(*device, recorder, std::max(height_count, 1U), uploaded_heights, retired);
+    const auto reserve = [&](GpuArray& array, std::size_t count) {
+        (void)array.reserve(*device, recorder, std::max(static_cast<std::uint32_t>(count), 1U), 0, retired);
+    };
+    reserve(region_records, region_data.size());
+    reserve(region_points, point_data.size());
+    reserve(boundary_records, boundary_data.size());
     recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_TRANSFER, 1}});
 
     // What changed, through one staging buffer: the headers, the active slots then the activated ones, the new
-    // bathymetries' records and heights.
-    std::vector<GpuWaterTile> headers(tiles_changed ? slot_count() : 0);
-    if (tiles_changed)
+    // bathymetries' records and heights, the regions and the boundaries.
+    const bool headers_changed = tiles_changed || marks_changed;
+    std::vector<GpuWaterTile> headers(headers_changed ? slot_count() : 0);
+    if (headers_changed)
     {
         write_headers(headers);
     }
+    const std::uint64_t layout_bytes = marks_changed ? region_data.size() * sizeof(GpuWaterRegion) + point_data.size() * sizeof(WaterPoint) +
+                                                           boundary_data.size() * sizeof(GpuWaterBoundary)
+                                                     : 0;
     const std::uint64_t list_bytes = tiles_changed ? (active.size() + activated.size()) * sizeof(std::uint32_t) : 0;
     const std::uint64_t total = headers.size() * sizeof(GpuWaterTile) + list_bytes + (laid.size() - uploaded_bathymetries) * sizeof(GpuBathymetry) +
-                                std::uint64_t{height_count - uploaded_heights} * sizeof(float);
+                                std::uint64_t{height_count - uploaded_heights} * sizeof(float) + layout_bytes;
     if (total > 0)
     {
         upload.reserve(*device, total, retired);
@@ -572,13 +955,19 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
                 return;
             }
             std::memcpy(mapped.data() + offset, bytes.data(), bytes.size());
-            const std::array regions{BufferCopyRegion{.source_offset = offset, .destination_offset = at, .size = bytes.size()}};
-            recorder.copy_buffer(upload.buffer().handle(), into.handle(), regions);
+            const std::array copied{BufferCopyRegion{.source_offset = offset, .destination_offset = at, .size = bytes.size()}};
+            recorder.copy_buffer(upload.buffer().handle(), into.handle(), copied);
             offset += bytes.size();
         };
+        copy(std::as_bytes(std::span{headers}), *tile_headers, 0);
+        if (marks_changed)
+        {
+            copy(std::as_bytes(std::span{region_data}), region_records.buffer(), 0);
+            copy(std::as_bytes(std::span{point_data}), region_points.buffer(), 0);
+            copy(std::as_bytes(std::span{boundary_data}), boundary_records.buffer(), 0);
+        }
         if (tiles_changed)
         {
-            copy(std::as_bytes(std::span{headers}), *tile_headers, 0);
             copy(std::as_bytes(std::span{active}), *active_slots, 0);
             copy(std::as_bytes(std::span{activated}), *active_slots, active.size() * sizeof(std::uint32_t));
         }
@@ -631,6 +1020,16 @@ GpuWater::State::record_edits(ComputeRecorder& recorder)
         activate.first = active_count();
         activate.count = seen;
         record_pass(recorder, *tiles_pass, activate, static_cast<std::uint32_t>(activated.size()));
+    }
+    if (marks_changed || !activated.empty())
+    {
+        // What the regions and boundaries make of the cells: everywhere when one changed, else in the new tiles.
+        PROFILE_GPU_SCOPE("water_marks", recorder, passes);
+        WaterPush mark = push(0);
+        mark.list = active_slots->bindless_index().value();
+        mark.first = marks_changed ? 0U : active_count();
+        record_pass(recorder, *marks_pass, mark, marks_changed ? active_count() : static_cast<std::uint32_t>(activated.size()));
+        marks_changed = false;
         activated.clear();
     }
     std::uint32_t corner = 0;
@@ -713,15 +1112,7 @@ GpuWater::set_bathymetry(const Bathymetry& bathymetry)
 void
 GpuWater::fill(const WaterFillDescription& fill)
 {
-    std::vector<std::string> problems;
-    if (!fill.area.empty() && fill.area.size() < 3)
-    {
-        problems.push_back(std::format("an area of {} corners", fill.area.size()));
-    }
-    if (!std::ranges::all_of(fill.area, [](const WaterPoint& corner) { return std::isfinite(corner.x) && std::isfinite(corner.z); }))
-    {
-        problems.emplace_back("a corner that is not finite");
-    }
+    std::vector<std::string> problems = area_problems(fill.area);
     if (!std::isfinite(fill.level) || !std::isfinite(fill.velocity.x) || !std::isfinite(fill.velocity.z))
     {
         problems.push_back(std::format("a level of {} m, a velocity of ({}, {}) m/s", fill.level, fill.velocity.x, fill.velocity.z));
@@ -730,6 +1121,131 @@ GpuWater::fill(const WaterFillDescription& fill)
     const std::scoped_lock lock{m_state->mutex};
     m_state->require_world("Water::fill");
     m_state->edits.emplace_back(fill);
+}
+
+auto
+GpuWater::domain() const noexcept -> WaterDomain
+{
+    return m_state->domain();
+}
+
+namespace
+{
+
+/// Throws the PhysicsError of @p operation on a @p kind a water does not have.
+[[noreturn]] void
+throw_unknown(std::string_view operation,
+              std::string_view kind,
+              std::string_view name)
+{
+    throw PhysicsError({.backend = PhysicsBackendKind::GPU_XPBD,
+                        .operation = std::string{operation},
+                        .problem = std::format("the water '{}' has no such {}", name, kind),
+                        .suggestion = "use the handle the water returned when it was added, until it is removed"});
+}
+
+/// Throws the PhysicsError of @p operation when a water already has @p maximum of @p kind.
+void
+require_room(std::string_view operation,
+             std::string_view kind,
+             std::size_t count,
+             std::uint32_t maximum)
+{
+    if (count >= maximum)
+    {
+        throw PhysicsError({.backend = PhysicsBackendKind::GPU_XPBD,
+                            .operation = std::string{operation},
+                            .problem = std::format("the water already has {} {}", count, kind),
+                            .suggestion = std::format("remove one, or use several waters ({} at most each)", maximum)});
+    }
+}
+
+} // namespace
+
+auto
+GpuWater::add_region(const WaterRegionDescription& region) -> WaterRegionHandle
+{
+    constexpr std::string_view OPERATION = "Water::add_region";
+    (void)checked(OPERATION, region);
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    require_room(OPERATION, "regions", m_state->regions.count(), WATER_MAXIMUM_REGIONS);
+    m_state->layout_edited = true;
+    return m_state->regions.add(region);
+}
+
+void
+GpuWater::update_region(WaterRegionHandle handle,
+                        const WaterRegionDescription& region)
+{
+    constexpr std::string_view OPERATION = "Water::update_region";
+    (void)checked(OPERATION, region);
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    WaterRegionDescription* found = m_state->regions.find(handle);
+    if (found == nullptr)
+    {
+        throw_unknown(OPERATION, "region", m_state->description.debug_name);
+    }
+    *found = region;
+    m_state->layout_edited = true;
+}
+
+void
+GpuWater::remove_region(WaterRegionHandle handle)
+{
+    constexpr std::string_view OPERATION = "Water::remove_region";
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    if (m_state->regions.find(handle) == nullptr)
+    {
+        throw_unknown(OPERATION, "region", m_state->description.debug_name);
+    }
+    m_state->regions.remove(handle);
+    m_state->layout_edited = true;
+}
+
+auto
+GpuWater::add_boundary(const WaterBoundaryDescription& boundary) -> WaterBoundaryHandle
+{
+    constexpr std::string_view OPERATION = "Water::add_boundary";
+    (void)m_state->boundary_record(OPERATION, boundary);
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    require_room(OPERATION, "boundaries", m_state->boundaries.count(), WATER_MAXIMUM_BOUNDARIES);
+    m_state->layout_edited = true;
+    return m_state->boundaries.add(boundary);
+}
+
+void
+GpuWater::update_boundary(WaterBoundaryHandle handle,
+                          const WaterBoundaryDescription& boundary)
+{
+    constexpr std::string_view OPERATION = "Water::update_boundary";
+    (void)m_state->boundary_record(OPERATION, boundary);
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    WaterBoundaryDescription* found = m_state->boundaries.find(handle);
+    if (found == nullptr)
+    {
+        throw_unknown(OPERATION, "boundary", m_state->description.debug_name);
+    }
+    *found = boundary;
+    m_state->layout_edited = true;
+}
+
+void
+GpuWater::remove_boundary(WaterBoundaryHandle handle)
+{
+    constexpr std::string_view OPERATION = "Water::remove_boundary";
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    if (m_state->boundaries.find(handle) == nullptr)
+    {
+        throw_unknown(OPERATION, "boundary", m_state->description.debug_name);
+    }
+    m_state->boundaries.remove(handle);
+    m_state->layout_edited = true;
 }
 
 auto
@@ -788,6 +1304,8 @@ GpuWater::read_tiles() -> std::vector<WaterTileContents>
                             .minimum_x = state.description.domain.minimum_x + static_cast<float>(place.x * WATER_TILE_CELLS) * cell_size,
                             .minimum_z = state.description.domain.minimum_z + static_cast<float>(place.z * WATER_TILE_CELLS) * cell_size,
                             .cell_size = cell_size,
+                            .cells_x = std::min(WATER_TILE_CELLS, (state.finest_cells[0] >> place.level) - place.x * WATER_TILE_CELLS),
+                            .cells_z = std::min(WATER_TILE_CELLS, (state.finest_cells[1] >> place.level) - place.z * WATER_TILE_CELLS),
                             .beds = plane(state_bytes + slot * FIELD_TILE_BYTES),
                             .depths = plane(first),
                             .momenta_x = plane(first + PLANE_BYTES),
@@ -817,17 +1335,20 @@ GpuWater::detach() noexcept
     state.gone = true;
     state.between_steps = {};
     for (std::unique_ptr<Buffer>* buffer :
-         {&state.states[0], &state.states[1], &state.states[2], &state.fields, &state.tile_headers, &state.active_slots, &state.summaries})
+         {&state.states[0], &state.states[1], &state.states[2], &state.fields, &state.marks, &state.tile_headers, &state.active_slots, &state.summaries})
     {
         buffer->reset();
     }
     state.bathymetries = GpuArray{{}, sizeof(GpuBathymetry)};
     state.heights = GpuArray{{}, sizeof(float)};
+    state.region_records = GpuArray{{}, sizeof(GpuWaterRegion)};
+    state.region_points = GpuArray{{}, sizeof(WaterPoint)};
+    state.boundary_records = GpuArray{{}, sizeof(GpuWaterBoundary)};
     for (HostBuffer* buffer : {&state.parameters, &state.corners, &state.upload, &state.readback})
     {
         *buffer = HostBuffer{{}, MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     }
-    for (std::shared_ptr<ComputePipeline>* pipeline : {&state.tiles_pass, &state.ghosts_pass, &state.update_pass, &state.summaries_pass})
+    for (std::shared_ptr<ComputePipeline>* pipeline : {&state.tiles_pass, &state.marks_pass, &state.ghosts_pass, &state.update_pass, &state.summaries_pass})
     {
         pipeline->reset();
     }
@@ -846,13 +1367,17 @@ GpuWater::begin_step(float substep_seconds,
                      float gravity)
 {
     State& state = *m_state;
+    state.gravity = std::max(gravity, 0.0F);
     {
         const std::scoped_lock lock{state.mutex};
         state.step_edits.append_range(std::move(state.edits) | std::views::as_rvalue);
         state.edits.clear();
+        if (state.layout_edited)
+        {
+            state.take_layout();
+        }
     }
     state.substep_seconds = substep_seconds;
-    state.gravity = std::max(gravity, 0.0F);
     state.replays = 0;
     state.updates = state.planned_updates(state.rate);
 }
@@ -949,6 +1474,10 @@ GpuWater::accept_step() -> bool
         const double cell_size = state.cell_size(state.tiles[slot].level);
         figures.wet_cells += summary.wet_cells;
         figures.volume += static_cast<double>(summary.depth_sum) * cell_size * cell_size;
+        for (const float exchanged : summary.exchanged)
+        {
+            figures.boundary_volume += static_cast<double>(exchanged) * cell_size * cell_size;
+        }
         figures.clamped_cells += summary.clamped_cells;
         figures.non_finite_cells += summary.non_finite_cells;
         if (summary.wet_cells > 0)
@@ -1029,6 +1558,50 @@ auto
 Water::description() const noexcept -> const WaterDescription&
 {
     return m_water->description();
+}
+
+auto
+Water::domain() const noexcept -> WaterDomain
+{
+    return m_water->domain();
+}
+
+auto
+Water::add_region(const WaterRegionDescription& region) -> WaterRegionHandle
+{
+    return m_water->add_region(region);
+}
+
+void
+Water::update_region(WaterRegionHandle handle,
+                     const WaterRegionDescription& region)
+{
+    m_water->update_region(handle, region);
+}
+
+void
+Water::remove_region(WaterRegionHandle handle)
+{
+    m_water->remove_region(handle);
+}
+
+auto
+Water::add_boundary(const WaterBoundaryDescription& boundary) -> WaterBoundaryHandle
+{
+    return m_water->add_boundary(boundary);
+}
+
+void
+Water::update_boundary(WaterBoundaryHandle handle,
+                       const WaterBoundaryDescription& boundary)
+{
+    m_water->update_boundary(handle, boundary);
+}
+
+void
+Water::remove_boundary(WaterBoundaryHandle handle)
+{
+    m_water->remove_boundary(handle);
 }
 
 void

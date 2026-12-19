@@ -107,6 +107,7 @@ constexpr std::array STAGES{
     profiler::StageCoverage{"water: tiles started", RECORDED, "water_tiles (activate)", {}},
     profiler::StageCoverage{"water: bed sampled", RECORDED, "water_tiles (bed)", {}},
     profiler::StageCoverage{"water: areas filled", RECORDED, "water_tiles (fill)", {}},
+    profiler::StageCoverage{"water: regions and boundaries marked", RECORDED, "water_marks", {}},
     profiler::StageCoverage{"water: ghost cells", RECORDED, "water_ghosts", {}},
     profiler::StageCoverage{"water: reconstruction, fluxes, sources", RECORDED, "water_update", {}},
     profiler::StageCoverage{"water: tiles summarized", RECORDED, "water_summaries", {}},

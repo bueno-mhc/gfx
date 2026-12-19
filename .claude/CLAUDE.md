@@ -2491,6 +2491,15 @@ Original hard requirements (from the user's initial specification):
   Tests gpu_xpbd_water_test.cpp (21): Ritter 0.45 %, Stoker 0.31 % of depth error; the film ahead of a dry front lags (6
   cells at 2 cm: measured at a fortieth of the depth). Worktree `.claude/worktrees/water` (branch claude/water) configured by
   a script with the main checkout's `_deps`, UI/assets/animation OFF.
+- **Water W2 as built (2026-12-19)** — docs/water-design.md §E "W2 as built" (11 decisions). `Water::add/update/remove_region()`
+  and `_boundary()` with `WaterRegionHandle` / `WaterBoundaryHandle`; `WaterRegionDescription` {mode LAKE|RIVER, area, parameters,
+  `WaterFlowMap`}, `WaterBoundaryDescription` {kind INFLOW_DISCHARGE/INFLOW_LEVEL/OUTFLOW_LEVEL/OUTFLOW_FREE/WEIR, first, second,
+  discharge, level, velocity, sponge_width, weir_coefficient 0.544}; a segment within a finest cell of a domain edge opens that
+  edge, anywhere else it acts on the cells it crosses; `domain()`; statistic `boundary_volume`. Pass `water_marks` (region,
+  boundary + weight, weirs on faces per cell; made when a region/boundary changes or a tile starts). Facts: a river's pull
+  toward Manning's speed must be bounded by g S (else a gravity 34 times stronger piles it up); a sponge needs the velocity
+  outside too (still water given: 0.07 % of a wave returns, 96 % without); on GPUs **x / x may not be 1** (a drowned weir leaked at
+  rest: use differences); test constants must be multiples of 2^-12 m for exact rest.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3120,11 +3129,13 @@ physics and collisions** (besides the asset-manager basics example and the loade
 (2026-12-19)**; then the user: **"Always accept everything as recommended. After each step, commit the changes and proceed. Do not
 wait for user input. Register every important decision and diagram if necessary"** — Claude commits each phase (W1 included) and
 starts the next; decisions and deviations go to the design doc's §E "Wx as built"; **W1 (foundations on one level: tiles, bathymetry,
-the well-balanced finite-volume scheme, the CFL plan and replays, statistics) committed** |
+the well-balanced finite-volume scheme, the CFL plan and replays, statistics) committed**; **W2 (regions: rivers with flow maps,
+lakes; boundaries: inflows, outlets, sponges, weirs) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 21 water tests (W1; run in the worktree `.claude/worktrees/water`, which
+Test count at last report: the main checkout's 2173 + 35 water tests (W2: + 14; in the worktree Debug 1330/1330, Release 1330/1330;
+2026-12-19). Before: 2173 + 21 water tests (W1; run in the worktree `.claude/worktrees/water`, which
 builds without UI, assets and animation: Debug 1316/1316 (498 s), Release 1315/1316: GlfwEventsTest.KeysCarryThePhysicalKey… read
 the W key as a backtick once under load, 3/3 alone; 2026-12-19). Before: **2173**, 2026-12-17 (the module-write build failure: + CompilerDefect.ModuleWriteFailsWhileTheOldFileIsHeld, + CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld; every compile through gfx_compile_launcher: full Release rebuild 496 s, full Debug rebuild 1029 s, no failure; Debug 2173/2173 (726 s), Release 2173/2173 (473 s)). Before: **2171**, 2026-12-17 (GPU XPBD ghost pushes: + 4 GpuXpbdRigidTest.FastBodiesPassingCornersAndSpheresAreNotPushed; Debug 2171/2171 (923 s), Release 2171/2171 (527 s)). Before: **2167**, 2026-12-17 (GPU XPBD boxes on fine meshes: + 2 GjkEpaTest (origins on an edge, expansions joined to the expanded face), + 4 GpuXpbdRigidTest.BoxesRestOnAFineTriangleMesh; Debug 2167/2167 (1287 s), Release 2167/2167 (781 s)). Before: **2161**, 2026-12-17 (the open world's debug views: no new test case, PhysicsCellActivatorTest extended; Release 2161/2161 (479 s), Debug 2161/2161 (871 s)). Before: **2161**, 2026-12-16 (the ragdolls profiled: no new test; Release 2161/2161 (451 s), Debug 2160/2161 (1019 s): WorldStreamingExample.Device1's latency check at 240 Hz presentation, fixed, then 3/3 in both builds). Before: **2161**, 2026-12-16 (open world ragdolls: + 6 JointConformanceTest.JointsKeepTheFramesOfTheirCreationWhenTheirBodiesMoveInTheSameStep, + 3 ActiveRagdollTest.ARagdollPlacedBeforeItsFirstStepKeepsItsJointsTogether, + 3 .AHitRagdollWithLittleBalanceLeftFalls; Debug 2161/2161 (996 s), Release 2161/2161 (531 s)).
 Before: **2149**, 2026-12-16 (AM10.4: + GeometryCookTest.DamagedHeadsAreRecoveredFromTheFooterUnlessItIsDamagedToo; Debug 2149/2149 (1087 s), Release 2149/2149 (500 s)).

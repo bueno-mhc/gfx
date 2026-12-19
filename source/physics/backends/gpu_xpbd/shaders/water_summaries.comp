@@ -1,7 +1,7 @@
 #version 460
 // Each active tile's summary at the step's end (a workgroup per tile, four cells per invocation): its wet cells, the range
-// of their surface, the sum of the depths (its volume over a cell's area), the fastest water, the cells that are not
-// finite. The sum is a tree over the invocations: the same order, so the same bits, every time.
+// of their surface, the sum of the depths (its volume over a cell's area: the cells beyond the domain are dry), the fastest
+// water, the cells that are not finite. The sum is a tree over the invocations: the same order, so the same bits, every time.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
 

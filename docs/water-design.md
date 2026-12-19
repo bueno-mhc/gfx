@@ -677,3 +677,69 @@ The film ahead of the dry front lags Ritter's: 6 cells at 2 cm of depth, 13 at 2
 precision gives the same numbers, and another slope limiter moves them by one cell: it is a trait of finite volumes at a
 front whose exact depth falls to zero with no slope, and a rough bed holds real fronts back further). The front is therefore
 compared where the water is a fortieth of the reservoir's depth.
+
+### W2 as built (2026-12-19): rivers, lakes, boundaries and weirs
+
+**Built.** `Water::add_region()` / `update_region()` / `remove_region()` and the same for boundaries, named by handles
+(`WaterRegionHandle`, `WaterBoundaryHandle`); `WaterRegionDescription` {mode, area, parameters, flow map},
+`WaterBoundaryDescription` {kind, segment, discharge, level, velocity, sponge, weir coefficient}; `WaterRegionMode`,
+`WaterBoundaryKind`; `Water::domain()`; the statistic `boundary_volume`. A new pass, `water_marks`, writes what regions and
+boundaries make of every cell when one changes (or a tile starts); the updates and the ghosts read it:
+
+```mermaid
+flowchart LR
+    regions[regions: polygons, flow maps] --> marks
+    boundaries[boundaries: segments] --> marks
+    marks[water_marks: per cell its region, its boundary and its part of it, the weirs on its faces] --> ghosts
+    marks --> update
+    ghosts[water_ghosts: beyond an open edge, the water outside]
+    update[water_update: weirs' fluxes, inflows, drains, sponges, wind, the river's pull, friction]
+    ghosts --> update
+```
+
+**Decisions** (what §A7 left open, or changed):
+
+1. **The walls stand where the domain ends**, grown only to an even number of cells of the coarsest level (W1 grew it to whole
+   tiles: a 10 m pond had walls at 16 m). A tile at a high edge holds fewer cells of the domain; the others stay dry.
+2. **A boundary lies on the domain's edge when both its ends are within a finest cell of the same edge** (it then opens the
+   wall there: ghost cells take the water outside); anywhere else it acts on the cells its segment crosses. Segments are
+   clipped to the domain; a discharge is shared by the length of the segment in each cell, so it is the same whatever the
+   cells' size and the segment's slant.
+3. **Inflows run in at q / max(h, the critical depth)** without a velocity: over a dry bed the water comes as a sheet of the
+   critical depth instead of a jet; with one, at that velocity. A spring inside the domain gives still water.
+4. **The water outside a level runs as the water inside** unless a velocity is given. A river's outlet needs that (its speed is
+   its own), but a fixed level then sends waves back, upside down (96 % of their height). With the velocity outside given
+   (still water: a lake open to a wider one), waves leave: 0.07 % comes back through a sponge of their length.
+5. **A sponge pulls the surface to the level, and the velocity too when it is given**, with the same strength: pulling only the
+   surface absorbs only waves shorter than the sponge (a longer one finds an open end); pulling both takes waves of any
+   length. Strength 9 s² / width times the waves' speed, s from 0 at its inner side to 1 at the segment.
+6. **A river without a flow map is pulled toward the Manning speed of its surface's slope by no more than gravity pulls down
+   that slope.** The request's relaxation toward that speed in half a second answers the slope 34 times harder than gravity
+   (u_t / (2 S τ) against g, on a slope of 1 in 200): it is a stronger gravity, whose waves outrun the updates; the first
+   version piled the river up to twice its depth. Gravity alone already drives a river to its Manning speed; the bounded pull
+   gets it there about 1.5 times sooner. Flow maps relax at their own time, unbounded (they do not answer the slope).
+7. **A weir is a wall on the faces its segment crosses** (a thin plate: the bed under it does not rise), passing C √g H^(3/2)
+   per meter, less Villemonte's share where the water below stands above the crest. The staircase of faces of a slanted weir is longer
+   than it: its coefficient is reduced by length / (|dx| + |dz|). C defaults to a broad crest's 0.544 ((2/3)^(3/2)). The
+   water a weir stops pushes on it through √(g h) times the discharge that cannot pass.
+8. **Drowning is computed from the difference of the heads**, not their ratio: on a GPU x / x may be just under 1, and a lake at
+   rest over a drowned weir then moved (found by the test).
+9. Up to 255 regions and 255 boundaries, kept in the order they were added: the last region over a cell, the last boundary and the
+   last weir act (`update_*` keeps the place). Region 0 is `WaterDescription::parameters`.
+10. **What the boundaries give is summed per quarter of a tile in a fixed order**, so that `boundary_volume` is the same every
+    time; tiles no boundary reaches skip it (`TILE_HAS_BOUNDARY`, from the boundaries' boxes on the CPU).
+11. Memory: 4 more planes a tile (the marks), 86 KiB a tile in all; 15 bindless storage buffers.
+
+**Deviations**: regions have no level of detail yet (W3) and no form drag (W4); flow maps are grids of velocities given to the
+region, not textures.
+
+**Measured** (21 tests, 20 of them on both GPUs, validation layers on):
+
+| Case | Result |
+|---|---|
+| Channel 1 in 200, n = 0.03, 8 m³/s over 8 m, outlet at the normal depth | 8.00 m³/s along it within 0.25 % (river: 0.05 %) after 80 s; Manning's depth (0.598 m) within 2 % everywhere; water gained = water given by the boundaries |
+| Weir, 4 m³/s over 8 m | head 0.4406 m (formula 0.4416); slanted across 11.3 m: 0.3568 m (0.3505) |
+| Wave 5 cm high, 10 m long, 2 m deep, leaving the domain | still water outside: 0.07 % of it comes back; the inside's velocity: 96 % |
+| Flow map of a vortex filling a pool | followed within 4 mm/s of 0.5 m/s, along the walls too |
+| Two springs for 2 s | 3.000 m³ given, the water's volume up by as much |
+| Lake at rest with a river's region, open edges, a sponge, a drain, a drowned weir | every bit unchanged |
