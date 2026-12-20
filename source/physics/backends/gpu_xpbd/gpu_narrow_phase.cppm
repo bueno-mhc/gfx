@@ -115,6 +115,10 @@ public:
     ///        than GPU_XPBD_COMPOUND_DEPTH), without adding it.
     static void check_shape(const Shape& shape);
 
+    /// @brief The index of child @p child of the compound @p compound (an index add_shape() returned for it, or this).
+    [[nodiscard]] auto child_shape(std::uint32_t compound,
+                                   std::uint32_t child) const noexcept -> std::uint32_t;
+
     /// @brief Shapes in the table (a compound's children count).
     [[nodiscard]] auto shape_count() const noexcept -> std::uint32_t;
 

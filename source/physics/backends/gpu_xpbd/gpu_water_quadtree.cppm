@@ -81,6 +81,7 @@ struct PooledTile
     TileStart start = TileStart::DRY;               ///< so,
     std::array<std::uint32_t, 4> sources{NO_WATER_TILE, NO_WATER_TILE, NO_WATER_TILE, NO_WATER_TILE}; ///< from these slots.
     bool kept = false;                              ///< Water comes in there: never dropped.
+    bool expected = false;                          ///< Water may rise over it: never dropped, as coarse as it can be while dry.
     bool approached = false;                        ///< Water runs toward it (this step's fronts).
     TileWater water = TileWater::DRY;               ///< After the last step.
     std::uint32_t fronts = 0;                       ///< After the last step: bit 2 side + half: water running toward that edge.

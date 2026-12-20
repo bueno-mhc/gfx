@@ -31,6 +31,18 @@ struct WaterTrigger
     Vector3 maximum{};
 };
 
+/// A convex piece of a static or kinematic collider: what stands in the water.
+struct WaterObstacle
+{
+    Transform pose{};             ///< In the world, at the step's start.
+    std::uint32_t shape = 0;      ///< In the narrow phase's shape table.
+    Vector3 minimum{};            ///< Its box.
+    Vector3 maximum{};
+    float width = 0.0F;           ///< Its least horizontal width.
+    bool kinematic = false;
+    LayerMask layers = LayerMask::NONE; ///< Its collider's category.
+};
+
 /// A water of a GPU world.
 class GpuWater
 {
@@ -80,12 +92,16 @@ public:
     /// Times its passes through @p timer.
     void set_timer(profiler::GpuTimer* timer) noexcept;
 
-    /// Takes the edits made since the last step, decides the tiles of this one (what the last left in them, @p triggers), and
-    /// plans the updates of its @p substeps of @p substep_seconds each, under @p gravity (downward, positive).
+    /// Takes the edits made since the last step, decides the tiles of this one (what the last left in them, @p triggers, the
+    /// @p obstacles in the water) and what the obstacles do to them, and plans the updates of its @p substeps of
+    /// @p substep_seconds each, under @p gravity (downward, positive). @p shape_tables: the bindless index of the narrow phase's
+    /// shape table, on the GPU when the step's passes run.
     void begin_step(float substep_seconds,
                     std::uint32_t substeps,
                     float gravity,
-                    std::span<const WaterTrigger> triggers);
+                    std::span<const WaterTrigger> triggers,
+                    std::span<const WaterObstacle> obstacles,
+                    std::uint32_t shape_tables);
 
     /// The uploads and the edits' passes, the summaries cleared (@p replay: the edits were made by the first attempt).
     void record_begin(ComputeRecorder& recorder,

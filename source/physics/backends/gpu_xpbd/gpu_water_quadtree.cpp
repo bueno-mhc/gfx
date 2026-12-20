@@ -557,6 +557,7 @@ WaterQuadtree::join_idle(std::uint32_t delay_steps,
         bool idle = true;
         bool wet = false;
         bool dry = false;
+        bool expected = false;
         for (std::uint32_t index = 0; index < 4 && idle; ++index)
         {
             const TilePlace inner = child(outer, index);
@@ -575,10 +576,11 @@ WaterQuadtree::join_idle(std::uint32_t delay_steps,
             idle = !tile.fresh && tile.idle_steps >= delay_steps && tile.need > tile.place.level;
             wet = wet || tile.water != TileWater::DRY;
             dry = dry || tile.water != TileWater::WET;
+            expected = expected || tile.expected;
             sources[index] = found;
         }
-        // (Dry tiles are dropped, not joined.)
-        if (!idle || !wet || (dry && shoreline_level <= first.place.level))
+        // (Dry tiles are dropped, not joined, unless water is expected there.)
+        if (!idle || (!wet && !expected) || (wet && dry && shoreline_level <= first.place.level))
         {
             continue;
         }
@@ -615,7 +617,7 @@ WaterQuadtree::drop_dry(std::uint32_t delay_steps,
     for (const std::uint32_t slot : m_active)
     {
         const PooledTile tile = m_tiles[slot];
-        if (!tile.active || tile.fresh || tile.water != TileWater::DRY || tile.kept || tile.approached || tile.idle_steps < delay_steps)
+        if (!tile.active || tile.fresh || tile.water != TileWater::DRY || tile.kept || tile.expected || tile.approached || tile.idle_steps < delay_steps)
         {
             continue;
         }

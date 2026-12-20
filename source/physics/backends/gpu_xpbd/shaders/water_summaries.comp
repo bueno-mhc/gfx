@@ -7,6 +7,7 @@
 
 shared vec4 partial[gl_WorkGroupSize.x];  // the lowest surface, the highest, the fastest speed, the depths' sum
 shared uvec3 counted[gl_WorkGroupSize.x]; // wet cells, cells that are not finite, cells deeper than a film
+shared float open_surface[gl_WorkGroupSize.x]; // the highest surface of the cells nothing raises
 shared uint fronts;                       // bit 2 side + half
 
 bool finite(float value)
@@ -64,6 +65,7 @@ void main()
     }
     vec4 found = vec4(infinity(), -infinity(), 0.0, 0.0);
     uvec3 counts = uvec3(0U);
+    float open_highest = -infinity();
     for (uint cell = index; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
     {
         const uint value = interior_index(cell);
@@ -87,10 +89,12 @@ void main()
             found.x = min(found.x, surface);
             found.y = max(found.y, surface);
             found.z = max(found.z, length(water_velocity(depth, momentum, WATER.dry_depth)));
+            open_highest = bed == gpu_floats[WATER.fields].values[field_word(slot, BED, value)] ? max(open_highest, surface) : open_highest;
         }
     }
     partial[index] = found;
     counted[index] = counts;
+    open_surface[index] = open_highest;
     barrier();
     for (uint half_size = gl_WorkGroupSize.x / 2U; half_size > 0U; half_size /= 2U)
     {
@@ -101,6 +105,7 @@ void main()
             precise const float sum = mine.w + other.w;
             partial[index] = vec4(min(mine.x, other.x), max(mine.y, other.y), max(mine.z, other.z), sum);
             counted[index] += counted[index + half_size];
+            open_surface[index] = max(open_surface[index], open_surface[index + half_size]);
         }
         barrier();
     }
@@ -115,5 +120,6 @@ void main()
         gpu_words[WATER.summaries].words[first + SUMMARY_MAXIMUM_SPEED] = floatBitsToUint(partial[0].z);
         gpu_words[WATER.summaries].words[first + SUMMARY_FRONTS] = fronts;
         gpu_words[WATER.summaries].words[first + SUMMARY_FLOWING_CELLS] = counted[0].z;
+        gpu_words[WATER.summaries].words[first + SUMMARY_OPEN_SURFACE] = floatBitsToUint(open_surface[0]);
     }
 }

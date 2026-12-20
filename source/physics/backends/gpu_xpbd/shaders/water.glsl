@@ -29,8 +29,12 @@ const uint STATE_PLANES = 4U;
 const uint BED = 0U;          // the bathymetry
 const uint SOLID_BED = 1U;    // the bed raised by the obstacles standing on it
 const uint DISPLACEMENT = 2U; // the submerged thickness of the bodies
-const uint OPEN_SHARE = 3U;   // 1: open water; less: the share of the width posts leave open
+const uint OPEN_SHARE = 3U;   // a word: the shares of the width open to water running along x (low half) and along z
 const uint FIELD_PLANES = 4U;
+
+// A half of OPEN_SHARE: an open cell; what a share this small is (closed).
+const uint CELL_OPEN = 0xFFFFU;
+const float CLOSED_SHARE = 0.001;
 
 // Planes of the marks buffer (what regions and boundaries make of the cells: four per tile).
 const uint MARK = 0U;          // a word: region (bits 0-7), boundary + 1 (8-15), weir + 1 of the face toward +x (16-23), +z (24-31)
@@ -83,6 +87,7 @@ const uint SUMMARY_CLAMPED_CELLS = 8U;
 const uint SUMMARY_EXCHANGED = 9U; // four words: the depth the boundaries gave each quarter's cells
 const uint SUMMARY_FRONTS = 13U;   // bit 2 side + half: water running toward that half of that edge
 const uint SUMMARY_FLOWING_CELLS = 14U;
+const uint SUMMARY_OPEN_SURFACE = 15U; // the highest surface of the cells nothing raises
 
 // Cells beside an edge in which water counts as running toward it (WATER_FRONT_CELLS).
 layout(constant_id = 76) const uint FRONT_CELLS = 4U;
@@ -120,8 +125,13 @@ struct WaterParameters
     uint regions;           // the regions' records,
     uint points;            // their corners and flow velocities,
     uint boundaries;        // the boundaries' records,
-    uint seams;             // the seams' fluxes
-    uint reserved[7];
+    uint seams;             // the seams' fluxes,
+    uint obstacles;         // the obstacles' records,
+    uint obstacle_lists;    // those over each tile,
+    uint shape_tables;      // the world's shape table
+    float obstacle_clearance;   // an underside no higher than this above the bed stands on it
+    float minimum_open_share;   // what posts leave open at least, short of closing a cell
+    uint reserved[2];
 };
 
 // GpuWaterTile in gpu_water.cpp.
@@ -303,6 +313,13 @@ bool inside_polygon(vec2 point, uint list, uint first, uint count)
 }
 
 // ===================================================================================================== water
+
+// The share of a cell's width open to water running along x or along z (OPEN_SHARE): exactly 1 for an open cell.
+float open_share(uint shares, bool along_x)
+{
+    const uint share = along_x ? shares & 0xFFFFU : shares >> 16U;
+    return share == CELL_OPEN ? 1.0 : float(share) / float(CELL_OPEN);
+}
 
 // Water up to this depth is a film: its velocity is held back (water_velocity()), it hardly runs.
 float film_depth(float dry_depth)

@@ -14,6 +14,7 @@
 // is the mean of the fine ones it covers. Places are computed from whole cell numbers: the same bits in every tile.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
+#include "water_bed.glsl"
 #include "water_levels.glsl"
 
 const uint ACTIVATE = 0U;
@@ -26,48 +27,6 @@ const uint JOIN = 4U;
 const uint COMMAND_WORDS = 8U; // slot, level difference (unused), sources[4], reserved[2]
 const uint COMMAND_SOURCES = 2U;
 const uint NO_TILE = 0xFFFFFFFFU;
-
-// GpuBathymetry in gpu_water.cpp: a grid of heights.
-const uint BATHYMETRY_WORDS = 8U;
-
-// The bathymetry at the center of a level-0 cell.
-float finest_bed(ivec2 finest_cell)
-{
-    const vec2 center = center_of(finest_cell, WATER.finest_cell_size);
-    float bed = WATER.default_bed;
-    for (int index = int(push.count) - 1; index >= 0; --index)
-    {
-        const uint record = uint(index) * BATHYMETRY_WORDS;
-        const vec2 minimum = uintBitsToFloat(uvec2(gpu_words[WATER.bathymetries].words[record], gpu_words[WATER.bathymetries].words[record + 1U]));
-        const float spacing = uintBitsToFloat(gpu_words[WATER.bathymetries].words[record + 2U]);
-        const ivec2 counts = ivec2(gpu_words[WATER.bathymetries].words[record + 3U], gpu_words[WATER.bathymetries].words[record + 4U]);
-        const uint first = gpu_words[WATER.bathymetries].words[record + 5U];
-        precise const vec2 place = (center - minimum) / spacing;
-        if (any(lessThan(place, vec2(-0.5))) || any(greaterThan(place, vec2(counts) - 0.5)))
-        {
-            continue;
-        }
-        const vec2 inside = clamp(place, vec2(0.0), vec2(counts - 1));
-        const ivec2 low = min(ivec2(inside), max(counts - 2, ivec2(0)));
-        const ivec2 high = min(low + 1, counts - 1);
-        const vec2 share = inside - vec2(low);
-        const float height_00 = gpu_floats[WATER.heights].values[first + uint(low.y * counts.x + low.x)];
-        const float height_10 = gpu_floats[WATER.heights].values[first + uint(low.y * counts.x + high.x)];
-        const float height_01 = gpu_floats[WATER.heights].values[first + uint(high.y * counts.x + low.x)];
-        const float height_11 = gpu_floats[WATER.heights].values[first + uint(high.y * counts.x + high.x)];
-        precise const float interpolated = mix(mix(height_00, height_10, share.x), mix(height_01, height_11, share.x), share.y);
-        bed = interpolated;
-        break;
-    }
-    precise const float rounded = floor(bed / BED_QUANTUM + 0.5) * BED_QUANTUM;
-    return rounded;
-}
-
-// The cell of a level a ghost cell beyond the domain's edge mirrors (others: themselves).
-int mirrored(int cell, int count)
-{
-    return cell < 0 ? -1 - cell : (cell >= count ? 2 * count - 1 - cell : cell);
-}
 
 float bed_of(ivec2 cell, uint level)
 {
@@ -283,7 +242,7 @@ void main()
         if (push.mode == ACTIVATE)
         {
             gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)] = 0.0;
-            gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)] = 1.0;
+            gpu_words[WATER.fields].words[field_word(slot, OPEN_SHARE, value)] = CELL_OPEN | (CELL_OPEN << 16U);
             gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = 0.0;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = 0.0;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = 0.0;

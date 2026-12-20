@@ -107,6 +107,9 @@ constexpr std::array STAGES{
     profiler::StageCoverage{"water: tiles started", RECORDED, "water_tiles (activate)", {}},
     profiler::StageCoverage{"water: bed sampled", RECORDED, "water_tiles (bed)", {}},
     profiler::StageCoverage{"water: areas filled", RECORDED, "water_tiles (fill)", {}},
+    profiler::StageCoverage{"water: beds raised by obstacles", RECORDED, "water_obstacles (raise)", {}},
+    profiler::StageCoverage{"water: ghosts before the open shares", RECORDED, "water_ghosts (before the open shares)", {}},
+    profiler::StageCoverage{"water: cells narrowed by obstacles", RECORDED, "water_obstacles (open shares)", {}},
     profiler::StageCoverage{"water: regions and boundaries marked", RECORDED, "water_marks", {}},
     profiler::StageCoverage{"water: ghosts before a split", RECORDED, "water_ghosts (before a split)", {}},
     profiler::StageCoverage{"water: tiles split", RECORDED, "water_tiles (split)", {}},
@@ -250,6 +253,39 @@ create_water(PhysicsWorld& world,
                           "make the world with gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD");
     }
     return services->create_water(description);
+}
+
+auto
+bake_bathymetry(const PhysicsWorld& world,
+                const BathymetryBakeDescription& description) -> Bathymetry
+{
+    const WaterDomain& area = description.area;
+    const bool finite = std::ranges::all_of(std::array{area.minimum_x, area.minimum_z, area.size_x, area.size_z, description.spacing, description.highest,
+                                                       description.lowest, description.missing},
+                                            [](float value) { return std::isfinite(value); });
+    if (!finite || area.size_x <= 0.0F || area.size_z <= 0.0F || description.spacing <= 0.0F || description.lowest >= description.highest)
+    {
+        throw PhysicsError({.backend = world.backend(),
+                            .operation = "gpu_xpbd::bake_bathymetry",
+                            .problem = std::format("an area of {} m x {} m at ({}, {}) sampled every {} m between the heights {} and {}", area.size_x, area.size_z,
+                                                   area.minimum_x, area.minimum_z, description.spacing, description.lowest, description.highest),
+                            .suggestion = "give an area and a spacing of positive sizes, and finite heights"});
+    }
+    const auto points = [&description](float size) { return static_cast<std::uint32_t>(std::ceil(size / description.spacing)) + 1; };
+    Bathymetry bed{.minimum_x = area.minimum_x, .minimum_z = area.minimum_z, .spacing = description.spacing, .count_x = points(area.size_x), .count_z = points(area.size_z)};
+    bed.heights.reserve(std::size_t{bed.count_x} * bed.count_z);
+    const QueryOptions options{.filter = {.category = ALL_LAYERS, .mask = description.layers}, .engine = QueryEngine::ABSTRACTION};
+    for (std::uint32_t z = 0; z < bed.count_z; ++z)
+    {
+        for (std::uint32_t x = 0; x < bed.count_x; ++x)
+        {
+            const Ray down{.origin = {bed.minimum_x + static_cast<float>(x) * bed.spacing, description.highest, bed.minimum_z + static_cast<float>(z) * bed.spacing},
+                           .direction = {0.0F, -1.0F, 0.0F}};
+            const QueryResult<RayHit> hit = world.ray_cast(down, description.highest - description.lowest, options);
+            bed.heights.push_back(hit ? hit->point.y : description.missing);
+        }
+    }
+    return bed;
 }
 
 auto

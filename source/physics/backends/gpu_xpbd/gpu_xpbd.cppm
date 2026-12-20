@@ -86,6 +86,24 @@ export namespace gfx::physics::gpu_xpbd
 [[nodiscard]] auto create_water(PhysicsWorld& world,
                                 const WaterDescription& description) -> std::unique_ptr<Water>;
 
+/// @brief What bake_bathymetry() samples.
+struct BathymetryBakeDescription
+{
+    WaterDomain area{};              ///< Where.
+    float spacing = 0.5F;            ///< Meters between neighboring heights.
+    LayerMask layers = ALL_LAYERS;   ///< The ground: colliders of these layers (a category in it).
+    float highest = 1000.0F;         ///< The ground lies between these heights.
+    float lowest = -1000.0F;
+    float missing = 0.0F;            ///< The height where there is none.
+};
+
+/// @brief The ground of @p world (its last completed step) as a water's bed (Water::set_bathymetry()): the highest collider of
+///        the layers at each point of a grid over the area, so that the bed and what bodies collide with agree. Call between
+///        steps; a ray is cast for each point, on the calling thread.
+/// @throws PhysicsError if the area, the spacing or the heights are not finite or the area is empty.
+[[nodiscard]] auto bake_bathymetry(const PhysicsWorld& world,
+                                   const BathymetryBakeDescription& description) -> Bathymetry;
+
 /// @brief What the GPU worlds made on @p device with GpuOptimization::SHARED_PIPELINES share now: how many hold the
 ///        device's pipelines, how many pipelines were made, whether they came from a cache file.
 [[nodiscard]] auto shared_pipeline_statistics(const Device& device) -> SharedPipelineStatistics;

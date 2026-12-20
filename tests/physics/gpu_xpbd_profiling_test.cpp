@@ -70,12 +70,13 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     }
     gfx::tests::ProfiledScene profiled = scene();
     // A water whose first fill leaves fine tiles along its edge, which the second makes useless (joined at the second step),
-    // and whose region at the other end asks for fine ones (split then, with seams between the levels).
+    // and whose region at the other end asks for fine ones (split then, with seams between the levels); a slab in its middle.
     const std::unique_ptr<gpu::Water> water =
         gpu::create_water(*profiled.world, {.domain = {.minimum_x = 50.0F, .size_x = 128.0F, .size_z = 32.0F}, .coarsest_level = 2, .coarsen_delay = 0.0F});
     water->set_bathymetry({.minimum_x = 50.0F, .spacing = 64.0F, .count_x = 3, .count_z = 2, .heights = {0.0F, 0.25F, 0.0F, 0.0F, 0.25F, 0.0F}});
     water->fill({.area = {{.x = 40.0F, .z = -1.0F}, {.x = 60.0F, .z = -1.0F}, {.x = 60.0F, .z = 33.0F}, {.x = 40.0F, .z = 33.0F}}, .level = 1.0F});
     water->fill({.level = 1.0F});
+    profiled.colliders.push_back(profiled.bodies[profiled.bodies.size() - 2000]->add_collider({.shape = make_shape(BoxShape{.half_extents = {1.0F, 2.0F, 1.0F}})}));
     (void)water->add_region({.area = {{.x = 170.0F, .z = 1.0F}, {.x = 172.0F, .z = 1.0F}, {.x = 172.0F, .z = 3.0F}}, .level = 0});
     const gfx::profiler::Trace trace = gfx::tests::trace_steps(profiled, 3, "GPU XPBD");
     const std::vector<std::string> framework = gfx::profiler::missing_stages(trace, gfx::tests::FRAMEWORK_STAGES);

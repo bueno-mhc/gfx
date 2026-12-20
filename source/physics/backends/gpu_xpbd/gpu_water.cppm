@@ -9,6 +9,8 @@
 /// water->add_region({.mode = WaterRegionMode::RIVER, .area = banks});
 /// water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {-64, 10}, .second = {-64, 20}, .discharge = 25});
 /// water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {64, -5}, .second = {64, 5}, .level = 1.5F});
+/// // The world's static and kinematic colliders stand in it: rocks, piers, gates, fences (their bodies' layers:
+/// // WaterDescription::obstacle_layers). Its terrain becomes the bed: set_bathymetry(bake_bathymetry(*world, {...})).
 /// world->step(1.0F / 60.0F);            // the water moves with the world
 /// const WaterStatistics now = water->statistics();
 /// @endcode
@@ -57,6 +59,8 @@ struct WaterParameters
                                        ///< one full of weeds.
     WaterPoint wind_stress{};          ///< The wind's drag on the surface, in N/m² along x and z (a strong wind: about 1).
     float relaxation_time = 0.5F;      ///< A river's: the seconds in which its water takes its target velocity.
+    float form_drag_coefficient = 1.0F; ///< The drag of posts thinner than a cell: they take ½ C s / (1 - s) u² per meter of
+                                        ///< water and unit of mass, s the share of the width they block.
 };
 
 /// @brief Velocities of a river on a grid: `velocities[z * count_x + x]` at (minimum_x + x spacing, minimum_z + z spacing),
@@ -80,6 +84,8 @@ struct WaterRegionDescription
     WaterParameters parameters{};                 ///< Roughness, wind, a river's relaxation time.
     std::optional<std::uint32_t> level{};         ///< Its water has cells of this level or finer (0: the finest); none: as fine
                                                   ///< as the water's own rules ask.
+    std::optional<float> flood_level{};           ///< The height water may rise to there: the ground below it keeps its tiles, dry
+                                                  ///< or not (none: dry ground gets a tile when water runs toward it).
     WaterFlowMap flow_map{};                      ///< A river's target velocities; none: those at which the slope of its
                                                   ///< surface and its friction balance (Manning), pulled to no harder than
                                                   ///< gravity pulls down that slope.
@@ -119,6 +125,12 @@ struct WaterDescription
     float look_ahead = 0.5F;                      ///< and over the way they go in this many seconds.
     float coarsen_delay = 1.0F;                   ///< Seconds after which tiles nothing needs as fine are joined, and dry ones
                                                   ///< dropped.
+    LayerMask obstacle_layers = ALL_LAYERS;       ///< The static and kinematic colliders of these layers (a category in it) stand
+                                                  ///< in the water: spheres, capsules, cylinders, cones, boxes, hulls and
+                                                  ///< compounds of them. Meshes and height fields are ground:
+                                                  ///< bake_bathymetry().
+    float obstacle_clearance = 0.1F;              ///< Meters under an obstacle's underside up to which it stands on the bed (and
+                                                  ///< water passes beside it only).
     std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 110 KiB
                                                   ///< each; WATER_MAXIMUM_TILES at most).
     float bed = 0.0F;                             ///< The bed's height where no bathymetry is set.
@@ -175,6 +187,8 @@ struct WaterStatistics
     std::uint32_t dropped_tiles = 0;      ///< and dry tiles dropped,
     double dropped_volume = 0.0;          ///< with the film left on them (in m³).
     std::uint32_t refused_tiles = 0;      ///< Tiles the pool had no room for (WaterDescription::maximum_tiles).
+    std::uint32_t obstacles = 0;          ///< Obstacles over its tiles (a compound: each child),
+    std::uint32_t obstacle_tiles = 0;     ///< and the tiles with one over them.
     std::uint32_t clamped_cells = 0;      ///< Cells that would have given more water than they had (their depth set to zero adds
                                           ///< water: 0 while the CFL number stays under one half).
     std::uint32_t non_finite_cells = 0;   ///< Cells whose state is not a number (0, or the simulation failed).
@@ -190,6 +204,9 @@ struct WaterTileContents
     std::uint32_t cells_x = 0;       ///< Its cells inside the domain, along x
     std::uint32_t cells_z = 0;       ///< and z (the others, beyond the domain's high edges, are dry).
     std::vector<float> beds{};       ///< The bed's heights.
+    std::vector<float> floors{};     ///< What the water stands on: the bed, raised by the obstacles on it.
+    std::vector<float> open_x{};     ///< The share of the cells' width open to water running along x (posts, gates, undersides
+    std::vector<float> open_z{};     ///< of bridges in the water), and along z.
     std::vector<float> depths{};     ///< The water's depths.
     std::vector<float> momenta_x{};  ///< Depth times velocity along x.
     std::vector<float> momenta_z{};  ///< Depth times velocity along z.

@@ -534,6 +534,13 @@ GpuNarrowPhase::check_shape(const Shape& shape)
 }
 
 auto
+GpuNarrowPhase::child_shape(std::uint32_t compound,
+                            std::uint32_t child) const noexcept -> std::uint32_t
+{
+    return m_state->children[m_state->shape_records[compound].first + child].shape;
+}
+
+auto
 GpuNarrowPhase::shape_count() const noexcept -> std::uint32_t
 {
     return static_cast<std::uint32_t>(m_state->shape_records.size());

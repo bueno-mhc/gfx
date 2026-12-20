@@ -341,7 +341,7 @@ TEST_P(GpuXpbdWaterLevelsTest, DryGroundLosesItsTilesAndTheirFilmsAreCounted)
     std::println("{:.1f} m3 poured: {:.1f} ran out, {:.3f} m3 of films on {} dropped tiles, {:.3f} left on {} (of {} at most)", poured, -given, dropped, dropped_tiles, last.volume,
                  last.active_tiles, most);
     EXPECT_GT(dropped_tiles, 4U);
-    EXPECT_LT(last.active_tiles, most / 2 + 1);
+    EXPECT_LT(last.active_tiles, 2 * most / 3);
     EXPECT_NEAR(last.volume, poured + given - dropped, 1e-6 * poured);
 }
 

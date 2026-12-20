@@ -825,3 +825,98 @@ flood envelope (tiles kept for a forecast level, §A6) comes with the obstacles 
 | The same steps twice (a splash in a valley, a body crossing it) | the same tiles in the same slots with the same bits, every figure equal |
 
 The tests fail without the refluxing (checked by taking it out).
+
+### W4 as built (2026-12-20): what stands in the water
+
+**Built.** The world's static and kinematic colliders of `WaterDescription::obstacle_layers` stand in the water: spheres,
+capsules, cylinders, cones, boxes, hulls (rounded or not) and compounds of them; meshes and height fields are ground, baked into
+the bed by `gpu_xpbd::bake_bathymetry(world, {area, spacing, layers, highest, lowest, missing})`, which casts a ray down at each
+point of the grid. `WaterParameters::form_drag_coefficient`, `WaterDescription::obstacle_clearance`,
+`WaterRegionDescription::flood_level`, `WaterStatistics::obstacles` / `obstacle_tiles`, and the floors and open shares of
+`read_tiles()` are new. What a collider does depends on its size beside the cells of the tile it is over:
+
+```mermaid
+flowchart TB
+    collider[a convex piece of a collider, its box and least width] --> above{above the water and the bed?}
+    above -->|yes: a bridge deck| nothing[nothing, to the last bit]
+    above -->|no| hangs{its underside more than the clearance above the bed?}
+    hangs -->|yes| part[it blocks the share of the water's column it stands in]
+    hangs -->|no: it stands on the bed| size{beside a cell}
+    size -->|narrower both ways: a post| post[it blocks its share of the cell's width, and drags]
+    size -->|narrower one way: a wall, a gate| thin[static: the bed of the cells whose links it cuts rises to its top; kinematic: those links close]
+    size -->|wider: a rock, a pier| thick[the bed of the cells it covers rises to its top; kinematic: by the share it covers]
+```
+
+and the passes of `water_obstacles.comp` run where something changed:
+
+```mermaid
+flowchart LR
+    subgraph cpu [the CPU, once a step]
+        pieces[the pieces' poses, boxes, widths] --> over[the obstacles over each tile, its ghosts included] --> changed{those that raise its bed changed?}
+    end
+    subgraph gpu [the GPU, before the step's updates]
+        raise[RAISE: the floor from the bed and the shapes] --> tiles[tiles split and joined, fills] --> ghosts[ghost cells] --> open[OPEN: the open shares from the water's surface]
+    end
+    changed -->|yes| raise
+    over -->|those that reach into the water| open
+    open --> updates[updates: faces let through what their open share is worth; drag]
+```
+
+**Decisions** (what §A6 left open, or changed):
+
+1. **One routine for every shape**: `water_columns.glsl` gives the part of any line inside a convex shape of the narrow phase's
+   table — vertical for the floors, horizontal for what cuts the link between two cells. The table's layout moved from
+   `narrow_phase.glsl` into `shape_table.glsl` for it (the narrow phase's shared arrays would not fit the water's passes); the
+   narrow phase's tests pass unchanged.
+2. **A raised floor holds the same water at every tile level.** A coarse cell's floor is the mean of its finest cells', each
+   the higher of its bed and what stands on it — exactly, since beds and tops are multiples of 2⁻¹² m — so that tiles split and
+   join over a submerged rock without a ripple. (A first version sampled 4 × 4 points: 2 cm ripples.) Obstacles ask for cells no
+   wider than they are, and for a shoreline's where they pierce the surface; posts thinner than the finest cells ask for nothing
+   (a lake with 100 of them keeps its 2 m cells).
+3. **Open shares are two, along x and along z** (16 bits each, in the word φ had): a fence across a canal narrows the way
+   through it, not the way along it.
+4. **A partly open face lets critical flow through its open width at most, and the ordinary flux up to that.** The request's
+   "flux × min(φ)" makes the water lose head in proportion to u·c: half a meter at 1 m/s and φ = ½, on 1 m of water; water
+   between posts speeds up and gives most of it back. What posts do take is the drag ½ C (1 − φ)/φ · u² per meter of water, whose
+   head loss over a row of them is C (1 − φ)/φ · u²/2g.
+5. **What a face lets through is the same from both its tiles**: each finds its ghost cells' shares itself, from the same
+   obstacles in the same order and the same water (the ghosts are refreshed before), and an obstacle reaches into the water of
+   all the tiles it is over, or of none. Found missing while testing: 10 liters lost in a step.
+6. **Kinematic obstacles push water aside, they do not lift it.** Where one covers a part of a cell, it raises the floor by that
+   share of the depth up to the water's level; where it covers it whole, half a meter higher (`WATER_OBSTACLE_FREEBOARD`), so
+   that waves do not wash over it. The level is that of the cells nothing raises (a new word of the tiles' summaries: the lifted
+   water's own level fed on itself, 2.2 m high), in steps of a quarter of a meter, so that small waves do not move it.
+   Thin ones (gates) raise nothing: they close the faces they cut, and the water they stand in stays.
+7. **Where the bed falls below the water's surface beside it, nothing is reconstructed across** (`falls` in
+   `water_flux.glsl`): the slope between the two surfaces stood for a ridge at the brink that is not there, and held back a
+   fifth of the water over a fall on coarse cells (W1's reconstruction; found by the fences' test). Water over a brink now
+   passes the critical discharge of its head to 1 %.
+8. **Water running against ground higher than its head stops there** (its momentum goes into the wall), and water beside a wall
+   rubs on it too: Manning's friction takes the hydraulic radius of the cell, its raised neighbors and closed faces included.
+9. **Ground a forecast flood covers keeps its tiles**: `flood_level` gives the ground of a region below it tiles as coarse as
+   may be, never dropped, so that a flood finds its bed sampled.
+10. Static pieces are listed again when a collider changed, kinematic ones every step. A tile's floor is computed again when the
+    records of what raises it changed (their hash), so resting obstacles cost nothing but, for those in the water, the open
+    shares' pass.
+
+**Deviations**: φ is bounded below by 0.05 (`WATER_MINIMUM_OPEN_SHARE`) unless the way is closed; the form drag works on the
+velocity between the posts (the request's φ (1 − φ) is the same loss for the discharge velocity at φ near 1, and vanishes for a
+nearly closed fence); rounded boxes and hulls count with their faces moved out by their radius (their edges a little sharper than
+they are); what hangs in the water narrows it but does not press on it (§0 row 29).
+
+**Measured** (14 scenarios, both GPUs, validation layers on):
+
+| Case | Result |
+|---|---|
+| A river around a rock | 2.15 m/s beside it (1.5 m/s upstream), a back-eddy of 0.95 m/s behind it |
+| A deck above the water | not one bit of the river changes |
+| A row of piers, φ = 0.75 | the head they take: 5.70 cm, their drag's loss: 5.62 cm |
+| Fences open to 75 %, 50 %, 25 % | 0.998, 1.011, 0.987 of the discharge of walls with gaps as wide |
+| A deck over the seam of two tiles | the same flow through the shared face from both, to the bit |
+| A flood over a rock and back | its tiles refined, the bed raised once, the volume kept |
+| A gate closed, then lifted | the lake held back to the bit, then let through |
+| A block moved through a lake at 1.5 m/s | waves of 23 cm at most, water at 3.5 m/s at most, the volume kept |
+| A lake around everything that stands in it | at rest to the bit, at every level of tiles |
+| The same run twice | the same bits |
+
+Taking out the per-obstacle decision of 5, or the ghosts' refresh, fails the deck's test.

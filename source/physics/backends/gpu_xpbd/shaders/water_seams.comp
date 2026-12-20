@@ -11,7 +11,7 @@ const uint ACROSS = 4U;
 const uint SPAN_VALUES = ACROSS * TILE_CELLS;
 
 shared vec4 cells[SPAN_VALUES];
-shared float open_shares[SPAN_VALUES];
+shared uint open_shares[SPAN_VALUES];
 shared uint marks[SPAN_VALUES];
 
 #include "water_flux.glsl"
@@ -37,7 +37,7 @@ void main()
                                   gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
         precise const float surface = bed + depth;
         cells[place] = vec4(surface, depth, water_velocity(depth, momentum, WATER.dry_depth));
-        open_shares[place] = gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)];
+        open_shares[place] = gpu_words[WATER.fields].words[field_word(slot, OPEN_SHARE, value)];
         marks[place] = gpu_words[WATER.marks].words[mark_word(slot, MARK, value)];
     }
     barrier();
@@ -58,7 +58,7 @@ void main()
         float slope;
         face_states(before, 1U, across_x, half_ratio, unused, low, slope);
         face_states(before + 1U, 1U, across_x, half_ratio, high_state, unused, slope);
-        pair[index] = face_flux(low, high_state, min(open_shares[before], open_shares[before + 1U]), weir_after(before, across_x));
+        pair[index] = face_flux(low, high_state, share_after(before, 1U, across_x), weir_after(before, across_x));
     }
     // The coarse cell is after the face when the edge is the tile's high one.
     precise const float mass = 0.5 * (pair[0].mass + pair[1].mass);

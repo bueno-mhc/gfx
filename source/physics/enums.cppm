@@ -926,6 +926,13 @@ inline constexpr std::uint32_t WATER_MAXIMUM_BOUNDARIES = 255;
 ///        above its crest (a sharp crest: about 0.6).
 inline constexpr float WATER_WEIR_COEFFICIENT = 0.544F;
 
+/// @brief What posts in a cell of water leave open of its width at least, short of closing it.
+inline constexpr float WATER_MINIMUM_OPEN_SHARE = 0.05F;
+
+/// @brief How far above the water a kinematic obstacle raises the bed at most, in meters: the water it takes the place of is
+///        pushed out around it, not lifted over it.
+inline constexpr float WATER_OBSTACLE_FREEBOARD = 0.5F;
+
 /// @brief The density of fresh water, in kg/m³.
 inline constexpr float WATER_DENSITY = 1000.0F;
 

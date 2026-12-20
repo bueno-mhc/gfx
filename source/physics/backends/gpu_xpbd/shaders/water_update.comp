@@ -6,9 +6,11 @@
 //      and the velocities: water at rest stays exactly at rest);
 //   2. the fluxes through its four faces: hydrostatic reconstruction (Audusse et al. 2004: the depths above the higher of
 //      the two beds), HLL with Einfeldt's speeds (or Rusanov's), the velocity along the face carried by the side the water
-//      leaves; a face's blocked share (porosity) is a wall; a weir's face lets its discharge over a wall;
+//      leaves; a face posts leave open in part lets critical flow through its open width at most; a weir's face lets its
+//      discharge over a wall;
 //   3. its new depth and momentum, what the boundary on it gives or takes, the wind, a river's pull toward its target
-//      velocity, Manning's friction (semi-implicit), the speed limit.
+//      velocity, the friction of the bed and of the walls beside it (Manning, semi-implicit), the drag of the posts in it,
+//      the speed limit.
 // Both cells of a face compute its flux from the same bits by the same operations (precise: no fused multiply-add), so
 // what leaves one enters the other, in one tile or across two. Beside a finer tile, a face takes what passes the two faces
 // of that tile instead (water_seams.comp); beside ground without a tile, nothing passes.
@@ -21,7 +23,7 @@ const uint SPAN_VALUES = SPAN * SPAN;
 
 // The gathered cells: surface (bed, displacement and depth), depth, velocity along x and z; their open shares; their marks.
 shared vec4 cells[SPAN_VALUES];
-shared float open_shares[SPAN_VALUES];
+shared uint open_shares[SPAN_VALUES];
 shared uint marks[SPAN_VALUES];
 shared uint fastest;                       // the block's largest rate (bits: positive floats order as their bits do)
 shared float exchanged[gl_WorkGroupSize.x]; // what the boundaries gave each cell
@@ -77,9 +79,9 @@ vec3 axis_change(uint place, uint stride, bool along_x, float ratio, uint low_fa
     face_states(place - stride, stride, along_x, half_ratio, before_low, before_high, before_slope);
     face_states(place, stride, along_x, half_ratio, here_low, here_high, slope);
     face_states(place + stride, stride, along_x, half_ratio, after_low, after_high, after_slope);
-    const FaceFlux low = low_face == FACE_COMPUTED ? face_flux(before_high, here_low, min(open_shares[place - stride], open_shares[place]), weir_after(place - stride, along_x))
+    const FaceFlux low = low_face == FACE_COMPUTED ? face_flux(before_high, here_low, share_after(place - stride, stride, along_x), weir_after(place - stride, along_x))
                                                    : known_flux(low_face, before_high, here_low);
-    const FaceFlux high = high_face == FACE_COMPUTED ? face_flux(here_high, after_low, min(open_shares[place], open_shares[place + stride]), weir_after(place, along_x))
+    const FaceFlux high = high_face == FACE_COMPUTED ? face_flux(here_high, after_low, share_after(place, stride, along_x), weir_after(place, along_x))
                                                      : known_flux(high_face, here_high, after_low);
     precise const float within = 0.5 * WATER.gravity * (here_low.depth + here_high.depth) * slope;
     precise const vec3 change = vec3(-ratio * (high.mass - low.mass), -ratio * ((high.across_low - low.across_high) + within), -ratio * (high.along - low.along));
@@ -170,6 +172,29 @@ vec2 river_target(WaterRegion region, uint slot, uint value, uint place, float d
     return down * (speed / slope);
 }
 
+// The walls beside a cell: its neighbors whose ground stands above its surface, and its closed faces.
+float walls_beside(uint place)
+{
+    float walls = 0.0;
+    for (uint side = 0U; side < 4U; ++side)
+    {
+        const bool along_x = side < 2U;
+        const uint stride = along_x ? 1U : SPAN;
+        const bool after = (side & 1U) != 0U;
+        const uint beside = after ? place + stride : place - stride;
+        const bool raised = cells[beside].x - cells[beside].y >= cells[place].x;
+        walls += raised || share_after(after ? place : beside, stride, along_x) <= 0.0 ? 1.0 : 0.0;
+    }
+    return walls;
+}
+
+// How fast the posts in a cell take the velocity of the water running along an axis (per second): the drag of what they
+// block, on the water running between them. (A closed way: at once.)
+float post_drag(WaterRegion region, float share, float speed, float cell_size)
+{
+    return share >= 1.0 ? 0.0 : 0.5 * region.form_drag * ((1.0 - share) / max(share, 1.0e-6)) * speed / cell_size;
+}
+
 void main()
 {
     const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x / 4U];
@@ -193,7 +218,7 @@ void main()
                                   gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
         precise const float surface = bed + depth;
         cells[place] = vec4(surface, depth, water_velocity(depth, momentum, dry));
-        open_shares[place] = gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)];
+        open_shares[place] = gpu_words[WATER.fields].words[field_word(slot, OPEN_SHARE, value)];
         marks[place] = gpu_words[WATER.marks].words[mark_word(slot, MARK, value)];
     }
     barrier();
@@ -289,8 +314,21 @@ void main()
                 const float pull = seconds * rate;
                 velocity = (velocity + pull * target) / (1.0 + pull);
             }
-            const float friction = WATER.gravity * region.manning * region.manning * length(velocity) / (depth * pow(depth, 1.0 / 3.0));
-            velocity /= 1.0 + seconds * friction;
+            // Manning's friction on the bed and the wet height of the walls (the hydraulic radius), and the posts' drag.
+            const float speed = length(velocity);
+            const float radius = depth / (1.0 + walls_beside(place) * depth / cell_size);
+            const float friction = WATER.gravity * region.manning * region.manning * speed / (radius * pow(radius, 1.0 / 3.0));
+            const uint shares = open_shares[place];
+            if (shares == (CELL_OPEN | (CELL_OPEN << 16U)))
+            {
+                velocity /= 1.0 + seconds * friction;
+            }
+            else
+            {
+                const vec2 share = vec2(open_share(shares, true), open_share(shares, false));
+                velocity.x = share.x <= 0.0 ? 0.0 : velocity.x / (1.0 + seconds * (friction + post_drag(region, share.x, speed, cell_size)));
+                velocity.y = share.y <= 0.0 ? 0.0 : velocity.y / (1.0 + seconds * (friction + post_drag(region, share.y, speed, cell_size)));
+            }
             const float slowed = length(velocity);
             if (slowed > WATER.maximum_speed)
             {

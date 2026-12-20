@@ -1162,6 +1162,7 @@ GpuXpbdBackend::update_colliders(const WorldSnapshot& pending)
         m_static_signature.assign(signature_bytes.begin(), signature_bytes.end());
     }
     m_lists_changed = m_lists_changed || lists_changed;
+    m_water_obstacles_dirty = true;
     m_colliders_dirty = false;
     m_lists_dirty = false;
     m_statics_dirty = false;
@@ -1763,6 +1764,122 @@ GpuXpbdBackend::simulate(float seconds,
     }
 }
 
+namespace
+{
+
+/// The least horizontal width of a convex shape turned by @p orientation.
+[[nodiscard]] auto
+least_width(const Shape& shape,
+            Quaternion orientation) -> float
+{
+    const Quaternion back = conjugate(orientation);
+    return std::visit(
+        [back]<class Geometry>(const Geometry& geometry) -> float {
+            if constexpr (ConvexShape<Geometry>)
+            {
+                const auto width = [&](float angle) {
+                    const Vector3 axis = rotate(back, Vector3{std::cos(angle), 0.0F, std::sin(angle)});
+                    return dot(geometry.support(axis) - geometry.support(-axis), axis) + 2.0F * geometry.margin();
+                };
+
+                // The narrowest of a few directions, then narrower ones around it (a long wall is thin in one only).
+                constexpr std::uint32_t DIRECTIONS = 32;
+                constexpr float APART = std::numbers::pi_v<float> / static_cast<float>(DIRECTIONS);
+                float best = 0.0F;
+                float least = std::numeric_limits<float>::infinity();
+                for (std::uint32_t direction = 0; direction < DIRECTIONS; ++direction)
+                {
+                    const float angle = static_cast<float>(direction) * APART;
+                    if (const float found = width(angle); found < least)
+                    {
+                        least = found;
+                        best = angle;
+                    }
+                }
+                float low = best - APART;
+                float high = best + APART;
+                for (int step = 0; step < 24; ++step)
+                {
+                    const float third = (high - low) / 3.0F;
+                    (width(low + third) < width(high - third) ? high : low) = width(low + third) < width(high - third) ? high - third : low + third;
+                }
+                return std::min(least, width(0.5F * (low + high)));
+            }
+            else
+            {
+                return std::numeric_limits<float>::infinity();
+            }
+        },
+        shape.geometry());
+}
+
+/// Lists the convex pieces of a collider (@p index: its shape's in the narrow phase's table). Meshes and height fields are
+/// ground, not obstacles.
+void
+append_obstacles(const GpuNarrowPhase& narrow_phase,
+                 const Shape& shape,
+                 std::uint32_t index,
+                 const Transform& pose,
+                 bool kinematic,
+                 LayerMask layers,
+                 std::vector<WaterObstacle>& obstacles)
+{
+    if (const auto* compound = shape.get_if<CompoundShape>())
+    {
+        for (std::uint32_t child = 0; child < compound->children().size(); ++child)
+        {
+            const CompoundChild& piece = compound->children()[child];
+            append_obstacles(narrow_phase, *piece.shape, narrow_phase.child_shape(index, child), pose * piece.pose, kinematic, layers, obstacles);
+        }
+        return;
+    }
+    if (!shape.is_convex())
+    {
+        return;
+    }
+    const Aabb box = shape.bounds(pose);
+    obstacles.push_back({.pose = pose,
+                         .shape = index,
+                         .minimum = box.minimum,
+                         .maximum = box.maximum,
+                         .width = least_width(shape, pose.orientation),
+                         .kinematic = kinematic,
+                         .layers = layers});
+}
+
+} // namespace
+
+void
+GpuXpbdBackend::update_water_obstacles(const WorldSnapshot& pending)
+{
+    const std::size_t collider_count = std::min(m_colliders.size(), pending.colliders.size());
+    const auto append = [&](BodyKind kind) {
+        for (std::size_t collider = 0; collider < collider_count; ++collider)
+        {
+            const ColliderRecord& record = pending.colliders[collider];
+            const RigidBodyRecord* body = record.handle ? find(pending, record.body) : nullptr;
+            if (body == nullptr || body->configuration.kind != kind || slot(record.body) >= m_bodies.size())
+            {
+                continue;
+            }
+            // (A static or kinematic body's center is its origin.)
+            const BodyEntry& entry = m_bodies[slot(record.body)];
+            append_obstacles(m_solver.narrow_phase(), *record.configuration.shape, m_colliders[collider].shape,
+                             Transform{.position = entry.center, .orientation = entry.orientation} * record.configuration.pose, kind == BodyKind::KINEMATIC,
+                             record.configuration.filter.category, m_water_obstacles);
+        }
+    };
+    if (m_water_obstacles_dirty)
+    {
+        m_water_obstacles.clear();
+        append(BodyKind::STATIC);
+        m_static_water_obstacles = m_water_obstacles.size();
+        m_water_obstacles_dirty = false;
+    }
+    m_water_obstacles.resize(m_static_water_obstacles);
+    append(BodyKind::KINEMATIC);
+}
+
 void
 GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
                              float seconds,
@@ -1775,6 +1892,7 @@ GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
     PROFILE_SCOPE("GPU XPBD: begin the water");
     const float gravity = -pending.configuration.gravity.y;
     const std::size_t body_count = std::min({m_body_radii.size(), pending.rigid_bodies.size(), m_bodies.size()});
+    update_water_obstacles(pending);
     for (const std::shared_ptr<GpuWater>& water : m_waters)
     {
         // The boxes of the bodies that may move, over the way they go: a falling one's, as it falls.
@@ -1794,7 +1912,7 @@ GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
             const Vector3 radius{m_body_radii[slot], m_body_radii[slot], m_body_radii[slot]};
             triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius, .maximum = component_maximum(entry.center, goes_to) + radius});
         }
-        water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity, triggers);
+        water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity, triggers, m_water_obstacles, m_solver.narrow_phase().table_index());
     }
 }
 

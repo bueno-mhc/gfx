@@ -465,6 +465,9 @@ private:
                           WorldSnapshot& pending);
 
     /// Begins the step of every water: its edits, its tiles (finer around the moving bodies in it), its updates.
+    /// The convex pieces of the static and kinematic colliders, for the waters (the static ones when a collider changed).
+    void update_water_obstacles(const WorldSnapshot& pending);
+
     void begin_waters(const WorldSnapshot& pending,
                       float seconds,
                       std::uint32_t substeps);
@@ -605,6 +608,9 @@ private:
     std::optional<TimelineSemaphoreWait> m_next_step_wait{};
     GpuBodyFeedDescription m_feed{}; ///< The body feed (AG5).
     std::vector<std::shared_ptr<GpuWater>> m_waters{}; ///< Those whose Water lives (dropped at the step after it goes).
+    std::vector<WaterObstacle> m_water_obstacles{};    ///< What stands in them: the static pieces, then the kinematic ones.
+    std::size_t m_static_water_obstacles = 0;
+    bool m_water_obstacles_dirty = true;               ///< A collider changed since the static ones were listed.
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};
