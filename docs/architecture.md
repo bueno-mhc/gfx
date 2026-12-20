@@ -1,13 +1,13 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-12-16: the libraries, their modules, the
+This document describes the code as it is built, on 2026-12-20: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
-backend, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
+backend and its water, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
 system (on the CPU and on the GPU), the asset manager, and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
 the sandbox and the profiler, with the alternatives considered, are in [platform-design.md](platform-design.md),
 [ui-design.md](ui-design.md), [physics-design.md](physics-design.md), [gpu-xpbd-design.md](gpu-xpbd-design.md),
 [physics-sandbox-design.md](physics-sandbox-design.md), [profiler-performance-design.md](profiler-performance-design.md),
-[animation-design.md](animation-design.md) and [asset-manager-design.md](asset-manager-design.md) (the last seven also record what each phase built); the measurements are in [PERFORMANCE.md](PERFORMANCE.md); the atlas
+[animation-design.md](animation-design.md), [asset-manager-design.md](asset-manager-design.md) and [water-design.md](water-design.md) (the last eight also record what each phase built); the measurements are in [PERFORMANCE.md](PERFORMANCE.md); the atlas
 file format is in [ui-atlas-format.md](ui-atlas-format.md); how to use the libraries is in the [README](../README.md).
 
 Diagrams are [Mermaid](https://mermaid.js.org/) (GitHub renders them). Arrows read "uses" or "depends
@@ -26,7 +26,7 @@ flowchart TB
         example["gfx_windowed_example<br/>examples/windowed"]
         editor["gfx_ui_editor_example<br/>examples/ui_editor"]
         physics_example["gfx_physics_example<br/>examples/physics"]
-        sandbox["gfx_physics_sandbox, gfx_physics_comparison<br/>examples/physics_sandbox (§9, §10.3)"]
+        sandbox["gfx_physics_sandbox, gfx_physics_comparison,<br/>gfx_water_example<br/>examples/physics_sandbox (§9, §10.3, §8.7)"]
         benchmark["gfx_physics_benchmark<br/>benchmarks/physics (§10.3)"]
         asset_examples["asset examples, gfx_world_simulation<br/>examples/assets, benchmarks/assets (§12)"]
         tests["tests/*"]
@@ -1314,9 +1314,9 @@ flowchart TB
     subgraph gpu_target["gfx::physics_gpu_xpbd"]
         direction TB
         entry["gfx.physics.gpu_xpbd<br/>capabilities(), to_string(), unavailable_reason(),<br/>create_physics_world(description, device, settings)"]
-        exported["exported partitions<br/>:settings, :primitives (GpuPrimitives),<br/>:bvh (GpuBvh), :narrow_phase (GpuNarrowPhase)"]
-        internal["internal partitions<br/>:probing, :resources (GpuArray, GpuPipelines,<br/>GpuPipelineLibrary, PhaseTimer, PassTimer),<br/>:solver (GpuConstraintSolver), :soft_bodies,<br/>:backend (GpuXpbdBackend, GpuBroadPhase)"]
-        shaders["47 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
+        exported["exported partitions<br/>:settings, :primitives (GpuPrimitives),<br/>:bvh (GpuBvh), :narrow_phase (GpuNarrowPhase),<br/>:water (Water, §8.7)"]
+        internal["internal partitions<br/>:probing, :resources (GpuArray, GpuPipelines,<br/>GpuPipelineLibrary, PhaseTimer, PassTimer),<br/>:solver (GpuConstraintSolver), :soft_bodies,<br/>:water_state, :water_views,<br/>:backend (GpuXpbdBackend, GpuBroadPhase)"]
+        shaders["63 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
     end
     entry --> internal
     internal --> exported
@@ -1510,6 +1510,121 @@ active edges, compounds), and its manifolds are compared with the CPU's on rando
 | `gfx_physics_gpu_xpbd_tests` | on each GPU, in both variants or both solver modes, with the validation layers: probing and refusals; scans, reductions and sorts against `std::stable_sort` and serial scans; trees equal to the CPU reference bit for bit, pairs equal to brute force; manifolds against the CPU's `collide()`; stacks, friction, restitution, sleep, joints of every kind, ropes, cloths, volumes, self-collision, events, triggers, queries against the abstraction's; the same bits twice; timings (measurement tests) |
 | `gfx_physics_conformance_tests` | 27 scenarios on every simulating backend — Box3D, the reference backend, the GPU backend on each GPU with its optional features and in its portable configuration — with each backend's refusals required to name their capability |
 | `PhysicsExample.GPU_XPBD`, `PhysicsSandbox.GPU_XPBD` | the physics example through the factory, the sandbox's script on the sandbox's own device (§9.4) |
+| `GpuXpbdWater*Test`, `WaterExample.{SDL3,GLFW}` | the water (§8.7): against analytic dam breaks, uniform flow and weir formulas; at rest to the bit; seams, obstacles, bodies, views; a minute of a river full of bodies; the water example's script |
+
+### 8.7 Water
+
+A GPU world may hold **waters**: rivers and lakes as depth-averaged shallow water on square tiles of cells, advanced by compute
+passes inside the world's substeps, in which the world's static bodies stand and its dynamic bodies float, drift or sink. The
+decisions, the equations and what each phase built and measured are in [water-design.md](water-design.md).
+
+```mermaid
+classDiagram
+    direction LR
+    class GpuWorldServices {
+        <<interface>>
+        +create_water(description)
+        +step_signal()
+        +wait_before_next_step()
+    }
+    class GpuXpbdBackend {
+        steps its waters with its bodies
+    }
+    class Water {
+        the application's: RAII
+        +set_bathymetry() fill() add_region() add_boundary()
+        +statistics() bodies() request_samples()
+        +set_rendering() render_data()
+        +set_debug_view() debug_data() debug_lines()
+    }
+    class GpuWater {
+        edits, tiles, bodies and passes of a step
+    }
+    class WaterQuadtree {
+        tiles by level, 2 to 1 balance
+        splits, joins, fronts, drops
+    }
+    class WaterViews {
+        two copies of what is drawn
+        heatmap, lines, query batch
+    }
+    GpuWorldServices <|.. GpuXpbdBackend
+    GpuXpbdBackend o-- "0..n" GpuWater : shared
+    Water o-- GpuWater : shared
+    GpuWater *-- WaterQuadtree
+    GpuWater *-- WaterViews
+```
+
+The application's `Water` and the world share a `GpuWater`: edits recorded on the first become uploads and passes of the world's
+next step. Each tile is 32 × 32 cells with two ghosts around them, planes of a few storage buffers; its level doubles the cells' size.
+The **tree of tiles lives on the CPU**, changed once a step from the summaries of the last one (the step's readback carries
+them anyway): tiles where the water ends, around obstacles and ahead of moving bodies are fine, the middle of a lake is coarse,
+dry ground has none.
+
+```mermaid
+flowchart TB
+    subgraph cpu [the CPU, before the step is recorded]
+        direction LR
+        summaries[the last step's summaries] --> tree[tiles split, joined, started, dropped]
+        bodies[the bodies' boxes, ahead of them] --> tree
+        tree --> lists[obstacles and bodies over each tile; updates planned from the CFL number]
+    end
+    subgraph start [once a step]
+        direction LR
+        beds[new tiles: bed, water of the tile they come from] --> raise[obstacles raise the bed, or narrow the way]
+        raise --> fills[fills, marks of regions and boundaries]
+    end
+    subgraph substep [each substep of the world]
+        direction TB
+        couple[bodies: surface around them, submerged volume, lift, drag; the room they take of the cells]
+        couple --> updates
+        subgraph updates [k times]
+            direction LR
+            ghosts[ghosts] --> seams[fluxes through the seams of levels] --> update[cells: fluxes, slopes of the bed, friction, wind, weirs]
+        end
+        updates --> xpbd[XPBD: integrate with the water's forces, joints and contacts]
+    end
+    subgraph close [once a step]
+        direction LR
+        summary[summaries: volume, speed, CFL number] --> shown[vertices, curtains, heatmap, lines, samples: only what is asked for]
+    end
+    cpu --> start --> substep --> close
+    close -->|CFL number above 0.9: the step again with more updates| substep
+```
+
+- **The scheme**: a finite-volume update of depth and momentum, second order in space (limited slopes of the surface and the
+  velocities, not of the depth) and in time (Hancock), HLL fluxes less the hydrostatic pressure of one side, beds in steps of
+  2⁻¹² m. Water at rest stays at rest **to the last bit** over any bed, at any mix of levels, around obstacles, regions and weirs.
+  Where two levels meet, the coarse tile takes the sum of the fine tile's fluxes, so no water is made or lost (a few 1e-8 of the volume, the
+  rest of the rounding kept beside each depth).
+- **What stands in it** is classified by size against the cells: rocks and piers raise the bed, posts narrower than a cell narrow
+  the way and drag, a bridge above the water does nothing until the water reaches it. The ground is baked from the world's own
+  colliders (`bake_bathymetry()`), so what bodies land on and what the water runs over agree.
+- **Bodies and water act on each other**: a body takes room from the cells under it (they rise, and what must leave, leaves), gets
+  the weight of what it displaces, across the surface's slope, its drag facet by facet and the push of the waves it makes; the
+  water takes the opposite of the drag. The forces enter `xpbd_integrate` with the others; masses stay the bodies' own.
+- **What is still costs nothing**: a tile whose water, and that of the tiles around it, has been slower than 1 mm/s for half a
+  second, with no body, edit, boundary or changed obstacle in it, leaves the list the updates run over; a wave wakes the tiles
+  around the one it runs in before it reaches them. Ripples may fade over a distance (divergence damping, the same share on
+  every level: coarse tiles keep only the long swells), so that a lake comes to rest away from what stirs it.
+- **Nothing shown changes the simulation**: the surface's vertices, the curtains of falling water, the 26 debug views and the
+  samples are written after the step from its result, into two copies that take turns, only when asked for. A renderer reads
+  them through `gfx/physics/water.glsl`: the same buffers, no copy.
+
+```mermaid
+sequenceDiagram
+    participant A as application
+    participant W as world (its thread)
+    participant G as GPU
+    A->>W: edits: levels, regions, boundaries, views
+    A->>W: wait_before_next_step(the frame that reads the copy to be written)
+    A->>W: begin_step()
+    W->>G: the step with its water, copy n written, signal
+    A->>A: render_data(): copy n - 1, as the last step left it
+    A->>G: the frame: waits for the last step's signal, draws copy n - 1
+    G-->>W: counts, summaries, bodies, samples
+    W-->>A: wait_step(): statistics, bodies(), samples() published
+```
 
 ## 9. The physics sandbox: every library in one window
 

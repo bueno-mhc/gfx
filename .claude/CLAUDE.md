@@ -2565,6 +2565,14 @@ Original hard requirements (from the user's initial specification):
   `CameraRig::follow()`. Facts: shallow-water waves do not disperse: something slower than √(g h) (5.4 m/s in 3 m) leaves no wake
   while it goes straight; centimeter waves hardly show in shading from true slopes (relief option). Tests
   gpu_xpbd_water_measurement_test.cpp (a minute of a river full of bodies, each pass by the profiler, what it shows).
+- **Water W8 as built (2026-12-20)** — documentation (no code): README "## Water on the GPU" (anchor #water-on-the-gpu: a canal
+  with an inflow and an outlet, a rock, a floating ball, rendering, two views and a sample; the snippet compiled -Werror in a temporary
+  examples/readme_snippet_check target and run: "2061.2 m3 in 13 tiles … 51 % of it under water", removed), capability table row
+  Water, threading row `gpu_xpbd::Water`, the water example's paragraph in Examples (`--ripple-reach` …), layout and libraries rows;
+  architecture.md **§8.7 "Water"** (class diagram, the step's passes flowchart, the frame/step sequence; dated 2026-12-20; §1 diagram
+  and the module diagram name the water; 63 compute shaders; CTest table row) — **56 diagrams render in Mermaid 10.9.1 + 11.4.1**;
+  PERFORMANCE.md **§13 "Water on the GPU"** (the request's scene, passes before/after, still tiles on a lake of 256 m, the CFL limit);
+  water-design.md status "built: W1 to W8". Every phase of the water plan is built.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3203,7 +3211,9 @@ from what each step leaves, seams that keep the water to rounding) committed**; 
 gates, posts, decks, baked ground) committed**; **W5 (bodies in the water: lift, drag, added mass, waves that push back, the room
 they take of the cells, sleep) committed**; **W6 (what it shows: surface and curtains for renderers, 25 debug views, samples and
 query batches, the include for applications' shaders) committed**; **W7 (gfx_water_example, the request's budget met: 0.47 ms a step
-on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed** |
+on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
+section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
+merged into main |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 

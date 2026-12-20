@@ -1,7 +1,7 @@
 # Performance of the physics backends (and of the asset manager's streaming)
 
 [§9](#9-virtualized-geometry-asset-manager-am74-2026-12-06) records the asset manager's virtualized geometry: its formats,
-codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end; [§12](#12-the-asset-managers-targets-am102-2026-12-16) every target the asset manager was given, measured. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
+codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end; [§12](#12-the-asset-managers-targets-am102-2026-12-16) every target the asset manager was given, measured; [§13](#13-water-on-the-gpu-2026-12-20) the water of the GPU backend. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
 steps worlds against Box3D, where a step's time goes, and the optimizations that changed it. The decisions and each phase's
 full record are in [profiler-performance-design.md](profiler-performance-design.md) (phases PF0–PF6); the profiler that
 measured everything is described in the [README](../README.md#profiler) and in [architecture.md](architecture.md#10-the-profiler-and-the-physics-benchmark).
@@ -909,4 +909,67 @@ build\profile\benchmarks\assets\gfx_world_simulation.exe --pumps 2 --trace <dire
 build\release\benchmarks\assets\gfx_asset_benchmark.exe --check-baseline benchmarks\assets\baselines   # or --record-baseline
 build\release\benchmarks\assets\gfx_world_simulation.exe --check-targets --check-allocations --pumps 2
 build\release\benchmarks\assets\gfx_world_simulation.exe --soak 60 --check-targets --check-allocations --pumps 2 --report soak.md
+```
+
+## 13. Water on the GPU (2026-12-20)
+
+What rivers and lakes ([water-design.md](water-design.md)) cost a world of the GPU backend. Release, no validation layers, GPU
+timestamps, on the RTX 5060 Laptop and on the Intel UHD of the same machine. The scene is the one the request set its budget for (2 ms
+of GPU for the water): a river of 80 × 40 m and 2 m deep in **50 tiles of the finest level** (51 200 cells of 25 cm), **50 moving
+bodies** in it (spheres, boxes, capsules, cylinders, hulls), **300 static colliders** standing in it or beside it, 4 substeps, one
+update a substep; a minute of simulated time (3 600 steps of 1/60 s).
+
+| | RTX 5060 Laptop | Intel UHD |
+|---|---|---|
+| **The water, a step**: median (95 % under) | **0.47 ms** (0.53) | **4.3 ms** (5.1) |
+| The whole step, the bodies' own physics included | 1.9 ms (2.6) | 7.9 ms (9.0) |
+| + its surface and curtains written for a renderer | + 0.15 ms | + 1.0 ms |
+| + every debug view on | + 0.15 ms | + 0.4 ms |
+| Water no boundary explains, after the minute | 0.06 l of 6 448 m³ | 0.03 l of 6 448 m³ |
+
+The budget is met with three quarters to spare on the discrete GPU. The integrated one takes twice the budget; it does run the
+scene in real time (60 steps a second) with half a frame left.
+
+**Where the half millisecond goes** (RTX 5060, ms a step over the 4 substeps; `EachPassIsMeasured` prints both GPUs' tables):
+
+| Pass | Before | Now |
+|---|---|---|
+| `water_bodies`: the room the bodies take of the cells | 0.14 | 0.14 |
+| `water_pressure`: the surface the bodies feel, between updates | 2.41 | 0.10 |
+| `water_couple`: lift, drag, added mass, the water's reaction | 1.14 | 0.09 |
+| `water_update`: the flow (reconstruction, fluxes, friction, sources) | 0.08 | 0.08 |
+| `water_obstacles`: the open shares of cells and faces | 0.05 | 0.05 |
+| `water_ghosts`, `water_summaries` | 0.02 | 0.02 |
+
+"Before" is the first measurement: the flow itself was cheap, but a body was one invocation, which walked its columns and facets
+— several hundred — one after the other. They now have a **workgroup per body**: its 64 invocations share the cells
+looked at, the facets and the columns, and the sums are taken in the order of the invocations, so the bits stay the same whichever
+runs first. 24 and 12 times faster; the water as a whole from 3.1 to 0.47 ms. What the same work costs on the Intel GPU
+went from 7.7 to 4.3 ms, of which the update is 1 ms.
+
+**What is still costs nothing.** A lake of 256 × 256 m, 3 m deep, a second after a crate fell into its middle, its ripples
+fading over 4 m (`AWideLakeCostsWhatMovesInIt`):
+
+| The water, a step | RTX 5060 Laptop | Intel UHD | Tiles simulated |
+|---|---|---|---|
+| One grid of 25 cm cells (a million), all simulated | 2.29 ms | 25.2 ms | 1 024 of 1 024 |
+| The same, still tiles left out (`still_speed`, the default) | 0.36 ms | 2.4 ms | 26 of 1 024 |
+| Tiles of five levels, all simulated | 0.31 ms | 4.1 ms | 52 of 52 |
+| The same, still tiles left out | 0.30 ms | 2.8 ms | 24 of 52 |
+
+The levels of detail do most of it; still tiles a third more on the Intel GPU, and nothing that shows on the RTX, where 0.3 ms is
+what a step costs at least. Water that flows, however slowly (the river of the scene above, the valley's lake), is never still; nor, for minutes, a closed
+lake sloshing from shore to shore after something disturbed it (a wave as long as the lake, which no fading slows down), unless
+`still_speed` is above that wave's speed.
+
+What moves the figure: tiles (the update and the ghosts), bodies in the water (about 2 µs each and pass), and updates a substep.
+Those follow the CFL number: with 25 cm cells and 4 substeps a step one is enough while the flow's speed along x, its speed along z
+and twice the waves' stay under 21.6 m/s together — 12 m/s in 2 m of water, or still water 11 m deep. Coarser cells under
+deep water (`WaterDescription::finest_cell_size`, levels) keep it at one.
+
+Reproducing:
+
+```powershell
+build\release\tests\physics\gfx_physics_gpu_xpbd_tests.exe --gtest_filter=*WaterMeasurement*
+build\release\examples\physics_sandbox\gfx_water_example.exe --script
 ```

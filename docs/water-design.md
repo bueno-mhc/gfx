@@ -1,6 +1,8 @@
 # gfx physics: shallow water on the GPU, coupled to GPU XPBD — architecture, decisions and plan
 
-Status: **accepted 2026-12-19: every answer of §D as recommended.** The user, the same day: "Always accept everything as
+Status: **built: W1 to W8, 2026-12-19 and 20** (§E; how to use it: the [README](../README.md#water-on-the-gpu), how it is
+made: [architecture.md §8.7](architecture.md#87-water), what it costs: [PERFORMANCE.md §13](PERFORMANCE.md#13-water-on-the-gpu-2026-12-20)).
+Accepted 2026-12-19: every answer of §D as recommended. The user, the same day: "Always accept everything as
 recommended. After each step, commit the changes and proceed. Do not wait for user input. Register every important decision
 and diagram if necessary." So the phases W1–W8 run through one after another, each committed when built and tested; the
 decisions taken without the user and the deviations from this document are recorded in each phase's "as built" section
@@ -1288,3 +1290,16 @@ for what the last column names:
 
 **Deviations**: two additions to §B, both the user's: ripples that fade and still tiles. (The valley's scene could not be watched at its real speed while the workstation was locked: its window
 then presents four frames a second. The figures above are GPU timestamps and do not depend on it.)
+
+### W8 as built (2026-12-20): the documents
+
+**Built** (no code): the README's section *Water on the GPU* — what a water is, a canal with an inflow, an outlet, a rock and a
+floating ball in a program the README's text and a temporary build target share word for word (compiled with `-Werror` and run: 2 061 m³
+in 13 tiles, the ball 7 m downstream and half under water), the solver, the levels of detail, still tiles and fading ripples, what
+stands in the water, regions and boundaries, the coupling, the render data, the 26 views; a row of the backends' capability table;
+a row of the threading table; the water example in *Examples*. The architecture overview's §8.7 *Water* with three diagrams (the
+objects, the passes of a step, a frame beside a step); its other diagrams name the water. PERFORMANCE.md §13 *Water on the GPU*: the
+request's scene and budget, each pass before and after the workgroups per body, what still tiles save on a lake of 256 m, what moves
+the figure. The 56 diagrams of the overview render in Mermaid 10.9.1 and 11.4.1.
+
+**Deviations**: none. Every phase of §B is built; each was committed on `claude/water` and merged into `main` (the user, 2026-12-20).
