@@ -1,24 +1,69 @@
 #version 460
 // Each active tile's summary at the step's end (a workgroup per tile, four cells per invocation): its wet cells, the range
 // of their surface, the sum of the depths (its volume over a cell's area: the cells beyond the domain are dry), the fastest
-// water, the cells that are not finite. The sum is a tree over the invocations: the same order, so the same bits, every time.
+// water, the cells that are not finite, and the edges water runs toward. The sum is a tree over the invocations: the same order, so the same bits, every time.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
 
 shared vec4 partial[gl_WorkGroupSize.x];  // the lowest surface, the highest, the fastest speed, the depths' sum
-shared uvec2 counted[gl_WorkGroupSize.x]; // wet cells, cells that are not finite
+shared uvec3 counted[gl_WorkGroupSize.x]; // wet cells, cells that are not finite, cells deeper than a film
+shared uint fronts;                       // bit 2 side + half
 
 bool finite(float value)
 {
     return (floatBitsToUint(value) & 0x7F800000U) != 0x7F800000U;
 }
 
+// Whether water beside an edge runs toward the ground beyond it, on the line of cells across the edge at a place along it:
+// its head (the surface and the height its speed takes it to) stands above everything between it and that ground.
+bool runs_toward(uint slot, uint side, uint along)
+{
+    const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
+    const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
+    float barrier_height = -infinity();
+    for (uint step_in = 0U; step_in < 1U + FRONT_CELLS; ++step_in)
+    {
+        // From the ghost cell beside the edge inward.
+        const uint across = high ? HALO_CELLS + TILE_CELLS - step_in : HALO_CELLS - 1U + step_in;
+        const uint value = across_x ? value_index(across, along + HALO_CELLS) : value_index(along + HALO_CELLS, across);
+        precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                                  gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+        barrier_height = max(barrier_height, bed);
+        const float depth = step_in == 0U ? 0.0 : gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
+        if (depth > film_depth(WATER.dry_depth))
+        {
+            const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],
+                                       gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)]);
+            const vec2 velocity = water_velocity(depth, momentum, WATER.dry_depth);
+            if (bed + depth + dot(velocity, velocity) / (2.0 * max(WATER.gravity, 1e-3)) > barrier_height)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void main()
 {
     const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x];
     const uint index = gl_LocalInvocationIndex;
+    if (index == 0U)
+    {
+        fronts = 0U;
+    }
+    barrier();
+    if (index < 4U * TILE_CELLS)
+    {
+        const uint side = index / TILE_CELLS;
+        const uint along = index % TILE_CELLS;
+        if (runs_toward(slot, side, along))
+        {
+            atomicOr(fronts, 1U << (2U * side + along / SEAM_FACES));
+        }
+    }
     vec4 found = vec4(infinity(), -infinity(), 0.0, 0.0);
-    uvec2 counts = uvec2(0U);
+    uvec3 counts = uvec3(0U);
     for (uint cell = index; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
     {
         const uint value = interior_index(cell);
@@ -30,8 +75,9 @@ void main()
             ++counts.y;
             continue;
         }
-        precise const float sum = found.w + depth;
+        precise const float sum = found.w + (depth + gpu_floats[push.source].values[state_word(slot, DEPTH_REST, value)]);
         found.w = sum;
+        counts.z += depth > film_depth(WATER.dry_depth) ? 1U : 0U;
         if (depth > WATER.dry_depth)
         {
             precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
@@ -67,5 +113,7 @@ void main()
         gpu_words[WATER.summaries].words[first + SUMMARY_MAXIMUM_SURFACE] = floatBitsToUint(partial[0].y);
         gpu_words[WATER.summaries].words[first + SUMMARY_DEPTH_SUM] = floatBitsToUint(partial[0].w);
         gpu_words[WATER.summaries].words[first + SUMMARY_MAXIMUM_SPEED] = floatBitsToUint(partial[0].z);
+        gpu_words[WATER.summaries].words[first + SUMMARY_FRONTS] = fronts;
+        gpu_words[WATER.summaries].words[first + SUMMARY_FLOWING_CELLS] = counted[0].z;
     }
 }

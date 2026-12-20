@@ -110,7 +110,7 @@ struct GpuBodyReadback
 /// kinds, the absent body (the world), the joint flags; the pin part, the soft-body constraint kinds; the touching slop; the
 /// Jacobi gather's chunk; EPA's origin shift, weight tolerance and coplanar cosine; the hit check's advancement steps; the
 /// water tiles' cells, their ghost cells, the rounding of their beds.
-inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 76> SPECIALIZATION_CONSTANTS{{
+inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 77> SPECIALIZATION_CONSTANTS{{
     {0, GPU_XPBD_WORKGROUP_SIZE},
     {1, std::to_underlying(GpuBodyFlag::SIMULATED)},
     {2, std::to_underlying(GpuBodyFlag::DYNAMIC)},
@@ -187,6 +187,7 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 76> SPECIAL
     {73, WATER_TILE_CELLS},
     {74, WATER_HALO_CELLS},
     {75, std::bit_cast<std::uint32_t>(WATER_BED_QUANTUM)},
+    {76, WATER_FRONT_CELLS},
 }};
 static_assert(MAXIMUM_EPA_VERTICES <= 256 && MAXIMUM_FACE_VERTICES <= 32,
               "the GPU's EPA packs a face's corners in 8 bits each; contact features keep 5 bits of a face's vertices");

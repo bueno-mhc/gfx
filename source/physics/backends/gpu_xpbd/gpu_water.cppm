@@ -78,6 +78,8 @@ struct WaterRegionDescription
     WaterRegionMode mode = WaterRegionMode::LAKE; ///< What moves the water.
     std::vector<WaterPoint> area{};               ///< A polygon (its corners in order); empty: the whole domain.
     WaterParameters parameters{};                 ///< Roughness, wind, a river's relaxation time.
+    std::optional<std::uint32_t> level{};         ///< Its water has cells of this level or finer (0: the finest); none: as fine
+                                                  ///< as the water's own rules ask.
     WaterFlowMap flow_map{};                      ///< A river's target velocities; none: those at which the slope of its
                                                   ///< surface and its friction balance (Manning), pulled to no harder than
                                                   ///< gravity pulls down that slope.
@@ -110,7 +112,14 @@ struct WaterDescription
     float finest_cell_size = 0.25F;               ///< Meters of a side of a cell of level 0.
     std::uint32_t coarsest_level = 4;             ///< The level of the largest tiles: their cells are 2^level times the finest
                                                   ///< (WATER_MAXIMUM_LEVEL at most). 0: one grid of the finest cells.
-    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 90 KiB
+    std::uint32_t shoreline_level = 0;            ///< The level of the cells where the water ends: shorelines, obstacles above the
+                                                  ///< surface, boundaries and weirs.
+    std::uint32_t body_level = 0;                 ///< The level around moving bodies in the water,
+    std::uint32_t influence_cells = 8;            ///< this many finest cells around them,
+    float look_ahead = 0.5F;                      ///< and over the way they go in this many seconds.
+    float coarsen_delay = 1.0F;                   ///< Seconds after which tiles nothing needs as fine are joined, and dry ones
+                                                  ///< dropped.
+    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 110 KiB
                                                   ///< each; WATER_MAXIMUM_TILES at most).
     float bed = 0.0F;                             ///< The bed's height where no bathymetry is set.
     float dry_depth = WATER_DEFAULT_DRY_DEPTH;    ///< Shallower water does not flow.
@@ -150,7 +159,8 @@ struct WaterStatistics
     std::uint32_t wet_cells = 0;          ///< Cells deeper than the dry depth.
     double volume = 0.0;                  ///< Cubic meters of water (the dry cells' films included).
     double volume_change = 0.0;           ///< What the last step added (negative: removed).
-    double boundary_volume = 0.0;         ///< Of it, what the boundaries gave (the rest: this step's fills, or rounding).
+    double boundary_volume = 0.0;         ///< Of it, what the boundaries gave (the rest: this step's fills, the films of the
+                                          ///< dropped tiles, or rounding).
     float minimum_surface = 0.0F;         ///< The lowest surface of the wet cells (0 when none is wet).
     float maximum_surface = 0.0F;         ///< The highest.
     float maximum_speed = 0.0F;           ///< The fastest water, in m/s.
@@ -158,6 +168,13 @@ struct WaterStatistics
     std::uint32_t updates_per_substep = 0; ///< Water updates in each substep of the world.
     float update_seconds = 0.0F;          ///< Duration of an update.
     std::uint32_t replays = 0;            ///< Times the step was run again with more updates (the water got faster than planned).
+    std::array<std::uint32_t, WATER_MAXIMUM_LEVEL + 1> level_tiles{}; ///< Active tiles of each level.
+    std::uint32_t activated_tiles = 0;    ///< In the last step: tiles given to dry ground,
+    std::uint32_t split_tiles = 0;        ///< tiles split into four finer ones,
+    std::uint32_t joined_tiles = 0;       ///< tiles made of four finer ones,
+    std::uint32_t dropped_tiles = 0;      ///< and dry tiles dropped,
+    double dropped_volume = 0.0;          ///< with the film left on them (in m³).
+    std::uint32_t refused_tiles = 0;      ///< Tiles the pool had no room for (WaterDescription::maximum_tiles).
     std::uint32_t clamped_cells = 0;      ///< Cells that would have given more water than they had (their depth set to zero adds
                                           ///< water: 0 while the CFL number stays under one half).
     std::uint32_t non_finite_cells = 0;   ///< Cells whose state is not a number (0, or the simulation failed).

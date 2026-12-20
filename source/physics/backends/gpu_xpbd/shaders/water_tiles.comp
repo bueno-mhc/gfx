@@ -3,16 +3,29 @@
 //   0 ACTIVATE: the tile starts dry and open, without displacement; its bed is sampled (count bathymetries);
 //   1 BED: its bed is sampled again (the water above it stays: its depth does not change);
 //   2 FILL: the cells whose centers are in a polygon (points list[first], count of them; none: everywhere) are filled to a
-//     surface, at a velocity.
+//     surface, at a velocity;
+//   3 SPLIT: the tile takes the water of the quarter of a coarser tile it replaces (a command: the slot, the source): each
+//     coarse cell's water under its surface, sloped as its neighbors are (limited), over the four finer beds, its volume
+//     and momentum kept (a lake at rest stays one);
+//   4 JOIN: the tile takes the water of the four finer ones it replaces (a command: the slot, four sources; none: dry):
+//     each cell the mean depth and momentum of four.
 // The bed of a cell is the mean of its level-0 cells' (each sampled at its center from the last bathymetry covering it,
 // bilinearly, and rounded to BED_QUANTUM), so a cell's bed is the same whichever tile computes it, and a coarse cell's
 // is the mean of the fine ones it covers. Places are computed from whole cell numbers: the same bits in every tile.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
+#include "water_levels.glsl"
 
 const uint ACTIVATE = 0U;
 const uint SAMPLE_BED = 1U;
 const uint FILL = 2U;
+const uint SPLIT = 3U;
+const uint JOIN = 4U;
+
+// GpuWaterCommand in gpu_water.cpp: a tile and where its water comes from.
+const uint COMMAND_WORDS = 8U; // slot, level difference (unused), sources[4], reserved[2]
+const uint COMMAND_SOURCES = 2U;
+const uint NO_TILE = 0xFFFFFFFFU;
 
 // GpuBathymetry in gpu_water.cpp: a grid of heights.
 const uint BATHYMETRY_WORDS = 8U;
@@ -62,23 +75,184 @@ float bed_of(ivec2 cell, uint level)
     const ivec2 inside = ivec2(mirrored(cell.x, count.x), mirrored(cell.y, count.y));
     const int finer = 1 << int(level);
     const ivec2 first = inside * finer;
-    precise float sum = 0.0;
-    for (int z = 0; z < finer; ++z)
+    const float first_bed = finest_bed(first);
+    precise float rise = 0.0; // (their differences to the first: exact sums, however high the ground is)
+    for (int index = 1; index < finer * finer; ++index)
     {
-        for (int x = 0; x < finer; ++x)
+        rise += finest_bed(first + ivec2(index % finer, index / finer)) - first_bed;
+    }
+    precise const float mean = first_bed + rise / float(finer * finer);
+    return mean;
+}
+
+float solid_bed(uint slot, uint value)
+{
+    precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                              gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+    return bed;
+}
+
+// Whether two heights are the same to a float's rounding: where the mean of finer beds is not a float, a volume kept to the
+// last bit and a surface kept to the last bit are two things, and a lake at rest keeps its surface.
+bool same_height(float a, float b)
+{
+    return abs(a - b) <= 4.0e-7 * max(abs(a), abs(b));
+}
+
+float depth_rest(uint slot, uint value)
+{
+    return gpu_floats[push.source].values[state_word(slot, DEPTH_REST, value)];
+}
+
+// The water of a coarse cell over the four finer cells that replace it (an invocation per coarse cell of the quarter).
+void split_cell(WaterTile tile, uint slot, uint from_slot, uint coarse)
+{
+    const uvec2 quarter = uvec2(tile.x & 1U, tile.z & 1U) * SEAM_FACES;
+    const uvec2 place = uvec2(coarse % SEAM_FACES, coarse / SEAM_FACES);
+    const uint from = value_index(quarter.x + place.x + HALO_CELLS, quarter.y + place.y + HALO_CELLS);
+    const float depth = gpu_floats[push.source].values[state_word(from_slot, DEPTH, from)];
+    const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_X, from)],
+                               gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_Z, from)]);
+    const CellWater here = water_at(from_slot, from);
+    const vec3 slope_x = water_slope(water_at(from_slot, from - 1U), here, water_at(from_slot, from + 1U));
+    const vec3 slope_z = water_slope(water_at(from_slot, from - ROW_VALUES), here, water_at(from_slot, from + ROW_VALUES));
+
+    // The finer cells' beds, lowered by how much the surface stands higher over them: one level then fills them all.
+    uint values[4];
+    float floors[4];
+    vec2 velocities[4];
+    const vec2 velocity = depth > WATER.dry_depth ? momentum / depth : vec2(0.0);
+    for (uint index = 0U; index < 4U; ++index)
+    {
+        const uvec2 inner = 2U * place + uvec2(index & 1U, index >> 1U);
+        values[index] = value_index(inner.x + HALO_CELLS, inner.y + HALO_CELLS);
+        const float side_x = (index & 1U) == 0U ? -0.25 : 0.25;
+        const float side_z = (index >> 1U) == 0U ? -0.25 : 0.25;
+        precise const vec3 change = side_x * slope_x + side_z * slope_z;
+        precise const float lowered = solid_bed(slot, values[index]) - change.x;
+        floors[index] = lowered;
+        velocities[index] = velocity + change.yz;
+    }
+
+    // The level that holds four times the coarse depth over them: over the lowest ones, as many as it covers.
+    uint order[4] = uint[4](0U, 1U, 2U, 3U);
+    for (uint last = 3U; last > 0U; --last)
+    {
+        for (uint index = 0U; index < last; ++index)
         {
-            sum += finest_bed(first + ivec2(x, z));
+            if (floors[order[index + 1U]] < floors[order[index]])
+            {
+                const uint swapped = order[index];
+                order[index] = order[index + 1U];
+                order[index + 1U] = swapped;
+            }
         }
     }
-    precise const float mean = sum / float(finer * finer);
-    return mean;
+    float level = 0.0;
+    for (uint covered = 4U; covered > 0U; --covered)
+    {
+        const float lowest = floors[order[0]];
+        precise float rise = 0.0;
+        for (uint index = 1U; index < covered; ++index)
+        {
+            rise += floors[order[index]] - lowest;
+        }
+        precise const float share = covered == 4U ? 1.0 : 4.0 / float(covered);
+        precise const float filled = lowest + (covered == 4U ? 0.25 * rise : rise / float(covered)) + share * depth;
+        level = filled;
+        if (filled >= floors[order[covered - 1U]])
+        {
+            level = covered == 4U && same_height(filled, here.surface) ? here.surface : filled;
+            break;
+        }
+    }
+
+    // Their velocities shifted together, so that their momenta are the coarse cell's.
+    float depths[4];
+    vec2 excess = vec2(0.0);
+    for (uint index = 0U; index < 4U; ++index)
+    {
+        precise const float filled = depth > 0.0 ? max(level - floors[index], 0.0) : 0.0;
+        depths[index] = filled;
+        excess += filled * (velocities[index] - velocity);
+    }
+    const vec2 shift = depth > WATER.dry_depth ? excess / (4.0 * depth) : vec2(0.0);
+    // (What rounding took from or gave to their depths, kept with them.)
+    precise const float missing = (depth - depths[0]) + (depth - depths[1]) + (depth - depths[2]) + (depth - depths[3]);
+    precise const float rest = depth_rest(from_slot, from) + 0.25 * missing;
+    for (uint index = 0U; index < 4U; ++index)
+    {
+        gpu_floats[push.source].values[state_word(slot, DEPTH_REST, values[index])] = rest;
+        const vec2 split_momentum = depths[index] * (velocities[index] - shift);
+        gpu_floats[push.source].values[state_word(slot, DEPTH, values[index])] = depths[index];
+        gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, values[index])] = split_momentum.x;
+        gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, values[index])] = split_momentum.y;
+    }
+}
+
+// The mean of the four finer cells a cell replaces.
+void join_cell(uint slot, uint command, uint cell)
+{
+    const uvec2 place = uvec2(cell % TILE_CELLS, cell / TILE_CELLS);
+    const uvec2 quarter = place / SEAM_FACES;
+    const uint from_slot = gpu_words[push.list].words[command + COMMAND_SOURCES + quarter.y * 2U + quarter.x];
+    const uvec2 inner = 2U * (place % SEAM_FACES);
+    precise vec3 sum = vec3(0.0);
+    precise float rests = 0.0;
+    float depths[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    CellWater from[4];
+    for (uint index = 0U; index < 4U; ++index)
+    {
+        from[index] = CellWater(false, 0.0, vec2(0.0));
+        if (from_slot != NO_TILE)
+        {
+            const uint value = value_index(inner.x + (index & 1U) + HALO_CELLS, inner.y + (index >> 1U) + HALO_CELLS);
+            from[index] = water_at(from_slot, value);
+            depths[index] = gpu_floats[push.source].values[state_word(from_slot, DEPTH, value)];
+            rests += depth_rest(from_slot, value);
+            sum += vec3(gpu_floats[push.source].values[state_word(from_slot, DEPTH, value)],
+                        gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_X, value)],
+                        gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_Z, value)]);
+        }
+    }
+    const uint value = interior_index(cell);
+    const float bed = solid_bed(slot, value);
+    const CellWater mean = mean_water(from);
+    precise const float mean_depth = 0.25 * sum.x;
+    precise const float mean_surface = bed + mean_depth;
+    precise const float surface_depth = mean.surface - bed;
+    const float depth = mean.wet && same_height(mean_surface, mean.surface) ? surface_depth : mean_depth;
+    precise const float missing = (depths[0] - depth) + (depths[1] - depth) + (depths[2] - depth) + (depths[3] - depth);
+    precise const float rest = 0.25 * (rests + missing);
+    gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = depth;
+    gpu_floats[push.source].values[state_word(slot, DEPTH_REST, value)] = rest;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = 0.25 * sum.y;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = 0.25 * sum.z;
 }
 
 void main()
 {
+    const uint command = (push.first + gl_WorkGroupID.x) * COMMAND_WORDS;
     const uint slot = push.mode == FILL ? gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x]
-                                        : gpu_words[push.list].words[push.first + gl_WorkGroupID.x];
+                                        : gpu_words[push.list].words[push.mode >= SPLIT ? command : push.first + gl_WorkGroupID.x];
     const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    if (push.mode == SPLIT)
+    {
+        const uint from_slot = gpu_words[push.list].words[command + COMMAND_SOURCES];
+        for (uint coarse = gl_LocalInvocationIndex; coarse < INTERIOR_CELLS / 4U; coarse += gl_WorkGroupSize.x)
+        {
+            split_cell(tile, slot, from_slot, coarse);
+        }
+        return;
+    }
+    if (push.mode == JOIN)
+    {
+        for (uint cell = gl_LocalInvocationIndex; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
+        {
+            join_cell(slot, command, cell);
+        }
+        return;
+    }
     const ivec2 origin = ivec2(tile.x, tile.z) * int(TILE_CELLS) - int(HALO_CELLS);
     if (push.mode == FILL)
     {
@@ -97,6 +271,7 @@ void main()
             gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = depth;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = depth * push.velocity_x;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = depth * push.velocity_z;
+            gpu_floats[push.source].values[state_word(slot, DEPTH_REST, value)] = 0.0;
         }
         return;
     }
@@ -112,6 +287,7 @@ void main()
             gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = 0.0;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = 0.0;
             gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = 0.0;
+            gpu_floats[push.source].values[state_word(slot, DEPTH_REST, value)] = 0.0;
         }
     }
 }

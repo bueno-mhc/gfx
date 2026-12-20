@@ -203,7 +203,8 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_resources.cppm
                 backends/gpu_xpbd/gpu_solver.cppm
                 backends/gpu_xpbd/gpu_soft_bodies.cppm
-                backends/gpu_xpbd/gpu_water_state.cppm
+                backends/gpu_xpbd/gpu_water_quadtree.cppm
+            backends/gpu_xpbd/gpu_water_state.cppm
                 backends/gpu_xpbd/gpu_xpbd_backend.cppm
         PRIVATE
             backends/gpu_xpbd/gpu_xpbd.cpp
@@ -216,6 +217,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/gpu_joints.cpp
             backends/gpu_xpbd/gpu_soft_bodies.cpp
             backends/gpu_xpbd/gpu_water.cpp
+            backends/gpu_xpbd/gpu_water_quadtree.cpp
             backends/gpu_xpbd/gpu_events.cpp
             backends/gpu_xpbd/gpu_queries.cpp
             backends/gpu_xpbd/gpu_xpbd_world.cpp)
@@ -282,6 +284,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/shaders/water_tiles.comp
             backends/gpu_xpbd/shaders/water_marks.comp
             backends/gpu_xpbd/shaders/water_ghosts.comp
+            backends/gpu_xpbd/shaders/water_seams.comp
             backends/gpu_xpbd/shaders/water_update.comp
             backends/gpu_xpbd/shaders/water_summaries.comp
         INCLUDE_DIRECTORIES backends/gpu_xpbd/shaders)

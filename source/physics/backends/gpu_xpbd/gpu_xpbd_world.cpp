@@ -1523,10 +1523,6 @@ GpuXpbdBackend::simulate(float seconds,
     const bool soft_bodies = std::ranges::any_of(pending.soft_bodies, [](const SoftBodyRecord& record) { return record.handle.is_valid(); });
     const std::uint32_t substeps = std::max(pending.configuration.solver.sub_steps, 1U);
     std::erase_if(m_waters, [](const std::shared_ptr<GpuWater>& water) { return water->released(); });
-    for (const std::shared_ptr<GpuWater>& water : m_waters)
-    {
-        water->begin_step(seconds / static_cast<float>(substeps), -pending.configuration.gravity.y);
-    }
     if (body_count == 0 && !soft_bodies && m_particle_count == 0)
     {
         // Nothing touches (the list is the backend's to replace: replaces_contacts()).
@@ -1534,6 +1530,7 @@ GpuXpbdBackend::simulate(float seconds,
         pending.contacts.clear();
         if (!m_waters.empty())
         {
+            begin_waters(pending, seconds, substeps);
             step_water_alone(substeps, pending);
         }
         return;
@@ -1590,6 +1587,8 @@ GpuXpbdBackend::simulate(float seconds,
             m_layouts_dirty = false;
         }
         m_substep_seconds = seconds / static_cast<float>(substeps);
+        stage = "planning the water's tiles";
+        begin_waters(pending, seconds, substeps);
 
         // The step, replayed from its start while a buffer or the recorded passes overflowed (each time with room for
         // what was counted), or while a water got too fast for its updates (with more of them).
@@ -1761,6 +1760,41 @@ GpuXpbdBackend::simulate(float seconds,
                                              .operation = "PhysicsWorld::step",
                                              .problem = std::format("the GPU failed while {}: {}", stage, error.what()),
                                              .suggestion = "the world's state is that of the last completed step; a lost device needs a new world"}));
+    }
+}
+
+void
+GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
+                             float seconds,
+                             std::uint32_t substeps)
+{
+    if (m_waters.empty())
+    {
+        return;
+    }
+    PROFILE_SCOPE("GPU XPBD: begin the water");
+    const float gravity = -pending.configuration.gravity.y;
+    const std::size_t body_count = std::min({m_body_radii.size(), pending.rigid_bodies.size(), m_bodies.size()});
+    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    {
+        // The boxes of the bodies that may move, over the way they go: a falling one's, as it falls.
+        const float ahead = water->description().look_ahead;
+        std::vector<WaterTrigger> triggers;
+        for (std::size_t slot = 0; slot < body_count; ++slot)
+        {
+            const RigidBodyRecord& record = pending.rigid_bodies[slot];
+            if (!record.handle || record.configuration.kind == BodyKind::STATIC || m_body_radii[slot] <= 0.0F)
+            {
+                continue;
+            }
+            const BodyEntry& entry = m_bodies[slot];
+            const bool falls = record.configuration.kind == BodyKind::DYNAMIC && record.state.awake;
+            const float fall = falls ? 0.5F * gravity * record.configuration.gravity_scale * ahead * ahead : 0.0F;
+            const Vector3 goes_to = entry.center + entry.linear_velocity * ahead - Vector3{0.0F, fall, 0.0F};
+            const Vector3 radius{m_body_radii[slot], m_body_radii[slot], m_body_radii[slot]};
+            triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius, .maximum = component_maximum(entry.center, goes_to) + radius});
+        }
+        water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity, triggers);
     }
 }
 

@@ -1,15 +1,57 @@
 #version 460
-// The ghost cells of the active tiles (a workgroup per tile, an invocation per cell of the two layers beyond each side),
-// before each update: copied from the neighbor's cells; beyond the domain's edge, the tile's own cells mirrored, the
-// momentum across the edge reversed (no water crosses it: the two states of the edge's face are mirror images) — or, where
-// a boundary lies on the edge, the water outside as it describes it: its level and its velocity (none given: that of the
-// water inside), or what runs out of the domain, unhindered.
+// The ghost cells of the tiles of a list (a workgroup per tile, an invocation per cell of the two layers beyond each side),
+// before each update:
+//   - copied from the cells of a neighbor of the same level;
+//   - beside a finer one, the mean of four of its cells (their surface over this tile's bed);
+//   - beside a coarser one, its water there: its surface and velocity, sloped as the coarse cell's are (limited), over this
+//     tile's bed;
+//   - beyond the domain's edge, the tile's own cells mirrored, the momentum across the edge reversed (no water crosses it:
+//     the two states of the edge's face are mirror images) — or, where a boundary lies on the edge, the water outside as it
+//     describes it: its level and its velocity (none given: that of the water inside), or what runs out of the domain,
+//     unhindered;
+//   - beside ground without a tile, mirrored too (nothing passes that edge).
+// Mode 1: the boundaries left out (before tiles are split, whose water follows its slopes: the boundaries may have changed).
+// Every ghost follows from the tiles' own cells, never from other ghosts: the tiles may be done in any order.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
+#include "water_levels.glsl"
+
+// The place of a tile's own cell, given across an edge and along it (counted from its first cells).
+uint own_value(bool across_x, uint across, uint along)
+{
+    return across_x ? value_index(across + HALO_CELLS, along + HALO_CELLS) : value_index(along + HALO_CELLS, across + HALO_CELLS);
+}
+
+// Four cells of a tile as one of the level above, from the lower corner given across an edge and along it.
+CellWater coarse_water(uint slot, bool across_x, uint across, uint along)
+{
+    CellWater from[4];
+    for (uint index = 0U; index < 4U; ++index)
+    {
+        from[index] = water_at(slot, own_value(across_x, across + (index & 1U), along + (index >> 1U)));
+    }
+    return mean_water(from);
+}
+
+void write_ghost(uint slot, uint value, float depth, vec2 momentum)
+{
+    gpu_floats[push.source].values[state_word(slot, DEPTH, value)] = depth;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)] = momentum.x;
+    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)] = momentum.y;
+}
+
+// Water of a surface and a velocity over a ghost cell's bed.
+void write_ghost_water(uint slot, uint value, CellWater water)
+{
+    precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                              gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+    precise const float depth = water.wet ? max(water.surface - bed, 0.0) : 0.0;
+    write_ghost(slot, value, depth, depth * water.velocity);
+}
 
 void main()
 {
-    const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x];
+    const uint slot = gpu_words[push.list].words[push.first + gl_WorkGroupID.x];
     const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
     const uint index = gl_LocalInvocationIndex;
     const uint layers = TILE_CELLS * HALO_CELLS;
@@ -18,14 +60,17 @@ void main()
     {
         return;
     }
-    const uint along = index % TILE_CELLS + HALO_CELLS;
+    const uint along_cell = index % TILE_CELLS;
+    const uint along = along_cell + HALO_CELLS;
     const uint layer = (index % layers) / TILE_CELLS; // 0: beside the edge
 
     // The ghost cell, the cell it mirrors, and the one it copies in a neighbor of the same level. (The domain may end
     // inside the tile: its ghost cells are then beside its last cells.)
     const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
     const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
-    const uint beyond = (tile.sides >> (8U * side)) & 0xFFU;
+    const uint side_half = along_cell / SEAM_FACES;
+    const uint beyond = beyond_of(tile, side, side_half);
+    const uint neighbor = tile.neighbors[2U * side + side_half];
     const uint first = HALO_CELLS;
     const uint last = HALO_CELLS + (across_x ? tile.cells_x : tile.cells_z) - 1U;
     const uint ghost = high ? last + 1U + layer : first - 1U - layer;
@@ -35,12 +80,41 @@ void main()
 
     if (beyond == BEYOND_SAME_LEVEL)
     {
-        const uint from_slot = tile.neighbors[2U * side];
         const uint from_value = across_x ? value_index(copied, along) : value_index(along, copied);
-        for (uint plane = 0U; plane < STATE_PLANES; ++plane)
+        for (uint plane = DEPTH; plane <= MOMENTUM_Z; ++plane)
         {
-            gpu_floats[push.source].values[state_word(slot, plane, ghost_value)] = gpu_floats[push.source].values[state_word(from_slot, plane, from_value)];
+            gpu_floats[push.source].values[state_word(slot, plane, ghost_value)] = gpu_floats[push.source].values[state_word(neighbor, plane, from_value)];
         }
+        return;
+    }
+    if (beyond == BEYOND_FINER)
+    {
+        const uint from_across = high ? 2U * layer : TILE_CELLS - 2U - 2U * layer;
+        write_ghost_water(slot, ghost_value, coarse_water(neighbor, across_x, from_across, 2U * (along_cell % SEAM_FACES)));
+        return;
+    }
+    if (beyond == BEYOND_COARSER)
+    {
+        // The coarse cell beside the edge covers both layers; this tile lies along one half of the coarse one's side. Its
+        // slope across the edge is between the coarse cell behind it and this tile's four cells before it.
+        const uint coarse_half = (across_x ? tile.z : tile.x) & 1U;
+        const uint coarse_along = coarse_half * SEAM_FACES + along_cell / 2U;
+        const uint coarse_across = high ? 0U : TILE_CELLS - 1U;
+        const CellWater here = water_at(neighbor, own_value(across_x, coarse_across, coarse_along));
+        const CellWater behind = water_at(neighbor, own_value(across_x, high ? 1U : TILE_CELLS - 2U, coarse_along));
+        const CellWater before = coarse_water(slot, across_x, high ? TILE_CELLS - 2U : 0U, along_cell & ~1U);
+        const vec3 slope_across = high ? water_slope(before, here, behind) : water_slope(behind, here, before);
+        vec3 slope_along = vec3(0.0);
+        if (coarse_along > 0U && coarse_along + 1U < TILE_CELLS)
+        {
+            slope_along = water_slope(water_at(neighbor, own_value(across_x, coarse_across, coarse_along - 1U)), here,
+                                      water_at(neighbor, own_value(across_x, coarse_across, coarse_along + 1U)));
+        }
+        const float across_offset = (high ? layer == 0U : layer == 1U) ? -0.25 : 0.25;
+        const float along_offset = (along_cell & 1U) == 0U ? -0.25 : 0.25;
+        precise const vec3 change = across_offset * slope_across + along_offset * slope_along;
+        precise const float surface = here.surface + change.x;
+        write_ghost_water(slot, ghost_value, CellWater(here.wet, surface, here.velocity + change.yz));
         return;
     }
 
@@ -52,7 +126,7 @@ void main()
     vec2 ghost_momentum = across_x ? vec2(-momentum.x, momentum.y) : vec2(momentum.x, -momentum.y);
 
     // Or the boundary's.
-    const uint mark = (gpu_words[WATER.marks].words[mark_word(slot, MARK, ghost_value)] >> 8U) & 0xFFU;
+    const uint mark = beyond == BEYOND_INACTIVE || push.mode != 0U ? 0U : (gpu_words[WATER.marks].words[mark_word(slot, MARK, ghost_value)] >> 8U) & 0xFFU;
     if (mark != 0U)
     {
         const WaterBoundary boundary = gpu_water_boundaries[WATER.boundaries].boundaries[mark - 1U];
@@ -71,7 +145,5 @@ void main()
             ghost_momentum = outside * velocity;
         }
     }
-    gpu_floats[push.source].values[state_word(slot, DEPTH, ghost_value)] = depth;
-    gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, ghost_value)] = ghost_momentum.x;
-    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, ghost_value)] = ghost_momentum.y;
+    write_ghost(slot, ghost_value, depth, ghost_momentum);
 }

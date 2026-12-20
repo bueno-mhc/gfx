@@ -18,11 +18,12 @@ const uint ROW_VALUES = TILE_CELLS + 2U * HALO_CELLS; // values of a row of a pl
 const uint TILE_VALUES = ROW_VALUES * ROW_VALUES;     // values of a plane
 const uint INTERIOR_CELLS = TILE_CELLS * TILE_CELLS;  // a tile's own cells
 
-// Planes of a state buffer (the water: three per tile).
+// Planes of a state buffer (the water: four per tile).
 const uint DEPTH = 0U;
 const uint MOMENTUM_X = 1U;
 const uint MOMENTUM_Z = 2U;
-const uint STATE_PLANES = 3U;
+const uint DEPTH_REST = 3U; // what rounding kept from the depth so far (it comes with the next change: no water is lost)
+const uint STATE_PLANES = 4U;
 
 // Planes of the fields buffer (what the water flows over: four per tile).
 const uint BED = 0U;          // the bathymetry
@@ -42,13 +43,17 @@ const uint MARK_PLANES = 4U;
 // crosses; else a sponge's strength over the waves' speed (1/m).
 const float BOUNDARY_HELD = -1.0;
 
-// Sides of a tile, and what lies beyond each (WaterTile.sides: 8 bits per side).
+// Sides of a tile, and what lies beyond each (WaterTile.sides: 4 bits per half of a side, the half at the lower place
+// first).
 const uint SIDE_LOW_X = 0U;
 const uint SIDE_HIGH_X = 1U;
 const uint SIDE_LOW_Z = 2U;
 const uint SIDE_HIGH_Z = 3U;
 const uint BEYOND_WALL = 0U;       // the domain's edge (open where a boundary lies on it)
 const uint BEYOND_SAME_LEVEL = 1U;
+const uint BEYOND_COARSER = 2U;    // a tile one level coarser
+const uint BEYOND_FINER = 3U;      // a tile one level finer
+const uint BEYOND_INACTIVE = 4U;   // no tile, or one further than a level: no water passes
 
 // WaterTile.flags.
 const uint TILE_HAS_BOUNDARY = 1U; // a boundary (or its sponge) may reach the tile
@@ -76,6 +81,16 @@ const uint SUMMARY_FIRST_RATE = 6U;
 const uint SUMMARY_MAXIMUM_RATE = 7U;
 const uint SUMMARY_CLAMPED_CELLS = 8U;
 const uint SUMMARY_EXCHANGED = 9U; // four words: the depth the boundaries gave each quarter's cells
+const uint SUMMARY_FRONTS = 13U;   // bit 2 side + half: water running toward that half of that edge
+const uint SUMMARY_FLOWING_CELLS = 14U;
+
+// Cells beside an edge in which water counts as running toward it (WATER_FRONT_CELLS).
+layout(constant_id = 76) const uint FRONT_CELLS = 4U;
+
+// Words of a tile's seam fluxes (what passes its edges beside coarser tiles, per face of theirs): four sides, half a side
+// of faces, four values.
+const uint SEAM_FACES = TILE_CELLS / 2U;
+const uint SEAM_TILE_WORDS = 4U * SEAM_FACES * 4U;
 
 // ===================================================================================================== layouts
 // GpuWaterParameters in gpu_water.cpp.
@@ -104,8 +119,9 @@ struct WaterParameters
     uint heights;           // and heights,
     uint regions;           // the regions' records,
     uint points;            // their corners and flow velocities,
-    uint boundaries;        // the boundaries' records
-    uint reserved[8];
+    uint boundaries;        // the boundaries' records,
+    uint seams;             // the seams' fluxes
+    uint reserved[7];
 };
 
 // GpuWaterTile in gpu_water.cpp.
@@ -114,8 +130,8 @@ struct WaterTile
     uint x;            // the tile's place among those of its level
     uint z;
     uint level;        // its cells: finest_cell_size * 2^level
-    uint sides;        // what lies beyond each side (8 bits each)
-    uint neighbors[8]; // two slots per side (the second only beyond a finer side)
+    uint sides;        // what lies beyond each half of each side (4 bits each)
+    uint neighbors[8]; // their slots
     uint cells_x;      // its cells inside the domain, from its low corner
     uint cells_z;
     uint flags;
@@ -243,6 +259,17 @@ uint mark_word(uint slot, uint plane, uint value)
     return (slot * MARK_PLANES + plane) * TILE_VALUES + value;
 }
 
+uint seam_word(uint slot, uint side, uint face)
+{
+    return slot * SEAM_TILE_WORDS + (side * SEAM_FACES + face) * 4U;
+}
+
+// What lies beyond a half of a side of a tile.
+uint beyond_of(WaterTile tile, uint side, uint side_half)
+{
+    return (tile.sides >> (8U * side + 4U * side_half)) & 0xFU;
+}
+
 float cell_size_of(uint level)
 {
     return WATER.finest_cell_size * float(1U << level);
@@ -277,6 +304,12 @@ bool inside_polygon(vec2 point, uint list, uint first, uint count)
 
 // ===================================================================================================== water
 
+// Water up to this depth is a film: its velocity is held back (water_velocity()), it hardly runs.
+float film_depth(float dry_depth)
+{
+    return 2.0 * dry_depth;
+}
+
 // The velocity of water of a depth and a momentum (per unit of density and area): zero when dry, bounded where the depth
 // nears the dry depth (Kurganov and Petrova 2007), the momentum over the depth elsewhere.
 vec2 water_velocity(float depth, vec2 momentum, float dry_depth)
@@ -285,7 +318,7 @@ vec2 water_velocity(float depth, vec2 momentum, float dry_depth)
     {
         return vec2(0.0);
     }
-    const float floor_depth = 2.0 * dry_depth;
+    const float floor_depth = film_depth(dry_depth);
     precise const float scale = 2.0 * depth / (depth * depth + max(depth * depth, floor_depth * floor_depth));
     precise const vec2 velocity = momentum * scale;
     return velocity;

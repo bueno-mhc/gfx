@@ -464,6 +464,11 @@ private:
     void step_water_alone(std::uint32_t substeps,
                           WorldSnapshot& pending);
 
+    /// Begins the step of every water: its edits, its tiles (finer around the moving bodies in it), its updates.
+    void begin_waters(const WorldSnapshot& pending,
+                      float seconds,
+                      std::uint32_t substeps);
+
     /// Reads whether every water's updates were short enough (GpuWater::accept_step()); false: the step is run again.
     [[nodiscard]] auto accept_water() -> bool;
 

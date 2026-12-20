@@ -909,6 +909,13 @@ inline constexpr float WATER_MAXIMUM_CFL = 0.9F;
 /// @brief Water updates in a substep of the world at most (beyond: PhysicsError; cells far too small for the depth).
 inline constexpr std::uint32_t WATER_MAXIMUM_UPDATES = 32;
 
+/// @brief Tiles of the finest level a water's domain holds at most (the CPU's quadtree lists them all).
+inline constexpr std::uint32_t WATER_MAXIMUM_FINEST_TILES = 1U << 22U;
+
+/// @brief Cells beside a tile's edge in which water counts as running toward the ground beyond: that ground gets a tile at
+///        the next step (at 30 m/s water crosses two cells of 0.25 m in a step of 1/60 s).
+inline constexpr std::uint32_t WATER_FRONT_CELLS = 4;
+
 /// @brief Regions of a water at most.
 inline constexpr std::uint32_t WATER_MAXIMUM_REGIONS = 255;
 

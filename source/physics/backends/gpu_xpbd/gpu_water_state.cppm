@@ -11,6 +11,7 @@ import std;
 import gfx.enums;
 import gfx.interface;
 import gfx.profiler.graphics;
+import gfx.core.math;
 import gfx.physics.enums;
 import gfx.physics.handles;
 import :settings;
@@ -22,6 +23,13 @@ namespace gfx::physics::gpu_xpbd
 
 /// Records commands between steps and runs them on the world's queue, waiting for them (GpuXpbdBackend::run_between_steps()).
 using BetweenSteps = std::function<void(const std::function<void(ComputeRecorder&)>&)>;
+
+/// Where a moving body may go in the next moments (its box, over its way): water there is refined ahead of it.
+struct WaterTrigger
+{
+    Vector3 minimum{};
+    Vector3 maximum{};
+};
 
 /// A water of a GPU world.
 class GpuWater
@@ -72,10 +80,12 @@ public:
     /// Times its passes through @p timer.
     void set_timer(profiler::GpuTimer* timer) noexcept;
 
-    /// Takes the edits made since the last step and plans the updates of a step's substeps, of @p substep_seconds each, under
-    /// @p gravity (downward, positive).
+    /// Takes the edits made since the last step, decides the tiles of this one (what the last left in them, @p triggers), and
+    /// plans the updates of its @p substeps of @p substep_seconds each, under @p gravity (downward, positive).
     void begin_step(float substep_seconds,
-                    float gravity);
+                    std::uint32_t substeps,
+                    float gravity,
+                    std::span<const WaterTrigger> triggers);
 
     /// The uploads and the edits' passes, the summaries cleared (@p replay: the edits were made by the first attempt).
     void record_begin(ComputeRecorder& recorder,

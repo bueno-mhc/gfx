@@ -2500,6 +2500,15 @@ Original hard requirements (from the user's initial specification):
   toward Manning's speed must be bounded by g S (else a gravity 34 times stronger piles it up); a sponge needs the velocity
   outside too (still water given: 0.07 % of a wave returns, 96 % without); on GPUs **x / x may not be 1** (a drowned weir leaked at
   rest: use differences); test constants must be multiples of 2^-12 m for exact rest.
+- **Water W3 as built (2026-12-20)** — docs/water-design.md §E "W3 as built" (10 decisions, 2 diagrams). Internal partition
+  `:water_quadtree` (`WaterQuadtree`: the tiles as a quadtree of the CPU, changed once a step from the last step's summaries:
+  begin_step → follow_fronts → cover → split_needed → join_idle → drop_dry → finish); only ground with water has tiles.
+  `WaterDescription::shoreline_level/body_level/influence_cells/look_ahead/coarsen_delay`, `WaterRegionDescription::level`;
+  statistics level_tiles, activated/split/joined/dropped/refused tiles, dropped_volume. Passes: `water_tiles` SPLIT and JOIN,
+  ghosts across levels (a surface and a velocity, never a depth), **`water_seams`** (a fine tile's edge fluxes, which the coarse
+  tile takes: refluxing; both through `water_flux.glsl`). `begin_waters()` gives the bodies' boxes over their way. Facts: **plain
+  float sums of small depth changes drift** (1.6e-5 of the water in 3 500 updates): the state has a 4th plane, the rounding rest
+  (Kahan); films up to `film_depth()` = 2 × the dry depth hardly run: dry ground for the tree, dropped with their tiles and counted.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3130,12 +3139,13 @@ physics and collisions** (besides the asset-manager basics example and the loade
 wait for user input. Register every important decision and diagram if necessary"** — Claude commits each phase (W1 included) and
 starts the next; decisions and deviations go to the design doc's §E "Wx as built"; **W1 (foundations on one level: tiles, bathymetry,
 the well-balanced finite-volume scheme, the CFL plan and replays, statistics) committed**; **W2 (regions: rivers with flow maps,
-lakes; boundaries: inflows, outlets, sponges, weirs) committed** |
+lakes; boundaries: inflows, outlets, sponges, weirs) committed**; **W3 (the quadtree of tiles: activated, split, joined and dropped
+from what each step leaves, seams that keep the water to rounding) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 35 water tests (W2: + 14; in the worktree Debug 1330/1330, Release 1330/1330;
-2026-12-19). Before: 2173 + 21 water tests (W1; run in the worktree `.claude/worktrees/water`, which
+Test count at last report: the main checkout's 2173 + 51 water tests (W3: + 16; in the worktree Debug 1346/1346 (353 s), Release
+1346/1346 (321 s); 2026-12-20). Before: 2173 + 35 (W2: + 14; in the worktree Debug 1330/1330, Release 1330/1330; 2026-12-19). Before: 2173 + 21 water tests (W1; run in the worktree `.claude/worktrees/water`, which
 builds without UI, assets and animation: Debug 1316/1316 (498 s), Release 1315/1316: GlfwEventsTest.KeysCarryThePhysicalKey… read
 the W key as a backtick once under load, 3/3 alone; 2026-12-19). Before: **2173**, 2026-12-17 (the module-write build failure: + CompilerDefect.ModuleWriteFailsWhileTheOldFileIsHeld, + CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld; every compile through gfx_compile_launcher: full Release rebuild 496 s, full Debug rebuild 1029 s, no failure; Debug 2173/2173 (726 s), Release 2173/2173 (473 s)). Before: **2171**, 2026-12-17 (GPU XPBD ghost pushes: + 4 GpuXpbdRigidTest.FastBodiesPassingCornersAndSpheresAreNotPushed; Debug 2171/2171 (923 s), Release 2171/2171 (527 s)). Before: **2167**, 2026-12-17 (GPU XPBD boxes on fine meshes: + 2 GjkEpaTest (origins on an edge, expansions joined to the expanded face), + 4 GpuXpbdRigidTest.BoxesRestOnAFineTriangleMesh; Debug 2167/2167 (1287 s), Release 2167/2167 (781 s)). Before: **2161**, 2026-12-17 (the open world's debug views: no new test case, PhysicsCellActivatorTest extended; Release 2161/2161 (479 s), Debug 2161/2161 (871 s)). Before: **2161**, 2026-12-16 (the ragdolls profiled: no new test; Release 2161/2161 (451 s), Debug 2160/2161 (1019 s): WorldStreamingExample.Device1's latency check at 240 Hz presentation, fixed, then 3/3 in both builds). Before: **2161**, 2026-12-16 (open world ragdolls: + 6 JointConformanceTest.JointsKeepTheFramesOfTheirCreationWhenTheirBodiesMoveInTheSameStep, + 3 ActiveRagdollTest.ARagdollPlacedBeforeItsFirstStepKeepsItsJointsTogether, + 3 .AHitRagdollWithLittleBalanceLeftFalls; Debug 2161/2161 (996 s), Release 2161/2161 (531 s)).
 Before: **2149**, 2026-12-16 (AM10.4: + GeometryCookTest.DamagedHeadsAreRecoveredFromTheFooterUnlessItIsDamagedToo; Debug 2149/2149 (1087 s), Release 2149/2149 (500 s)).

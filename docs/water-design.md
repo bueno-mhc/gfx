@@ -743,3 +743,85 @@ region, not textures.
 | Flow map of a vortex filling a pool | followed within 4 mm/s of 0.5 m/s, along the walls too |
 | Two springs for 2 s | 3.000 m³ given, the water's volume up by as much |
 | Lake at rest with a river's region, open edges, a sponge, a drain, a drowned weir | every bit unchanged |
+
+### W3 as built (2026-12-19): the quadtree of tiles
+
+**Built.** Only ground with water has tiles, each as fine as something there asks: `WaterDescription::shoreline_level` (where the
+water ends, boundaries, weirs), `body_level` around moving bodies (`influence_cells` around them, over the way they go in
+`look_ahead` seconds), `WaterRegionDescription::level`; nothing: `coarsest_level`. Tiles nothing needs as fine for
+`coarsen_delay` seconds are joined, dry ones dropped. `WaterStatistics` gains the tiles of each level and what a step did:
+tiles activated, split, joined, dropped (with the films on them), refused. The tree is the CPU's (`WaterQuadtree`, internal
+partition `:water_quadtree`), changed once a step before the passes are recorded:
+
+```mermaid
+flowchart LR
+    subgraph before [from the last step]
+        summaries[a summary per tile: cells that flow, surface, the edges water runs toward]
+        bodies[the bodies' boxes, over the way they go]
+        edits[fills, beds, regions, boundaries]
+    end
+    subgraph cpu [the CPU's quadtree]
+        need[the level each tile needs] --> fronts[dry ground water reaches: tiles] --> split[splits, a level a step, with the 2 to 1 balance] --> join[idle tiles joined] --> drop[dry tiles dropped]
+    end
+    subgraph gpu [the GPU, once a step]
+        start[new tiles: beds] --> water[their water: from a coarser tile's slopes, or four finer ones' means] --> marks[marks, then this step's edits]
+    end
+    before --> cpu --> gpu
+```
+
+and every update has two more things to do where levels meet:
+
+```mermaid
+flowchart LR
+    ghosts[ghosts: of a fine tile, the coarse cell's surface and velocity along its slopes; of a coarse one, the mean of four fine cells] --> seams[water_seams: the fluxes through the fine tile's 32 faces, two by two]
+    seams --> update[water_update: a coarse tile takes those instead of its own]
+    ghosts --> update
+```
+
+**Decisions** (what §A5 left open, or changed):
+
+1. **The tree decides from the last step's read-back, on the CPU**: summaries ride the step's readback anyway, and a tile's
+   start needs the CPU (its slot, its neighbors). Fronts are looked for in the four cells beside an edge
+   (`WATER_FRONT_CELLS`): at 30 m/s water crosses two cells of 0.25 m in a step, so ground has its tile before the water is
+   there. Water counts as running toward an edge when its head (surface + u²/2g) stands above everything between.
+2. **A level a step**, with everything the 2:1 balance asks of the neighbors — or nothing, when the pool lacks the room
+   (`refused_tiles`). Where new ground meets a tile further than a level away, a wall stands for a step or two. Slots emptied by
+   a step are reused from the next one on: its passes still read them.
+3. **Water between levels is its surface and its velocity**, never its depth: a lake at rest has one surface over any bed, so
+   ghosts, splits and joins keep it to the last bit. Split cells take the surface along the coarse cell's limited slopes, then
+   the level is moved so that they hold exactly the coarse cell's volume (over a bed partly dry: the lowest cells first), and
+   their velocities so that they hold its momentum. Joined ones take the means.
+4. **Refluxing by construction**: the fine tile's edge is computed by the same code from the same cells in the update and in
+   `water_seams` (`water_flux.glsl`), and the coarse tile uses the mean of the two faces instead of its own flux.
+5. **The depth keeps its rounding rest** (a fourth plane of the state; Kahan's sum). Found by this phase's wave test: the plain
+   sum of W1 made 1.6e-5 of the water in 3 500 updates of a low wave, on every level and on the CPU in `float` alike (none in
+   `double`): where the water changes by less than an ulp per update, rounding always errs to the same side. Now ±2e-8. A cell that
+   would give more than it has owes the rest instead of being given it.
+6. **Films do not count as water for the tree.** Up to twice the dry depth water hardly runs (its velocity is held back there,
+   Kurganov and Petrova), and a slope stays covered by 1.5 mm for minutes: a tile without a deeper cell is dry ground, its
+   film is dropped with it and counted (`dropped_volume`), so the budget closes.
+7. **A coarse tile may hide an island**: cells of 2 m show the mean of their ground. A wet tile whose bed (its exact bounds, from
+   the bathymetries on the CPU) rises above its surface is a shoreline too.
+8. The fills' ground is classified on the CPU (the polygon against the tile, the bed's bounds against the level): wholly covered,
+   wholly submerged ground gets the coarsest tiles that fit, the rest shoreline ones. When the pool lacks room, coarser ones.
+9. `WaterDescription::coarsest_level`'s tiles must still fit the pool (so that a whole domain under water has room), and a
+   domain holds at most 2²² tiles of the finest level.
+10. Memory: 102 KiB a tile (the rounding rests: 15, the seams: 2); 17 bindless storage buffers.
+
+**Deviations**: no `lod_interval` (the tree is walked every step: tens of microseconds); a full pool refuses the splits it has no
+room for instead of coarsening the farthest tiles; the request's "walls open" at a seam (§0 row 11) are not needed, as designed; the
+flood envelope (tiles kept for a forecast level, §A6) comes with the obstacles (W4).
+
+**Measured** (8 tests more, both GPUs, validation layers on):
+
+| Case | Result |
+|---|---|
+| Lake between hills, shoreline tiles at level 0, its middle at levels 1–2, a body carried across it at the surface | the body always over 0.25 m cells; its tiles split ahead and joined behind it; every bit of surface and momentum unchanged throughout, and the same tiles with the same bits after it |
+| Stoker's dam break on 1 m cells, with a region of 0.25 m ones across it, along both axes, both ways | depth error 0.96 % without, 0.38 % with; the same water on every line along the channel; volume to 1e-6 at each of 180 steps |
+| Wave 5 cm high, 24 m long, across two seams | behind them 0.02 mm (0.001 mm on one level); volume ±2e-8 |
+| 1 024 m³ flooding 64 m × 64 m around a hill, 25 s | ground activated ahead of it, none on the hill; volume to 1e-6 |
+| 256 m³ poured on a slope of 1 in 4 | 252.1 m³ ran out, 3.5 m³ of films on 77 dropped tiles, 0.37 m³ left on 6 of 42 |
+| Pool of 16 tiles, 64 asked | what fits split, the rest refused, the lake still |
+| The same steps twice (a splash in a valley, a body crossing it) | the same tiles in the same slots with the same bits, every figure equal |
+
+The tests fail without the refluxing (checked by taking it out).

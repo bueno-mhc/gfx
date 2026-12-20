@@ -1,6 +1,7 @@
-// Water: the application's object, and GpuWater: the tile pool on the GPU, the edits' passes, a step's updates (ghost
-// cells, then the fused update of water_update.comp), the tiles' summaries and what they decide: whether the updates were
-// short enough (else the step is run again with more) and how many the next step takes.
+// Water: the application's object, and GpuWater: the tile pool on the GPU, what each step asks of the quadtree (fronts,
+// shorelines, bodies, regions) and the passes that follow (tiles started, split, joined), the edits' passes, a step's
+// updates (ghost cells, the seams between levels, then the fused update of water_update.comp), the tiles' summaries and what
+// they decide: whether the updates were short enough (else the step is run again with more) and how many the next step takes.
 module;
 
 #include <gfx/profiler.hpp>
@@ -13,6 +14,7 @@ import gfx.profiler.graphics;
 
 import std;
 import gfx.core.handles;
+import gfx.core.math;
 import gfx.enums;
 import gfx.handles;
 import gfx.interface;
@@ -24,6 +26,7 @@ import :settings;
 import :probing;
 import :resources;
 import :water;
+import :water_quadtree;
 import :water_state;
 
 namespace gfx::physics::gpu_xpbd
@@ -38,13 +41,15 @@ namespace
 constexpr std::uint32_t TILE_ROW = WATER_TILE_CELLS + 2 * WATER_HALO_CELLS;
 constexpr std::uint32_t TILE_VALUES = TILE_ROW * TILE_ROW;
 constexpr std::uint64_t PLANE_BYTES = std::uint64_t{TILE_VALUES} * sizeof(float);
-/// Planes of the water's state (depth, momentum along x and z) and of what it flows over (bed, bed raised by obstacles,
+/// Planes of the water's state (depth, momentum along x and z, the depth's rounding rest) and of what it flows over (bed, bed raised by obstacles,
 /// the bodies' displacement, the open share), and of what regions and boundaries make of its cells (marks, the flow map's
 /// velocity, the boundary's share).
-constexpr std::uint64_t STATE_TILE_BYTES = 3 * PLANE_BYTES;
+constexpr std::uint64_t STATE_TILE_BYTES = 4 * PLANE_BYTES;
 constexpr std::uint64_t FIELD_TILE_BYTES = 4 * PLANE_BYTES;
 constexpr std::uint64_t MARK_TILE_BYTES = 4 * PLANE_BYTES;
-static_assert(WATER_MAXIMUM_TILES * std::max(FIELD_TILE_BYTES, MARK_TILE_BYTES) <= GPU_XPBD_STORAGE_BUFFER_RANGE, "a water's buffers must be addressable on every device");
+static_assert(WATER_MAXIMUM_TILES * std::max({STATE_TILE_BYTES, FIELD_TILE_BYTES, MARK_TILE_BYTES}) <= GPU_XPBD_STORAGE_BUFFER_RANGE, "a water's buffers must be addressable on every device");
+/// The seams' fluxes of a tile: four sides, half a side of faces, four values.
+constexpr std::uint64_t SEAM_TILE_BYTES = std::uint64_t{4} * (WATER_TILE_CELLS / 2) * 4 * sizeof(float);
 
 /// What every pass of a water reads (WaterParameters in water.glsl).
 struct GpuWaterParameters
@@ -72,17 +77,11 @@ struct GpuWaterParameters
     std::uint32_t heights = 0;        ///< and heights,
     std::uint32_t regions = 0;        ///< the regions' records,
     std::uint32_t points = 0;         ///< their corners and flow velocities,
-    std::uint32_t boundaries = 0;     ///< the boundaries' records.
-    std::array<std::uint32_t, 8> reserved{};
+    std::uint32_t boundaries = 0;     ///< the boundaries' records,
+    std::uint32_t seams = 0;          ///< the seams' fluxes.
+    std::array<std::uint32_t, 7> reserved{};
 };
 static_assert(sizeof(GpuWaterParameters) == 128 && offsetof(GpuWaterParameters, tiles) == 56);
-
-/// What lies beyond a side of a tile (WaterTile.sides, 8 bits per side: low x, high x, low z, high z).
-enum class Beyond : std::uint32_t
-{
-    WALL = 0,       ///< The domain's edge.
-    SAME_LEVEL = 1, ///< A tile of its level.
-};
 
 /// A tile's header (WaterTile in water.glsl).
 struct GpuWaterTile
@@ -90,8 +89,8 @@ struct GpuWaterTile
     std::uint32_t x = 0;                      ///< Its place among the tiles of its level.
     std::uint32_t z = 0;
     std::uint32_t level = 0;                  ///< Its level.
-    std::uint32_t sides = 0;                  ///< Beyond each side.
-    std::array<std::uint32_t, 8> neighbors{}; ///< Two slots per side.
+    std::uint32_t sides = 0;                  ///< Beyond each half of each side (4 bits each, low x, high x, low z, high z).
+    std::array<std::uint32_t, 8> neighbors{}; ///< Their slots.
     std::uint32_t cells_x = WATER_TILE_CELLS; ///< Its cells inside the domain.
     std::uint32_t cells_z = WATER_TILE_CELLS;
     std::uint32_t flags = 0;                  ///< TILE_HAS_BOUNDARY.
@@ -167,9 +166,21 @@ struct GpuWaterSummary
     float maximum_rate = 0.0F; ///< in all of them.
     std::uint32_t clamped_cells = 0;
     std::array<float, 4> exchanged{}; ///< The depth the boundaries gave the cells of each quarter.
-    std::array<std::uint32_t, 3> reserved{};
+    std::uint32_t fronts = 0;         ///< Bit 2 side + half: water runs toward that half of that edge.
+    std::uint32_t flowing_cells = 0;  ///< Cells deeper than a film (which hardly runs: a tile of them is dry ground).
+    std::uint32_t reserved = 0;
 };
 static_assert(sizeof(GpuWaterSummary) == 64);
+
+/// Where the water of a split or joined tile comes from (a command of water_tiles.comp).
+struct GpuWaterCommand
+{
+    std::uint32_t slot = 0;
+    std::uint32_t reserved = 0;
+    std::array<std::uint32_t, 4> sources{}; ///< Slots; NO_WATER_TILE: dry ground.
+    std::array<std::uint32_t, 2> reserved_too{};
+};
+static_assert(sizeof(GpuWaterCommand) == 32);
 
 /// The push constants of the water's passes (water.glsl).
 struct WaterPush
@@ -192,19 +203,13 @@ enum class TilePass : std::uint32_t
     ACTIVATE = 0,
     SAMPLE_BED = 1,
     FILL = 2,
+    SPLIT = 3,
+    JOIN = 4,
 };
 
 // ===================================================================================================== checks
 
 constexpr std::string_view CREATE_WATER = "gpu_xpbd::create_water";
-
-/// The place of a tile: its level and its place among that level's tiles.
-struct TilePlace
-{
-    std::uint32_t level = 0;
-    std::uint32_t x = 0;
-    std::uint32_t z = 0;
-};
 
 /// Throws a PhysicsError naming every problem of @p problems (nothing when there is none).
 void
@@ -240,6 +245,79 @@ coarsest_tiles(float size,
                const WaterDescription& description) noexcept -> double
 {
     return std::ceil(coarsest_cells(size, description) / WATER_TILE_CELLS);
+}
+
+/// The domain in cells of level 0.
+[[nodiscard]] auto
+finest_cells_of(const WaterDescription& description) noexcept -> std::array<std::uint32_t, 2>
+{
+    return {static_cast<std::uint32_t>(coarsest_cells(description.domain.size_x, description)) << description.coarsest_level,
+            static_cast<std::uint32_t>(coarsest_cells(description.domain.size_z, description)) << description.coarsest_level};
+}
+
+/// A rectangle of the plane of the water.
+struct PlaneBox
+{
+    WaterPoint minimum{};
+    WaterPoint maximum{};
+};
+
+/// The part of a segment inside a rectangle, as the shares of its length where it enters and leaves (Liang and Barsky):
+/// none when it leaves before it enters.
+[[nodiscard]] auto
+clipped(WaterPoint first,
+        WaterPoint second,
+        const PlaneBox& inside) noexcept -> std::array<float, 2>
+{
+    float enters = 0.0F;
+    float leaves = 1.0F;
+    for (const auto& [from, to, minimum, maximum] : {std::array{first.x, second.x, inside.minimum.x, inside.maximum.x}, std::array{first.z, second.z, inside.minimum.z, inside.maximum.z}})
+    {
+        if (to == from)
+        {
+            leaves = from >= minimum && from <= maximum ? leaves : -1.0F;
+            continue;
+        }
+        const float at_minimum = (minimum - from) / (to - from);
+        const float at_maximum = (maximum - from) / (to - from);
+        enters = std::max(enters, std::min(at_minimum, at_maximum));
+        leaves = std::min(leaves, std::max(at_minimum, at_maximum));
+    }
+    return {enters, leaves};
+}
+
+/// Whether a point is inside a polygon (none: everywhere), as water.glsl decides it.
+[[nodiscard]] auto
+inside_polygon(std::span<const WaterPoint> corners,
+               WaterPoint point) noexcept -> bool
+{
+    bool inside = corners.empty();
+    for (std::size_t index = 0; index < corners.size(); ++index)
+    {
+        const WaterPoint from = corners[index];
+        const WaterPoint to = corners[(index + 1) % corners.size()];
+        if ((from.z > point.z) != (to.z > point.z) && point.x < from.x + (point.z - from.z) * (to.x - from.x) / (to.z - from.z))
+        {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+/// How much of a rectangle a polygon covers (none: everything).
+[[nodiscard]] auto
+covered_by(std::span<const WaterPoint> corners,
+           const PlaneBox& area) noexcept -> TileCover
+{
+    for (std::size_t index = 0; index < corners.size(); ++index)
+    {
+        const auto [enters, leaves] = clipped(corners[index], corners[(index + 1) % corners.size()], area);
+        if (leaves >= enters)
+        {
+            return TileCover::PARTLY;
+        }
+    }
+    return inside_polygon(corners, {.x = 0.5F * (area.minimum.x + area.maximum.x), .z = 0.5F * (area.minimum.z + area.maximum.z)}) ? TileCover::WHOLE : TileCover::SKIP;
 }
 
 /// What is wrong with @p parameters.
@@ -305,7 +383,14 @@ checked(const WaterDescription& description) -> const WaterDescription&
         const double tiles = coarsest_tiles(domain.size_x, description) * coarsest_tiles(domain.size_z, description);
         require(tiles <= static_cast<double>(description.maximum_tiles),
                 std::format("the domain needs {:.0f} tiles of level {}, the pool holds {}", tiles, description.coarsest_level, description.maximum_tiles));
+        const double finest = tiles * static_cast<double>(1U << (2 * description.coarsest_level));
+        require(finest <= WATER_MAXIMUM_FINEST_TILES, std::format("a domain of {:.0f} tiles of the finest cells (at most {})", finest, WATER_MAXIMUM_FINEST_TILES));
     }
+    require(description.shoreline_level <= description.coarsest_level && description.body_level <= description.coarsest_level,
+            std::format("shorelines at level {} and bodies at level {}, the coarsest level being {}", description.shoreline_level, description.body_level,
+                        description.coarsest_level));
+    require(std::isfinite(description.look_ahead) && description.look_ahead >= 0.0F, std::format("a look-ahead of {} s", description.look_ahead));
+    require(std::isfinite(description.coarsen_delay) && description.coarsen_delay >= 0.0F, std::format("a delay of {} s before tiles are joined", description.coarsen_delay));
     require(std::isfinite(description.bed), "a bed that is not a finite height");
     require(std::isfinite(description.dry_depth) && description.dry_depth > 0.0F, std::format("a dry depth of {} m", description.dry_depth));
     require(std::isfinite(description.maximum_speed) && description.maximum_speed > 0.0F, std::format("a maximum speed of {} m/s", description.maximum_speed));
@@ -368,6 +453,10 @@ checked(std::string_view operation,
 {
     std::vector<std::string> problems = area_problems(region.area);
     problems.append_range(parameter_problems(region.parameters, region.mode));
+    if (region.level && *region.level > WATER_MAXIMUM_LEVEL)
+    {
+        problems.push_back(std::format("a level of {} (at most {})", *region.level, WATER_MAXIMUM_LEVEL));
+    }
     const WaterFlowMap& map = region.flow_map;
     if (map.count_x > 0 || map.count_z > 0 || !map.velocities.empty())
     {
@@ -469,6 +558,7 @@ struct GpuWater::State
         , tiles_pass{make_pipeline(target_device, shaders::water_tiles_comp, modules)}
         , marks_pass{make_pipeline(target_device, shaders::water_marks_comp, modules)}
         , ghosts_pass{make_pipeline(target_device, shaders::water_ghosts_comp, modules)}
+        , seams_pass{make_pipeline(target_device, shaders::water_seams_comp, modules)}
         , update_pass{make_pipeline(target_device, shaders::water_update_comp, modules)}
         , summaries_pass{make_pipeline(target_device, shaders::water_summaries_comp, modules)}
     {
@@ -492,13 +582,16 @@ struct GpuWater::State
     std::shared_ptr<ComputePipeline> tiles_pass{};
     std::shared_ptr<ComputePipeline> marks_pass{};
     std::shared_ptr<ComputePipeline> ghosts_pass{};
+    std::shared_ptr<ComputePipeline> seams_pass{};
     std::shared_ptr<ComputePipeline> update_pass{};
     std::shared_ptr<ComputePipeline> summaries_pass{};
     std::array<std::unique_ptr<Buffer>, 3> states{}; ///< The water: one is the step's start, the updates alternate on the others.
     std::unique_ptr<Buffer> fields{};
     std::unique_ptr<Buffer> marks{};
     std::unique_ptr<Buffer> tile_headers{};
-    std::unique_ptr<Buffer> active_slots{};          ///< The active slots, then the activated ones.
+    std::unique_ptr<Buffer> tile_lists{};            ///< The active slots, then the started ones, then the seams (slot * 4 + side).
+    std::unique_ptr<Buffer> commands{};              ///< Of the split tiles, then of the joined ones.
+    std::unique_ptr<Buffer> seams{};                 ///< The fluxes through them.
     std::unique_ptr<Buffer> summaries{};
     GpuArray bathymetries{"GPU physics: water bathymetries", sizeof(GpuBathymetry)};
     GpuArray heights{"GPU physics: water bathymetry heights", sizeof(float)};
@@ -512,11 +605,16 @@ struct GpuWater::State
     PassTimer passes{};
 
     // ------------------------------------------------------------------------------------------------ the step's side
-    std::array<std::uint32_t, 2> finest_cells{}; ///< The domain in cells of level 0.
-    std::vector<TilePlace> tiles{};              ///< By slot.
-    std::vector<std::uint32_t> active{};         ///< Active slots, in order.
-    std::vector<std::uint32_t> activated{};      ///< Slots the next step's passes start.
-    bool tiles_changed = true;                   ///< The headers and the active list must be uploaded.
+    std::array<std::uint32_t, 2> finest_cells{finest_cells_of(description)}; ///< The domain in cells of level 0.
+    WaterQuadtree tree{finest_cells, description.coarsest_level, description.maximum_tiles}; ///< The tiles.
+    std::vector<std::uint32_t> started{};        ///< The slots this step's passes start,
+    std::vector<GpuWaterCommand> splits{};       ///< those of split tiles,
+    std::vector<GpuWaterCommand> joins{};        ///< of joined ones.
+    std::vector<std::uint32_t> seam_edges{};     ///< The edges of tiles beside coarser ones (slot * 4 + side).
+    bool tiles_changed = false;                  ///< The headers and the lists must be uploaded.
+    std::uint32_t uploaded_active = 0;           ///< The active tiles the lists on the GPU hold,
+    std::uint32_t seams_after = 0;               ///< and the started ones before their seams.
+    double dropped_volume = 0.0;                 ///< The film left on the tiles this step dropped.
     std::vector<Bathymetry> laid{};              ///< The bathymetries, oldest first.
     std::vector<std::uint32_t> first_heights{};  ///< Where each one's heights begin.
     std::uint32_t uploaded_bathymetries = 0;     ///< Of `laid`, on the GPU,
@@ -525,6 +623,8 @@ struct GpuWater::State
     std::vector<GpuWaterRegion> region_data{};   ///< This step's regions (the first: the description's parameters),
     std::vector<WaterPoint> point_data{};        ///< their corners and flow velocities,
     std::vector<GpuWaterBoundary> boundary_data{}; ///< and boundaries.
+    std::vector<std::uint32_t> region_levels{};  ///< The level each region asks for (none: WATER_MAXIMUM_LEVEL).
+    bool sources_refused = false;                ///< The pool lacked room for ground the boundaries give water to.
     std::vector<Edit> step_edits{};              ///< This step's.
     std::uint32_t start = 0;                     ///< The state the step starts from,
     std::uint32_t source = 0;                    ///< the one the next update reads,
@@ -540,15 +640,55 @@ struct GpuWater::State
     double volume = 0.0;                         ///< After the last step.
     std::uint64_t steps = 0;                     ///< Completed (0: the GPU holds no state yet).
 
+    /// The slots in use are below this one.
     [[nodiscard]] auto slot_count() const noexcept -> std::uint32_t
     {
-        return static_cast<std::uint32_t>(tiles.size());
+        return tree.active().empty() ? 0 : tree.active().back() + 1;
     }
 
     [[nodiscard]] auto active_count() const noexcept -> std::uint32_t
     {
-        return static_cast<std::uint32_t>(active.size());
+        return static_cast<std::uint32_t>(tree.active().size());
     }
+
+    /// The area of a tile's cells inside the domain.
+    [[nodiscard]] auto area(const TilePlace& place) const noexcept -> PlaneBox
+    {
+        const float cell = cell_size(place.level);
+        const std::array<std::uint32_t, 2> cells = tree.cells(place);
+        const WaterPoint minimum{.x = description.domain.minimum_x + static_cast<float>(place.x * WATER_TILE_CELLS) * cell,
+                                 .z = description.domain.minimum_z + static_cast<float>(place.z * WATER_TILE_CELLS) * cell};
+        return {.minimum = minimum, .maximum = {.x = minimum.x + static_cast<float>(cells[0]) * cell, .z = minimum.z + static_cast<float>(cells[1]) * cell}};
+    }
+
+    /// The box of the centers of a tile's finest cells: what a polygon covers of it, it does through them.
+    [[nodiscard]] auto centers(const TilePlace& place) const noexcept -> PlaneBox
+    {
+        const float inset = 0.5F * description.finest_cell_size;
+        PlaneBox inner = area(place);
+        inner.minimum = {.x = inner.minimum.x + inset, .z = inner.minimum.z + inset};
+        inner.maximum = {.x = inner.maximum.x - inset, .z = inner.maximum.z - inset};
+        return inner;
+    }
+
+    /// Bounds of the bed over a tile (its lowest and its highest).
+    [[nodiscard]] auto bed_bounds(const TilePlace& place) const noexcept -> std::array<float, 2>;
+
+    /// Whether a boundary's segment runs through a tile (or along its edge of the domain).
+    [[nodiscard]] auto runs_through(const GpuWaterBoundary& boundary,
+                                    const TilePlace& place) const noexcept -> bool;
+
+    /// Whether a boundary may give water to a tile whose lowest bed is @p lowest_bed.
+    [[nodiscard]] auto gives_water(const GpuWaterBoundary& boundary,
+                                   const TilePlace& place,
+                                   float lowest_bed) const noexcept -> bool;
+
+    /// What regions and boundaries want of a tile.
+    void describe_tile(PooledTile& tile) const;
+
+    /// This step's tiles: see begin_step().
+    void plan_tiles(std::span<const WaterTrigger> triggers,
+                    float step_seconds);
 
     [[nodiscard]] auto cell_size(std::uint32_t level) const noexcept -> float
     {
@@ -606,8 +746,8 @@ struct GpuWater::State
     /// Takes the regions and boundaries of the application (`mutex` held).
     void take_layout();
 
-    /// Lays the domain out in tiles and makes the pool.
-    void make_tiles();
+    /// Makes the pool: allocated whole, once.
+    void make_pool();
 
     /// The headers of the active tiles, by slot: their places and neighbors.
     void write_headers(std::span<GpuWaterTile> headers) const;
@@ -621,30 +761,13 @@ struct GpuWater::State
     void record_uploads(ComputeRecorder& recorder,
                         std::vector<std::unique_ptr<Buffer>>& retired);
 
-    /// The passes starting the activated tiles, then the edits, in the order they were made.
+    /// The passes starting this step's new tiles, then the edits, in the order they were made.
     void record_edits(ComputeRecorder& recorder);
 };
 
 void
-GpuWater::State::make_tiles()
+GpuWater::State::make_pool()
 {
-    // The domain in cells, and in tiles of the coarsest level, all active.
-    finest_cells = {static_cast<std::uint32_t>(coarsest_cells(description.domain.size_x, description)) << description.coarsest_level,
-                    static_cast<std::uint32_t>(coarsest_cells(description.domain.size_z, description)) << description.coarsest_level};
-    const auto count_x = static_cast<std::uint32_t>(coarsest_tiles(description.domain.size_x, description));
-    const auto count_z = static_cast<std::uint32_t>(coarsest_tiles(description.domain.size_z, description));
-    for (std::uint32_t z = 0; z < count_z; ++z)
-    {
-        for (std::uint32_t x = 0; x < count_x; ++x)
-        {
-            const std::uint32_t slot = slot_count();
-            tiles.push_back({.level = description.coarsest_level, .x = x, .z = z});
-            active.push_back(slot);
-            activated.push_back(slot);
-        }
-    }
-
-    // The pool: allocated whole, once.
     const auto buffer = [this](std::string_view what, std::uint64_t size) {
         return device->create_buffer({.size = size,
                                       .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE | BufferUsage::TRANSFER_DESTINATION,
@@ -658,7 +781,9 @@ GpuWater::State::make_tiles()
     fields = buffer("fields", pool * FIELD_TILE_BYTES);
     marks = buffer("marks", pool * MARK_TILE_BYTES);
     tile_headers = buffer("tiles", pool * sizeof(GpuWaterTile));
-    active_slots = buffer("active tiles", std::max<std::uint64_t>(2 * pool * sizeof(std::uint32_t), 64));
+    tile_lists = buffer("tile lists", std::max<std::uint64_t>(6 * pool * sizeof(std::uint32_t), 64));
+    commands = buffer("split and joined tiles", pool * sizeof(GpuWaterCommand));
+    seams = buffer("seams", pool * SEAM_TILE_BYTES);
     summaries = buffer("summaries", pool * sizeof(GpuWaterSummary));
     std::vector<std::unique_ptr<Buffer>> none;
     parameters.reserve(*device, sizeof(GpuWaterParameters), none);
@@ -669,38 +794,27 @@ GpuWater::State::make_tiles()
 void
 GpuWater::State::write_headers(std::span<GpuWaterTile> headers) const
 {
-    std::unordered_map<std::uint64_t, std::uint32_t> slots;
-    const auto key = [](std::uint32_t x, std::uint32_t z) { return (std::uint64_t{z} << 32U) | x; };
-    for (const std::uint32_t slot : active)
+    for (const std::uint32_t slot : tree.active())
     {
-        slots.emplace(key(tiles[slot].x, tiles[slot].z), slot);
-    }
-    for (const std::uint32_t slot : active)
-    {
-        const TilePlace& place = tiles[slot];
-        GpuWaterTile header{.x = place.x, .z = place.z, .level = place.level};
-        header.neighbors.fill(INVALID_BINDLESS_INDEX);
-        const std::array beside{key(place.x - 1, place.z), key(place.x + 1, place.z), key(place.x, place.z - 1), key(place.x, place.z + 1)};
-        for (std::uint32_t side = 0; side < beside.size(); ++side)
+        const TilePlace& place = tree.tile(slot).place;
+        const std::array<std::uint32_t, 2> cells = tree.cells(place);
+        GpuWaterTile header{.x = place.x, .z = place.z, .level = place.level, .cells_x = cells[0], .cells_z = cells[1]};
+        for (std::uint32_t side = 0; side < 4; ++side)
         {
-            if (const auto found = slots.find(beside[side]); found != slots.end())
+            const WaterQuadtree::Neighbors beyond = tree.neighbors(slot, static_cast<TileSide>(side));
+            for (std::uint32_t half = 0; half < 2; ++half)
             {
-                header.neighbors[2 * side] = found->second;
-                header.sides |= std::to_underlying(Beyond::SAME_LEVEL) << (8 * side);
+                header.sides |= std::to_underlying(beyond.kinds[half]) << (8 * side + 4 * half);
+                header.neighbors[2 * side + half] = beyond.slots[half];
             }
         }
-        header.cells_x = std::min(WATER_TILE_CELLS, (finest_cells[0] >> place.level) - place.x * WATER_TILE_CELLS);
-        header.cells_z = std::min(WATER_TILE_CELLS, (finest_cells[1] >> place.level) - place.z * WATER_TILE_CELLS);
 
         // Whether a boundary may reach it: the box of its segment, grown by its sponge and a cell, meets the tile.
-        const float cell = cell_size(place.level);
-        const float size = cell * WATER_TILE_CELLS;
-        const float minimum_x = description.domain.minimum_x + static_cast<float>(place.x) * size;
-        const float minimum_z = description.domain.minimum_z + static_cast<float>(place.z) * size;
+        const PlaneBox covered = area(place);
         const bool reached = std::ranges::any_of(boundary_data, [&](const GpuWaterBoundary& boundary) {
-            const float reach = boundary.sponge_width + cell;
-            return std::min(boundary.first.x, boundary.second.x) - reach <= minimum_x + size && std::max(boundary.first.x, boundary.second.x) + reach >= minimum_x &&
-                   std::min(boundary.first.z, boundary.second.z) - reach <= minimum_z + size && std::max(boundary.first.z, boundary.second.z) + reach >= minimum_z;
+            const float reach = boundary.sponge_width + cell_size(place.level);
+            return std::min(boundary.first.x, boundary.second.x) - reach <= covered.maximum.x && std::max(boundary.first.x, boundary.second.x) + reach >= covered.minimum.x &&
+                   std::min(boundary.first.z, boundary.second.z) - reach <= covered.maximum.z && std::max(boundary.first.z, boundary.second.z) + reach >= covered.minimum.z;
         });
         header.flags = reached ? TILE_HAS_BOUNDARY : 0U;
         headers[slot] = header;
@@ -726,7 +840,7 @@ GpuWater::State::write_parameters()
         .region_count = static_cast<std::uint32_t>(region_data.size()),
         .boundary_count = static_cast<std::uint32_t>(boundary_data.size()),
         .tiles = tile_headers->bindless_index().value(),
-        .active_tiles = active_slots->bindless_index().value(),
+        .active_tiles = tile_lists->bindless_index().value(),
         .fields = fields->bindless_index().value(),
         .marks = marks->bindless_index().value(),
         .summaries = summaries->bindless_index().value(),
@@ -735,6 +849,7 @@ GpuWater::State::write_parameters()
         .regions = region_records.index(),
         .points = region_points.index(),
         .boundaries = boundary_records.index(),
+        .seams = seams->bindless_index().value(),
     };
     std::memcpy(parameters.bytes().data(), &values, sizeof(values));
     parameters.buffer().flush_mapped_range();
@@ -802,22 +917,11 @@ GpuWater::State::boundary_record(std::string_view operation,
         }
     }
 
-    // Its part in the domain (Liang and Barsky).
-    float enters = 0.0F;
-    float leaves = 1.0F;
+    // Its part in the domain (whose maximum is the next ground's).
     const WaterPoint along{.x = record.second.x - record.first.x, .z = record.second.z - record.first.z};
-    for (const auto& [from, step, minimum, maximum] : {std::tuple{record.first.x, along.x, whole.minimum_x, maximum_x}, std::tuple{record.first.z, along.z, whole.minimum_z, maximum_z}})
-    {
-        if (step == 0.0F)
-        {
-            leaves = from >= minimum && from < maximum ? leaves : -1.0F;
-            continue;
-        }
-        const float at_minimum = (minimum - from) / step;
-        const float at_maximum = (maximum - from) / step;
-        enters = std::max(enters, std::min(at_minimum, at_maximum));
-        leaves = std::min(leaves, std::max(at_minimum, at_maximum));
-    }
+    const auto [enters, leaves] = clipped(record.first, record.second,
+                                          {.minimum = {.x = whole.minimum_x, .z = whole.minimum_z},
+                                           .maximum = {.x = std::nextafter(maximum_x, whole.minimum_x), .z = std::nextafter(maximum_z, whole.minimum_z)}});
     const bool point = along == WaterPoint{};
     require(leaves > enters || (point && leaves >= enters),
             std::format("a segment from ({}, {}) to ({}, {}) outside the domain", boundary.first.x, boundary.first.z, boundary.second.x, boundary.second.z));
@@ -846,6 +950,7 @@ GpuWater::State::take_layout()
     // The description's parameters first: they hold where no region is.
     region_data.clear();
     point_data.clear();
+    region_levels.clear();
     const auto add = [this](const WaterRegionDescription& region) {
         const WaterParameters& flow = region.parameters;
         GpuWaterRegion record{.mode = std::to_underlying(region.mode),
@@ -864,6 +969,7 @@ GpuWater::State::take_layout()
         record.first_velocity = static_cast<std::uint32_t>(point_data.size());
         point_data.append_range(region.flow_map.velocities);
         region_data.push_back(record);
+        region_levels.push_back(region.level.value_or(WATER_MAXIMUM_LEVEL));
     };
     add({.parameters = description.parameters});
     for (const WaterRegionDescription& region : regions.descriptions())
@@ -908,12 +1014,274 @@ GpuWater::State::lay_bathymetries()
     }
 }
 
+auto
+GpuWater::State::bed_bounds(const TilePlace& place) const noexcept -> std::array<float, 2>
+{
+    // The newest bathymetry over it first; the older ones matter only where it does not reach.
+    const PlaneBox covered = area(place);
+    std::array bounds{std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    const auto include = [&bounds](float height) {
+        bounds[0] = std::min(bounds[0], height);
+        bounds[1] = std::max(bounds[1], height);
+    };
+    bool whole = false;
+    for (const Bathymetry& bathymetry : laid | std::views::reverse)
+    {
+        const auto place_of = [&bathymetry](float position, float minimum) { return (position - minimum) / bathymetry.spacing; };
+        const std::array low{place_of(covered.minimum.x, bathymetry.minimum_x), place_of(covered.minimum.z, bathymetry.minimum_z)};
+        const std::array high{place_of(covered.maximum.x, bathymetry.minimum_x), place_of(covered.maximum.z, bathymetry.minimum_z)};
+        const std::array counts{static_cast<float>(bathymetry.count_x), static_cast<float>(bathymetry.count_z)};
+        if (high[0] < -0.5F || high[1] < -0.5F || low[0] > counts[0] - 0.5F || low[1] > counts[1] - 0.5F)
+        {
+            continue;
+        }
+
+        // Between its samples the bed is bilinear: its extremes over the tile are at the samples in it, where their lines
+        // leave it, and at its corners.
+        const auto height_at = [&bathymetry](float x, float z) {
+            const auto first_x = static_cast<std::size_t>(x);
+            const auto first_z = static_cast<std::size_t>(z);
+            const std::size_t next_x = std::min<std::size_t>(first_x + 1, bathymetry.count_x - 1);
+            const std::size_t next_z = std::min<std::size_t>(first_z + 1, bathymetry.count_z - 1);
+            const auto sample = [&bathymetry](std::size_t column, std::size_t row) { return bathymetry.heights[row * bathymetry.count_x + column]; };
+            const float along_x = x - static_cast<float>(first_x);
+            const float along_z = z - static_cast<float>(first_z);
+            return std::lerp(std::lerp(sample(first_x, first_z), sample(next_x, first_z), along_x), std::lerp(sample(first_x, next_z), sample(next_x, next_z), along_x),
+                             along_z);
+        };
+        const std::array from{std::clamp(low[0], 0.0F, counts[0] - 1.0F), std::clamp(low[1], 0.0F, counts[1] - 1.0F)};
+        const std::array to{std::clamp(high[0], 0.0F, counts[0] - 1.0F), std::clamp(high[1], 0.0F, counts[1] - 1.0F)};
+        const auto next_of = [](float at, float end) { return at < end ? std::min(std::floor(at) + 1.0F, end) : end + 1.0F; };
+        for (float z = from[1]; z <= to[1]; z = next_of(z, to[1]))
+        {
+            for (float x = from[0]; x <= to[0]; x = next_of(x, to[0]))
+            {
+                include(height_at(x, z));
+            }
+        }
+        if (low[0] >= -0.5F && low[1] >= -0.5F && high[0] <= counts[0] - 0.5F && high[1] <= counts[1] - 0.5F)
+        {
+            whole = true;
+            break;
+        }
+    }
+    if (!whole)
+    {
+        include(description.bed);
+    }
+    return {bounds[0] - WATER_BED_QUANTUM, bounds[1] + WATER_BED_QUANTUM};
+}
+
+auto
+GpuWater::State::runs_through(const GpuWaterBoundary& boundary,
+                              const TilePlace& place) const noexcept -> bool
+{
+    const auto [enters, leaves] = clipped(boundary.first, boundary.second, area(place));
+    return leaves >= enters;
+}
+
+auto
+GpuWater::State::gives_water(const GpuWaterBoundary& boundary,
+                             const TilePlace& place,
+                             float lowest_bed) const noexcept -> bool
+{
+    switch (static_cast<WaterBoundaryKind>(boundary.kind))
+    {
+        case WaterBoundaryKind::INFLOW_DISCHARGE:
+            return boundary.discharge > 0.0F && runs_through(boundary, place);
+        case WaterBoundaryKind::INFLOW_LEVEL:
+            return boundary.level > lowest_bed && runs_through(boundary, place);
+        case WaterBoundaryKind::OUTFLOW_LEVEL:
+            // (Inside the domain, a drain.)
+            return boundary.edge != 0 && boundary.level > lowest_bed && runs_through(boundary, place);
+        case WaterBoundaryKind::OUTFLOW_FREE:
+        case WaterBoundaryKind::WEIR:
+            break;
+    }
+    return false;
+}
+
+void
+GpuWater::State::describe_tile(PooledTile& tile) const
+{
+    tile.kept = std::ranges::any_of(boundary_data, [&](const GpuWaterBoundary& boundary) { return gives_water(boundary, tile.place, tile.bed_minimum); });
+    tile.standing_need = WATER_MAXIMUM_LEVEL;
+    if (std::ranges::any_of(boundary_data, [&](const GpuWaterBoundary& boundary) { return runs_through(boundary, tile.place); }))
+    {
+        tile.standing_need = description.shoreline_level;
+    }
+    const PlaneBox inside = centers(tile.place);
+    for (std::size_t index = 0; index < region_levels.size(); ++index)
+    {
+        const GpuWaterRegion& region = region_data[index];
+        if (region_levels[index] < tile.standing_need &&
+            covered_by(std::span{point_data}.subspan(region.first_corner, region.corner_count), inside) != TileCover::SKIP)
+        {
+            tile.standing_need = region_levels[index];
+        }
+    }
+}
+
+void
+GpuWater::State::plan_tiles(std::span<const WaterTrigger> triggers,
+                            float step_seconds)
+{
+    PROFILE_SCOPE("GPU XPBD: water: plan the tiles");
+    tree.begin_step();
+    const auto delay = static_cast<std::uint32_t>(std::clamp(std::ceil(description.coarsen_delay / std::max(step_seconds, 1e-6F)), 1.0F, 1.0e9F));
+    const bool bed_changed = std::ranges::any_of(step_edits, [](const Edit& edit) { return std::holds_alternative<Bathymetry>(edit); });
+    const bool ground_changed = marks_changed || bed_changed;
+    const auto bound_bed = [this](PooledTile& tile) {
+        const std::array<float, 2> bed = bed_bounds(tile.place);
+        tile.bed_minimum = bed[0];
+        tile.bed_maximum = bed[1];
+    };
+
+    // What the last step left in each tile, and the coarsest level that allows.
+    for (const std::uint32_t slot : tree.active())
+    {
+        PooledTile& tile = tree.tile(slot);
+        if (bed_changed)
+        {
+            bound_bed(tile);
+        }
+        if (ground_changed)
+        {
+            describe_tile(tile);
+        }
+        const GpuWaterSummary& summary = read[slot];
+        const std::array<std::uint32_t, 2> cells = tree.cells(tile.place);
+        const TileWater water =
+            summary.flowing_cells == 0 ? TileWater::DRY : (summary.flowing_cells == cells[0] * cells[1] ? TileWater::WET : TileWater::PARTLY_WET);
+        tile.idle_steps = water == tile.water ? tile.idle_steps : 0;
+        tile.water = water;
+        tile.fronts = summary.fronts;
+        tile.surface_maximum = summary.maximum_surface;
+        tile.need = water == TileWater::DRY && !tile.kept ? WATER_MAXIMUM_LEVEL : tile.standing_need;
+        if (water == TileWater::PARTLY_WET || (water == TileWater::WET && tile.bed_maximum >= summary.minimum_surface))
+        {
+            // (Ground above the surface that cells this coarse do not show is a shoreline too.)
+            tile.need = std::min(tile.need, description.shoreline_level);
+        }
+    }
+
+    // Around the bodies in the water, and where they go.
+    const float influence = static_cast<float>(description.influence_cells) * description.finest_cell_size;
+    const WaterDomain& origin = description.domain;
+    const std::array size{static_cast<float>(finest_cells[0]) * description.finest_cell_size, static_cast<float>(finest_cells[1]) * description.finest_cell_size};
+    const auto cell_of = [this](float position, std::uint32_t count) {
+        return static_cast<std::uint32_t>(std::clamp(position / description.finest_cell_size, 0.0F, static_cast<float>(count - 1)));
+    };
+    for (const WaterTrigger& trigger : triggers)
+    {
+        // (Counted from the domain's corner.)
+        const WaterPoint low{.x = trigger.minimum.x - influence - origin.minimum_x, .z = trigger.minimum.z - influence - origin.minimum_z};
+        const WaterPoint high{.x = trigger.maximum.x + influence - origin.minimum_x, .z = trigger.maximum.z + influence - origin.minimum_z};
+        if (!(high.x >= 0.0F && high.z >= 0.0F && low.x <= size[0] && low.z <= size[1]))
+        {
+            continue;
+        }
+        tree.visit({cell_of(low.x, finest_cells[0]), cell_of(low.z, finest_cells[1])}, {cell_of(high.x, finest_cells[0]), cell_of(high.z, finest_cells[1])},
+                   [&](std::uint32_t slot) {
+                       PooledTile& tile = tree.tile(slot);
+                       if (tile.water != TileWater::DRY && trigger.minimum.y <= tile.surface_maximum && trigger.maximum.y >= tile.bed_minimum)
+                       {
+                           tile.need = std::min(tile.need, description.body_level);
+                       }
+                   });
+    }
+    for (const std::uint32_t slot : tree.active())
+    {
+        PooledTile& tile = tree.tile(slot);
+        const bool in_use = tile.water == TileWater::DRY ? tile.kept : tile.need <= tile.place.level;
+        tile.idle_steps = in_use ? 0 : tile.idle_steps + 1;
+    }
+
+    // Ground given tiles: where water runs, where boundaries give some, where this step's fills do.
+    tree.follow_fronts();
+    if (ground_changed || sources_refused)
+    {
+        const std::uint32_t refused = tree.changes().refused;
+        for (const GpuWaterBoundary& boundary : boundary_data)
+        {
+            tree.cover(description.shoreline_level, [&](const TilePlace& place) {
+                return runs_through(boundary, place) && gives_water(boundary, place, bed_bounds(place)[0]) ? TileCover::PARTLY : TileCover::SKIP;
+            });
+        }
+        sources_refused = tree.changes().refused > refused;
+    }
+    for (const Edit& edit : step_edits)
+    {
+        const auto* filled = std::get_if<WaterFillDescription>(&edit);
+        if (filled == nullptr)
+        {
+            continue;
+        }
+        const float level = rounded_height(filled->level);
+        tree.cover(description.shoreline_level, [&](const TilePlace& place) {
+            const TileCover covered = covered_by(filled->area, centers(place));
+            const std::array<float, 2> bed = covered != TileCover::SKIP ? bed_bounds(place) : std::array{0.0F, 0.0F};
+            if (covered == TileCover::SKIP || bed[0] >= level)
+            {
+                return TileCover::SKIP;
+            }
+            return bed[1] + description.dry_depth < level ? covered : TileCover::PARTLY;
+        });
+    }
+
+    // Split, joined, dropped.
+    tree.split_needed();
+    tree.join_idle(delay, description.shoreline_level);
+    dropped_volume = 0.0;
+    tree.drop_dry(delay, [this](std::uint32_t slot) {
+        const double cell = cell_size(tree.tile(slot).place.level);
+        dropped_volume += static_cast<double>(read[slot].depth_sum) * cell * cell;
+    });
+    tiles_changed = tree.finish();
+
+    // What the passes need of them.
+    started.clear();
+    splits.clear();
+    joins.clear();
+    if (!tiles_changed)
+    {
+        return;
+    }
+    seam_edges.clear();
+    for (const std::uint32_t slot : tree.active())
+    {
+        PooledTile& tile = tree.tile(slot);
+        for (std::uint32_t side = 0; side < 4; ++side)
+        {
+            if (tree.neighbors(slot, static_cast<TileSide>(side)).kinds[0] == Beyond::COARSER)
+            {
+                seam_edges.push_back(4 * slot + side);
+            }
+        }
+        if (!tile.fresh)
+        {
+            continue;
+        }
+        bound_bed(tile);
+        describe_tile(tile);
+        started.push_back(slot);
+        if (tile.start == TileStart::SPLIT)
+        {
+            splits.push_back({.slot = slot, .sources = tile.sources});
+            rate = std::max(rate, 2.0F * read[tile.sources[0]].maximum_rate); // (as fast over cells half as large)
+        }
+        else if (tile.start == TileStart::JOINED)
+        {
+            joins.push_back({.slot = slot, .sources = tile.sources});
+        }
+    }
+}
+
 void
 GpuWater::State::record_uploads(ComputeRecorder& recorder,
                                 std::vector<std::unique_ptr<Buffer>>& retired)
 {
     // The bathymetries' arrays hold them all (what is there stays).
-    lay_bathymetries();
     std::uint32_t height_count = uploaded_heights;
     for (std::size_t index = uploaded_bathymetries; index < laid.size(); ++index)
     {
@@ -930,8 +1298,8 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     reserve(boundary_records, boundary_data.size());
     recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_TRANSFER, 1}});
 
-    // What changed, through one staging buffer: the headers, the active slots then the activated ones, the new
-    // bathymetries' records and heights, the regions and the boundaries.
+    // What changed, through one staging buffer: the new bathymetries' records and heights, the regions and the boundaries,
+    // then the headers, the lists and the commands (over the last step's: a split tile's ghosts are made before).
     const bool headers_changed = tiles_changed || marks_changed;
     std::vector<GpuWaterTile> headers(headers_changed ? slot_count() : 0);
     if (headers_changed)
@@ -941,7 +1309,10 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     const std::uint64_t layout_bytes = marks_changed ? region_data.size() * sizeof(GpuWaterRegion) + point_data.size() * sizeof(WaterPoint) +
                                                            boundary_data.size() * sizeof(GpuWaterBoundary)
                                                      : 0;
-    const std::uint64_t list_bytes = tiles_changed ? (active.size() + activated.size()) * sizeof(std::uint32_t) : 0;
+    const std::span<const std::uint32_t> active = tree.active();
+    const std::uint64_t list_bytes = tiles_changed ? (active.size() + started.size() + seam_edges.size()) * sizeof(std::uint32_t) +
+                                                         (splits.size() + joins.size()) * sizeof(GpuWaterCommand)
+                                                   : 0;
     const std::uint64_t total = headers.size() * sizeof(GpuWaterTile) + list_bytes + (laid.size() - uploaded_bathymetries) * sizeof(GpuBathymetry) +
                                 std::uint64_t{height_count - uploaded_heights} * sizeof(float) + layout_bytes;
     if (total > 0)
@@ -959,17 +1330,11 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
             recorder.copy_buffer(upload.buffer().handle(), into.handle(), copied);
             offset += bytes.size();
         };
-        copy(std::as_bytes(std::span{headers}), *tile_headers, 0);
         if (marks_changed)
         {
             copy(std::as_bytes(std::span{region_data}), region_records.buffer(), 0);
             copy(std::as_bytes(std::span{point_data}), region_points.buffer(), 0);
             copy(std::as_bytes(std::span{boundary_data}), boundary_records.buffer(), 0);
-        }
-        if (tiles_changed)
-        {
-            copy(std::as_bytes(std::span{active}), *active_slots, 0);
-            copy(std::as_bytes(std::span{activated}), *active_slots, active.size() * sizeof(std::uint32_t));
         }
         for (std::size_t index = uploaded_bathymetries; index < laid.size(); ++index)
         {
@@ -982,6 +1347,27 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
                                        .first = first_heights[index]};
             copy(std::as_bytes(std::span{&record, 1}), bathymetries.buffer(), index * sizeof(GpuBathymetry));
             copy(std::as_bytes(std::span{bathymetry.heights}), heights.buffer(), std::uint64_t{first_heights[index]} * sizeof(float));
+        }
+        if (!splits.empty() && uploaded_active > 0)
+        {
+            // The tiles are split along the slopes of their water: their ghosts as the last step's tiles lie.
+            recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+            PROFILE_GPU_SCOPE("water_ghosts (before a split)", recorder, passes);
+            WaterPush last = push(1);
+            last.list = tile_lists->bindless_index().value();
+            record_pass(recorder, *ghosts_pass, last, uploaded_active);
+            recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+        }
+        copy(std::as_bytes(std::span{headers}), *tile_headers, 0);
+        if (tiles_changed)
+        {
+            copy(std::as_bytes(active), *tile_lists, 0);
+            copy(std::as_bytes(std::span{started}), *tile_lists, active.size() * sizeof(std::uint32_t));
+            copy(std::as_bytes(std::span{seam_edges}), *tile_lists, (active.size() + started.size()) * sizeof(std::uint32_t));
+            copy(std::as_bytes(std::span{splits}), *commands, 0);
+            copy(std::as_bytes(std::span{joins}), *commands, splits.size() * sizeof(GpuWaterCommand));
+            uploaded_active = static_cast<std::uint32_t>(active.size());
+            seams_after = static_cast<std::uint32_t>(started.size());
         }
         upload.buffer().flush_mapped_range();
     }
@@ -1012,25 +1398,46 @@ GpuWater::State::record_edits(ComputeRecorder& recorder)
     const auto laid_now = static_cast<std::uint32_t>(laid.size());
     const auto added = static_cast<std::uint32_t>(std::ranges::count_if(step_edits, [](const Edit& edit) { return std::holds_alternative<Bathymetry>(edit); }));
     std::uint32_t seen = laid_now > added ? laid_now - added : 0;
-    if (!activated.empty())
+    if (active_count() == 0)
+    {
+        // (The marks are made again when tiles are.)
+        marks_changed = false;
+        step_edits.clear();
+        return;
+    }
+    if (!started.empty())
     {
         PROFILE_GPU_SCOPE("water_tiles (activate)", recorder, passes);
         WaterPush activate = push(std::to_underlying(TilePass::ACTIVATE));
-        activate.list = active_slots->bindless_index().value();
+        activate.list = tile_lists->bindless_index().value();
         activate.first = active_count();
         activate.count = seen;
-        record_pass(recorder, *tiles_pass, activate, static_cast<std::uint32_t>(activated.size()));
+        record_pass(recorder, *tiles_pass, activate, static_cast<std::uint32_t>(started.size()));
     }
-    if (marks_changed || !activated.empty())
+    if (!splits.empty())
+    {
+        PROFILE_GPU_SCOPE("water_tiles (split)", recorder, passes);
+        WaterPush split = push(std::to_underlying(TilePass::SPLIT));
+        split.list = commands->bindless_index().value();
+        record_pass(recorder, *tiles_pass, split, static_cast<std::uint32_t>(splits.size()));
+    }
+    if (!joins.empty())
+    {
+        PROFILE_GPU_SCOPE("water_tiles (join)", recorder, passes);
+        WaterPush join = push(std::to_underlying(TilePass::JOIN));
+        join.list = commands->bindless_index().value();
+        join.first = static_cast<std::uint32_t>(splits.size());
+        record_pass(recorder, *tiles_pass, join, static_cast<std::uint32_t>(joins.size()));
+    }
+    if (marks_changed || !started.empty())
     {
         // What the regions and boundaries make of the cells: everywhere when one changed, else in the new tiles.
         PROFILE_GPU_SCOPE("water_marks", recorder, passes);
         WaterPush mark = push(0);
-        mark.list = active_slots->bindless_index().value();
+        mark.list = tile_lists->bindless_index().value();
         mark.first = marks_changed ? 0U : active_count();
-        record_pass(recorder, *marks_pass, mark, marks_changed ? active_count() : static_cast<std::uint32_t>(activated.size()));
+        record_pass(recorder, *marks_pass, mark, marks_changed ? active_count() : static_cast<std::uint32_t>(started.size()));
         marks_changed = false;
-        activated.clear();
     }
     std::uint32_t corner = 0;
     for (std::size_t index = 0; index < step_edits.size(); ++index)
@@ -1045,7 +1452,7 @@ GpuWater::State::record_edits(ComputeRecorder& recorder)
             }
             PROFILE_GPU_SCOPE("water_tiles (bed)", recorder, passes);
             WaterPush sample = push(std::to_underlying(TilePass::SAMPLE_BED));
-            sample.list = active_slots->bindless_index().value();
+            sample.list = tile_lists->bindless_index().value();
             sample.count = index + 1 == step_edits.size() ? laid_now : seen;
             record_pass(recorder, *tiles_pass, sample, active_count());
             continue;
@@ -1074,7 +1481,7 @@ GpuWater::GpuWater(Device& device,
                    BetweenSteps between_steps)
     : m_state{std::make_unique<State>(device, capabilities, description, std::move(between_steps))}
 {
-    m_state->make_tiles();
+    m_state->make_pool();
 }
 
 GpuWater::~GpuWater() = default;
@@ -1295,17 +1702,18 @@ GpuWater::read_tiles() -> std::vector<WaterTileContents>
         }
         return values;
     };
-    for (const std::uint32_t slot : state.active)
+    for (const std::uint32_t slot : state.tree.active())
     {
-        const TilePlace& place = state.tiles[slot];
+        const TilePlace& place = state.tree.tile(slot).place;
+        const std::array<std::uint32_t, 2> cells = state.tree.cells(place);
         const float cell_size = state.cell_size(place.level);
         const std::uint64_t first = slot * STATE_TILE_BYTES;
         contents.push_back({.level = place.level,
                             .minimum_x = state.description.domain.minimum_x + static_cast<float>(place.x * WATER_TILE_CELLS) * cell_size,
                             .minimum_z = state.description.domain.minimum_z + static_cast<float>(place.z * WATER_TILE_CELLS) * cell_size,
                             .cell_size = cell_size,
-                            .cells_x = std::min(WATER_TILE_CELLS, (state.finest_cells[0] >> place.level) - place.x * WATER_TILE_CELLS),
-                            .cells_z = std::min(WATER_TILE_CELLS, (state.finest_cells[1] >> place.level) - place.z * WATER_TILE_CELLS),
+                            .cells_x = cells[0],
+                            .cells_z = cells[1],
                             .beds = plane(state_bytes + slot * FIELD_TILE_BYTES),
                             .depths = plane(first),
                             .momenta_x = plane(first + PLANE_BYTES),
@@ -1335,7 +1743,8 @@ GpuWater::detach() noexcept
     state.gone = true;
     state.between_steps = {};
     for (std::unique_ptr<Buffer>* buffer :
-         {&state.states[0], &state.states[1], &state.states[2], &state.fields, &state.marks, &state.tile_headers, &state.active_slots, &state.summaries})
+         {&state.states[0], &state.states[1], &state.states[2], &state.fields, &state.marks, &state.tile_headers, &state.tile_lists, &state.commands, &state.seams,
+          &state.summaries})
     {
         buffer->reset();
     }
@@ -1348,7 +1757,8 @@ GpuWater::detach() noexcept
     {
         *buffer = HostBuffer{{}, MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     }
-    for (std::shared_ptr<ComputePipeline>* pipeline : {&state.tiles_pass, &state.marks_pass, &state.ghosts_pass, &state.update_pass, &state.summaries_pass})
+    for (std::shared_ptr<ComputePipeline>* pipeline :
+         {&state.tiles_pass, &state.marks_pass, &state.ghosts_pass, &state.seams_pass, &state.update_pass, &state.summaries_pass})
     {
         pipeline->reset();
     }
@@ -1364,7 +1774,9 @@ GpuWater::set_timer(profiler::GpuTimer* timer) noexcept
 
 void
 GpuWater::begin_step(float substep_seconds,
-                     float gravity)
+                     std::uint32_t substeps,
+                     float gravity,
+                     std::span<const WaterTrigger> triggers)
 {
     State& state = *m_state;
     state.gravity = std::max(gravity, 0.0F);
@@ -1377,6 +1789,8 @@ GpuWater::begin_step(float substep_seconds,
             state.take_layout();
         }
     }
+    state.lay_bathymetries();
+    state.plan_tiles(triggers, substep_seconds * static_cast<float>(substeps));
     state.substep_seconds = substep_seconds;
     state.replays = 0;
     state.updates = state.planned_updates(state.rate);
@@ -1398,7 +1812,10 @@ GpuWater::record_begin(ComputeRecorder& recorder,
         state.record_uploads(recorder, retired);
     }
     state.write_parameters();
-    recorder.fill_buffer(state.summaries->handle(), 0, std::uint64_t{state.slot_count()} * sizeof(GpuWaterSummary), 0);
+    if (state.slot_count() > 0)
+    {
+        recorder.fill_buffer(state.summaries->handle(), 0, std::uint64_t{state.slot_count()} * sizeof(GpuWaterSummary), 0);
+    }
     recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
     if (!replay)
     {
@@ -1416,7 +1833,17 @@ GpuWater::record_substep(ComputeRecorder& recorder)
     {
         {
             PROFILE_GPU_SCOPE("water_ghosts", recorder, state.passes);
-            record_pass(recorder, *state.ghosts_pass, state.push(0), tiles);
+            WaterPush ghosts = state.push(0);
+            ghosts.list = state.tile_lists->bindless_index().value();
+            record_pass(recorder, *state.ghosts_pass, ghosts, tiles);
+        }
+        if (!state.seam_edges.empty())
+        {
+            PROFILE_GPU_SCOPE("water_seams", recorder, state.passes);
+            WaterPush edges = state.push(0);
+            edges.list = state.tile_lists->bindless_index().value();
+            edges.first = tiles + state.seams_after;
+            record_pass(recorder, *state.seams_pass, edges, static_cast<std::uint32_t>(state.seam_edges.size()));
         }
         {
             PROFILE_GPU_SCOPE("water_update", recorder, state.passes);
@@ -1464,14 +1891,22 @@ GpuWater::accept_step() -> bool
                             .maximum_surface = -std::numeric_limits<float>::infinity(),
                             .updates_per_substep = state.updates,
                             .update_seconds = state.update_seconds(),
-                            .replays = state.replays};
+                            .replays = state.replays,
+                            .activated_tiles = state.tree.changes().activated,
+                            .split_tiles = state.tree.changes().split,
+                            .joined_tiles = state.tree.changes().joined,
+                            .dropped_tiles = state.tree.changes().dropped,
+                            .dropped_volume = state.dropped_volume,
+                            .refused_tiles = state.tree.changes().refused};
     float first_rate = 0.0F;
     float maximum_rate = 0.0F;
     bool finite_rates = true;
-    for (const std::uint32_t slot : state.active)
+    for (const std::uint32_t slot : state.tree.active())
     {
         const GpuWaterSummary& summary = state.read[slot];
-        const double cell_size = state.cell_size(state.tiles[slot].level);
+        const std::uint32_t level = state.tree.tile(slot).place.level;
+        const double cell_size = state.cell_size(level);
+        ++figures.level_tiles[level];
         figures.wet_cells += summary.wet_cells;
         figures.volume += static_cast<double>(summary.depth_sum) * cell_size * cell_size;
         for (const float exchanged : summary.exchanged)

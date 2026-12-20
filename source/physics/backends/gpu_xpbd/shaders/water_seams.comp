@@ -1,0 +1,71 @@
+#version 460
+// What passes the edges of tiles beside coarser ones (docs/water-design.md A5), before each update: a workgroup per edge of
+// the list (a tile's slot * 4 + its side). Each face of the fine tile's edge finds its flux as water_update.comp does for
+// that tile (the same cells and ghosts, the same operations: the same bits); two of them make the flux of the coarse face
+// they cover, which the coarse tile takes instead of its own. So what leaves the fine cells enters the coarse ones.
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+
+// Four cells across the edge (two of the tile's, two ghosts) for each of its cells along it.
+const uint ACROSS = 4U;
+const uint SPAN_VALUES = ACROSS * TILE_CELLS;
+
+shared vec4 cells[SPAN_VALUES];
+shared float open_shares[SPAN_VALUES];
+shared uint marks[SPAN_VALUES];
+
+#include "water_flux.glsl"
+
+void main()
+{
+    const uint edge = gpu_words[push.list].words[push.first + gl_WorkGroupID.x];
+    const uint slot = edge / 4U;
+    const uint side = edge % 4U;
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
+    const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
+    const uint corner = high ? TILE_CELLS + HALO_CELLS - 2U : HALO_CELLS - 2U; // of the first cell across
+    for (uint place = gl_LocalInvocationIndex; place < SPAN_VALUES; place += gl_WorkGroupSize.x)
+    {
+        const uint across = corner + place % ACROSS;
+        const uint along = HALO_CELLS + place / ACROSS;
+        const uint value = across_x ? value_index(across, along) : value_index(along, across);
+        const float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
+        const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],
+                                   gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)]);
+        precise const float bed = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)] +
+                                  gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)];
+        precise const float surface = bed + depth;
+        cells[place] = vec4(surface, depth, water_velocity(depth, momentum, WATER.dry_depth));
+        open_shares[place] = gpu_floats[WATER.fields].values[field_word(slot, OPEN_SHARE, value)];
+        marks[place] = gpu_words[WATER.marks].words[mark_word(slot, MARK, value)];
+    }
+    barrier();
+    const uint face = gl_LocalInvocationIndex;
+    if (face >= SEAM_FACES)
+    {
+        return;
+    }
+    const float half_ratio = 0.5 * (WATER.update_seconds / cell_size_of(tile.level));
+    FaceFlux pair[2];
+    for (uint index = 0U; index < 2U; ++index)
+    {
+        // The face between the second and the third cell across.
+        const uint before = (2U * face + index) * ACROSS + 1U;
+        FaceState unused;
+        FaceState low;
+        FaceState high_state;
+        float slope;
+        face_states(before, 1U, across_x, half_ratio, unused, low, slope);
+        face_states(before + 1U, 1U, across_x, half_ratio, high_state, unused, slope);
+        pair[index] = face_flux(low, high_state, min(open_shares[before], open_shares[before + 1U]), weir_after(before, across_x));
+    }
+    // The coarse cell is after the face when the edge is the tile's high one.
+    precise const float mass = 0.5 * (pair[0].mass + pair[1].mass);
+    precise const float across = high ? 0.5 * (pair[0].across_high + pair[1].across_high) : 0.5 * (pair[0].across_low + pair[1].across_low);
+    precise const float along = 0.5 * (pair[0].along + pair[1].along);
+    const uint word = seam_word(slot, side, face);
+    gpu_floats[WATER.seams].values[word] = mass;
+    gpu_floats[WATER.seams].values[word + 1U] = across;
+    gpu_floats[WATER.seams].values[word + 2U] = along;
+}
