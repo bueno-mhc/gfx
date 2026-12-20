@@ -385,7 +385,7 @@ byte for byte, and with debug views on and off.
 - RAII: `Water` owns its arrays (deferred destruction through the device deleter); destroying the world first leaves the
   `Water` inert (its calls throw, as other objects of a destroyed world do).
 
-### A15. Performance budget (estimate, to be measured in W7)
+### A15. Performance budget (estimate; measured in W7: 0.47 ms on the RTX 5060, 4.3 ms on the Intel UHD, §E)
 
 50 finest tiles = 51 200 cells, plus coarse tiles (≈ 50 more). The fused update reads 36² × 3 floats per tile and does about
 300 floating-point operations per cell: ≈ 15 MFLOP and 1.5 MB per update — tens of microseconds on the RTX 5060 Laptop. The
@@ -1118,3 +1118,173 @@ surface onto a coarser edge but the pass that writes it.
 
 The tests were checked by 16 changes to the passes, one at a time (a crack left open, a curtain counted twice, one copy instead
 of two...): each fails at least one of them.
+
+### W7 as built (2026-12-20): a valley to play with, and what the water costs
+
+**Built.** `gfx_water_example` (beside the physics sandbox, whose modules it shares): a valley of 192 × 128 m with a river that
+runs in from the west, round rocks above and under its surface, under a bridge on piers and through a fence of posts thinner than
+a cell, over a weir into a lake; some fifty crates, planks, logs, barrels, balls, rafts and stones that drift, float and sink; a
+boat that goes around the lake's far half; a meadow that only a flood reaches. A panel shows the water's figures, switches every
+debug view and changes what moves the water while it runs (discharge, crest, roughness, wind, relaxation, form drag, density,
+buoyancy, drag, added mass, damping). `--script` plays a fixed sequence and checks it (CTest `WaterExample.{SDL3,GLFW}`, with the
+validation layers); launch configurations for Debug and Release. The modules that draw the water (`physics_sandbox.water_renderer`
+and its shaders) are an application's: they read what W6 left, through `gfx/physics/water.glsl`.
+
+```mermaid
+flowchart LR
+    subgraph program [gfx_water_example]
+        direction TB
+        example[water_example: window, panel, script, frames] --> valley[water_scene: ground, obstacles, water, bodies, boat]
+        example --> picking[interaction: drag, shoot, spawn, cameras]
+        example --> meshes[renderer: solids and lines]
+        example --> surface[water_renderer: surface, curtains, heatmaps, GPU lines]
+    end
+    subgraph library [gfx.physics.gpu_xpbd]
+        direction TB
+        world[the GPU world] --> water[Water]
+    end
+    valley --> world
+    valley --> water
+    water -- render_data, debug_data --> surface
+    water -- debug_lines --> meshes
+    surface -- the frame's signal --> world
+```
+
+**Decisions**:
+
+1. **A workgroup per body** in `water_couple.comp` and `water_pressure.comp` (they were an invocation per body). The first
+   measurement of the request's scene gave 3.1 ms a step on the RTX 5060, over the 2 ms asked for; 92 % of it were these two passes,
+   each body's hundreds of columns and facets walked one after the other by one invocation. Now the 64 invocations of its workgroup
+   share the places looked at around it, its pieces' facets and their columns; each sums its share, the first adds the shares up in
+   the order of the invocations: the same bits whoever runs them when. Pressure 2.41 → 0.10 ms, coupling 1.14 → 0.09 ms, the water
+   as a whole 3.1 → 0.47 ms a step.
+2. **`Water::set_coupling()`**: density, buoyancy, drag, added mass, damping and the layers in the water change while it runs, as the
+   regions' parameters and the boundaries did already (the request's "no recompiles for tuning"). The change is taken by the next
+   step; what cannot be is refused and changes nothing.
+3. **A 26th view, `RIPPLES`** (asked for by the user): a heatmap of how fast the surface rises or falls — what runs into each cell
+   and not out of it — and a box around each body in the water, the brighter the faster it moves through the water, with an arrow
+   along that motion. Water that rests or only flows is 0; waves are bands that rise before their crest and fall behind it. Its range
+   ends at 0.1 m/s (`WATER_RIPPLE_SPEED`), so that a waterfall does not hide the small waves beside it. The example also
+   lightens the bodies that stir the water.
+4. **The surface is shaded from the simulated slopes only** (the request's "no fake normal maps"). Waves of a centimeter hardly show
+   under a smooth sky: *relief of the waves* (`--relief`) shades them steeper than they are, 1 by default; the water stays the same.
+5. **The boat is faster than the waves** (8 m/s against √(g h) ≈ 5.4 m/s in 3 m of water). Shallow-water waves all have that
+   speed, so something slower makes no wake while it goes straight (the surface only dips around it), and something faster a wedge.
+6. **The lake's far half has no bodies but the boat**: wide tiles stay there, split before it and joined behind it.
+7. The program's picture waits for the world's step signal, and the world's next step for the picture that reads the copy it is about
+   to write (§A9); the world steps on its own thread at 60 Hz as the sandbox's does, or once a frame with `--frames`.
+8. Vertical order of the passes: solids first (the water lets the ground through by its depth), then the curtains, the surface, the
+   lines (`SceneView::draw_more`, a hook of the sandbox's renderer).
+9. **Ripples may fade: `WaterParameters::ripple_reach`** (asked for by the user, who saw them cross the whole lake). The equations have
+   no loss but the bed's friction, next to nothing in 3 m of water: a wave crosses the lake for minutes. With a reach, what gathers
+   at a cell pushes back, as in a stiff fluid: ν ∇(∇·q), the *divergence damping* of weather models. It takes the waves and leaves
+   the currents and the water at rest (∇·q = 0) as they were, to the last bit. ν = α √(g h) Δx with the same α on every level, set so that
+   ripples 16 cells long fall to 1/e over the reach: on tiles twice as coarse, waves twice as long fade as fast — what is
+   far from everything keeps the long swells only. α is at most 0.1 (above, the shortest waves would grow). 0, the default: nothing fades
+   (the acceptance tests compare with solutions that do not either). The valley's lake has 4 m.
+10. **Still tiles are not simulated: `WaterDescription::still_speed`** (the user's question: why pay for ripples nobody is near?). A
+    cell costs the same whatever its wave: fading alone saves nothing. A tile whose water, and that of the tiles around it, has been
+    slower than 1 mm/s for half a second, with no moving body, edit, boundary or changed obstacle in it, leaves the list the
+    updates run over, until one of these comes. A wave wakes the tiles around the one it runs in, so it finds them awake. Nothing
+    passes the edges between a still tile and another (next to nothing would, and it is left out on both sides: volumes stay
+    exact). The three states of a tile that becomes still are made the same, so that no update has to copy it.
+    `WaterStatistics::still_tiles` counts them, `TILE_ACTIVITY` draws them gray. 0 m/s: every tile always is simulated.
+    What it does not do: a closed lake that something disturbs sloshes from shore to shore (a *seiche*, a wave as long as the
+    lake), which neither the bed's friction nor the fading slows down in less than minutes — a real lake's seiches last hours.
+    Its tiles rest once that wave is below `still_speed` (a pillar's place in a lake 60 m wide: 5 to 9 mm/s after 30 s; the test
+    of what wakes still water rests below 2 cm/s).
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    Calm: calm, still simulated
+    Still: still, not simulated
+    [*] --> Moving
+    Moving --> Calm: under 1 mm/s, nothing else happens in it
+    Calm --> Still: half a second, and its neighbors calm as long
+    Calm --> Moving: faster, a body, an edit, an obstacle
+    Still --> Moving: the same, in it
+    Still --> Calm: the same, in a neighbor
+```
+
+**Measured** (Release, no validation layers, GPU timestamps; a river 80 × 40 m in 50 finest tiles = 51 200 cells, 50 moving bodies
+in it, 300 static colliders, 4 substeps, a minute of simulated time = 3 600 steps):
+
+| | RTX 5060 Laptop | Intel UHD (RaptorLake) |
+|---|---|---|
+| The water, a step (median; 95 % under) | **0.47 ms** (0.53) | 4.3 ms (5.1) |
+| The whole step, the world's rigid bodies included | 1.9 ms (2.6) | 7.9 ms (9.0) |
+| With its surface and curtains written | + 0.15 ms | + 1.0 ms |
+| With every debug view on | + 0.15 ms | + 0.4 ms |
+| Water no boundary explains, after the minute | 0.06 l of 6 448 m³ | 0.03 l |
+| Cells that are not numbers, or were drained below nothing | 0 | 0 |
+
+A lake of 256 × 256 m, a second after a crate fell into its middle (`AWideLakeCostsWhatMovesInIt`, ripples fading over 4 m):
+
+| The water, a step | RTX 5060 Laptop | Intel UHD | Tiles simulated |
+|---|---|---|---|
+| One grid of 25 cm cells (a million), all simulated | 2.29 ms | 25.2 ms | 1 024 of 1 024 |
+| The same, still tiles left out | 0.36 ms | 2.4 ms | 26 of 1 024 |
+| Tiles of five levels, all simulated | 0.31 ms | 4.1 ms | 52 of 52 |
+| The same, still tiles left out | **0.30 ms** | **2.8 ms** | 24 of 52 |
+
+The levels of detail already save most of it; leaving out what is still saves a third more on the Intel GPU and nothing that can be
+told on the RTX, whose 0.3 ms are what a step costs at least. It saves nothing in the valley either: its river runs through the lake, at
+some centimeters a second.
+
+The request's budget (2 ms on a mid-range GPU) is met four times over on the RTX 5060; the integrated Intel GPU takes twice the
+budget and is reported, not held to it (§D17). Where the 0.5 ms go on the RTX: the
+bodies' room in the cells 0.14, the pressure they feel 0.10, their coupling 0.09, the update 0.08, the obstacles' open shares 0.05, the
+ghosts 0.02, the summaries 0.01 ms (`EachPassIsMeasured` prints them).
+
+In the valley (about 150 tiles, 51 bodies in the water) the script checks: tiles of three levels, 28 split and 6 joined; no cell that
+is not a number; 0.04 l of 18 328 m³ unexplained; a crate carried 47 m; a ball half as heavy as water 47 % under it; a stone on
+the ground; the meadow's tiles waiting dry, reached 13 s after the flood begins; each of the 26 views drawing something; both sides of
+every seam passing the same water, to the bit; nothing shown once the views are off; a surface after every step.
+
+**A dam that breaks** (`ADamThatBreaksFloodsTheDryValleyBelow`, the user's question: does the simulation extend to the spill zone?):
+4 m of water behind a dam across a valley 24 m wide, 120 m of dry ground below it, without a tile. The dam's middle breaks into 16
+blocks of concrete — its collider goes, theirs come, nothing tells the water. Tiles appear before the flood, the water is
+23 m down the valley after 3 s and 52 m after 9 (7 tiles before the break, 28 then), blocks are pushed along, every liter is accounted for. What is fixed is the domain's
+rectangle: it is declared wide enough for the flood (16 × 16 km of 25 cm cells at most; dry ground in it costs nothing), and the
+pool holds `maximum_tiles`: ground that finds none is a wall, counted in `refused_tiles`. This test found a defect of decision 10: the
+ghost rows of a still tile that the domain's edge cuts were counted as water (64 m³); what counts water now asks whether a cell is in
+the domain.
+
+The tests were checked by 26 changes to the passes and the library, one at a time (facets skipped, an invocation's share forgotten,
+the coupling never taken, ripples through a shore, a wave that does not wake the next tile, a state of a still tile not kept...):
+each fails at least one of them (one more is harmless: a tile still after one calm step, its neighbors' half second being asked for
+anyway). Seven failed none at first; a test was written for each: `ARaftDroppedFlatStaysFlatInItsPlace` (an invocation's share
+of the waves' push forgotten), `StillWaterWakesWhereSomethingChanges` (an obstacle that goes, a body pushed, a split beside a
+still tile the edge cuts, the half second) and the frozen waves of `StillWaterIsNotSimulatedUntilSomethingComes` (a state not kept:
+only steps that still run updates go through the three states).
+
+**The tuning constants and the acceptance tests.** Everything below is a uniform (a member of a description, changed by an edit) or a
+constant of `gfx.physics.enums` that reaches the shaders as a specialization constant or a parameter. The tests use the defaults but
+for what the last column names:
+
+| Parameter | Default | In the acceptance tests |
+|---|---|---|
+| gravity | the world's, 9.81 m/s² | default |
+| `WaterDescription::finest_cell_size` | 0.25 m | default (0.5 and 1 m where posts are thinner than a cell) |
+| `dry_depth` | 1 mm | default |
+| `maximum_speed` | 30 m/s | default |
+| CFL number planned / replayed above (`WATER_PLANNED_CFL`, `WATER_MAXIMUM_CFL`) | 0.45 / 0.9 | default |
+| `WaterParameters::manning_coefficient` (n) | 0.03 s/m^⅓ | 0 for the dam breaks, the drifting bodies, the weirs, the piers and the fences (their solutions have none); 0.02 the rock and the flood on dry ground; 0.03 rivers on a slope (0.5 %), the flood over a rock |
+| `relaxation_time` (τ) | 0.5 s | default; 0.2 s the flow map |
+| `ripple_reach` | 0 m (nothing fades) | default; 0.5 to 8 m where the test is about it; 4 m the valley's lake |
+| `WaterDescription::still_speed` (`WATER_STILL_SECONDS`) | 1 mm/s (0.5 s) | 0 in the tests of water at rest and of the solutions; default the others |
+| `form_drag_coefficient` (C) | 1 | 4 the piers (their head is measured against C); 0 the fences (their gaps alone are) |
+| `wind_stress` | none | 50 N/m² in the test of the wind |
+| `WaterCoupling::density` (ρ) | 1 000 kg/m³ | default; 2 000 when changed at run time |
+| drag coefficients (C_d) | by the shape (sphere 0.47, capsule 0.8, cylinder 0.9, cone 0.6, box 1.05, hull 0.9), × `drag` 1 | default |
+| added mass (the share of the water displaced) | by the shape (sphere 0.5, capsule 0.7, cylinder 0.8, cone 0.6, box 0.7, hull 0.65), × `added_mass` 1 | default |
+| `damping` | 0.2 of the critical | default |
+| `influence_cells` (the radius refined around a body) | 8 finest cells | default |
+| `look_ahead`, `coarsen_delay` (the hysteresis) | 0.5 s, 1 s | default; 0 s where tiles must join at once |
+| `shoreline_level`, `body_level` | 0 | default; 1 where the test is about them |
+| `obstacle_clearance` | 0.1 m | default |
+| sponges | 0 m | 6 to 10 m at the rivers' outlets, 3 m at the valley's |
+
+**Deviations**: two additions to §B, both the user's: ripples that fade and still tiles. (The valley's scene could not be watched at its real speed while the workstation was locked: its window
+then presents four frames a second. The figures above are GPU timestamps and do not depend on it.)

@@ -61,7 +61,7 @@ TEST_P(GpuXpbdWaterTest, ALakeOverABumpyBedStaysAtRestToTheLastBit)
     // Hills, some above the water (dry islands), under a lake of 3 m.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const std::unique_ptr<gpu::Water> water = gpu::create_water(
-        *simulated, {.domain = {.minimum_x = -8.0F, .minimum_z = -8.0F, .size_x = 16.0F, .size_z = 16.0F}, .coarsest_level = 0, .debug_name = "lake"});
+        *simulated, {.domain = {.minimum_x = -8.0F, .minimum_z = -8.0F, .size_x = 16.0F, .size_z = 16.0F}, .coarsest_level = 0, .still_speed = 0.0F, .debug_name = "lake"});
     gpu::Bathymetry hills{.minimum_x = -9.0F, .minimum_z = -9.0F, .spacing = 0.37F, .count_x = 50, .count_z = 50};
     for (std::uint32_t z = 0; z < hills.count_z; ++z)
     {
@@ -555,6 +555,112 @@ TEST_P(GpuXpbdWaterTest, WavesLeaveThroughASponge)
     EXPECT_LT(returned[1], 0.05);
 }
 
+/// Waves standing in a basin a meter deep between walls at 0 and 32 m along x and z: the height of those @p length long
+/// (crests across x, or both ways) after the time waves take for @p meters, found in the surface and the momentum.
+struct StandingWaves
+{
+    float length = 4.0F;
+    bool both_ways = false;
+    float reach = 0.0F;
+    std::uint32_t level = 0;
+    float meters = 8.0F;
+};
+
+auto
+wave_height(PhysicsWorld& simulated,
+            const StandingWaves& waves) -> double
+{
+    const gpu::WaterParameters parameters{.manning_coefficient = 0.0F, .ripple_reach = waves.reach};
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(simulated, {.domain = {.size_x = 32.0F, .size_z = 32.0F}, .coarsest_level = waves.level, .debug_name = "basin"});
+    (void)water->add_region({.parameters = parameters, .level = waves.level});
+
+    // Half a wave a centimeter up, half a wave a centimeter down.
+    const float half = 0.5F * waves.length;
+    const auto count = static_cast<int>(32.0F / half);
+    water->fill({.level = 0.99F});
+    for (int x = 0; x <= count; ++x)
+    {
+        for (int z = waves.both_ways ? 0 : count; z <= count; ++z)
+        {
+            if ((x + (waves.both_ways ? z : 0)) % 2 == 0)
+            {
+                const float at_x = static_cast<float>(x) * half;
+                const float at_z = static_cast<float>(z) * half;
+                water->fill({.area = rectangle(at_x - 0.5F * half, waves.both_ways ? at_z - 0.5F * half : -1.0F, at_x + 0.5F * half, waves.both_ways ? at_z + 0.5F * half : 33.0F),
+                             .level = 1.01F});
+            }
+        }
+    }
+    const double speed = std::sqrt(9.81);
+    for (int step = 0; step < static_cast<int>(std::lround(waves.meters / speed * 60.0)); ++step)
+    {
+        simulated.step(1.0F / 60.0F);
+    }
+
+    const double k = 2.0 * std::numbers::pi / waves.length;
+    std::array<double, 3> sums{};
+    double cells = 0.0;
+    for (const Cell& cell : cells_of(water->read_tiles()))
+    {
+        const double along_z = waves.both_ways ? std::cos(k * cell.z) : 1.0;
+        sums[0] += (cell.bed + cell.depth - 1.0) * std::cos(k * cell.x) * along_z;
+        sums[1] += cell.momentum_x / speed * std::sin(k * cell.x) * along_z;
+        sums[2] += waves.both_ways ? cell.momentum_z / speed * std::cos(k * cell.x) * std::sin(k * cell.z) : 0.0;
+        cells += 1.0;
+    }
+    return std::hypot(sums[0], sums[1], sums[2]) / cells;
+}
+
+TEST_P(GpuXpbdWaterTest, RipplesFadeOverTheirReach)
+{
+    // A ripple WATER_RIPPLE_CELLS cells long keeps 1/e of its height over its reach, one twice as long e^(-1/4) of it; waves
+    // running both ways lose what their own length says. Against the same waves without the fading, so that what the scheme
+    // itself takes does not count. (Cells of 0.25 m: 4 m; of level 1: 8 m.)
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    const auto kept = [&simulated](StandingWaves waves) {
+        const double free = wave_height(*simulated, waves);
+        waves.reach = 8.0F;
+        return wave_height(*simulated, waves) / free;
+    };
+    EXPECT_NEAR(kept({.length = 4.0F}), std::exp(-1.0), 0.04);
+    EXPECT_NEAR(kept({.length = 8.0F}), std::exp(-0.25), 0.04);
+    EXPECT_NEAR(kept({.length = 8.0F, .both_ways = true}), std::exp(-0.5), 0.04);
+    EXPECT_NEAR(kept({.length = 8.0F, .level = 1}), std::exp(-1.0), 0.04);
+}
+
+TEST_P(GpuXpbdWaterTest, FadingRipplesLeaveCurrentsAndStillWaterAlone)
+{
+    // A current in a channel, until the waves from its closed ends arrive, and a lake over a bumpy bed, with ripples that fade as
+    // fast as they may.
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    gpu::WaterDescription description = channel(true);
+    description.parameters = {.manning_coefficient = 0.0F, .ripple_reach = 0.5F};
+    const std::unique_ptr<gpu::Water> running = gpu::create_water(*simulated, description);
+    running->fill({.level = 1.0F, .velocity = {.x = 1.0F}});
+    const std::unique_ptr<gpu::Water> resting = gpu::create_water(
+        *simulated, {.domain = {.size_x = 32.0F, .size_z = 32.0F}, .coarsest_level = 1, .parameters = {.ripple_reach = 0.5F}, .debug_name = "resting lake"});
+    std::vector<float> heights;
+    for (int index = 0; index < 33 * 33; ++index)
+    {
+        heights.push_back(0.4F * std::sin(0.7F * static_cast<float>(index % 33)) * std::cos(0.5F * static_cast<float>(index / 33)) - 0.3F);
+    }
+    resting->set_bathymetry({.spacing = 1.0F, .count_x = 33, .count_z = 33, .heights = heights});
+    resting->fill({.level = 0.0F});
+    run(*simulated, 60);
+    float nearest = 32.0F; // of the cells the waves from the ends reached to the middle
+    for (const Cell& cell : cells_of(running->read_tiles()))
+    {
+        if (std::abs(cell.x) < 12.0F)
+        {
+            ASSERT_EQ(cell.momentum_x, 1.0F) << cell.x << ", " << cell.z;
+            ASSERT_EQ(cell.momentum_z, 0.0F) << cell.x << ", " << cell.z;
+        }
+        nearest = std::abs(cell.momentum_x - 1.0F) > 0.1F ? std::min(nearest, std::abs(cell.x)) : nearest;
+    }
+    EXPECT_LT(nearest, 30.0F) << "no wave came from the ends";
+    EXPECT_EQ(resting->statistics().maximum_speed, 0.0F);
+}
+
 TEST_P(GpuXpbdWaterTest, WeirsPassTheirDischarge)
 {
     // 4 m³/s over a crest at 1 m: the water stands above it by the head that passes them (C √g H^(3/2) per meter), straight
@@ -684,6 +790,7 @@ TEST_P(GpuXpbdWaterTest, WhatCannotBeSimulatedIsRefused)
     EXPECT_NE(problem_of({.domain = domain, .finest_cell_size = 0.0F}).find("a finest cell of 0 m"), std::string::npos);
     EXPECT_NE(problem_of({.domain = domain, .coarsest_level = 9}).find("a coarsest level of 9"), std::string::npos);
     EXPECT_NE(problem_of({.domain = domain, .coarsest_level = 0, .maximum_tiles = 63}).find("needs 64 tiles of level 0, the pool holds 63"), std::string::npos);
+    EXPECT_NE(problem_of({.domain = domain, .still_speed = -1.0F}).find("a still speed of -1 m/s"), std::string::npos);
     const std::string several = problem_of({.domain = domain, .dry_depth = 0.0F, .maximum_speed = -1.0F, .parameters = {.manning_coefficient = -0.1F}});
     EXPECT_NE(several.find("a dry depth of 0 m"), std::string::npos) << several;
     EXPECT_NE(several.find("a maximum speed of -1 m/s"), std::string::npos) << several;
@@ -710,6 +817,7 @@ TEST_P(GpuXpbdWaterTest, WhatCannotBeSimulatedIsRefused)
     const WaterPoint middle{.x = 32.0F, .z = 32.0F};
     const WaterPoint farther{.x = 40.0F, .z = 32.0F};
     refused([&] { (void)water->add_region({.area = {middle, farther}}); }, "an area of 2 corners");
+    refused([&] { (void)water->add_region({.parameters = {.ripple_reach = -1.0F}}); }, "a ripple reach of -1 m");
     refused([&] { (void)water->add_region({.mode = WaterRegionMode::RIVER, .parameters = {.relaxation_time = 0.0F}}); }, "a relaxation time of 0 s");
     refused([&] { (void)water->add_region({.flow_map = {.count_x = 1, .count_z = 1, .velocities = {{}}}}); }, "a flow map in a lake");
     refused([&] { (void)water->add_region({.mode = WaterRegionMode::RIVER, .flow_map = {.count_x = 2, .count_z = 2, .velocities = {{}}}}); }, "1 velocities for a flow map of 2 x 2");

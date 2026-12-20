@@ -534,7 +534,7 @@ enum class WaterDebugView : std::uint64_t
     LOD_LEVELS = 1ULL << 1, ///< Heatmap: the tiles' levels.
     LOD_SEAMS = 1ULL << 2, ///< Lines: the edges of tiles beside coarser ones.
     LOD_REFINEMENT_TRIGGERS = 1ULL << 3, ///< Lines: what asks for finer tiles: moving bodies' ways, obstacles, the tiles at the water's edge.
-    TILE_ACTIVITY = 1ULL << 4, ///< Lines: the tiles that came (green) and went (red) in the last moments.
+    TILE_ACTIVITY = 1ULL << 4, ///< Lines: the tiles that came (green) and went (red) in the last moments, those that are still (gray).
     OBSTACLE_FLAGS = 1ULL << 5, ///< Heatmap: what the cells are (WaterCellClass).
     POROSITY = 1ULL << 6, ///< Heatmap: the share of the cells open to water.
     FORM_DRAG = 1ULL << 7, ///< Heatmap: the speed posts take from the water, in m/s per second.
@@ -555,6 +555,7 @@ enum class WaterDebugView : std::uint64_t
     LEVEL_SEAM_FLUX = 1ULL << 22, ///< Lines (made on the GPU): what passes the seams between levels, red where their sides differ.
     WELL_BALANCED_RESIDUAL = 1ULL << 23, ///< Heatmap: how fast the depth of water at rest changes: 0, or the solver is at fault.
     NAN_OVERLAY = 1ULL << 24, ///< Heatmap: the cells whose state is not a number.
+    RIPPLES = 1ULL << 25, ///< Heatmap: how fast the surface rises or falls (the waves; 0 over water that only flows). Lines: a box around each body in the water, the brighter the faster it moves through it, and an arrow along that motion.
 };
 
 /// @brief What a cell of water is (WaterDebugView::OBSTACLE_FLAGS).
@@ -978,6 +979,14 @@ inline constexpr float WATER_OBSTACLE_FREEBOARD = 0.5F;
 /// @brief The density of fresh water, in kg/m³.
 inline constexpr float WATER_DENSITY = 1000.0F;
 
+/// @brief The speed of a rising or falling surface, in m/s, at which the range of WaterDebugView::RIPPLES ends (so that a
+///        waterfall does not hide the small waves beside it).
+inline constexpr float WATER_RIPPLE_SPEED = 0.1F;
+
+/// @brief The length, in cells of the tile it is in, of the ripple gpu_xpbd::WaterParameters::ripple_reach is about: shorter ones
+///        fade sooner (with the square of their length), longer ones later.
+inline constexpr std::uint32_t WATER_RIPPLE_CELLS = 16;
+
 /// @brief The speed, in m/s, below which a body's drag in water falls no more: what floats comes to rest.
 inline constexpr float WATER_SLOW_DRAG_SPEED = 0.1F;
 
@@ -987,6 +996,12 @@ inline constexpr float WATER_BOB_DAMPING = 0.2F;
 /// @brief How far, in meters, a body may stray in a step from where its velocity takes it: the cells around it that much
 ///        farther still give it its place in the water.
 inline constexpr float WATER_BODY_MARGIN = 0.25F;
+
+/// @brief The speed, in m/s, under which a tile of water counts as still (gpu_xpbd::WaterDescription::still_speed): that of a
+///        ripple half a millimeter high in three meters of water,
+inline constexpr float WATER_STILL_SPEED = 0.001F;
+/// @brief and the seconds after which still tiles among still tiles are no longer simulated.
+inline constexpr float WATER_STILL_SECONDS = 0.5F;
 
 /// @brief The change of the acceleration water gives a sleeping body, in m/s², that wakes it (half a centimeter of water for a
 ///        body a quarter of a meter deep in it),
@@ -1657,6 +1672,7 @@ struct EnumerationTraits<physics::WaterDebugView>
         EnumeratorName{physics::WaterDebugView::LEVEL_SEAM_FLUX, "LEVEL_SEAM_FLUX"},
         EnumeratorName{physics::WaterDebugView::WELL_BALANCED_RESIDUAL, "WELL_BALANCED_RESIDUAL"},
         EnumeratorName{physics::WaterDebugView::NAN_OVERLAY, "NAN_OVERLAY"},
+        EnumeratorName{physics::WaterDebugView::RIPPLES, "RIPPLES"},
     };
 };
 

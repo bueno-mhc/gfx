@@ -1,8 +1,8 @@
 // What the water's passes share (docs/water-design.md): the constants of gfx.physics.enums, the layouts of gpu_water.cpp,
 // the tile pool's arrays, the velocity of shallow water. A tile holds TILE_CELLS x TILE_CELLS cells and HALO_CELLS ghost
 // cells around them: TILE_VALUES values per plane, row by row (a row along x, rows along z). A tile at the domain's high
-// edges may hold fewer cells of the domain (WaterTile.cells_x, cells_z): its other cells are outside, always dry, the two
-// beside the edge its ghost cells.
+// edges may hold fewer cells of the domain (WaterTile.cells_x, cells_z): its other cells are outside, the two beside the edge
+// its ghost cells (which an update leaves dry, but none comes to a tile that is still: whoever counts water asks in_domain()).
 #ifndef GPU_XPBD_WATER_GLSL
 #define GPU_XPBD_WATER_GLSL
 
@@ -70,6 +70,7 @@ const uint BEYOND_INACTIVE = 4U;   // no tile, or one further than a level: no w
 
 // WaterTile.flags.
 const uint TILE_HAS_BOUNDARY = 1U; // a boundary (or its sponge) may reach the tile
+const uint TILE_STILL = 2U;        // the tile is not simulated
 
 // WaterBoundaryKind.
 const uint INFLOW_DISCHARGE = 0U;
@@ -168,7 +169,7 @@ struct WaterTile
     uint cells_x;      // its cells inside the domain, from its low corner
     uint cells_z;
     uint flags;
-    uint reserved;
+    uint still_beyond; // bit 2 side + half: one of the two tiles there is still, the other not
 };
 
 // GpuWaterRegion in gpu_water.cpp.
@@ -188,7 +189,8 @@ struct WaterRegion
     uint flow_count_x;     // 0: none
     uint flow_count_z;
     uint first_velocity;   // among the points
-    uint reserved[2];
+    float ripple_fade;     // how its ripples fade (0: they do not)
+    uint reserved;
 };
 
 // GpuWaterBoundary in gpu_water.cpp.
@@ -289,6 +291,13 @@ uint value_index(uint x, uint z)
 uint interior_index(uint cell)
 {
     return value_index(cell % TILE_CELLS + HALO_CELLS, cell / TILE_CELLS + HALO_CELLS);
+}
+
+// Whether the tile beyond half a side is still and this one not, or the other way: nothing passes between them. (What the
+// still one does not take must not leave the other: next to nothing.)
+bool is_apart(WaterTile tile, uint side, uint side_half)
+{
+    return ((tile.still_beyond >> (2U * side + side_half)) & 1U) != 0U;
 }
 
 // Whether a tile's own cell is inside the domain.

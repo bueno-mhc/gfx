@@ -86,7 +86,8 @@ static_assert(sizeof(LineVertex) == WATER_LINE_WORDS * sizeof(std::uint32_t));
 /// The heatmaps, in the order they win in.
 constexpr std::array HEATMAPS{WaterDebugView::LOD_LEVELS, WaterDebugView::OBSTACLE_FLAGS, WaterDebugView::POROSITY,     WaterDebugView::FORM_DRAG,
                               WaterDebugView::HEIGHT,     WaterDebugView::SURFACE,        WaterDebugView::FROUDE,       WaterDebugView::WET_DRY,
-                              WaterDebugView::CFL,        WaterDebugView::BODY_SOURCES,   WaterDebugView::WELL_BALANCED_RESIDUAL, WaterDebugView::NAN_OVERLAY};
+                              WaterDebugView::CFL,        WaterDebugView::BODY_SOURCES,   WaterDebugView::WELL_BALANCED_RESIDUAL, WaterDebugView::NAN_OVERLAY,
+                              WaterDebugView::RIPPLES};
 
 /// The views that are lines, but for those made on the GPU.
 constexpr std::array CPU_LINES{WaterDebugView::QUADTREE,       WaterDebugView::LOD_SEAMS,           WaterDebugView::LOD_REFINEMENT_TRIGGERS, WaterDebugView::TILE_ACTIVITY,
@@ -727,6 +728,7 @@ TEST_P(GpuXpbdWaterViewsTest, EachHeatmapShowsWhatItNames)
         ASSERT_EQ(data.views, view);
         ASSERT_EQ(drawn.step, data.step);
         const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+        const Ground ground{contents};
         const gpu::WaterStatistics statistics = scene.water->statistics();
         const std::vector<float> heat = shown<float>(data.heat, std::size_t{drawn.tile_count} * WATER_TILE_CELLS * WATER_TILE_CELLS);
         ASSERT_EQ(drawn.tile_count, contents.size());
@@ -802,6 +804,22 @@ TEST_P(GpuXpbdWaterViewsTest, EachHeatmapShowsWhatItNames)
                         EXPECT_GE(value, 0.0F);
                         telling[view] += 1U;
                         break;
+                    case WaterDebugView::RIPPLES:
+                    {
+                        // What runs in through the cell's edges and not out of them.
+                        const float size = contents[tile].cell_size;
+                        const Found here = ground.at(contents[tile].minimum_x + (static_cast<float>(index % WATER_TILE_CELLS) + 0.5F) * size,
+                                                     contents[tile].minimum_z + (static_cast<float>(index / WATER_TILE_CELLS) + 0.5F) * size);
+                        const auto through = [&](float aside_x, float aside_z) {
+                            const Found beyond = ground.at(here.center_x + aside_x * size, here.center_z + aside_z * size);
+                            const auto momentum = [aside_x](const Found& of) { return aside_x != 0.0F ? of.tile->momenta_x[of.cell] : of.tile->momenta_z[of.cell]; };
+                            return beyond.is_wet() ? 0.5F * (momentum(here) + momentum(beyond)) : 0.0F;
+                        };
+                        expected = cell.is_wet() ? (through(-1.0F, 0.0F) - through(1.0F, 0.0F) + through(0.0F, -1.0F) - through(0.0F, 1.0F)) / size : 0.0F;
+                        tolerance = 2e-4F + 1e-4F * std::abs(*expected);
+                        telling[view] += std::abs(value) > 1e-3F ? 1U : 0U;
+                        break;
+                    }
                     default:
                         expected = 0.0F; // no cell is not a number
                         telling[view] += 1U;
@@ -811,7 +829,7 @@ TEST_P(GpuXpbdWaterViewsTest, EachHeatmapShowsWhatItNames)
                 {
                     ASSERT_NEAR(value, *expected, tolerance) << "tile " << tile << ", cell " << index % WATER_TILE_CELLS << ", " << index / WATER_TILE_CELLS;
                 }
-                if (cell.is_wet())
+                if (cell.is_wet() && view != WaterDebugView::RIPPLES) // (its range ends where a waterfall's would hide the rest)
                 {
                     EXPECT_GE(value, data.heat_minimum - 1e-5F);
                     EXPECT_LE(value, data.heat_maximum + 1e-5F);
@@ -906,7 +924,7 @@ TEST_P(GpuXpbdWaterViewsTest, ALakeAtRestHasNoResidual)
     // A lake over an uneven bed around islands, tiles of three levels: not a bit of its depth changes.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const std::unique_ptr<gpu::Water> water =
-        gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F}, .coarsest_level = 3, .debug_name = "rest"});
+        gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F}, .coarsest_level = 3, .still_speed = 0.0F, .debug_name = "rest"});
     gpu::Bathymetry bed{.minimum_x = -33.0F, .minimum_z = -33.0F, .spacing = 1.0F, .count_x = 67, .count_z = 67};
     for (std::uint32_t point = 0; point < bed.count_x * bed.count_z; ++point)
     {
@@ -928,6 +946,116 @@ TEST_P(GpuXpbdWaterViewsTest, ALakeAtRestHasNoResidual)
     EXPECT_GT(water->debug_data().line_vertices, 0U) << "no seam";
     EXPECT_EQ(residual, 0.0F);
     EXPECT_EQ(imbalance, 0.0F);
+}
+
+TEST_P(GpuXpbdWaterViewsTest, NothingPassesBetweenStillWaterAndTheRest)
+{
+    // Tiles of four levels around a post in a lake, some still when a ball falls into the far corner and wakes the others:
+    // what leaves the tiles of one level enters those of the next, and nothing a tile that is still; gray lines go around it.
+    Valley scene;
+    scene.world = world();
+    scene.water = gpu::create_water(*scene.world, {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 56.0F},
+                                                   .coarsest_level = 3,
+                                                   .bed = -2.0F,
+                                                   .debug_name = "quiet"});
+    scene.put(make_shape(CylinderShape{.half_height = 3.0F, .radius = 0.6F}), {.kind = BodyKind::STATIC, .pose = {.position = {20.0F, 0.0F, 14.0F}}});
+    scene.water->fill({.level = 0.0F});
+    scene.water->set_debug_enabled(true);
+    scene.water->set_debug_view(WaterDebugView::LEVEL_SEAM_FLUX | WaterDebugView::TILE_ACTIVITY | WaterDebugView::WELL_BALANCED_RESIDUAL, true);
+    run(*scene.world, 120);
+    EXPECT_EQ(scene.water->statistics().still_tiles, scene.water->statistics().active_tiles);
+    EXPECT_EQ(scene.water->debug_data().seam_imbalance, 0.0F);
+    EXPECT_EQ(scene.water->debug_data().rest_residual, 0.0F);
+    EXPECT_EQ(scene.water->debug_lines().line_count(), 4U * scene.water->statistics().active_tiles);
+    const double volume = scene.water->statistics().volume;
+    EXPECT_NEAR(volume, 2.0 * 64.0 * 56.0, 6.0);
+
+    scene.put(make_shape(SphereShape{.radius = 0.5F}), {.pose = {.position = {-26.0F, 1.0F, -26.0F}}}, 600.0F);
+    int both = 0;
+    for (int step = 0; step < 240; ++step)
+    {
+        run(*scene.world, 1);
+        const gpu::WaterStatistics now = scene.water->statistics();
+        both += now.still_tiles > 0 && now.still_tiles < now.active_tiles ? 1 : 0;
+        ASSERT_EQ(scene.water->debug_data().seam_imbalance, 0.0F) << "step " << step << ", " << now.still_tiles << " still";
+        ASSERT_NEAR(now.volume, volume, 1e-6 * volume) << "step " << step;
+    }
+    EXPECT_GT(both, 60);
+}
+
+TEST_P(GpuXpbdWaterViewsTest, RipplesSpreadFromWhatFallsIn)
+{
+    // Calm water shows nothing; a ball that falls into it stands in a box, and its waves go as far as waves do.
+    Valley scene;
+    scene.world = world();
+    scene.water = gpu::create_water(*scene.world, {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F},
+                                                   .coarsest_level = 0,
+                                                   .bed = -2.0F,
+                                                   .debug_name = "pond"});
+    scene.water->fill({.level = 0.0F});
+    scene.water->set_debug_enabled(true);
+    scene.water->set_debug_view(WaterDebugView::RIPPLES, true);
+    run(*scene.world, 5);
+    const auto heat_at = [&](auto&& visit) {
+        const gpu::WaterDebugData data = scene.water->debug_data();
+        EXPECT_EQ(data.heatmap, WaterDebugView::RIPPLES);
+        EXPECT_EQ(data.heat_minimum, -data.heat_maximum);
+        const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+        const std::vector<float> heat = shown<float>(data.heat, contents.size() * WATER_TILE_CELLS * WATER_TILE_CELLS);
+        for (std::size_t index = 0; index < heat.size(); ++index)
+        {
+            const gpu::WaterTileContents& tile = contents[index / (std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS)];
+            const std::size_t cell = index % (std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS);
+            visit(tile.minimum_x + (static_cast<float>(cell % WATER_TILE_CELLS) + 0.5F) * tile.cell_size, tile.minimum_z + (static_cast<float>(cell / WATER_TILE_CELLS) + 0.5F) * tile.cell_size, heat[index]);
+        }
+    };
+    heat_at([](float, float, float value) { ASSERT_EQ(value, 0.0F); });
+    EXPECT_FLOAT_EQ(scene.water->debug_data().heat_maximum, 0.1F * WATER_RIPPLE_SPEED);
+    EXPECT_EQ(scene.water->debug_lines().line_count(), 0U);
+
+    scene.put(make_shape(SphereShape{.radius = 0.5F}), {.pose = {.position = {.y = 0.6F}}}, 2500.0F);
+    int steps = 0;
+    while (scene.water->bodies().empty() && steps++ < 60)
+    {
+        run(*scene.world, 1);
+    }
+    ASSERT_FALSE(scene.water->bodies().empty());
+    constexpr int SPREADING = 120;
+    for (int step = 0; step < SPREADING; ++step)
+    {
+        run(*scene.world, 1);
+        if (step == 10)
+        {
+            // Sinking: its box and the arrow of its way down.
+            const DebugLines lines = scene.water->debug_lines();
+            EXPECT_EQ(lines.line_count(), 12U + 5U);
+            const float height = scene.bodies.front()->state().pose.position.y;
+            for (const DebugLineVertex& vertex : lines.vertices().first(24))
+            {
+                EXPECT_NEAR(std::abs(vertex.position.x), 0.53F, 0.01F);
+                EXPECT_NEAR(std::abs(vertex.position.z), 0.53F, 0.01F);
+                EXPECT_NEAR(std::abs(vertex.position.y - height), 0.53F, 0.02F) << "where it is after the step";
+            }
+        }
+    }
+    const float reach = std::sqrt(GRAVITY * 2.0F) * static_cast<float>(SPREADING) * STEP; // 8.9 m
+    float farthest = 0.0F;
+    float beyond = 0.0F;
+    float lowest = 0.0F;
+    float highest = 0.0F;
+    heat_at([&](float x, float z, float value) {
+        const float distance = std::hypot(x, z);
+        farthest = std::abs(value) > 2e-3F ? std::max(farthest, distance) : farthest;
+        beyond = distance > reach + 3.0F ? std::max(beyond, std::abs(value)) : beyond;
+        lowest = std::min(lowest, value);
+        highest = std::max(highest, value);
+    });
+    EXPECT_GT(farthest, 0.8F * reach);
+    EXPECT_LT(farthest, reach + 2.5F) << "from the ball's rim, over the cells a wave's front is spread";
+    EXPECT_LT(beyond, 1e-3F);
+    EXPECT_GT(highest, 5e-3F) << "the surface rises before the wave's crest";
+    EXPECT_LT(lowest, -5e-3F) << "and falls behind it";
+    EXPECT_TRUE(take_validation_messages().empty());
 }
 
 TEST_P(GpuXpbdWaterViewsTest, WhatIsOffRecordsNothing)

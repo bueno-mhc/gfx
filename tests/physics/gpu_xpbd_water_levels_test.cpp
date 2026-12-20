@@ -24,6 +24,7 @@ protected:
         return {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F},
                 .coarsest_level = 3,
                 .coarsen_delay = 0.25F,
+                .still_speed = 0.0F, // (simulated whole though it rests)
                 .parameters = {.manning_coefficient = 0.0F},
                 .debug_name = std::move(name)};
     }

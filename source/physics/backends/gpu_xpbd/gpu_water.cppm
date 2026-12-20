@@ -68,6 +68,12 @@ struct WaterParameters
     float relaxation_time = 0.5F;      ///< A river's: the seconds in which its water takes its target velocity.
     float form_drag_coefficient = 1.0F; ///< The drag of posts thinner than a cell: they take ½ C s / (1 - s) u² per meter of
                                         ///< water and unit of mass, s the share of the width they block.
+    float ripple_reach = 0.0F;         ///< The meters in which a ripple WATER_RIPPLE_CELLS cells long fades to about a third of its
+                                       ///< height (0: it fades by friction only, and crosses a lake). Shorter ones fade sooner,
+                                       ///< longer ones later — and the cells of coarser tiles, away from what moves, are larger: they
+                                       ///< take the longer ones too. Currents, and water at rest, stay as they are.
+
+    constexpr bool operator==(const WaterParameters&) const = default;
 };
 
 /// @brief Velocities of a river on a grid: `velocities[z * count_x + x]` at (minimum_x + x spacing, minimum_z + z spacing),
@@ -129,6 +135,8 @@ struct WaterCoupling
     float added_mass = 1.0F;        ///< and the mass of the water that moves with it.
     float damping = WATER_BOB_DAMPING; ///< How soon what floats stops bobbing and rolling, beside the waves it makes: a share of the
                                     ///< damping at which it would no longer swing.
+
+    constexpr bool operator==(const WaterCoupling&) const = default;
 };
 
 /// @brief What create_water() makes.
@@ -157,6 +165,10 @@ struct WaterDescription
     float bed = 0.0F;                             ///< The bed's height where no bathymetry is set.
     float dry_depth = WATER_DEFAULT_DRY_DEPTH;    ///< Shallower water does not flow.
     float maximum_speed = 30.0F;                  ///< Faster water is slowed to it, in m/s (thin sheets down a fall).
+    float still_speed = WATER_STILL_SPEED;        ///< Tiles whose water, and that of the tiles around them, has been slower for
+                                                  ///< WATER_STILL_SECONDS are not simulated until something comes: a wave, a body, an
+                                                  ///< edit (0: every tile always is). With ripples that fade
+                                                  ///< (WaterParameters::ripple_reach), what is far from everything costs next to nothing.
     WaterFlux flux = WaterFlux::HLL;              ///< What passes between two cells.
     WaterParameters parameters{};                 ///< Roughness and wind where no region is (a lake).
     std::string debug_name{};                     ///< Names its GPU objects.
@@ -188,7 +200,8 @@ struct WaterFillDescription
 struct WaterStatistics
 {
     std::uint64_t step = 0;               ///< Steps the water took.
-    std::uint32_t active_tiles = 0;       ///< Tiles simulated.
+    std::uint32_t active_tiles = 0;       ///< Tiles that hold water, or may,
+    std::uint32_t still_tiles = 0;        ///< and those of them too still to be simulated (WaterDescription::still_speed).
     std::uint32_t wet_cells = 0;          ///< Cells deeper than the dry depth.
     double volume = 0.0;                  ///< Cubic meters of water (the dry cells' films included).
     double volume_change = 0.0;           ///< What the last step added (negative: removed).
@@ -226,6 +239,7 @@ struct WaterTileContents
     float cell_size = 0.0F;          ///< Meters of a side of its cells.
     std::uint32_t cells_x = 0;       ///< Its cells inside the domain, along x
     std::uint32_t cells_z = 0;       ///< and z (the others, beyond the domain's high edges, are dry).
+    bool still = false;              ///< It was not simulated in the last step (WaterDescription::still_speed).
     std::vector<float> beds{};       ///< The bed's heights.
     std::vector<float> floors{};     ///< What the water stands on: the bed, raised by the obstacles on it.
     std::vector<float> displacements{}; ///< What the dynamic bodies in the water take of its height over them (between the floor and
@@ -411,6 +425,13 @@ public:
     /// @brief Removes a boundary (the domain's edge is a wall again there).
     /// @throws PhysicsError if @p handle names no boundary of this water.
     void remove_boundary(WaterBoundaryHandle handle);
+
+    /// @brief Changes what the bodies and the water do to each other (WaterDescription::coupling at first).
+    /// @throws PhysicsError for a density that is not positive, a scale that is negative or not finite.
+    void set_coupling(const WaterCoupling& coupling);
+
+    /// @brief What the bodies and the water do to each other, as last asked for.
+    [[nodiscard]] auto coupling() const -> WaterCoupling;
 
     /// @brief The last completed step's figures.
     [[nodiscard]] auto statistics() const -> WaterStatistics;

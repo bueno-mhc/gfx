@@ -684,6 +684,12 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
         statistics.surfaces = static_cast<std::uint32_t>(state.surface_order.size());
     }
 
+    // What else the scene has.
+    if (view.draw_more)
+    {
+        view.draw_more(scope);
+    }
+
     // The lines over the solids.
     if (!state.lines.vertices().empty())
     {
@@ -720,6 +726,12 @@ auto
 SceneRenderer::samples() const noexcept -> gfx::SampleCount
 {
     return m_state->description.samples;
+}
+
+auto
+SceneRenderer::depth_format() noexcept -> gfx::Format
+{
+    return DEPTH_FORMAT;
 }
 
 } // namespace physics_sandbox

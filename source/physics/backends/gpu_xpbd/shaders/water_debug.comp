@@ -22,6 +22,7 @@ const uint CFL = 16U;
 const uint BODY_SOURCES = 19U;
 const uint WELL_BALANCED_RESIDUAL = 23U;
 const uint NAN_OVERLAY = 24U;
+const uint RIPPLES = 25U;
 
 // What OBSTACLE_FLAGS shows (WaterCellClass).
 const float CELL_DRY = 0.0;       // ground above the water
@@ -42,6 +43,18 @@ const uint RESULT_LOWEST = 3U;
 const uint SQUARE = 4U; // cells along an arrow's square
 const uint SQUARES = TILE_CELLS / SQUARE;
 const uint ARROW_VERTICES = 6U;
+
+// What runs through a cell's edge toward a side (a unit vector along x or z), per meter of it: none where no water is beyond.
+float through_edge(Cell cell, vec2 side)
+{
+    const Cell beyond = cell_at(cell.center + side * cell.size);
+    if (!water_in(beyond, push.state).wet)
+    {
+        return 0.0;
+    }
+    const uint plane = side.x != 0.0 ? MOMENTUM_X : MOMENTUM_Z;
+    return 0.5 * (gpu_floats[push.state].values[state_word(cell.slot, plane, cell.value)] + gpu_floats[push.state].values[state_word(beyond.slot, plane, beyond.value)]);
+}
 
 float heat_of(Cell cell)
 {
@@ -107,6 +120,11 @@ float heat_of(Cell cell)
             const float momentum_z = gpu_floats[push.state].values[state_word(cell.slot, MOMENTUM_Z, cell.value)];
             return is_finite(water.depth) && is_finite(gpu_floats[push.state].values[value]) && is_finite(momentum_z) ? 0.0 : 1.0;
         }
+        case RIPPLES:
+            // The surface rises by what runs into the cell and not out of it.
+            return water.wet ? (through_edge(cell, vec2(-1.0, 0.0)) - through_edge(cell, vec2(1.0, 0.0)) + through_edge(cell, vec2(0.0, -1.0)) -
+                                through_edge(cell, vec2(0.0, 1.0))) / cell.size
+                             : 0.0;
         default:
             return 0.0;
     }

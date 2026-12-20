@@ -1,7 +1,7 @@
 #version 460
 // Each active tile's summary at the step's end (a workgroup per tile, four cells per invocation): its wet cells, the range
-// of their surface, the sum of the depths (its volume over a cell's area: the cells beyond the domain are dry), the fastest
-// water, the cells that are not finite, and the edges water runs toward. The sum is a tree over the invocations: the same order, so the same bits, every time.
+// of their surface, the sum of the depths (its volume over a cell's area), the fastest water, the cells that are not finite,
+// and the edges water runs toward. The sum is a tree over the invocations: the same order, so the same bits, every time.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
 
@@ -48,6 +48,7 @@ bool runs_toward(uint slot, uint side, uint along)
 void main()
 {
     const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x];
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
     const uint index = gl_LocalInvocationIndex;
     if (index == 0U)
     {
@@ -58,7 +59,7 @@ void main()
     {
         const uint side = index / TILE_CELLS;
         const uint along = index % TILE_CELLS;
-        if (runs_toward(slot, side, along))
+        if (along < (side == SIDE_LOW_X || side == SIDE_HIGH_X ? tile.cells_z : tile.cells_x) && runs_toward(slot, side, along))
         {
             atomicOr(fronts, 1U << (2U * side + along / SEAM_FACES));
         }
@@ -68,6 +69,10 @@ void main()
     float open_highest = -infinity();
     for (uint cell = index; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
     {
+        if (!in_domain(tile, cell))
+        {
+            continue;
+        }
         const uint value = interior_index(cell);
         const float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
         const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],

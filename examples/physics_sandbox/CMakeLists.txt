@@ -9,6 +9,10 @@
 #                         [--device <index>] [--threads <count>] [--frames <count>] [--script] [--validation]
 #                         [--capture <file.ppm>] [--capture-frame <index>]
 #     (the animation system's sample, on the sandbox's renderer and camera rig: built with the animation's physics bridge)
+#   gfx_water_example [--backend sdl3|glfw] [--views <list>|all] [--flood] [--camera <name>] [--sub-steps <count>] [--device <index>]
+#                     [--threads <count>] [--frames <count>] [--real-time] [--script] [--validation] [--capture <file.ppm>]
+#                     [--capture-frame <index>]
+#     (the GPU backend's water: a river, a lake and what floats in them; built with that backend)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -27,6 +31,13 @@ set(_gfx_shaders_gfx_animation_example shaders/bones.comp)
 set(_gfx_sandbox_programs gfx_physics_sandbox gfx_physics_comparison)
 if(TARGET gfx_animation_physics)
     list(APPEND _gfx_sandbox_programs gfx_animation_example)
+endif()
+set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_scene.cpp)
+set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm)
+set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
+    INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY})
+if(GFX_PHYSICS_BACKEND_GPU_XPBD)
+    list(APPEND _gfx_sandbox_programs gfx_water_example)
 endif()
 
 include(GfxDependencies)
@@ -187,6 +198,23 @@ if(GFX_BUILD_TESTS)
                         TIMEOUT 900)
                     gfx_use_gpu_in_tests(AnimationExample.StreetOnTheGpu)
                 endif()
+            endif()
+        endforeach()
+    endif()
+
+    # The water example's script on each platform backend: the river settled, every debug view shown in turn, a flood over the
+    # meadow, then its checks (the water kept, what floats and what sinks, the flood's arrival, the views).
+    if(TARGET gfx_water_example)
+        foreach(_gfx_backend IN ITEMS SDL3 GLFW)
+            if(GFX_PLATFORM_BACKEND_${_gfx_backend})
+                string(TOLOWER ${_gfx_backend} _gfx_backend_name)
+                add_test(NAME WaterExample.${_gfx_backend}
+                         COMMAND gfx_water_example --backend ${_gfx_backend_name} --script ${_gfx_sandbox_validation})
+                set_tests_properties(WaterExample.${_gfx_backend} PROPERTIES
+                    ENVIRONMENT "${_gfx_sandbox_environment}"
+                    LABELS example
+                    TIMEOUT 900)
+                gfx_use_gpu_in_tests(WaterExample.${_gfx_backend})
             endif()
         endforeach()
     endif()

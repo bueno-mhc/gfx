@@ -108,6 +108,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
         SOURCES gpu_xpbd_test.cpp gpu_primitives_test.cpp gpu_bvh_test.cpp gpu_narrow_phase_test.cpp gpu_xpbd_rigid_test.cpp gpu_xpbd_joint_test.cpp
             gpu_xpbd_soft_body_test.cpp gpu_xpbd_event_test.cpp gpu_xpbd_profiling_test.cpp gpu_xpbd_water_test.cpp gpu_xpbd_water_levels_test.cpp
             gpu_xpbd_water_obstacles_test.cpp gpu_xpbd_water_bodies_test.cpp gpu_xpbd_water_views_test.cpp
+            gpu_xpbd_water_measurement_test.cpp
         MODULES ${PROJECT_SOURCE_DIR}/tests/graphics/interface/fake_backend.cppm
         MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/graphics/interface
         LIBRARIES gfx::physics gfx::physics_gpu_xpbd gfx::gfx

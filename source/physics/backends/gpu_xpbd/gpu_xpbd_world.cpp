@@ -1873,7 +1873,13 @@ append_pieces(const GpuNarrowPhase& narrow_phase,
     }
     if (shape.is_convex())
     {
-        pieces.push_back({.pose = pose, .shape = index, .kind = shape.kind(), .volume = shape.mass_properties(1.0F).mass, .reach = reach(shape), .layers = layers});
+        const Obb box = Obb::from_aabb(shape.bounds(), pose);
+        Aabb bounds = Aabb::empty();
+        for (std::size_t corner = 0; corner < 8; ++corner)
+        {
+            bounds = bounds.merged(box.corner(corner));
+        }
+        pieces.push_back({.pose = pose, .shape = index, .kind = shape.kind(), .volume = shape.mass_properties(1.0F).mass, .reach = reach(shape), .bounds = bounds, .layers = layers});
     }
 }
 

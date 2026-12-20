@@ -24,6 +24,7 @@ constexpr DebugColor OBSTACLE_TRIGGER_COLOR{.red = 190, .green = 140, .blue = 90
 constexpr DebugColor SHORELINE_COLOR{.red = 250, .green = 225, .blue = 90};
 constexpr DebugColor APPEARED_COLOR{.red = 70, .green = 255, .blue = 110};
 constexpr DebugColor GONE_COLOR{.red = 255, .green = 70, .blue = 60};
+constexpr DebugColor STILL_COLOR{.red = 120, .green = 125, .blue = 140};
 constexpr DebugColor ABOVE_COLOR{.red = 190, .green = 190, .blue = 190};
 constexpr DebugColor THROUGH_COLOR{.red = 255, .green = 165, .blue = 0};
 constexpr DebugColor BELOW_COLOR{.red = 60, .green = 120, .blue = 255};
@@ -38,6 +39,7 @@ constexpr DebugColor TOTAL_COLOR{.red = 255, .green = 255, .blue = 255};
 constexpr DebugColor VOLUME_COLOR{.red = 110, .green = 130, .blue = 160};
 constexpr DebugColor SUBMERGED_COLOR{.red = 40, .green = 150, .blue = 255};
 constexpr DebugColor ADDED_MASS_COLOR{.red = 200, .green = 110, .blue = 255};
+constexpr DebugColor STIRRING_COLOR{.red = 255, .green = 60, .blue = 220};
 
 /// A level's color.
 constexpr std::array LEVEL_COLORS{DebugColor{.red = 235, .green = 60, .blue = 60},  DebugColor{.red = 245, .green = 160, .blue = 50}, DebugColor{.red = 230, .green = 225, .blue = 70},
@@ -47,6 +49,9 @@ static_assert(LEVEL_COLORS.size() == WATER_MAXIMUM_LEVEL + 1);
 
 /// Seconds a tile that came or went is shown.
 constexpr float PULSE_SECONDS = 0.6F;
+/// A body that moves this fast through the water, in m/s, is as bright as they get (RIPPLES); one at rest has this share of it.
+constexpr float STIRRING_SPEED = 1.0F;
+constexpr float STIRRING_LEAST = 0.3F;
 /// Lines lie this far over what they outline.
 constexpr float LINE_LIFT = 0.03F;
 
@@ -168,6 +173,13 @@ WaterViews::draw_lines(const WaterViewScene& scene)
             note(now, m_tiles_before, true);
             note(m_tiles_before, now, false);
         }
+        for (const WaterViewTile& tile : scene.tiles)
+        {
+            if (tile.still)
+            {
+                add_outline(m_lines, tile.minimum, tile.maximum, tile.height + LINE_LIFT, STILL_COLOR);
+            }
+        }
         m_tiles_before = std::move(now);
         for (const Pulse& pulse : m_pulses)
         {
@@ -252,7 +264,7 @@ WaterViews::draw_lines(const WaterViewScene& scene)
     }
 
     // The bodies in it.
-    const float density = m_description->coupling.density;
+    const float density = scene.density;
     for (const WaterBodyState& body : scene.bodies)
     {
         const auto found = std::ranges::find(m_centers, body.body, &WaterViewBody::body);
@@ -274,6 +286,19 @@ WaterViews::draw_lines(const WaterViewScene& scene)
         {
             add_ball(m_lines, found->center, radius, VOLUME_COLOR);
             add_ball(m_lines, found->center, radius_of(body.submerged_volume), SUBMERGED_COLOR);
+        }
+        if (shows(WaterDebugView::RIPPLES))
+        {
+            // Where the step took it; how it moves through the water (bobs, too).
+            const Vector3 through = found->velocity - Vector3{body.water_velocity.x, 0.0F, body.water_velocity.z};
+            const float speed = length(through);
+            const DebugColor color = dimmed(STIRRING_COLOR, STIRRING_LEAST + (1.0F - STIRRING_LEAST) * std::min(speed / STIRRING_SPEED, 1.0F));
+            const Transform pose{.position = found->center + found->velocity * scene.step_seconds, .orientation = found->orientation};
+            m_lines.add_box(Obb::from_aabb(found->bounds.expanded(LINE_LIFT), pose), color);
+            if (speed > 0.05F * STIRRING_SPEED)
+            {
+                m_lines.add_arrow(pose.position, pose.position + through * (radius + 0.5F * speed) * (1.0F / speed), color, 0.3F * radius);
+            }
         }
         if (shows(WaterDebugView::ADDED_MASS))
         {

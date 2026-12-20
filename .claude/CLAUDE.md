@@ -2543,6 +2543,28 @@ Original hard requirements (from the user's initial specification):
   with the constants). Facts: ghosts are an update old at a step's end → views look cells up by their place (tile map of
   water_lookup.glsl); `WATER_STORAGE_BUFFERS` 48. A mutation script must not restore by replacing text that also occurs elsewhere
   (the last one left `writes_surface()` twice: restore from a copy).
+- **Water W7 as built (2026-12-20)** — docs/water-design.md §E "W7 as built" (10 decisions, 2 diagrams, the measurements, the table of
+  tuning constants with the acceptance tests' values). **`gfx_water_example`** (examples/physics_sandbox, sharing the sandbox's
+  modules): modules `physics_sandbox.water_scene` (a valley of 192 × 128 m: river, rocks, bridge, fence, weir, lake, flood meadow,
+  about fifty bodies in the lake's west half, a steered boat at 8 m/s in its far half) and `physics_sandbox.water_renderer` (surface,
+  curtains, heatmaps, GPU lines from render_data()/debug_data()); panel, `--script` (11 checks; CTest `WaterExample.{SDL3,GLFW}`),
+  `--views --flood --camera (… boat) --relief --ripple-reach --no-panel --capture`, keys V/L/H; launch entries Debug + Release. Library:
+  **`Water::set_coupling()`**; **a workgroup per body** in water_couple/water_pressure (64 lanes share places, facets, columns; sums
+  in lane order = the same bits): water 3.1 → **0.47 ms** a step on the RTX 5060, 7.7 → 4.3 ms Intel (50 finest tiles, 50 bodies,
+  300 obstacles); **`WaterDebugView::RIPPLES`** (1 << 25, the 26th, the user's request: the speed at which the surface rises, boxes
+  and arrows of the bodies that stir the water, `WATER_RIPPLE_SPEED` 0.1 m/s). **Ripples fade** (the user's request):
+  `WaterParameters::ripple_reach` (0 = off; divergence damping ν∇(∇·q) in water_update.comp, same share on every level so coarse tiles
+  fade longer waves; ripples of `WATER_RIPPLE_CELLS` 16 cells fall to 1/e over it; currents and rest unchanged to the bit; valley's
+  lake 4 m). **Still tiles** (`WaterDescription::still_speed` = `WATER_STILL_SPEED` 1 mm/s, `WATER_STILL_SECONDS` 0.5): tiles calm with
+  calm neighbors leave the ghost and update passes (`plan_stillness()`, list at `moving_after()` in tile_lists, header
+  `still_beyond` bits + `TILE_STILL`, three states made the same when a tile stills, openings skipped); `WaterStatistics::still_tiles`;
+  lake of 256 m: 1024 fine tiles 2.29 → 0.36 ms RTX, 25.2 → 2.4 Intel; by levels 0.31 → 0.30, 4.1 → 2.8. Tests of water at rest set
+  still_speed 0. Found by the test of a dam that breaks over a dry valley (domain declared wide, tiles follow the flood; the rectangle
+  itself cannot grow): **ghost rows lie inside a tile the domain's edge cuts** → summaries and read_tiles() ask in_domain(). Sandbox
+  renderer hook `SceneView::draw_more`,
+  `CameraRig::follow()`. Facts: shallow-water waves do not disperse: something slower than √(g h) (5.4 m/s in 3 m) leaves no wake
+  while it goes straight; centimeter waves hardly show in shading from true slopes (relief option). Tests
+  gpu_xpbd_water_measurement_test.cpp (a minute of a river full of bodies, each pass by the profiler, what it shows).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -2996,7 +3018,8 @@ gfx/
 ├── examples/physics/   gfx_physics_example (PH8: headless scene on Box3D or the reference backend, two cameras, checks)
 ├── examples/physics_sandbox/ gfx_physics_sandbox (sandbox S2: renderer.cppm/.cpp, scene.cppm/.cpp, physics_sandbox.cpp, shaders/;
 │                       S3 interaction.cppm/.cpp; S4 presets.cppm/.cpp; S5 controls.cppm/.cpp) and gfx_physics_comparison (PF6:
-│                       physics_comparison.cpp, large_scenes.cppm/.cpp); each program compiles the shared modules itself
+│                       physics_comparison.cpp, large_scenes.cppm/.cpp); each program compiles the shared modules itself;
+│                       gfx_water_example (W7: water_example.cpp, water_scene.cppm/.cpp, water_renderer.cppm/.cpp)
 ├── source/ CMakeLists.txt (add_subdirectory core, graphics)
 │   ├── core/      gfx.core: core.cppm, enums.cppm, errors.cppm/.cpp, handles.cppm, types.cppm,
 │   │              native_window.cppm, slot_table.cppm, handle_table.cppm, include/gfx/windows_headers.hpp,
@@ -3171,18 +3194,22 @@ physics and collisions** (besides the asset-manager basics example and the loade
 | WA | **Shallow water on the GPU, coupled to GPU XPBD** (user prompt 2026-12-17: rivers and lakes on GPU compute, block-quadtree LOD with 2:1 balance and refluxing, static obstacles (bed raise, porosity, form drag, bridges, weirs), well-balanced FV solver with wetting/drying, river/lake modes, two-way coupling (buoyancy, drag, added mass, body sources), ~25 debug views bit-identical, 12 acceptance criteria, <= 2 ms GPU) | **design proposed 2026-12-17** ([docs/water-design.md](../docs/water-design.md): §0 30 rows where the prompt meets the code, §A1–A16 decisions, §B phases W1–W8, §C API, §D 18 questions); its 3 Mermaid diagrams render in 10.9.1 + 11.4.1; **every answer as recommended
 (2026-12-19)**; then the user: **"Always accept everything as recommended. After each step, commit the changes and proceed. Do not
 wait for user input. Register every important decision and diagram if necessary"** — Claude commits each phase (W1 included) and
-starts the next; decisions and deviations go to the design doc's §E "Wx as built"; **W1 (foundations on one level: tiles, bathymetry,
+starts the next; decisions and deviations go to the design doc's §E "Wx as built"; then (2026-12-20): **"commit and merge the code
+to trunk after each step"** — each phase is committed on branch `claude/water` and local `main` fast-forwarded to it (not pushed;
+W1–W6 merged that day); **W1 (foundations on one level: tiles, bathymetry,
 the well-balanced finite-volume scheme, the CFL plan and replays, statistics) committed**; **W2 (regions: rivers with flow maps,
 lakes; boundaries: inflows, outlets, sponges, weirs) committed**; **W3 (the quadtree of tiles: activated, split, joined and dropped
 from what each step leaves, seams that keep the water to rounding) committed**; **W4 (what stands in the water: rocks, piers, walls,
 gates, posts, decks, baked ground) committed**; **W5 (bodies in the water: lift, drag, added mass, waves that push back, the room
 they take of the cells, sleep) committed**; **W6 (what it shows: surface and curtains for renderers, 25 debug views, samples and
-query batches, the include for applications' shaders) committed** |
+query batches, the include for applications' shaders) committed**; **W7 (gfx_water_example, the request's budget met: 0.47 ms a step
+on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 127 water tests (W6: + 22; in the worktree Debug 1422/1422 (559 s), Release
-1422/1422 (519 s); 2026-12-20). Before: 2173 + 105 (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
+Test count at last report: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
+examples and the profiler, Debug 1826/1826 (732 s), Release 1826/1826 (642 s); 2026-12-20). Before: 2173 + 127
+(W6: + 22; in the worktree Debug 1422/1422 (559 s), Release 1422/1422 (519 s); 2026-12-20). Before: 2173 + 105 (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
 1399/1400 (573 s): ProfilerOverheadTest's counter budget missed once under the full load (92 ns > 80), 3/3 alone; 2026-12-20).
 Before: 2173 + 79 (W4: + 28; in the worktree Debug 1374/1374 (514 s), Release
 1374/1374 (475 s); 2026-12-20). Before: 2173 + 51 (W3: + 16; in the worktree Debug 1346/1346 (353 s), Release

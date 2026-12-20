@@ -142,6 +142,7 @@ protected:
                 .coarsest_level = 3,
                 .coarsen_delay = 0.25F,
                 .bed = -2.0F,
+                .still_speed = 0.0F, // (simulated whole though it rests)
                 .parameters = {.manning_coefficient = 0.0F},
                 .debug_name = std::move(name)};
     }
@@ -152,6 +153,7 @@ protected:
         return {.domain = {.minimum_x = -32.0F, .minimum_z = 0.0F, .size_x = 64.0F, .size_z = 8.0F},
                 .finest_cell_size = 1.0F,
                 .coarsest_level = 0,
+                .still_speed = 0.0F,
                 .parameters = {.manning_coefficient = 0.0F},
                 .debug_name = std::move(name)};
     }

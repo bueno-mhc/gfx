@@ -32,6 +32,7 @@ struct WaterViewTile
     bool wet = false;
     bool shoreline = false;              ///< It holds the edge of the water.
     bool expected = false;               ///< A flood may come there: it is kept though dry.
+    bool still = false;                  ///< It is not simulated until something comes.
     std::array<std::uint8_t, 4> coarser{}; ///< By side: bit h: a coarser tile lies beyond its half h.
 };
 
@@ -45,6 +46,7 @@ struct WaterViewScene
     float influence = 0.0F;              ///< Meters around a body in which its tiles are refined.
     float step_seconds = 0.0F;
     float gravity = 0.0F;                ///< Downward, positive.
+    float density = WATER_DENSITY;       ///< The water's.
     std::function<std::uint32_t(WaterPoint)> tile_at{}; ///< The tile a place is in, in `tiles` (none: past their end).
 };
 
@@ -61,6 +63,9 @@ struct WaterViewBody
 {
     RigidBodyHandle body{};
     Vector3 center{};
+    Quaternion orientation{};
+    Vector3 velocity{};
+    Aabb bounds{};           ///< About its center of mass, in its frame.
     float volume = 0.0F;
 };
 

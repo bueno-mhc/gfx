@@ -51,6 +51,8 @@ struct SceneView
     float light_strength = 0.85F;                                            ///< The directional light's share.
     std::array<float, 4> background{0.05F, 0.06F, 0.08F, 1.0F};              ///< Clear color (linear).
     bool wireframe = false;                                                  ///< The meshes' edges drawn over them.
+    std::function<void(gfx::RenderingCommands&)> draw_more{};                ///< Draws more in the scene's pass, after the meshes and
+                                                                             ///< before the lines (the water example's water).
 };
 
 /// What the last frame drew.
@@ -126,6 +128,9 @@ public:
 
     /// @brief Samples per pixel (the description's: the application picks a count the device supports).
     [[nodiscard]] auto samples() const noexcept -> gfx::SampleCount;
+
+    /// @brief The format of the pass's depth (reversed: nearer is greater), for the pipelines of SceneView::draw_more.
+    [[nodiscard]] static auto depth_format() noexcept -> gfx::Format;
 
 private:
     struct State;

@@ -111,6 +111,17 @@ CameraRig::aim(Vector3 target,
     m_mode = CameraMode::ORBIT;
 }
 
+void
+CameraRig::follow(Vector3 motion)
+{
+    if (m_mode == CameraMode::ORBIT)
+    {
+        auto orbit = std::get<camera::OrbitControllerDescription>(m_orbit->description());
+        orbit.target = orbit.target + motion;
+        m_orbit->set_description(orbit);
+    }
+}
+
 // ===================================================================================================== interaction
 
 void

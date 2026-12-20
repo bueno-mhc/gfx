@@ -101,19 +101,20 @@ constexpr std::size_t MOST_ANSWERS = 256;
 /// The views that color the cells, in the order of the enumeration: the first one enabled is shown.
 constexpr std::array HEATMAPS{WaterDebugView::LOD_LEVELS, WaterDebugView::OBSTACLE_FLAGS, WaterDebugView::POROSITY,     WaterDebugView::FORM_DRAG,
                               WaterDebugView::HEIGHT,     WaterDebugView::SURFACE,        WaterDebugView::FROUDE,       WaterDebugView::WET_DRY,
-                              WaterDebugView::CFL,        WaterDebugView::BODY_SOURCES,   WaterDebugView::WELL_BALANCED_RESIDUAL, WaterDebugView::NAN_OVERLAY};
+                              WaterDebugView::CFL,        WaterDebugView::BODY_SOURCES,   WaterDebugView::WELL_BALANCED_RESIDUAL, WaterDebugView::NAN_OVERLAY,
+                              WaterDebugView::RIPPLES};
 
 // (The numbers of the heatmaps in water_debug.comp.)
 static_assert(std::ranges::equal(HEATMAPS | std::views::transform([](WaterDebugView view) { return std::countr_zero(std::to_underlying(view)); }),
-                                 std::array{1, 5, 6, 7, 10, 11, 13, 14, 16, 19, 23, 24}));
+                                 std::array{1, 5, 6, 7, 10, 11, 13, 14, 16, 19, 23, 24, 25}));
 
 /// Those the CPU draws as lines from the tiles and the bodies of the completed step.
 constexpr WaterDebugView SCENE_LINES = WaterDebugView::QUADTREE | WaterDebugView::LOD_SEAMS | WaterDebugView::LOD_REFINEMENT_TRIGGERS | WaterDebugView::TILE_ACTIVITY |
                                        WaterDebugView::VERTICAL_OVERLAP | WaterDebugView::FLOOD_ENVELOPE | WaterDebugView::BOUNDARY_CONDITIONS |
-                                       WaterDebugView::BUOYANCY_FORCES | WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS;
+                                       WaterDebugView::BUOYANCY_FORCES | WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS | WaterDebugView::RIPPLES;
 /// And of these, what shows the things around the water.
 constexpr WaterDebugView SURROUNDING_LINES = WaterDebugView::LOD_REFINEMENT_TRIGGERS | WaterDebugView::VERTICAL_OVERLAP | WaterDebugView::BUOYANCY_FORCES |
-                                             WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS;
+                                             WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS | WaterDebugView::RIPPLES;
 
 /// A float from its ordered bits (an unsigned order is the floats').
 [[nodiscard]] auto
@@ -548,6 +549,11 @@ WaterViews::find_range(const WaterStatistics& statistics)
         case WaterDebugView::SURFACE:
             m_debug_data.heat_minimum = statistics.minimum_surface;
             m_debug_data.heat_maximum = std::max(statistics.maximum_surface, statistics.minimum_surface + 1e-3F);
+            break;
+        case WaterDebugView::RIPPLES:
+            // As far both ways: calm water in the middle.
+            m_debug_data.heat_maximum = std::clamp(std::max(highest, -lowest), 0.1F * WATER_RIPPLE_SPEED, WATER_RIPPLE_SPEED);
+            m_debug_data.heat_minimum = -m_debug_data.heat_maximum;
             break;
         default:
             m_debug_data.heat_minimum = std::min(lowest, 0.0F);

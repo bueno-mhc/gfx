@@ -2,7 +2,8 @@
 // What passes the edges of tiles beside coarser ones (docs/water-design.md A5), before each update: a workgroup per edge of
 // the list (a tile's slot * 4 + its side). Each face of the fine tile's edge finds its flux as water_update.comp does for
 // that tile (the same cells and ghosts, the same operations: the same bits); two of them make the flux of the coarse face
-// they cover, which the coarse tile takes instead of its own. So what leaves the fine cells enters the coarse ones.
+// they cover, which the coarse tile takes instead of its own. So what leaves the fine cells enters the coarse ones. (Where
+// one of the two tiles is still, nothing passes.)
 // Mode 1 is a debug view's (WaterDebugView::LEVEL_SEAM_FLUX), at a step's end, from what the last update read: the fluxes the
 // fine cells took, found again, against those the coarse ones did; a line each, red where they differ, into the lines
 // push.target from vertex push.count on, the largest difference into word 1 of push.commands.
@@ -21,12 +22,11 @@ shared uint marks[SPAN_VALUES];
 
 const uint CHECK = 1U;
 
-void write_check(uint slot, WaterTile tile, uint side, uint face, float mass, vec4 beside)
+void write_check(WaterTile tile, uint side, uint face, float mass, float difference, vec4 beside)
 {
     const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
     const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
     const float cell_size = cell_size_of(tile.level);
-    const float difference = abs(mass - gpu_floats[WATER.seams].values[seam_word(slot, side, face)]);
     atomicMax(gpu_words[push.commands].words[1], floatBitsToUint(difference));
 
     // From the middle of the coarse face, the way the water goes: longer where it is faster.
@@ -79,6 +79,15 @@ void main()
     {
         return;
     }
+    const vec4 beside = cells[2U * face * ACROSS + 1U];
+    if ((tile.flags & TILE_STILL) != 0U || is_apart(tile, side, 0U)) // (one coarser tile lies beyond the whole side)
+    {
+        if (push.mode == CHECK)
+        {
+            write_check(tile, side, face, 0.0, 0.0, beside);
+        }
+        return;
+    }
     const float half_ratio = 0.5 * (WATER.update_seconds / cell_size_of(tile.level));
     FaceFlux pair[2];
     for (uint index = 0U; index < 2U; ++index)
@@ -99,7 +108,7 @@ void main()
     precise const float along = 0.5 * (pair[0].along + pair[1].along);
     if (push.mode == CHECK)
     {
-        write_check(slot, tile, side, face, mass, cells[2U * face * ACROSS + 1U]);
+        write_check(tile, side, face, mass, abs(mass - gpu_floats[WATER.seams].values[seam_word(slot, side, face)]), beside);
         return;
     }
     const uint word = seam_word(slot, side, face);

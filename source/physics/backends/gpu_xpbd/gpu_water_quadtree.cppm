@@ -91,6 +91,9 @@ struct PooledTile
     float bed_minimum = 0.0F;                       ///< Bounds of its bed,
     float bed_maximum = 0.0F;
     float surface_maximum = 0.0F;                   ///< and its highest surface (when it has water).
+    std::uint32_t calm_steps = 0;                   ///< Steps since its water last moved, or anything around it changed.
+    bool still = false;                             ///< It and its neighbors have been calm for long enough: it is not simulated.
+    float rate = 0.0F;                              ///< The largest of its cells when it became still (as GpuWaterSummary's).
 };
 
 /// What a step did to the tiles.

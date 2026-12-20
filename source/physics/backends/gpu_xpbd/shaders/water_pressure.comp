@@ -1,6 +1,7 @@
 #version 460
 // What the water a body pushes pushes back (docs/water-design.md A8), after water_bodies.comp gave the body its place in the
-// cells and before the water moves: one invocation per body, its pieces' columns one by one.
+// cells and before the water moves: a workgroup per body, whose invocations share its pieces' columns (each sums its share,
+// the first adds the shares up, always in the same order).
 //
 // water_couple.comp lifts a body by the water around it: the plane through the surface beside it. The water under it is not
 // that: a body that sinks raises it (it has not run off yet), one that rises lowers it, one that moves heaps it up before
@@ -27,6 +28,18 @@
 // Columns along a side of a footprint at most (a large body's are samples of it).
 const uint MOST_PRESSED = 32U;
 const float STEEPEST = 1.0; // slope of what stands over the plane
+const uint LANES = gl_WorkGroupSize.x;
+
+// What the lanes' columns press.
+struct Share
+{
+    vec3 force;
+    vec3 torque;
+    vec3 wave_force; // sideways
+    vec3 wave_torque;
+};
+
+shared Share shares[LANES];
 
 // The cells around the body: of the level of the tile under it.
 uint level;
@@ -94,11 +107,7 @@ float raised(ivec2 cell)
 
 void main()
 {
-    const uint index = gl_GlobalInvocationID.x;
-    if (index >= push.count)
-    {
-        return;
-    }
+    const uint index = push.first + gl_WorkGroupID.x;
     const WaterBody body = gpu_water_bodies[WATER.bodies].bodies[index];
     if (gpu_water_body_results[WATER.body_results].results[index].volume <= 0.0)
     {
@@ -107,10 +116,7 @@ void main()
     load_tables(WATER.shape_tables);
     const vec4 body_center = gpu_vectors[STEP.body_centers].values[body.slot];
     const vec4 orientation = gpu_vectors[STEP.body_orientations].values[body.slot];
-    vec3 force = vec3(0.0);
-    vec3 torque = vec3(0.0);
-    vec3 wave_force = vec3(0.0); // sideways
-    vec3 wave_torque = vec3(0.0);
+    Share share = Share(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     for (uint piece_index = body.first_piece; piece_index < body.first_piece + body.piece_count; ++piece_index)
     {
         const PieceState state = gpu_piece_states[WATER.piece_states].states[piece_index];
@@ -132,7 +138,7 @@ void main()
         const Pose pose = piece_pose(piece, body_center.xyz, orientation);
         const uvec2 columns = min(uvec2(columns_along(state.half_size.x, cell_size), columns_along(state.half_size.y, cell_size)), uvec2(MOST_PRESSED));
         const float area = 4.0 * state.half_size.x * state.half_size.y / float(columns.x * columns.y);
-        for (uint column = 0U; column < columns.x * columns.y; ++column)
+        for (uint column = gl_LocalInvocationIndex; column < columns.x * columns.y; column += LANES)
         {
             const vec2 at = column_place(state, uvec2(column % columns.x, column / columns.x), columns);
             const LinePart through = column_of(shape, pose, at);
@@ -173,11 +179,28 @@ void main()
             const vec3 arm = (shape.kind == SHAPE_SPHERE ? pose.position : vec3(at.x, 0.5 * (top + through.begin), at.y)) - body_center.xyz;
             const vec3 pressed = vec3(0.0, weight * over, 0.0);
             const vec3 waved = -weight * height * vec3(slope.x, 0.0, slope.y);
-            force += pressed;
-            torque += cross(arm, pressed);
-            wave_force += waved;
-            wave_torque += cross(arm, waved);
+            share.force += pressed;
+            share.torque += cross(arm, pressed);
+            share.wave_force += waved;
+            share.wave_torque += cross(arm, waved);
         }
+    }
+    shares[gl_LocalInvocationIndex] = share;
+    barrier();
+    if (gl_LocalInvocationIndex != 0U)
+    {
+        return;
+    }
+    vec3 force = share.force;
+    vec3 torque = share.torque;
+    vec3 wave_force = share.wave_force;
+    vec3 wave_torque = share.wave_torque;
+    for (uint lane = 1U; lane < LANES; ++lane)
+    {
+        force += shares[lane].force;
+        torque += shares[lane].torque;
+        wave_force += shares[lane].wave_force;
+        wave_torque += shares[lane].wave_torque;
     }
 
     // Of its waves: what holds back its way through the water (the more the straighter).

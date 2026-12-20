@@ -59,6 +59,9 @@ public:
              float yaw,
              float pitch);
 
+    /// @brief Moves what it orbits around by @p motion (nothing while it flies); applied at the next update().
+    void follow(gfx::Vector3 motion);
+
     /// @brief The current mode.
     [[nodiscard]] auto mode() const noexcept -> CameraMode
     {

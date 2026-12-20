@@ -177,11 +177,12 @@ protected:
     }
 
     /// A channel 64 m long and 8 m wide of 0.25 m cells, the dam across its middle (@p along_x: the water runs along x).
+    /// (Simulated whole though it rests.)
     static auto channel(bool along_x) -> gpu::WaterDescription
     {
         const gpu::WaterDomain domain = along_x ? gpu::WaterDomain{.minimum_x = -32.0F, .minimum_z = 0.0F, .size_x = 64.0F, .size_z = 8.0F}
                                                 : gpu::WaterDomain{.minimum_x = 0.0F, .minimum_z = -32.0F, .size_x = 8.0F, .size_z = 64.0F};
-        return {.domain = domain, .coarsest_level = 0, .parameters = {.manning_coefficient = 0.0F}, .debug_name = "channel"};
+        return {.domain = domain, .coarsest_level = 0, .still_speed = 0.0F, .parameters = {.manning_coefficient = 0.0F}, .debug_name = "channel"};
     }
 
     /// The reservoir of a channel's dam.

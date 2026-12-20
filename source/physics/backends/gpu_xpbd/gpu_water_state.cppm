@@ -52,6 +52,7 @@ struct WaterPiece
     ShapeKind kind = ShapeKind::SPHERE;
     float volume = 0.0F;
     float reach = 0.0F;           ///< How far it reaches from its own origin.
+    Aabb bounds{};                ///< The box around it, in its body's frame.
     LayerMask layers = LayerMask::NONE; ///< Its collider's category.
 };
 
@@ -121,6 +122,8 @@ public:
     [[nodiscard]] auto statistics() const -> WaterStatistics;
     [[nodiscard]] auto bodies() const -> std::vector<WaterBodyState>;
     [[nodiscard]] auto read_tiles() -> std::vector<WaterTileContents>;
+    void set_coupling(const WaterCoupling& coupling);
+    [[nodiscard]] auto coupling() const -> WaterCoupling;
     void set_rendering(bool enabled);
     [[nodiscard]] auto render_data() const -> WaterRenderData;
     void set_debug_enabled(bool enabled);

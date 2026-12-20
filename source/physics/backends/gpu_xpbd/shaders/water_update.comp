@@ -1,6 +1,6 @@
 #version 460
-// One water update (docs/water-design.md A3): the shallow-water equations over a tile's cells, a quarter of the tile per
-// workgroup, an invocation per cell. The block's cells and two beyond it are gathered in shared memory, then each cell:
+// One water update (docs/water-design.md A3) of the tiles of a list (those that are not still): the shallow-water equations over
+// a tile's cells, a quarter of the tile per workgroup, an invocation per cell. The block's cells and two beyond it are gathered in shared memory, then each cell:
 //   1. its and its neighbors' states at their faces: slopes of the surface, the depth and the velocities limited (minmod;
 //      none beside a dry cell or a weir), moved half an update ahead along the axis (Hancock's predictor, on the surface
 //      and the velocities: water at rest stays exactly at rest);
@@ -8,9 +8,9 @@
 //      the two beds), HLL with Einfeldt's speeds (or Rusanov's), the velocity along the face carried by the side the water
 //      leaves; a face posts leave open in part lets critical flow through its open width at most; a weir's face lets its
 //      discharge over a wall;
-//   3. its new depth and momentum, what the boundary on it gives or takes, the drag of the bodies in it, the wind, a river's pull toward its target
-//      velocity, the friction of the bed and of the walls beside it (Manning, semi-implicit), the drag of the posts in it,
-//      the speed limit.
+//   3. its new depth and momentum, what the boundary on it gives or takes, the fading of its ripples, the drag of the bodies in
+//      it, the wind, a river's pull toward its target velocity, the friction of the bed and of the walls beside it (Manning,
+//      semi-implicit), the drag of the posts in it, the speed limit.
 // Both cells of a face compute its flux from the same bits by the same operations (precise: no fused multiply-add), so
 // what leaves one enters the other, in one tile or across two. Beside a finer tile, a face takes what passes the two faces
 // of that tile instead (water_seams.comp); beside ground without a tile, nothing passes.
@@ -35,6 +35,9 @@ const uint FACE_COMPUTED = 0U;
 const uint FACE_BLOCKED = 1U;
 const uint FACE_SEAM = 2U;
 
+// The most of what gathers at a face that moves in an update (above an eighth, the shortest waves would grow).
+const float MOST_FADED = 0.1;
+
 // The flux of a face that is not computed here: a wall's, or what passes the two faces of a finer tile (its momentum across
 // as this tile's side sees it).
 FaceFlux known_flux(uint face, FaceState low, FaceState high)
@@ -54,6 +57,10 @@ FaceFlux known_flux(uint face, FaceState low, FaceState high)
 uint edge_face(WaterTile tile, uint side, uint along)
 {
     const uint side_half = along / SEAM_FACES;
+    if (is_apart(tile, side, side_half))
+    {
+        return FACE_BLOCKED;
+    }
     const uint beyond = beyond_of(tile, side, side_half);
     if (beyond == BEYOND_FINER)
     {
@@ -195,9 +202,48 @@ float post_drag(WaterRegion region, float share, float speed, float cell_size)
     return share >= 1.0 ? 0.0 : 0.5 * region.form_drag * ((1.0 - share) / max(share, 1.0e-6)) * speed / cell_size;
 }
 
+// How fast water gathers at the face after a cell along an axis (over a cell's width): what comes toward it, and from its
+// sides. 0 in a steady current, however it turns; waves are nothing else. (None beside the shore, posts and weirs.)
+float gathering(uint low, uint stride, bool along_x)
+{
+    // The two cells of the face, those before them along it and those after: where one of these lies beyond a corner of the
+    // tile, which no ghost holds, the face's own cells stand for them (the tile across the face does the same).
+    const uint high = low + stride;
+    const uint beside = along_x ? SPAN : 1U;
+    const bool before_known = min(cells[low - beside].y, cells[high - beside].y) >= 0.0;
+    const bool after_known = min(cells[low + beside].y, cells[high + beside].y) >= 0.0;
+    const uint low_before = before_known ? low - beside : low;
+    const uint high_before = before_known ? high - beside : high;
+    const uint low_after = after_known ? low + beside : low;
+    const uint high_after = after_known ? high + beside : high;
+    const float shallowest = min(min(min(cells[low].y, cells[high].y), min(cells[low_before].y, cells[high_before].y)), min(cells[low_after].y, cells[high_after].y));
+    if (shallowest <= WATER.dry_depth || share_after(low, stride, along_x) < 1.0 || weir_after(low, along_x) != 0U)
+    {
+        return 0.0;
+    }
+    const uint across = along_x ? 2U : 3U;
+    const uint along = along_x ? 3U : 2U;
+    precise const float after = cells[low_after].y * cells[low_after][along] + cells[high_after].y * cells[high_after][along];
+    precise const float before = cells[low_before].y * cells[low_before][along] + cells[high_before].y * cells[high_before][along];
+    precise const float rate = (cells[high].y * cells[high][across] - cells[low].y * cells[low][across]) + (before_known && after_known ? 0.25 : 0.5) * (after - before);
+    return rate;
+}
+
+// The momentum a cell's ripples lose along an axis in an update: pushed from where the water gathers to where it parts, the
+// faster the waves, as a stiff fluid would be. The share of a cell's width is the same on every level, so a coarser tile fades
+// longer ripples.
+float faded_ripples(WaterRegion region, uint place, uint stride, bool along_x)
+{
+    const float share = region.ripple_fade * WATER.update_seconds;
+    precise const float high = min(share * sqrt(0.5 * WATER.gravity * (cells[place].y + cells[place + stride].y)), MOST_FADED) * gathering(place, stride, along_x);
+    precise const float low = min(share * sqrt(0.5 * WATER.gravity * (cells[place - stride].y + cells[place].y)), MOST_FADED) * gathering(place - stride, stride, along_x);
+    precise const float change = high - low;
+    return change;
+}
+
 void main()
 {
-    const uint slot = gpu_words[WATER.active_tiles].words[gl_WorkGroupID.x / 4U];
+    const uint slot = gpu_words[push.list].words[push.first + gl_WorkGroupID.x / 4U];
     const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
     const uint quarter = gl_WorkGroupID.x % 4U;
     const uvec2 corner = uvec2(quarter & 1U, quarter >> 1U) * BLOCK_CELLS;
@@ -210,7 +256,16 @@ void main()
     }
     for (uint place = gl_LocalInvocationIndex; place < SPAN_VALUES; place += gl_WorkGroupSize.x)
     {
-        const uint value = value_index(corner.x + place % SPAN, corner.y + place / SPAN);
+        const uvec2 gathered = corner + uvec2(place % SPAN, place / SPAN);
+        if ((gathered.x < HALO_CELLS || gathered.x >= HALO_CELLS + TILE_CELLS) && (gathered.y < HALO_CELLS || gathered.y >= HALO_CELLS + TILE_CELLS))
+        {
+            // Beyond a corner of the tile: no ghost (a depth below none).
+            cells[place] = vec4(0.0, -1.0, 0.0, 0.0);
+            open_shares[place] = 0U;
+            marks[place] = 0U;
+            continue;
+        }
+        const uint value = value_index(gathered.x, gathered.y);
         const float depth = gpu_floats[push.source].values[state_word(slot, DEPTH, value)];
         const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(slot, MOMENTUM_X, value)],
                                    gpu_floats[push.source].values[state_word(slot, MOMENTUM_Z, value)]);
@@ -312,6 +367,10 @@ void main()
                 momentum = (momentum + seconds * taken) / (1.0 + seconds * taking / depth);
             }
             const WaterRegion region = gpu_water_regions[WATER.regions].regions[mark & 0xFFU];
+            if (region.ripple_fade > 0.0 && here.y > dry)
+            {
+                momentum += vec2(faded_ripples(region, place, 1U, true), faded_ripples(region, place, SPAN, false));
+            }
             momentum += seconds * vec2(region.wind_x, region.wind_z);
             vec2 velocity = water_velocity(depth, momentum, dry);
             if (region.relaxation_rate > 0.0)
