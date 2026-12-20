@@ -920,3 +920,94 @@ they are); what hangs in the water narrows it but does not press on it (§0 row 
 | The same run twice | the same bits |
 
 Taking out the per-obstacle decision of 5, or the ghosts' refresh, fails the deck's test.
+
+### W5 as built (2026-12-20): bodies in the water
+
+**Built.** Every dynamic body whose colliders are of `WaterDescription::coupling.layers` is in the water: spheres, capsules,
+cylinders, cones, boxes, hulls (rounded or not) and compounds of them. `WaterCoupling` {layers, density, buoyancy, drag,
+added_mass, damping} scales what the two do to each other; `Water::bodies()` gives each body's submerged volume and share, the
+surface and the current around it, the force, the torque and the added mass; `WaterStatistics::bodies` / `displaced_volume` and
+the displacements of `read_tiles()` are new. Each XPBD substep, before the bodies move:
+
+```mermaid
+flowchart TB
+    subgraph cpu [the CPU, once a step]
+        plan[the bodies near active tiles, their convex pieces, the pieces over each tile] --> fine[tiles refined ahead of them]
+        plan --> sleep[sleeping bodies whose load changed wake]
+    end
+    subgraph gpu [the GPU, each substep]
+        couple[water_couple, a body each: surface around it, submerged volume, lift, drag, added mass] --> place[water_bodies, a tile each: the room they take of the cells, what they drag along]
+        place --> press[water_pressure, a body each: the waves it makes push back]
+        press --> integrate[xpbd_integrate: the water's force and torque with the others] --> solve[joints, contacts]
+        press --> update[water_update: water leaves their room, and is dragged]
+    end
+    plan --> couple
+```
+
+What passes between a body and the water:
+
+```mermaid
+flowchart LR
+    body[a body] -->|the room its submerged part takes: the bed under the water there| cells[the cells]
+    body -->|its drag, reversed: toward its velocity| cells
+    around[the surface around it: a plane through 16 places] -->|lift at the submerged volume's center, across the plane| body
+    around -->|the current: drag, facet by facet| body
+    cells -->|what the surface over it stands above the plane| body
+    cells --> around
+```
+
+**Decisions** (what §A8 left open, or changed):
+
+1. **The surface a body floats on is the one around it**: a plane fitted to the water at sixteen places beside its footprint (the
+   first outward that no body covers), its slope at most 1. Its lift is the weight of the water under that plane at that volume's
+   center, across the plane — the pieces' facets clipped by it exactly, a sphere's cap in closed form (§A8's quadrature for large
+   bodies was not needed). On a sphere, whose submerged volume's center lies under its own along the plane's normal, it passes
+   through the center and turns nothing.
+2. **The water a body pushes pushes back** (`water_pressure.comp`, not in §A8). With the lift of the plane alone, a raft in a small
+   basin bobbed ever higher: its weight did work on the waves and they did none on it. Now each column of the body takes what the
+   surface over it stands above the plane, with the weights it gave its volume to the cells with: the body gets what the cells'
+   bed term takes, and the sum of the two energies falls. A lake at rest gives nothing, to the last bit.
+3. **Sideways, those waves only hold a body back.** A body that goes with the current makes none, but the cells its room passes
+   through do, and that held a crate at 1.36 m/s in a river of 1.5 m/s: the part along its way through the water is dropped.
+4. **What floats comes to rest**: drag falls with the square of the speed, and waves in a basin come back. The waterplane (its
+   area and moments, exact) damps the rise, the roll and the pitch by `WaterCoupling::damping`, a fifth of the critical by
+   default. The same plane's stiffness is counted at the substep's end, so that light bodies do not swing up.
+5. **Drag cannot turn a body around**: it is divided by one plus what it would change in the substep, however light the body (a
+   foam plate thrown flat at 30 m/s stops; with the drag taken as it comes it leaves the water at 69 m/s).
+   Coefficients by shape (sphere 0.47, capsule 0.8, cylinder 0.9, cone 0.6, box 1.05, hull 0.9) and areas from the facets, half
+   ahead and half behind; below 0.1 m/s it falls linearly. It is the only thing that carries a body with a current.
+6. **Added mass** (sphere 0.5, capsule 0.7, cylinder 0.8, cone 0.6, box 0.7, hull 0.65 of the submerged volume's water) scales the
+   body's answer to every force, the water's and the others', through the forces (§0 row 16): the bodies' masses stay theirs.
+7. **The room is the body's, not the cells'**: the columns go along the body's own axes and are scaled so that they hold its
+   submerged volume; each gives to the four cells around it, bounded by the surface and the ground there, in steps of 2⁻¹² m: the
+   same in both tiles of a seam, and no water made or lost. It raises the surface, not `h`: the water that has to leave, leaves by
+   the equation the cells have already.
+8. **The drag's reaction pulls the cells' water toward the body's velocity**, implicitly in the update, so that a fast body in a
+   film of water does not throw it. The added mass's share of a body's momentum is the water's that moves with it.
+9. **Lists from the CPU**: which pieces may reach which tiles in the step is found where the tiles are planned (§A8's count, scan
+   and write on the GPU would need the same boxes), and the commands of tiles a body left once clear their room.
+10. **A fill makes room for the bodies first** (the pieces' room at the level being filled): a lake filled around a raft that
+    floats at that level stays at rest. Tiles that split and join carry the room over.
+11. **Sleep**: a body asleep on the water keeps its load; when that changes by more than 0.2 m/s² (0.5 rad/s²) of it — a level, a
+    current, the water gone — it wakes. A body falls asleep by the world's speeds, at most a wave's height off its place.
+
+**Deviations**: bodies, not particles, are in the water (as §A8 says: a follow-up), nor are meshes and height fields (they have no
+inside); no lift of a body moving through the water (planing, wings); a body of several waters takes the sum of what they do.
+
+**Measured** (13 scenarios, both GPUs, validation layers on):
+
+| Case | Result |
+|---|---|
+| Every shape in still water, leaning as it may, 4 places each | the volume under the surface within 2 % of a fine grid's, its lift's arm within 3.2 mm, the cells around it as much as it displaces |
+| Balls of 0.1, 0.5 and 0.9 of the water's density, and of twice it | afloat with that share submerged, within 1 %; on the ground |
+| A ball of twice the density through 60 m of water | 3.64 m/s; its drag balances its weight in the water at 3.73 m/s |
+| A foam plate thrown flat at 30 m/s | stops in the surface, at most 0.51 m/s upward |
+| A box let go on its edge | rights itself |
+| Two cubic meters of raft put in a lake of 8 m × 8 m | its water 3.1 cm higher, the volume kept to 1e-5 for 30 s, waves of 7.6 mm at the end |
+| A river of 1.5 m/s | a crate let go at rest drifts at 1.45 m/s, a ball that came faster at 1.51 m/s and does not turn |
+| A lake filled around a raft | neither moves, the raft sleeps; filled higher it wakes and rises, emptied it falls |
+| A boat let go at 3 m/s | in 2 s it and the water with it lose 2 172 N s, the lake gains 2 264 N s; a wake of 3.4 cm |
+| A heavy ball at 10 m/s into cells of 2 m | fine tiles before it is there, waves of 0.99 m at most, the volume kept through every split and join |
+| Balls of three layers, two waters | each floats in the waters of its layers only |
+| Sixty bodies of every shape thrown into the surf of a beach, 20 s | every value finite, no body through the ground or thrown away, the volume kept to 3e-5; the same bits twice |
+| A body over the seam of two tiles | the same room in both tiles' ghosts and cells, to the bit |

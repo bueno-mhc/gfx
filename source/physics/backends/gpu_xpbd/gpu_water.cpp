@@ -1,6 +1,7 @@
 // Water: the application's object, and GpuWater: the tile pool on the GPU, what each step asks of the quadtree (fronts,
 // shorelines, bodies, regions, obstacles) and the passes that follow (tiles started, split, joined), what the world's static
-// and kinematic colliders make of their cells (beds raised, ways narrowed or closed), the edits' passes, a step's
+// and kinematic colliders make of their cells (beds raised, ways narrowed or closed), the edits' passes, what the water and
+// the world's dynamic bodies do to each other before each substep (which tiles each is over, which sleeping ones wake), a step's
 // updates (ghost cells, the seams between levels, then the fused update of water_update.comp), the tiles' summaries and what
 // they decide: whether the updates were short enough (else the step is run again with more) and how many the next step takes.
 module;
@@ -49,6 +50,8 @@ constexpr std::uint64_t PLANE_BYTES = std::uint64_t{TILE_VALUES} * sizeof(float)
 constexpr std::uint64_t STATE_TILE_BYTES = 4 * PLANE_BYTES;
 constexpr std::uint64_t FIELD_TILE_BYTES = 4 * PLANE_BYTES;
 constexpr std::uint64_t MARK_TILE_BYTES = 4 * PLANE_BYTES;
+/// And of what the bodies in a cell give its water (the velocities it takes, how fast).
+constexpr std::uint64_t PUSH_TILE_BYTES = 3 * PLANE_BYTES;
 static_assert(WATER_MAXIMUM_TILES * std::max({STATE_TILE_BYTES, FIELD_TILE_BYTES, MARK_TILE_BYTES}) <= GPU_XPBD_STORAGE_BUFFER_RANGE, "a water's buffers must be addressable on every device");
 /// The seams' fluxes of a tile: four sides, half a side of faces, four values.
 constexpr std::uint64_t SEAM_TILE_BYTES = std::uint64_t{4} * (WATER_TILE_CELLS / 2) * 4 * sizeof(float);
@@ -86,9 +89,23 @@ struct GpuWaterParameters
     std::uint32_t shape_tables = 0;   ///< and the world's shape table.
     float obstacle_clearance = 0.0F;  ///< Under an obstacle standing on the bed at most.
     float minimum_open_share = 0.0F;  ///< Of a cell posts stand in.
-    std::array<std::uint32_t, 2> reserved{};
+    std::uint32_t coarsest_level = 0;
+    std::uint32_t step_parameters = INVALID_BINDLESS_INDEX; ///< The world's step (GpuStepParameters: its bodies),
+    std::uint32_t pushes = 0;         ///< what the bodies give the cells' water,
+    std::uint32_t bodies = 0;         ///< the bodies' records,
+    std::uint32_t pieces = 0;         ///< their pieces',
+    std::uint32_t piece_states = 0;   ///< what a substep finds of those,
+    std::uint32_t body_results = 0;   ///< and of the bodies;
+    std::uint32_t body_lists = 0;     ///< the pieces over each tile,
+    std::uint32_t tile_map = 0;       ///< and the tiles by level and place
+    std::uint32_t tile_map_mask = 0;  ///< (its entries less one).
+    float density = 0.0F;             ///< The water's.
+    float buoyancy = 0.0F;            ///< WaterCoupling::buoyancy.
+    float slow_drag_speed = 0.0F;     ///< A body's drag falls no more below it.
+    float bob_damping = 0.0F;         ///< WaterCoupling::damping.
+    std::array<std::uint32_t, 4> reserved{};
 };
-static_assert(sizeof(GpuWaterParameters) == 128 && offsetof(GpuWaterParameters, tiles) == 56);
+static_assert(sizeof(GpuWaterParameters) == 192 && offsetof(GpuWaterParameters, tiles) == 56 && offsetof(GpuWaterParameters, coarsest_level) == 120);
 
 /// A tile's header (WaterTile in water.glsl).
 struct GpuWaterTile
@@ -205,15 +222,97 @@ struct GpuWaterObstacle
 };
 static_assert(sizeof(GpuWaterObstacle) == 80 && offsetof(GpuWaterObstacle, width) == 44);
 
-/// A tile and the obstacles over it (a command of water_obstacles.comp).
-struct GpuObstacleCommand
+/// A tile and the obstacles, or the bodies' pieces, over it (a command of water_obstacles.comp, of water_bodies.comp).
+struct GpuTileCommand
 {
     std::uint32_t slot = 0;
     std::uint32_t first = 0; ///< Their first place in the lists,
     std::uint32_t count = 0; ///< and how many.
     std::uint32_t reserved = 0;
 };
-static_assert(sizeof(GpuObstacleCommand) == 16);
+static_assert(sizeof(GpuTileCommand) == 16);
+
+/// No surface (NO_LEVEL in water_bodies.glsl).
+constexpr float NO_LEVEL = -1.0e30F;
+
+/// A body's record (WaterBody in water_bodies.glsl).
+struct GpuWaterBody
+{
+    std::uint32_t slot = 0;        ///< In the world's arrays.
+    std::uint32_t first_piece = 0; ///< Among the pieces' records.
+    std::uint32_t piece_count = 0;
+    float level = NO_LEVEL;        ///< The surface of the open water near it.
+};
+static_assert(sizeof(GpuWaterBody) == 16);
+
+/// A convex piece of a body (WaterPiece in water_bodies.glsl).
+struct GpuWaterPiece
+{
+    Vector3 position{};           ///< About its body's center of mass, in its frame.
+    std::uint32_t shape = 0;      ///< A convex shape of the shape table.
+    GpuVector orientation{};
+    WaterPoint minimum{};         ///< What it does not leave in the step.
+    WaterPoint maximum{};
+    float volume = 0.0F;
+    float drag = 0.0F;            ///< Its drag coefficient.
+    float added_mass = 0.0F;      ///< The share of the water it displaces that moves with it.
+    std::uint32_t body = 0;       ///< Among the bodies' records.
+};
+static_assert(sizeof(GpuWaterPiece) == 64);
+
+/// Bytes of a piece's state in a substep (PieceState in water_bodies.glsl).
+constexpr std::uint32_t PIECE_STATE_BYTES = 64;
+
+/// What a substep finds of a body (BodyResult in water_couple.comp).
+struct GpuWaterBodyResult
+{
+    Vector3 force{};          ///< Its lift and drag.
+    float volume = 0.0F;      ///< Submerged.
+    Vector3 torque{};
+    float surface = 0.0F;     ///< Around it, at its center.
+    WaterPoint velocity{};    ///< The water's around it.
+    float share = 0.0F;       ///< Submerged, of its volume.
+    float added_mass = 0.0F;
+};
+static_assert(sizeof(GpuWaterBodyResult) == 48);
+
+/// What water does to a shape that moves through it: the drag coefficient of the area it shows, and the mass of the water
+/// that moves with it, as a share of the water it displaces (textbook figures, between its attitudes).
+struct ShapeInWater
+{
+    float drag = 1.0F;
+    float added_mass = 0.5F;
+};
+
+[[nodiscard]] constexpr auto
+in_water(ShapeKind kind) noexcept -> ShapeInWater
+{
+    switch (kind)
+    {
+        case ShapeKind::SPHERE:
+            return {.drag = 0.47F, .added_mass = 0.5F};
+        case ShapeKind::CAPSULE:
+            return {.drag = 0.8F, .added_mass = 0.7F};
+        case ShapeKind::CYLINDER:
+            return {.drag = 0.9F, .added_mass = 0.8F};
+        case ShapeKind::CONE:
+            return {.drag = 0.6F, .added_mass = 0.6F};
+        case ShapeKind::BOX:
+            return {.drag = 1.05F, .added_mass = 0.7F};
+        default:
+            return {.drag = 0.9F, .added_mass = 0.65F};
+    }
+}
+
+/// The place of a tile in the tile map (tile_map_entry() in water_lookup.glsl).
+[[nodiscard]] constexpr auto
+tile_map_entry(const TilePlace& place,
+               std::uint32_t mask) noexcept -> std::uint32_t
+{
+    std::uint32_t hash = (place.x * 0x9E3779B1U) ^ (place.z * 0x85EBCA77U) ^ (place.level * 0xC2B2AE3DU);
+    hash ^= hash >> 15U;
+    return hash & mask;
+}
 
 /// The push constants of the water's passes (water.glsl).
 struct WaterPush
@@ -228,6 +327,8 @@ struct WaterPush
     float level = 0.0F;           ///< A fill's surface
     float velocity_x = 0.0F;      ///< and velocity.
     float velocity_z = 0.0F;
+    std::uint32_t commands = 0;   ///< The first command in the bodies' lists.
+    std::uint32_t accumulate = 0; ///< The bodies' forces are added to another water's.
 };
 
 /// The modes of water_tiles.comp.
@@ -248,6 +349,22 @@ enum class ObstaclePass : std::uint32_t
 {
     RAISE = 0,
     OPEN = 1,
+};
+
+/// The modes of water_couple.comp and water_bodies.comp.
+enum class BodyPass : std::uint32_t
+{
+    SURFACE = 0, ///< The bodies in the water as it is,
+    LEVEL = 1,   ///< or in water at a level, before it is filled.
+};
+
+/// What the water did to a body at the end of a step.
+struct BodyLoad
+{
+    std::uint32_t slot = 0;
+    RigidBodyHandle body{};
+    Vector3 force{};
+    Vector3 torque{};
 };
 
 // ===================================================================================================== checks
@@ -443,6 +560,12 @@ checked(const WaterDescription& description) -> const WaterDescription&
     require(std::isfinite(description.obstacle_clearance) && description.obstacle_clearance >= 0.0F,
             std::format("a clearance of {} m under obstacles", description.obstacle_clearance));
     require(std::isfinite(description.maximum_speed) && description.maximum_speed > 0.0F, std::format("a maximum speed of {} m/s", description.maximum_speed));
+    const WaterCoupling& coupling = description.coupling;
+    require(std::isfinite(coupling.density) && coupling.density > 0.0F, std::format("a water of {} kg/m^3", coupling.density));
+    require(std::isfinite(coupling.buoyancy) && coupling.buoyancy >= 0.0F && std::isfinite(coupling.drag) && coupling.drag >= 0.0F && std::isfinite(coupling.added_mass) &&
+                coupling.added_mass >= 0.0F && std::isfinite(coupling.damping) && coupling.damping >= 0.0F,
+            std::format("bodies lifted {} times, dragged {} times, with {} times the added mass, their bobbing damped by {} of the critical", coupling.buoyancy, coupling.drag,
+                        coupling.added_mass, coupling.damping));
     problems.append_range(parameter_problems(description.parameters, WaterRegionMode::LAKE));
     throw_problems(CREATE_WATER, problems, "give a domain and cells of a positive size, a pool that holds the domain's coarsest tiles, and finite values");
     return description;
@@ -615,6 +738,9 @@ struct GpuWater::State
         , seams_pass{make_pipeline(target_device, shaders::water_seams_comp, modules)}
         , update_pass{make_pipeline(target_device, shaders::water_update_comp, modules)}
         , summaries_pass{make_pipeline(target_device, shaders::water_summaries_comp, modules)}
+        , couple_pass{make_pipeline(target_device, shaders::water_couple_comp, modules)}
+        , bodies_pass{make_pipeline(target_device, shaders::water_bodies_comp, modules)}
+        , pressure_pass{make_pipeline(target_device, shaders::water_pressure_comp, modules)}
     {
     }
 
@@ -625,7 +751,8 @@ struct GpuWater::State
     Described<WaterRegionDescription, WaterRegionTag> regions{};
     Described<WaterBoundaryDescription, WaterBoundaryTag> boundaries{};
     bool layout_edited = true;          ///< Regions or boundaries changed since the last step began.
-    WaterStatistics published{};        ///< Of the last completed step.
+    WaterStatistics published{};        ///< Of the last completed step,
+    std::vector<WaterBodyState> published_bodies{}; ///< and the bodies in it.
     bool gone = false;                  ///< The world was destroyed.
     std::atomic<bool> released{false};  ///< The application's object was destroyed.
 
@@ -640,6 +767,9 @@ struct GpuWater::State
     std::shared_ptr<ComputePipeline> seams_pass{};
     std::shared_ptr<ComputePipeline> update_pass{};
     std::shared_ptr<ComputePipeline> summaries_pass{};
+    std::shared_ptr<ComputePipeline> couple_pass{};
+    std::shared_ptr<ComputePipeline> bodies_pass{};
+    std::shared_ptr<ComputePipeline> pressure_pass{};
     std::array<std::unique_ptr<Buffer>, 3> states{}; ///< The water: one is the step's start, the updates alternate on the others.
     std::unique_ptr<Buffer> fields{};
     std::unique_ptr<Buffer> marks{};
@@ -648,6 +778,7 @@ struct GpuWater::State
     std::unique_ptr<Buffer> commands{};              ///< Of the split tiles, then of the joined ones.
     std::unique_ptr<Buffer> seams{};                 ///< The fluxes through them.
     std::unique_ptr<Buffer> summaries{};
+    std::unique_ptr<Buffer> pushes{};                ///< What the bodies give the cells' water.
     GpuArray bathymetries{"GPU physics: water bathymetries", sizeof(GpuBathymetry)};
     GpuArray heights{"GPU physics: water bathymetry heights", sizeof(float)};
     GpuArray region_records{"GPU physics: water regions", sizeof(GpuWaterRegion)};
@@ -657,6 +788,13 @@ struct GpuWater::State
     HostBuffer corners{"GPU physics: water fill corners", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     HostBuffer obstacle_records{"GPU physics: water obstacles", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     HostBuffer obstacle_lists{"GPU physics: water obstacles of the tiles", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE}; ///< Commands, then places in the records.
+    GpuArray piece_states{"GPU physics: water pieces in a substep", PIECE_STATE_BYTES};
+    GpuArray body_results{"GPU physics: water body results", sizeof(GpuWaterBodyResult)};
+    HostBuffer body_records{"GPU physics: water bodies", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
+    HostBuffer piece_records{"GPU physics: water pieces", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
+    HostBuffer body_lists{"GPU physics: water pieces of the tiles", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE}; ///< How many over each slot, the commands, then places in the records.
+    HostBuffer tile_map{"GPU physics: water tiles by place", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
+    HostBuffer body_readback{"GPU physics: water bodies readback", MemoryLocation::HOST_READBACK, BufferUsage::TRANSFER_DESTINATION};
     HostBuffer upload{"GPU physics: water upload", MemoryLocation::HOST_UPLOAD, BufferUsage::TRANSFER_SOURCE};
     HostBuffer readback{"GPU physics: water summaries readback", MemoryLocation::HOST_READBACK, BufferUsage::TRANSFER_DESTINATION};
     PassTimer passes{};
@@ -691,11 +829,27 @@ struct GpuWater::State
     std::vector<std::uint64_t> raised_by{};               ///< By slot: the hash of what raised its bed (0: nothing).
     std::vector<std::uint8_t> narrowed{};                 ///< By slot: whether its cells may not all be open.
     std::vector<std::uint32_t> obstacle_entries{};        ///< The lists of the tiles with commands.
-    std::vector<GpuObstacleCommand> raises{};             ///< The tiles whose beds to raise again,
-    std::vector<GpuObstacleCommand> raises_after_beds{};  ///< those to raise when their beds were sampled again,
-    std::vector<GpuObstacleCommand> openings{};           ///< and those whose open shares to find.
+    std::vector<GpuTileCommand> raises{};             ///< The tiles whose beds to raise again,
+    std::vector<GpuTileCommand> raises_after_beds{};  ///< those to raise when their beds were sampled again,
+    std::vector<GpuTileCommand> openings{};           ///< and those whose open shares to find.
     std::uint32_t obstacles_met = 0;                      ///< Obstacles over a tile,
     std::uint32_t obstacle_tiles = 0;                     ///< tiles under one.
+    std::vector<GpuWaterBody> body_data{};                ///< The bodies this step may have in the water,
+    std::vector<GpuWaterPiece> piece_data{};              ///< their pieces,
+    std::vector<RigidBodyHandle> body_handles{};          ///< and their handles.
+    std::vector<std::vector<std::uint32_t>> pieces_over{}; ///< By slot: the pieces over the tile.
+    std::vector<std::uint8_t> held{};                     ///< By slot: whether the bodies may have left something in its cells.
+    std::vector<GpuTileCommand> body_commands{};          ///< The tiles with pieces over them, then those to clear.
+    std::vector<std::uint32_t> body_entries{};            ///< The lists of the first.
+    std::uint32_t body_tiles = 0;                         ///< How many have pieces over them.
+    std::uint32_t step_parameters = INVALID_BINDLESS_INDEX;
+    bool several_waters = false;                          ///< Their forces are added to those of other waters.
+    bool tile_map_current = false;                        ///< The tile map holds the tiles:
+    std::vector<std::array<std::uint32_t, 4>> tile_map_data{}; ///< its entries {x, z, level, slot + 1 or 0}.
+    std::vector<GpuWaterBodyResult> body_read{};          ///< This step's, by record.
+    std::vector<BodyLoad> loads{};                        ///< The last completed step's, in slot order,
+    std::unordered_map<std::uint32_t, BodyLoad> resting{}; ///< and those the sleeping bodies fell asleep with, by slot.
+    std::vector<std::uint32_t> wakes{};                   ///< The sleeping bodies whose water changed.
     bool sources_refused = false;                ///< The pool lacked room for ground the boundaries give water to.
     std::vector<Edit> step_edits{};              ///< This step's.
     std::uint32_t start = 0;                     ///< The state the step starts from,
@@ -774,6 +928,14 @@ struct GpuWater::State
     /// What this step's obstacles do to its tiles (once they are decided).
     void plan_obstacles();
 
+    /// Which of the world's bodies may be in the water this step, over which tiles (once these are decided); which sleeping
+    /// ones wake.
+    void plan_bodies(const WaterSurroundings& around,
+                     float step_seconds);
+
+    /// Finds the sleeping bodies whose water changed since they fell asleep (@p known: those it may have had in it).
+    void find_wakes(std::span<const WaterBody> bodies);
+
     /// This step's tiles: see begin_step().
     void plan_tiles(std::span<const WaterTrigger> triggers,
                     std::span<const WaterObstacle> given,
@@ -850,9 +1012,19 @@ struct GpuWater::State
     void record_uploads(ComputeRecorder& recorder,
                         std::vector<std::unique_ptr<Buffer>>& retired);
 
-    /// The passes starting this step's new tiles, the beds obstacles raise, then the edits, in the order they were made, then
-    /// the cells obstacles narrow.
+    /// This step's bodies, pieces and lists, and the tile map, where the passes read them.
+    void write_bodies(std::vector<std::unique_ptr<Buffer>>& retired);
+
+    /// The passes starting this step's new tiles, the beds obstacles raise, then the edits, in the order they were made.
     void record_edits(ComputeRecorder& recorder);
+
+    /// What the water and the bodies do to each other at a substep's start (the step's @p first also clears what bodies
+    /// left).
+    void record_bodies(ComputeRecorder& recorder,
+                       bool first);
+
+    /// The cells obstacles narrow (once the edits are done).
+    void record_openings(ComputeRecorder& recorder);
 
     /// A pass of the obstacles: the commands after the first @p first.
     void record_obstacles(ComputeRecorder& recorder,
@@ -882,11 +1054,19 @@ GpuWater::State::make_pool()
     commands = buffer("split and joined tiles", pool * sizeof(GpuWaterCommand));
     seams = buffer("seams", pool * SEAM_TILE_BYTES);
     summaries = buffer("summaries", pool * sizeof(GpuWaterSummary));
+    pushes = buffer("pushes of the bodies", pool * PUSH_TILE_BYTES);
     std::vector<std::unique_ptr<Buffer>> none;
     parameters.reserve(*device, sizeof(GpuWaterParameters), none);
     corners.reserve(*device, 256, none);
     obstacle_records.reserve(*device, sizeof(GpuWaterObstacle), none);
     obstacle_lists.reserve(*device, 256, none);
+    body_records.reserve(*device, 256, none);
+    piece_records.reserve(*device, 256, none);
+    body_lists.reserve(*device, pool * sizeof(std::uint32_t) + 256, none);
+    tile_map.reserve(*device, std::bit_ceil(2 * pool) * 4 * sizeof(std::uint32_t), none);
+    body_readback.reserve(*device, 256, none);
+    pieces_over.resize(pool);
+    held.resize(pool);
     over.resize(pool);
     raised_by.resize(pool);
     narrowed.resize(pool);
@@ -957,6 +1137,20 @@ GpuWater::State::write_parameters()
         .shape_tables = shape_tables,
         .obstacle_clearance = description.obstacle_clearance,
         .minimum_open_share = WATER_MINIMUM_OPEN_SHARE,
+        .coarsest_level = description.coarsest_level,
+        .step_parameters = step_parameters,
+        .pushes = pushes->bindless_index().value(),
+        .bodies = body_records.index(),
+        .pieces = piece_records.index(),
+        .piece_states = piece_states.index(),
+        .body_results = body_results.index(),
+        .body_lists = body_lists.index(),
+        .tile_map = tile_map.index(),
+        .tile_map_mask = std::bit_ceil(2 * description.maximum_tiles) - 1,
+        .density = description.coupling.density,
+        .buoyancy = description.coupling.buoyancy,
+        .slow_drag_speed = WATER_SLOW_DRAG_SPEED,
+        .bob_damping = description.coupling.damping,
     };
     std::memcpy(parameters.bytes().data(), &values, sizeof(values));
     parameters.buffer().flush_mapped_range();
@@ -1405,7 +1599,7 @@ GpuWater::State::plan_obstacles()
             }
             narrows = narrows || reaching[index] != 0;
         }
-        const GpuObstacleCommand command{.slot = slot, .first = static_cast<std::uint32_t>(obstacle_entries.size()), .count = static_cast<std::uint32_t>(over[slot].size())};
+        const GpuTileCommand command{.slot = slot, .first = static_cast<std::uint32_t>(obstacle_entries.size()), .count = static_cast<std::uint32_t>(over[slot].size())};
         obstacle_tiles += over[slot].empty() ? 0U : 1U;
         obstacle_entries.append_range(over[slot]);
         if (raising != raised_by[slot])
@@ -1583,6 +1777,220 @@ GpuWater::State::plan_tiles(std::span<const WaterTrigger> triggers,
 }
 
 void
+GpuWater::State::plan_bodies(const WaterSurroundings& around,
+                             float step_seconds)
+{
+    PROFILE_SCOPE("GPU XPBD: water: plan the bodies");
+    for (const GpuTileCommand& command : body_commands)
+    {
+        pieces_over[command.slot].clear();
+    }
+    body_data.clear();
+    piece_data.clear();
+    body_handles.clear();
+    body_commands.clear();
+    body_entries.clear();
+    step_parameters = around.step_parameters;
+    several_waters = around.several_waters;
+    tile_map_current = tile_map_current && !tiles_changed;
+
+    const WaterCoupling& coupling = description.coupling;
+    const bool fills = std::ranges::any_of(step_edits, [](const Edit& edit) { return std::holds_alternative<WaterFillDescription>(edit); });
+    const float fall = gravity * step_seconds * step_seconds;
+    for (const WaterBody& body : around.bodies)
+    {
+        // Where its pieces may get in the step; whether there is water (what a fill makes of a tile: whatever it holds now),
+        // and up to where.
+        const auto first_piece = static_cast<std::uint32_t>(piece_data.size());
+        const auto index = static_cast<std::uint32_t>(body_data.size());
+        const float speed = length(body.linear_velocity);
+        const float spin = length(body.angular_velocity);
+        bool wet = false;
+        float level = NO_LEVEL;
+        for (const WaterPiece& piece : around.pieces.subspan(body.first_piece, body.piece_count))
+        {
+            if ((piece.layers & coupling.layers) == LayerMask::NONE)
+            {
+                continue;
+            }
+            const Vector3 arm = rotate(body.orientation, piece.pose.position);
+            const Vector3 center = body.center + arm;
+            const float reach = piece.reach + (speed + spin * (length(arm) + piece.reach)) * step_seconds + fall + WATER_BODY_MARGIN;
+            const PlaneBox box{.minimum = {.x = center.x - reach, .z = center.z - reach}, .maximum = {.x = center.x + reach, .z = center.z + reach}};
+            visit_tiles(box.minimum, box.maximum, [&](std::uint32_t slot) {
+                const PooledTile& tile = tree.tile(slot);
+                const bool known = !tile.fresh && tile.water != TileWater::DRY;
+                wet = wet || fills || tile.fresh || (known && center.y - reach <= tile.surface_maximum + WATER_OBSTACLE_FREEBOARD);
+                level = known ? std::max(level, read[slot].open_surface) : level;
+            });
+            for (const Edit& edit : step_edits)
+            {
+                const auto* filled = std::get_if<WaterFillDescription>(&edit);
+                if (filled != nullptr && covered_by(filled->area, box) != TileCover::SKIP)
+                {
+                    level = std::max(level, rounded_height(filled->level));
+                }
+            }
+            const ShapeInWater shape = in_water(piece.kind);
+            const Quaternion turn = piece.pose.orientation;
+            piece_data.push_back({.position = piece.pose.position,
+                                  .shape = piece.shape,
+                                  .orientation = {turn.x, turn.y, turn.z, turn.w},
+                                  .minimum = box.minimum,
+                                  .maximum = box.maximum,
+                                  .volume = piece.volume,
+                                  .drag = shape.drag * coupling.drag,
+                                  .added_mass = shape.added_mass * coupling.added_mass,
+                                  .body = index});
+        }
+        if (!wet)
+        {
+            piece_data.resize(first_piece);
+            continue;
+        }
+        body_data.push_back({.slot = body.slot, .first_piece = first_piece, .piece_count = static_cast<std::uint32_t>(piece_data.size()) - first_piece, .level = level});
+        body_handles.push_back(body.body);
+    }
+
+    // The tiles each piece may reach, ghost cells included (a cell takes it from a cell beyond its box at most: the same in
+    // a tile and in its neighbors' ghosts).
+    const float widest = static_cast<float>(WATER_HALO_CELLS + 1) * cell_size(description.coarsest_level);
+    for (std::uint32_t piece = 0; piece < piece_data.size(); ++piece)
+    {
+        const WaterPoint minimum = piece_data[piece].minimum;
+        const WaterPoint maximum = piece_data[piece].maximum;
+        visit_tiles({.x = minimum.x - widest, .z = minimum.z - widest}, {.x = maximum.x + widest, .z = maximum.z + widest}, [&](std::uint32_t slot) {
+            const TilePlace& place = tree.tile(slot).place;
+            const PlaneBox covered = area(place);
+            const float beyond = static_cast<float>(WATER_HALO_CELLS + 1) * cell_size(place.level);
+            if (minimum.x - beyond <= covered.maximum.x && maximum.x + beyond >= covered.minimum.x && minimum.z - beyond <= covered.maximum.z &&
+                maximum.z + beyond >= covered.minimum.z)
+            {
+                pieces_over[slot].push_back(piece);
+            }
+        });
+    }
+    for (const std::uint32_t slot : tree.active())
+    {
+        const std::vector<std::uint32_t>& pieces = pieces_over[slot];
+        if (!pieces.empty())
+        {
+            body_commands.push_back({.slot = slot, .first = static_cast<std::uint32_t>(body_entries.size()), .count = static_cast<std::uint32_t>(pieces.size())});
+            body_entries.append_range(pieces);
+        }
+    }
+    body_tiles = static_cast<std::uint32_t>(body_commands.size());
+
+    // Tiles bodies left, or made of such ones: cleared once.
+    for (const std::uint32_t slot : tree.active())
+    {
+        const PooledTile& tile = tree.tile(slot);
+        const bool from_held = tile.fresh && std::ranges::any_of(tile.sources, [this](std::uint32_t from) { return from != NO_WATER_TILE && held[from] != 0; });
+        if (pieces_over[slot].empty() && (held[slot] != 0 || from_held))
+        {
+            body_commands.push_back({.slot = slot});
+        }
+    }
+    std::ranges::fill(held, std::uint8_t{0});
+    for (std::uint32_t command = 0; command < body_tiles; ++command)
+    {
+        held[body_commands[command].slot] = 1;
+    }
+    find_wakes(around.bodies);
+}
+
+void
+GpuWater::State::find_wakes(std::span<const WaterBody> bodies)
+{
+    // A body falls asleep under what the water does to it then; while it sleeps the water's force is found all the same, and
+    // once it differs enough (a level that changes, a current, the water gone or come) the body wakes.
+    wakes.clear();
+    for (const WaterBody& body : bodies)
+    {
+        if (body.awake)
+        {
+            resting.erase(body.slot);
+            continue;
+        }
+        const auto last = std::ranges::lower_bound(loads, body.slot, {}, &BodyLoad::slot);
+        const bool loaded = last != loads.end() && last->slot == body.slot && last->body == body.body;
+        const BodyLoad load = loaded ? *last : BodyLoad{.slot = body.slot, .body = body.body};
+        const auto rested = resting.find(body.slot);
+        if (rested == resting.end() || rested->second.body != body.body)
+        {
+            if (loaded || std::ranges::binary_search(body_data, body.slot, {}, &GpuWaterBody::slot))
+            {
+                resting.insert_or_assign(body.slot, load);
+            }
+            continue;
+        }
+        if (length(load.force - rested->second.force) * body.inverse_mass > WATER_WAKE_ACCELERATION ||
+            length(load.torque - rested->second.torque) * body.inverse_inertia > WATER_WAKE_ANGULAR_ACCELERATION)
+        {
+            wakes.push_back(body.slot);
+            resting.erase(rested);
+        }
+    }
+}
+
+void
+GpuWater::State::write_bodies(std::vector<std::unique_ptr<Buffer>>& retired)
+{
+    // How many pieces are over each slot, the commands, then the lists.
+    const std::uint64_t counts = description.maximum_tiles;
+    const std::uint64_t command_words = body_commands.size() * sizeof(GpuTileCommand) / sizeof(std::uint32_t);
+    body_lists.reserve(*device, (counts + command_words + body_entries.size()) * sizeof(std::uint32_t), retired);
+    const std::span<std::byte> lists = body_lists.bytes();
+    std::memset(lists.data(), 0, slot_count() * sizeof(std::uint32_t));
+    std::uint64_t offset = counts * sizeof(std::uint32_t);
+    for (GpuTileCommand command : body_commands)
+    {
+        std::memcpy(lists.data() + command.slot * sizeof(std::uint32_t), &command.count, sizeof(command.count));
+        command.first += static_cast<std::uint32_t>(counts + command_words);
+        std::memcpy(lists.data() + offset, &command, sizeof(command));
+        offset += sizeof(command);
+    }
+    if (!body_entries.empty())
+    {
+        std::memcpy(lists.data() + offset, body_entries.data(), body_entries.size() * sizeof(std::uint32_t));
+    }
+    body_lists.buffer().flush_mapped_range();
+    if (body_data.empty())
+    {
+        return;
+    }
+
+    body_records.reserve(*device, body_data.size() * sizeof(GpuWaterBody), retired);
+    piece_records.reserve(*device, piece_data.size() * sizeof(GpuWaterPiece), retired);
+    body_readback.reserve(*device, body_data.size() * sizeof(GpuWaterBodyResult), retired);
+    std::memcpy(body_records.bytes().data(), body_data.data(), body_data.size() * sizeof(GpuWaterBody));
+    std::memcpy(piece_records.bytes().data(), piece_data.data(), piece_data.size() * sizeof(GpuWaterPiece));
+    body_records.buffer().flush_mapped_range();
+    piece_records.buffer().flush_mapped_range();
+
+    // The tiles by their level and place: open addressing, half empty at least.
+    if (!tile_map_current)
+    {
+        const std::uint32_t mask = std::bit_ceil(2 * description.maximum_tiles) - 1;
+        std::vector<std::array<std::uint32_t, 4>>& entries = tile_map_data;
+        entries.assign(std::size_t{mask} + 1, {});
+        for (const std::uint32_t slot : tree.active())
+        {
+            const TilePlace& place = tree.tile(slot).place;
+            std::uint32_t entry = tile_map_entry(place, mask);
+            while (entries[entry][3] != 0)
+            {
+                entry = (entry + 1) & mask;
+            }
+            entries[entry] = {place.x, place.z, place.level, slot + 1};
+        }
+        std::memcpy(tile_map.bytes().data(), entries.data(), entries.size() * sizeof(entries[0]));
+        tile_map.buffer().flush_mapped_range();
+        tile_map_current = true;
+    }
+}
+
+void
 GpuWater::State::record_uploads(ComputeRecorder& recorder,
                                 std::vector<std::unique_ptr<Buffer>>& retired)
 {
@@ -1601,6 +2009,8 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     reserve(region_records, region_data.size());
     reserve(region_points, point_data.size());
     reserve(boundary_records, boundary_data.size());
+    reserve(piece_states, piece_data.size());
+    reserve(body_results, body_data.size());
     recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_TRANSFER, 1}});
 
     // What changed, through one staging buffer: the new bathymetries' records and heights, the regions and the boundaries,
@@ -1678,6 +2088,7 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     }
     uploaded_bathymetries = static_cast<std::uint32_t>(laid.size());
     uploaded_heights = height_count;
+    write_bodies(retired);
 
     // The fills' corners, read where they are.
     std::vector<WaterPoint> step_corners;
@@ -1699,7 +2110,7 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
     const std::size_t command_count = raises.size() + raises_after_beds.size() + openings.size();
     if (command_count > 0)
     {
-        const std::uint64_t command_bytes = command_count * sizeof(GpuObstacleCommand);
+        const std::uint64_t command_bytes = command_count * sizeof(GpuTileCommand);
         obstacle_records.reserve(*device, std::max<std::uint64_t>(obstacles.size() * sizeof(GpuWaterObstacle), sizeof(GpuWaterObstacle)), retired);
         obstacle_lists.reserve(*device, command_bytes + obstacle_entries.size() * sizeof(std::uint32_t), retired);
         if (!obstacles.empty())
@@ -1707,9 +2118,9 @@ GpuWater::State::record_uploads(ComputeRecorder& recorder,
             std::memcpy(obstacle_records.bytes().data(), obstacles.data(), obstacles.size() * sizeof(GpuWaterObstacle));
         }
         std::size_t written = 0;
-        for (std::vector<GpuObstacleCommand>* commanded : {&raises, &raises_after_beds, &openings})
+        for (std::vector<GpuTileCommand>* commanded : {&raises, &raises_after_beds, &openings})
         {
-            for (GpuObstacleCommand& command : *commanded)
+            for (GpuTileCommand& command : *commanded)
             {
                 command.first += static_cast<std::uint32_t>(command_bytes / sizeof(std::uint32_t));
                 std::memcpy(obstacle_lists.bytes().data() + written, &command, sizeof(command));
@@ -1817,6 +2228,25 @@ GpuWater::State::record_edits(ComputeRecorder& recorder)
         }
         const auto& filled = std::get<WaterFillDescription>(step_edits[index]);
         const auto filled_corners = static_cast<std::uint32_t>(filled.area.size());
+        if (!body_data.empty())
+        {
+            // The bodies lie in this water from its start: what rests in it moves nothing.
+            PROFILE_GPU_SCOPE("water_couple (before a fill)", recorder, passes);
+            WaterPush couple = push(std::to_underlying(BodyPass::LEVEL));
+            couple.count = static_cast<std::uint32_t>(body_data.size());
+            couple.level = rounded_height(filled.level);
+            record_pass(recorder, *couple_pass, couple, workgroups(couple.count));
+        }
+        if (body_tiles > 0)
+        {
+            PROFILE_GPU_SCOPE("water_bodies (before a fill)", recorder, passes);
+            WaterPush displace = push(std::to_underlying(BodyPass::LEVEL));
+            displace.commands = description.maximum_tiles;
+            displace.list = corners.index();
+            displace.first = corner;
+            displace.count = filled_corners;
+            record_pass(recorder, *bodies_pass, displace, body_tiles);
+        }
         PROFILE_GPU_SCOPE("water_tiles (fill)", recorder, passes);
         WaterPush area = push(std::to_underlying(TilePass::FILL));
         area.list = corners.index();
@@ -1829,6 +2259,40 @@ GpuWater::State::record_edits(ComputeRecorder& recorder)
         corner += filled_corners;
     }
     step_edits.clear();
+}
+
+void
+GpuWater::State::record_bodies(ComputeRecorder& recorder,
+                               bool first)
+{
+    if (!body_data.empty())
+    {
+        PROFILE_GPU_SCOPE("water_couple", recorder, passes);
+        WaterPush couple = push(std::to_underlying(BodyPass::SURFACE));
+        couple.count = static_cast<std::uint32_t>(body_data.size());
+        couple.accumulate = several_waters ? 1U : 0U;
+        record_pass(recorder, *couple_pass, couple, workgroups(couple.count));
+    }
+    const std::uint32_t commanded = first ? static_cast<std::uint32_t>(body_commands.size()) : body_tiles;
+    if (commanded > 0)
+    {
+        PROFILE_GPU_SCOPE("water_bodies", recorder, passes);
+        WaterPush displace = push(std::to_underlying(BodyPass::SURFACE));
+        displace.commands = description.maximum_tiles;
+        record_pass(recorder, *bodies_pass, displace, commanded);
+    }
+    if (!body_data.empty())
+    {
+        PROFILE_GPU_SCOPE("water_pressure", recorder, passes);
+        WaterPush press = push(std::to_underlying(BodyPass::SURFACE));
+        press.count = static_cast<std::uint32_t>(body_data.size());
+        record_pass(recorder, *pressure_pass, press, workgroups(press.count));
+    }
+}
+
+void
+GpuWater::State::record_openings(ComputeRecorder& recorder)
+{
     if (!openings.empty())
     {
         // The surface decides what obstacles narrow: the ghost cells hold their neighbors' water first.
@@ -2034,6 +2498,14 @@ GpuWater::statistics() const -> WaterStatistics
 }
 
 auto
+GpuWater::bodies() const -> std::vector<WaterBodyState>
+{
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world("Water::bodies");
+    return m_state->published_bodies;
+}
+
+auto
 GpuWater::read_tiles() -> std::vector<WaterTileContents>
 {
     State& state = *m_state;
@@ -2092,6 +2564,7 @@ GpuWater::read_tiles() -> std::vector<WaterTileContents>
                             .cells_z = cells[1],
                             .beds = plane(first_field),
                             .floors = plane(first_field + PLANE_BYTES),
+                            .displacements = plane(first_field + 2 * PLANE_BYTES),
                             .open_x = open_to(shares, 0),
                             .open_z = open_to(shares, 16),
                             .depths = plane(first),
@@ -2123,7 +2596,7 @@ GpuWater::detach() noexcept
     state.between_steps = {};
     for (std::unique_ptr<Buffer>* buffer :
          {&state.states[0], &state.states[1], &state.states[2], &state.fields, &state.marks, &state.tile_headers, &state.tile_lists, &state.commands, &state.seams,
-          &state.summaries})
+          &state.summaries, &state.pushes})
     {
         buffer->reset();
     }
@@ -2132,12 +2605,16 @@ GpuWater::detach() noexcept
     state.region_records = GpuArray{{}, sizeof(GpuWaterRegion)};
     state.region_points = GpuArray{{}, sizeof(WaterPoint)};
     state.boundary_records = GpuArray{{}, sizeof(GpuWaterBoundary)};
-    for (HostBuffer* buffer : {&state.parameters, &state.corners, &state.obstacle_records, &state.obstacle_lists, &state.upload, &state.readback})
+    state.piece_states = GpuArray{{}, PIECE_STATE_BYTES};
+    state.body_results = GpuArray{{}, sizeof(GpuWaterBodyResult)};
+    for (HostBuffer* buffer : {&state.parameters, &state.corners, &state.obstacle_records, &state.obstacle_lists, &state.body_records, &state.piece_records,
+                               &state.body_lists, &state.tile_map, &state.body_readback, &state.upload, &state.readback})
     {
         *buffer = HostBuffer{{}, MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     }
     for (std::shared_ptr<ComputePipeline>* pipeline :
-         {&state.tiles_pass, &state.marks_pass, &state.obstacles_pass, &state.ghosts_pass, &state.seams_pass, &state.update_pass, &state.summaries_pass})
+         {&state.tiles_pass, &state.marks_pass, &state.obstacles_pass, &state.ghosts_pass, &state.seams_pass, &state.update_pass, &state.summaries_pass,
+          &state.couple_pass, &state.bodies_pass, &state.pressure_pass})
     {
         pipeline->reset();
     }
@@ -2155,9 +2632,7 @@ void
 GpuWater::begin_step(float substep_seconds,
                      std::uint32_t substeps,
                      float gravity,
-                     std::span<const WaterTrigger> triggers,
-                     std::span<const WaterObstacle> obstacles,
-                     std::uint32_t shape_tables)
+                     const WaterSurroundings& around)
 {
     State& state = *m_state;
     state.gravity = std::max(gravity, 0.0F);
@@ -2171,12 +2646,26 @@ GpuWater::begin_step(float substep_seconds,
         }
     }
     state.lay_bathymetries();
-    state.shape_tables = shape_tables;
-    state.plan_tiles(triggers, obstacles, substep_seconds * static_cast<float>(substeps));
+    state.shape_tables = around.shape_tables;
+    const float step_seconds = substep_seconds * static_cast<float>(substeps);
+    state.plan_tiles(around.triggers, around.obstacles, step_seconds);
     state.plan_obstacles();
+    state.plan_bodies(around, step_seconds);
     state.substep_seconds = substep_seconds;
     state.replays = 0;
     state.updates = state.planned_updates(state.rate);
+}
+
+auto
+GpuWater::wakes() const noexcept -> std::span<const std::uint32_t>
+{
+    return m_state->wakes;
+}
+
+auto
+GpuWater::coupled_bodies() const -> std::vector<std::uint32_t>
+{
+    return m_state->loads | std::views::transform(&BodyLoad::slot) | std::ranges::to<std::vector>();
 }
 
 void
@@ -2205,13 +2694,23 @@ GpuWater::record_begin(ComputeRecorder& recorder,
         state.record_edits(recorder);
         state.tiles_changed = false;
     }
+    state.record_bodies(recorder, true);
+    if (!replay)
+    {
+        state.record_openings(recorder);
+    }
 }
 
 void
-GpuWater::record_substep(ComputeRecorder& recorder)
+GpuWater::record_substep(ComputeRecorder& recorder,
+                         bool first)
 {
     State& state = *m_state;
     const std::uint32_t tiles = state.active_count();
+    if (!first)
+    {
+        state.record_bodies(recorder, false);
+    }
     for (std::uint32_t update = 0; update < state.updates && tiles > 0; ++update)
     {
         {
@@ -2256,6 +2755,11 @@ GpuWater::record_end(ComputeRecorder& recorder)
     recorder.barrier({.memory_barriers = std::span{&COMPUTE_TO_TRANSFER, 1}});
     const std::array regions{BufferCopyRegion{.size = std::uint64_t{state.slot_count()} * sizeof(GpuWaterSummary)}};
     recorder.copy_buffer(state.summaries->handle(), state.readback.buffer().handle(), regions);
+    if (!state.body_data.empty())
+    {
+        const std::array results{BufferCopyRegion{.size = state.body_data.size() * sizeof(GpuWaterBodyResult)}};
+        recorder.copy_buffer(state.body_results.buffer().handle(), state.body_readback.buffer().handle(), results);
+    }
     recorder.barrier({.memory_barriers = std::span{&TRANSFER_TO_HOST, 1}});
 }
 
@@ -2267,7 +2771,14 @@ GpuWater::accept_step() -> bool
     state.readback.buffer().invalidate_mapped_range();
     std::memcpy(state.read.data(), state.readback.bytes().data(), state.read.size() * sizeof(GpuWaterSummary));
 
-    // The tiles' figures together.
+    state.body_read.resize(state.body_data.size());
+    if (!state.body_read.empty())
+    {
+        state.body_readback.buffer().invalidate_mapped_range();
+        std::memcpy(state.body_read.data(), state.body_readback.bytes().data(), state.body_read.size() * sizeof(GpuWaterBodyResult));
+    }
+
+    // The tiles' figures together, and the bodies'.
     WaterStatistics figures{.step = state.steps + 1,
                             .active_tiles = state.active_count(),
                             .minimum_surface = std::numeric_limits<float>::infinity(),
@@ -2309,6 +2820,11 @@ GpuWater::accept_step() -> bool
         first_rate = std::isfinite(summary.first_rate) ? std::max(first_rate, summary.first_rate) : std::numeric_limits<float>::infinity();
         finite_rates = finite_rates && std::isfinite(summary.maximum_rate);
         maximum_rate = std::isfinite(summary.maximum_rate) ? std::max(maximum_rate, summary.maximum_rate) : maximum_rate;
+    }
+    for (const GpuWaterBodyResult& body : state.body_read)
+    {
+        figures.bodies += body.volume > 0.0F ? 1U : 0U;
+        figures.displaced_volume += static_cast<double>(body.volume);
     }
     if (figures.wet_cells == 0)
     {
@@ -2354,9 +2870,30 @@ GpuWater::complete_step()
     State& state = *m_state;
     state.start = state.source;
     state.volume = state.statistics.volume;
+
+    // What the water does to the bodies: for those that sleep, and for the application.
+    state.loads.clear();
+    std::vector<WaterBodyState> bodies;
+    for (std::size_t index = 0; index < state.body_read.size(); ++index)
+    {
+        const GpuWaterBodyResult& result = state.body_read[index];
+        state.loads.push_back({.slot = state.body_data[index].slot, .body = state.body_handles[index], .force = result.force, .torque = result.torque});
+        if (result.volume > 0.0F)
+        {
+            bodies.push_back({.body = state.body_handles[index],
+                              .submerged_volume = result.volume,
+                              .submerged_share = result.share,
+                              .surface = result.surface,
+                              .water_velocity = result.velocity,
+                              .force = result.force,
+                              .torque = result.torque,
+                              .added_mass = result.added_mass});
+        }
+    }
     const std::scoped_lock lock{state.mutex};
     state.steps = state.statistics.step;
     state.published = state.statistics;
+    state.published_bodies = std::move(bodies);
 }
 
 // ===================================================================================================== Water
@@ -2440,6 +2977,12 @@ auto
 Water::statistics() const -> WaterStatistics
 {
     return m_water->statistics();
+}
+
+auto
+Water::bodies() const -> std::vector<WaterBodyState>
+{
+    return m_water->bodies();
 }
 
 auto

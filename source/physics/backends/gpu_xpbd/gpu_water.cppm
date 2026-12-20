@@ -11,12 +11,14 @@
 /// water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {64, -5}, .second = {64, 5}, .level = 1.5F});
 /// // The world's static and kinematic colliders stand in it: rocks, piers, gates, fences (their bodies' layers:
 /// // WaterDescription::obstacle_layers). Its terrain becomes the bed: set_bathymetry(bake_bathymetry(*world, {...})).
+/// // Its dynamic bodies float or sink in it by their density, push it aside and drift with it (WaterDescription::coupling).
 /// world->step(1.0F / 60.0F);            // the water moves with the world
 /// const WaterStatistics now = water->statistics();
 /// @endcode
 export module gfx.physics.gpu_xpbd:water;
 
 import std;
+import gfx.core.math;
 import gfx.physics.enums;
 import gfx.physics.handles;
 
@@ -111,6 +113,19 @@ struct WaterBoundaryDescription
     float weir_coefficient = WATER_WEIR_COEFFICIENT; ///< WEIR: C in C √g H^(3/2), H the head above the crest.
 };
 
+/// @brief What the world's dynamic bodies and the water do to each other. Their colliders' spheres, capsules, cylinders, cones,
+///        boxes, hulls and compounds of them count, each by its own volume.
+struct WaterCoupling
+{
+    LayerMask layers = ALL_LAYERS;  ///< The colliders of these layers (a category in it) are in the water; none: no body is.
+    float density = WATER_DENSITY;  ///< The water's, in kg/m³: a body lighter than its volume of it floats.
+    float buoyancy = 1.0F;          ///< Scales what lifts a body,
+    float drag = 1.0F;              ///< what slows it down in the water (and carries it with a current),
+    float added_mass = 1.0F;        ///< and the mass of the water that moves with it.
+    float damping = WATER_BOB_DAMPING; ///< How soon what floats stops bobbing and rolling, beside the waves it makes: a share of the
+                                    ///< damping at which it would no longer swing.
+};
+
 /// @brief What create_water() makes.
 struct WaterDescription
 {
@@ -131,7 +146,8 @@ struct WaterDescription
                                                   ///< bake_bathymetry().
     float obstacle_clearance = 0.1F;              ///< Meters under an obstacle's underside up to which it stands on the bed (and
                                                   ///< water passes beside it only).
-    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 110 KiB
+    WaterCoupling coupling{};                     ///< The dynamic bodies in the water.
+    std::uint32_t maximum_tiles = 1024;           ///< Tiles the water holds at most (its memory, allocated once: about 125 KiB
                                                   ///< each; WATER_MAXIMUM_TILES at most).
     float bed = 0.0F;                             ///< The bed's height where no bathymetry is set.
     float dry_depth = WATER_DEFAULT_DRY_DEPTH;    ///< Shallower water does not flow.
@@ -189,6 +205,8 @@ struct WaterStatistics
     std::uint32_t refused_tiles = 0;      ///< Tiles the pool had no room for (WaterDescription::maximum_tiles).
     std::uint32_t obstacles = 0;          ///< Obstacles over its tiles (a compound: each child),
     std::uint32_t obstacle_tiles = 0;     ///< and the tiles with one over them.
+    std::uint32_t bodies = 0;             ///< Dynamic bodies in it,
+    double displaced_volume = 0.0;        ///< and their volume under its surface.
     std::uint32_t clamped_cells = 0;      ///< Cells that would have given more water than they had (their depth set to zero adds
                                           ///< water: 0 while the CFL number stays under one half).
     std::uint32_t non_finite_cells = 0;   ///< Cells whose state is not a number (0, or the simulation failed).
@@ -205,6 +223,8 @@ struct WaterTileContents
     std::uint32_t cells_z = 0;       ///< and z (the others, beyond the domain's high edges, are dry).
     std::vector<float> beds{};       ///< The bed's heights.
     std::vector<float> floors{};     ///< What the water stands on: the bed, raised by the obstacles on it.
+    std::vector<float> displacements{}; ///< What the dynamic bodies in the water take of its height over them (between the floor and
+                                     ///< the depth's water: the surface is at floor + displacement + depth).
     std::vector<float> open_x{};     ///< The share of the cells' width open to water running along x (posts, gates, undersides
     std::vector<float> open_z{};     ///< of bridges in the water), and along z.
     std::vector<float> depths{};     ///< The water's depths.
@@ -212,6 +232,21 @@ struct WaterTileContents
     std::vector<float> momenta_z{};  ///< Depth times velocity along z.
 
     constexpr bool operator==(const WaterTileContents&) const = default;
+};
+
+/// @brief A dynamic body in the water, as the last completed step's last substep found it.
+struct WaterBodyState
+{
+    RigidBodyHandle body{};         ///< Which.
+    float submerged_volume = 0.0F;  ///< Its volume under the surface, in m³,
+    float submerged_share = 0.0F;   ///< and as a share of its whole.
+    float surface = 0.0F;           ///< The height of the surface around it, at its center of mass.
+    WaterPoint water_velocity{};    ///< The water's velocity around it.
+    Vector3 force{};                ///< What lifts it and drags it, in N,
+    Vector3 torque{};               ///< and turns it about its center of mass, in N m.
+    float added_mass = 0.0F;        ///< The mass of the water moving with it, in kg.
+
+    constexpr bool operator==(const WaterBodyState&) const = default;
 };
 
 /// @brief A water of a GPU world (create_water()): it moves inside the world's steps, and stops existing when destroyed.
@@ -275,6 +310,9 @@ public:
 
     /// @brief The last completed step's figures.
     [[nodiscard]] auto statistics() const -> WaterStatistics;
+
+    /// @brief The dynamic bodies in the water after the last completed step, in the order of their slots in the world.
+    [[nodiscard]] auto bodies() const -> std::vector<WaterBodyState>;
 
     /// @brief Every active tile's cells, read back from the GPU (waits for it: to save a water, to test or inspect it — not
     ///        every frame). Call between steps.

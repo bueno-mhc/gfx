@@ -936,8 +936,24 @@ inline constexpr float WATER_OBSTACLE_FREEBOARD = 0.5F;
 /// @brief The density of fresh water, in kg/m³.
 inline constexpr float WATER_DENSITY = 1000.0F;
 
+/// @brief The speed, in m/s, below which a body's drag in water falls no more: what floats comes to rest.
+inline constexpr float WATER_SLOW_DRAG_SPEED = 0.1F;
+
+/// @brief How much of the critical damping the bobbing and rolling of what floats has by default, beside the waves it makes.
+inline constexpr float WATER_BOB_DAMPING = 0.2F;
+
+/// @brief How far, in meters, a body may stray in a step from where its velocity takes it: the cells around it that much
+///        farther still give it its place in the water.
+inline constexpr float WATER_BODY_MARGIN = 0.25F;
+
+/// @brief The change of the acceleration water gives a sleeping body, in m/s², that wakes it (half a centimeter of water for a
+///        body a quarter of a meter deep in it),
+inline constexpr float WATER_WAKE_ACCELERATION = 0.2F;
+/// @brief and of the angular acceleration, in rad/s².
+inline constexpr float WATER_WAKE_ANGULAR_ACCELERATION = 0.5F;
+
 /// @brief Bindless storage buffers a water needs free in its device's table.
-inline constexpr std::uint32_t WATER_STORAGE_BUFFERS = 24;
+inline constexpr std::uint32_t WATER_STORAGE_BUFFERS = 32;
 
 } // namespace gfx::physics
 

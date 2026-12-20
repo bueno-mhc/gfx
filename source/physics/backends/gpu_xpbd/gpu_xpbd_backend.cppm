@@ -464,11 +464,19 @@ private:
     void step_water_alone(std::uint32_t substeps,
                           WorldSnapshot& pending);
 
-    /// Begins the step of every water: its edits, its tiles (finer around the moving bodies in it), its updates.
     /// The convex pieces of the static and kinematic colliders, for the waters (the static ones when a collider changed).
     void update_water_obstacles(const WorldSnapshot& pending);
 
-    void begin_waters(const WorldSnapshot& pending,
+    /// The dynamic bodies and the convex pieces of their colliders, for the waters (the pieces when a collider changed).
+    void update_water_bodies(const WorldSnapshot& pending);
+
+    /// Wakes the sleeping bodies of m_water_wakes: their patches join the step's.
+    /// @return Whether there was one.
+    auto wake_in_water(WorldSnapshot& pending) -> bool;
+
+    /// Begins the step of every water: its edits, its tiles (finer around the moving bodies in it), the bodies in it (waking
+    /// those whose water changed), its updates.
+    void begin_waters(WorldSnapshot& pending,
                       float seconds,
                       std::uint32_t substeps);
 
@@ -611,6 +619,11 @@ private:
     std::vector<WaterObstacle> m_water_obstacles{};    ///< What stands in them: the static pieces, then the kinematic ones.
     std::size_t m_static_water_obstacles = 0;
     bool m_water_obstacles_dirty = true;               ///< A collider changed since the static ones were listed.
+    std::vector<WaterBody> m_water_bodies{};           ///< The dynamic bodies with convex pieces, in slot order,
+    std::vector<WaterPiece> m_water_pieces{};          ///< and these.
+    std::vector<std::uint32_t> m_water_wakes{};        ///< Slots of sleeping bodies the waters wake.
+    GpuArray m_water_forces{"water forces", sizeof(GpuVector)}; ///< What the waters do to each body in a substep.
+    GpuArray m_water_torques{"water torques", sizeof(GpuVector)};
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};

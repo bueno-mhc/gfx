@@ -1,0 +1,674 @@
+#version 460
+// What the water does to the world's dynamic bodies (docs/water-design.md A8), before each substep: an invocation per body.
+//   1. The surface around it: a plane through the water beside its footprint (sixteen places, each the first outward that no
+//      body covers), so that what it pushes up under itself is not taken for the water it floats on.
+//   2. Its volume under that plane and that volume's center, piece by piece: the pieces' facets clipped by the plane, the
+//      tetrahedra from a point of it summed (a sphere: its cap). The water lifts it there by the weight of what it displaces
+//      (what rights it when it leans), across the plane: down a slope of it too. (On a sphere all of that passes through its
+//      center: it does not turn it.)
+//   3. Its drag, facet by facet: half the density, the piece's coefficient, the facet's area seen along its motion through
+//      the water and the square of that motion; a slow linear part, so that it comes to rest; and what keeps its bobbing
+//      stable. The whole is divided by one plus what it would change in the substep: it slows a body down, it never turns it
+//      around, however light it is.
+//   4. The water that moves with it (added mass): the body answers every force as if it were heavier by it.
+// The sum goes to the body's water force and torque, which xpbd_integrate.comp adds to the others; the drag's rate and the
+// velocity it pulls the water toward go to the pieces' states, for the cells (water_bodies.comp).
+//   mode 0 SURFACE; mode 1 LEVEL: the pieces' states only, in water at push.level (before an area is filled to it).
+#extension GL_GOOGLE_include_directive : require
+#define GPU_XPBD_LOCAL_SIZE 64
+#include "water.glsl"
+#define GPU_XPBD_SOLVER_PUSH
+#include "step.glsl"
+#include "water_lookup.glsl"
+#include "water_bodies.glsl"
+#undef PARAMETERS
+#define STEP gpu_parameters[WATER.step_parameters].parameters
+
+const uint LEVEL = 1U;
+
+// ===================================================================================================== the water around a body
+
+const uint PLACES = 16U;        // around a footprint: four along each side,
+const float FIRST_PLACE = 2.0;  // the first this many cells away from it,
+const uint PLACES_OUTWARD = 8U; // then a cell further each, this many;
+const uint INNER_PLACES = 3U;   // inside it, as many along each side.
+const float STEEPEST = 1.0;     // slope of the plane through the surface
+
+// The water between the centers of the cells around a place: how much of the weights is water, its surface, its velocity.
+struct NearWater
+{
+    float weight;
+    float surface;
+    vec2 velocity;
+};
+
+NearWater water_near(TilePlace place, bool uncovered)
+{
+    const vec2 from = clamp(place.at - 0.5, vec2(0.0), vec2(place.cells - 1U));
+    const uvec2 low = uvec2(from);
+    const uvec2 high = min(low + 1U, place.cells - 1U);
+    const vec2 part = from - vec2(low);
+    NearWater near = NearWater(0.0, 0.0, vec2(0.0));
+    float rise = 0.0;
+    for (uint corner = 0U; corner < 4U; ++corner)
+    {
+        const bool high_x = (corner & 1U) != 0U;
+        const bool high_z = (corner & 2U) != 0U;
+        const float weight = (high_x ? part.x : 1.0 - part.x) * (high_z ? part.y : 1.0 - part.y);
+        const uint value = value_index((high_x ? high.x : low.x) + HALO_CELLS, (high_z ? high.y : low.y) + HALO_CELLS);
+        const float depth = gpu_floats[push.source].values[state_word(place.slot, DEPTH, value)];
+        const float displaced = gpu_floats[WATER.fields].values[field_word(place.slot, DISPLACEMENT, value)];
+        if (weight <= 0.0 || depth <= film_depth(WATER.dry_depth) || (uncovered && displaced > 0.0))
+        {
+            continue;
+        }
+        const vec2 momentum = vec2(gpu_floats[push.source].values[state_word(place.slot, MOMENTUM_X, value)],
+                                   gpu_floats[push.source].values[state_word(place.slot, MOMENTUM_Z, value)]);
+        precise const float bed = gpu_floats[WATER.fields].values[field_word(place.slot, SOLID_BED, value)] + displaced;
+        precise const float surface = bed + depth;
+        if (near.weight == 0.0)
+        {
+            near.surface = surface;
+        }
+        near.weight += weight;
+        rise += weight * (surface - near.surface);
+        near.velocity += weight * water_velocity(depth, momentum, WATER.dry_depth);
+    }
+    if (near.weight > 0.0)
+    {
+        near.surface += rise / near.weight;
+        near.velocity /= near.weight;
+    }
+    return near;
+}
+
+// The footprint of a body: a rectangle along an axis.
+struct Footprint
+{
+    vec2 center;
+    vec2 axis;
+    vec2 half_size;
+};
+
+// The surface around a footprint as a plane, the water's velocity there.
+struct Surface
+{
+    bool found;
+    float height; // at the footprint's center
+    vec2 slope;
+    vec2 velocity;
+};
+
+// The first water outward from a footprint's edge that no body covers: none beyond ground or a closed cell.
+NearWater water_outward(vec2 edge, vec2 outward, float cell_size, out vec2 at)
+{
+    at = edge;
+    for (uint place = 0U; place < PLACES_OUTWARD; ++place)
+    {
+        at = edge + (FIRST_PLACE + float(place)) * cell_size * outward;
+        const TilePlace found = find_tile(at);
+        if (!found.found)
+        {
+            break;
+        }
+        const uint value = cell_value(found);
+        const uint shares = gpu_words[WATER.fields].words[field_word(found.slot, OPEN_SHARE, value)];
+        if (gpu_floats[push.source].values[state_word(found.slot, DEPTH, value)] <= film_depth(WATER.dry_depth) || (shares & 0xFFFFU) == 0U ||
+            (shares >> 16U) == 0U)
+        {
+            break;
+        }
+        if (gpu_floats[WATER.fields].values[field_word(found.slot, DISPLACEMENT, value)] <= 0.0)
+        {
+            return water_near(found, true);
+        }
+    }
+    return NearWater(0.0, 0.0, vec2(0.0));
+}
+
+Surface surface_around(Footprint footprint, float cell_size, float open_level)
+{
+    const vec2 across = across_of(footprint.axis);
+
+    // Beside it.
+    vec4 beside[PLACES]; // the place from the footprint's center, the surface above the first one's, the weight
+    float first_surface = 0.0;
+    float weights = 0.0;
+    vec2 mean_place = vec2(0.0);
+    float mean_rise = 0.0;
+    vec2 outer_velocity = vec2(0.0);
+    for (uint index = 0U; index < PLACES; ++index)
+    {
+        const uint side = index / 4U;
+        const float along = (float(index % 4U) + 0.5) / 4.0 * 2.0 - 1.0;
+        const float sign_outward = (side & 1U) == 0U ? -1.0 : 1.0;
+        const bool along_axis = side < 2U; // which way is outward
+        const vec2 outward = sign_outward * (along_axis ? footprint.axis : across);
+        const vec2 edge = along_axis ? footprint.half_size.x * outward + along * footprint.half_size.y * across
+                                     : footprint.half_size.y * outward + along * footprint.half_size.x * footprint.axis;
+        vec2 at;
+        const NearWater near = water_outward(footprint.center + edge, outward, cell_size, at);
+        if (near.weight > 0.0 && weights == 0.0)
+        {
+            first_surface = near.surface;
+        }
+        const vec4 found = vec4(at - footprint.center, near.surface - first_surface, near.weight);
+        beside[index] = found;
+        weights += found.w;
+        mean_place += found.w * found.xy;
+        mean_rise += found.w * found.z;
+        outer_velocity += found.w * near.velocity;
+    }
+
+    // Under it.
+    float inner_weights = 0.0;
+    float inner_surface = 0.0;
+    vec2 inner_velocity = vec2(0.0);
+    for (uint index = 0U; index < INNER_PLACES * INNER_PLACES; ++index)
+    {
+        const vec2 part = (vec2(index % INNER_PLACES, index / INNER_PLACES) + 0.5) / float(INNER_PLACES) * 2.0 - 1.0;
+        const TilePlace place = find_tile(footprint.center + part.x * footprint.half_size.x * footprint.axis + part.y * footprint.half_size.y * across);
+        if (place.found)
+        {
+            const NearWater near = water_near(place, false);
+            inner_weights += near.weight;
+            inner_surface += near.weight * near.surface;
+            inner_velocity += near.weight * near.velocity;
+        }
+    }
+
+    Surface surface = Surface(false, 0.0, vec2(0.0), vec2(0.0));
+    surface.velocity = inner_weights > 0.0 ? inner_velocity / inner_weights : (weights > 0.0 ? outer_velocity / weights : vec2(0.0));
+    if (weights <= 0.0)
+    {
+        // Bodies all around, or no room beside it: the open water's, where it lies in water.
+        surface.found = inner_weights > 0.0;
+        surface.height = inner_weights > 0.0 ? inner_surface / inner_weights : 0.0;
+        surface.height = open_level > NO_LEVEL ? min(surface.height, open_level) : surface.height;
+        return surface;
+    }
+
+    // The plane nearest to the places' surfaces (least squares; flat where they all lie on one side, and over level water).
+    mean_place /= weights;
+    mean_rise /= weights;
+    vec3 spread = vec3(0.0); // xx, xz, zz
+    vec2 climb = vec2(0.0);
+    for (uint index = 0U; index < PLACES; ++index)
+    {
+        const vec4 found = beside[index];
+        const vec2 from_mean = found.xy - mean_place;
+        spread += found.w * vec3(from_mean.x * from_mean.x, from_mean.x * from_mean.y, from_mean.y * from_mean.y);
+        climb += found.w * (found.z - mean_rise) * from_mean;
+    }
+    const float least_spread = 0.01 * weights * (dot(footprint.half_size, footprint.half_size) + cell_size * cell_size);
+    spread.x += least_spread;
+    spread.z += least_spread;
+    const float spread_determinant = spread.x * spread.z - spread.y * spread.y;
+    vec2 slope = vec2(spread.z * climb.x - spread.y * climb.y, spread.x * climb.y - spread.y * climb.x) / spread_determinant;
+    const float steep = length(slope);
+    slope = steep > STEEPEST ? slope * (STEEPEST / steep) : slope;
+    surface.found = true;
+    surface.slope = slope;
+    surface.height = first_surface + (mean_rise - dot(slope, mean_place));
+    return surface;
+}
+
+// ===================================================================================================== a piece's facets
+
+const uint ROUND_SEGMENTS = 16U; // around an axis,
+const uint CAP_RINGS = 4U;       // and from a capsule's side to its end
+
+// The rings of a round shape's profile: a radius and a height each.
+uint profile_rings(uint kind)
+{
+    return kind == SHAPE_CAPSULE ? 2U * (CAP_RINGS + 1U) : (kind == SHAPE_CYLINDER ? 4U : 3U);
+}
+
+vec2 profile_ring(ConvexShape shape, uint ring)
+{
+    const float half_height = shape.size.x;
+    if (shape.kind == SHAPE_CAPSULE)
+    {
+        const bool upper = ring > CAP_RINGS;
+        const float turned = float(upper ? ring - (CAP_RINGS + 1U) : ring) / float(CAP_RINGS) * 0.5 * 3.14159265;
+        return upper ? vec2(shape.margin * cos(turned), half_height + shape.margin * sin(turned))
+                     : vec2(shape.margin * sin(turned), -half_height - shape.margin * cos(turned));
+    }
+    if (shape.kind == SHAPE_CYLINDER)
+    {
+        return vec2(ring == 0U || ring == 3U ? 0.0 : shape.size.y, ring < 2U ? -half_height : half_height);
+    }
+    return vec2(ring == 1U ? shape.size.y : 0.0, ring < 2U ? -half_height : half_height); // a cone: its apex up
+}
+
+vec3 profile_point(vec2 ring, uint segment)
+{
+    const float angle = float(segment % ROUND_SEGMENTS) / float(ROUND_SEGMENTS) * 2.0 * 3.14159265;
+    return vec3(ring.x * cos(angle), ring.y, ring.x * sin(angle));
+}
+
+// Goes through a shape's facets as triangles, all wound the same way (the cursor starts at 0, 0): false after the last one.
+bool next_facet(ConvexShape shape, inout uvec2 cursor, out vec3 a, out vec3 b, out vec3 c)
+{
+    a = vec3(0.0);
+    b = vec3(0.0);
+    c = vec3(0.0);
+    if (shape.kind == SHAPE_HULL)
+    {
+        // A fan over each face, moved out by the hull's radius.
+        if (cursor.x >= shape.face_count)
+        {
+            return false;
+        }
+        const uint face = 2U * (shape.first_face + cursor.x);
+        const uvec2 corners = gpu_word_vectors[hull_faces].values[face + 1U].xy; // the first, how many
+        const vec3 outward = gpu_vectors[hull_faces].values[face].xyz * shape.margin;
+        a = gpu_vectors[table_vertices].values[shape.first_vertex + gpu_words[hull_indices].words[corners.x]].xyz + outward;
+        b = gpu_vectors[table_vertices].values[shape.first_vertex + gpu_words[hull_indices].words[corners.x + cursor.y + 1U]].xyz + outward;
+        c = gpu_vectors[table_vertices].values[shape.first_vertex + gpu_words[hull_indices].words[corners.x + cursor.y + 2U]].xyz + outward;
+        cursor = cursor.y + 3U < corners.y ? uvec2(cursor.x, cursor.y + 1U) : uvec2(cursor.x + 1U, 0U);
+        return true;
+    }
+    const uint index = cursor.x;
+    ++cursor.x;
+    if (shape.kind == SHAPE_BOX)
+    {
+        if (index >= 12U)
+        {
+            return false;
+        }
+        const uint axis = index / 4U;
+        const float side = (index & 2U) == 0U ? -1.0 : 1.0;
+        const vec3 size = shape.size + shape.margin;
+        const vec3 normal = side * vec3(axis == 0U ? size.x : 0.0, axis == 1U ? size.y : 0.0, axis == 2U ? size.z : 0.0);
+        const vec3 first = vec3(axis == 2U ? size.x : 0.0, axis == 0U ? size.y : 0.0, axis == 1U ? size.z : 0.0);
+        const vec3 second = side * vec3(axis == 1U ? size.x : 0.0, axis == 2U ? size.y : 0.0, axis == 0U ? size.z : 0.0);
+        a = normal - first - second;
+        b = (index & 1U) == 0U ? normal + first - second : normal + first + second;
+        c = (index & 1U) == 0U ? normal + first + second : normal - first + second;
+        return true;
+    }
+    // A round one: bands between the rings of its profile, two triangles a segment.
+    const uint band = index / (2U * ROUND_SEGMENTS);
+    if (band + 1U >= profile_rings(shape.kind))
+    {
+        return false;
+    }
+    const uint segment = (index / 2U) % ROUND_SEGMENTS;
+    const vec2 lower = profile_ring(shape, band);
+    const vec2 upper = profile_ring(shape, band + 1U);
+    a = profile_point(lower, segment);
+    b = (index & 1U) == 0U ? profile_point(upper, segment) : profile_point(upper, segment + 1U);
+    c = (index & 1U) == 0U ? profile_point(upper, segment + 1U) : profile_point(lower, segment + 1U);
+    return true;
+}
+
+// How far a piece reaches from its position along a direction of the world.
+float reach_along(ConvexShape shape, Pose pose, vec3 direction)
+{
+    const vec3 d = rotate_vector(conjugate_rotation(pose.orientation), direction);
+    const float half_height = shape.size.x;
+    if (shape.kind == SHAPE_SPHERE)
+    {
+        return shape.margin;
+    }
+    if (shape.kind == SHAPE_CAPSULE)
+    {
+        return abs(d.y) * half_height + shape.margin;
+    }
+    if (shape.kind == SHAPE_CYLINDER)
+    {
+        return abs(d.y) * half_height + length(d.xz) * shape.size.y;
+    }
+    if (shape.kind == SHAPE_CONE)
+    {
+        return max(d.y * half_height, length(d.xz) * shape.size.y - d.y * half_height);
+    }
+    if (shape.kind == SHAPE_BOX)
+    {
+        return dot(abs(d), shape.size) + shape.margin;
+    }
+    float furthest = -infinity();
+    for (uint vertex = 0U; vertex < shape.vertex_count; ++vertex)
+    {
+        furthest = max(furthest, dot(gpu_vectors[table_vertices].values[shape.first_vertex + vertex].xyz, d));
+    }
+    return furthest + shape.margin;
+}
+
+// ===================================================================================================== forces
+
+vec3 body_velocity;
+vec3 body_spin;
+vec2 water_around;     // its velocity
+vec3 drag_force;       // the sums over the facets of the body: what the drag is at the substep's start,
+vec3 drag_torque;
+float drag_change;     // and (at most) how much of the motion it would take in a second;
+float piece_drag;      // over those of a piece: newtons per m/s,
+vec2 piece_velocity;   // and the velocities they act on, by that
+float inverse_mass;
+float inverse_inertia; // the sum of the principal ones
+
+// How a place (from the center of mass) moves through the water.
+vec3 relative_velocity(vec3 at)
+{
+    return body_velocity + cross(body_spin, at) - vec3(water_around.x, 0.0, water_around.y);
+}
+
+// The drag of something at a place, `area_speed` the area it shows along its motion times the speed of that.
+void add_drag(float coefficient, float area_speed, vec3 at)
+{
+    const vec3 relative = relative_velocity(at);
+    const float per_speed = 0.5 * WATER.density * coefficient * area_speed;
+    const vec3 force = -per_speed * relative;
+    drag_force += force;
+    drag_torque += cross(at, force);
+    drag_change += per_speed * (inverse_mass + dot(at, at) * inverse_inertia);
+    piece_drag += per_speed;
+    piece_velocity += per_speed * (relative.xz + water_around);
+}
+
+// The drag on a flat facet of a vector area: half of it, for the facet behind that takes the other half.
+void add_facet_drag(float coefficient, vec3 area, vec3 at)
+{
+    add_drag(coefficient, 0.5 * (abs(dot(area, relative_velocity(at))) + length(area) * WATER.slow_drag_speed), at);
+}
+
+// What holds back the rise and the roll of a piece that pierces the surface: its waterplane, the area it cuts out of it seen
+// from above, the first and the second (xx, xz, zz) moments of that about the body's center of mass. As it sinks there the
+// water lifts it more: counted at the substep's end, so that a light body's bobbing stays stable; and its bobbing is damped by
+// a share of what would stop it swinging (the mass that swings: that of the water it displaces and that which moves with
+// it). The water's cells feel nothing of this.
+void add_bobbing(float area, vec2 first, vec3 second, float volume, float added_mass)
+{
+    const float lift = WATER.gravity * WATER.buoyancy;
+    const float damping = 2.0 * WATER.bob_damping * sqrt(lift * area * volume * (1.0 + added_mass)) / area;
+    const float per_area = WATER.density * (STEP.gravity.w * lift + damping);
+    const vec3 motion = vec3(body_velocity.y, body_spin.x, body_spin.z); // a place of it rises by x - y * its z + z * its x
+    drag_force.y -= per_area * (motion.x * area - motion.y * first.y + motion.z * first.x);
+    drag_torque.x += per_area * (motion.x * first.y - motion.y * second.z + motion.z * second.y);
+    drag_torque.z -= per_area * (motion.x * first.x - motion.y * second.y + motion.z * second.x);
+    drag_change += per_area * (area * inverse_mass + (second.x + second.z) * inverse_inertia);
+}
+
+// What of a piece is under the surface.
+struct Submerged
+{
+    float volume;
+    vec3 center; // from the body's center of mass
+};
+
+// The part of a triangle under the surface (its corners' heights above it given), as a polygon of up to four corners.
+uint clip_under(vec3 a, vec3 b, vec3 c, vec3 heights, out vec3 polygon[4])
+{
+    uint count = 0U;
+    polygon[0] = a;
+    polygon[1] = b;
+    polygon[2] = c;
+    polygon[3] = c;
+    if (all(lessThanEqual(heights, vec3(0.0))))
+    {
+        return 3U;
+    }
+    for (uint corner = 0U; corner < 3U; ++corner)
+    {
+        const vec3 from = corner == 0U ? a : (corner == 1U ? b : c);
+        const vec3 to = corner == 0U ? b : (corner == 1U ? c : a);
+        const float from_height = corner == 0U ? heights.x : (corner == 1U ? heights.y : heights.z);
+        const float to_height = corner == 0U ? heights.y : (corner == 1U ? heights.z : heights.x);
+        if (from_height <= 0.0)
+        {
+            polygon[count] = from;
+            ++count;
+        }
+        if ((from_height <= 0.0) != (to_height <= 0.0))
+        {
+            polygon[count] = mix(from, to, from_height / (from_height - to_height));
+            ++count;
+        }
+    }
+    return count;
+}
+
+// A sphere's cap under a plane (its unit normal, the center's height above it), and its drag.
+Submerged submerged_sphere(WaterPiece piece, float radius, vec3 at, vec3 normal, float height)
+{
+    const float deep = clamp(radius - height, 0.0, 2.0 * radius); // of the cap
+    if (deep <= 0.0)
+    {
+        return Submerged(0.0, at);
+    }
+    const float volume = 3.14159265 / 3.0 * deep * deep * (3.0 * radius - deep);
+    const vec3 center = at - normal * (0.75 * (2.0 * radius - deep) * (2.0 * radius - deep) / (3.0 * radius - deep));
+
+    // Seen from the side: the part of its disk under the surface; from below: its widest section there.
+    const float half_chord = sqrt(max(radius * radius - height * height, 0.0));
+    const float side_area =
+        height <= -radius ? 3.14159265 * radius * radius : radius * radius * acos(clamp(height / radius, -1.0, 1.0)) - height * half_chord;
+    const float flat_area = height <= 0.0 ? 3.14159265 * radius * radius : 3.14159265 * half_chord * half_chord;
+    const vec3 relative = relative_velocity(center);
+    const vec2 shown = vec2(length(relative.xz) * side_area, relative.y * flat_area);
+    add_drag(piece.drag, length(shown) + (side_area + flat_area) * WATER.slow_drag_speed, center);
+    if (abs(height) < radius)
+    {
+        const float area = 3.14159265 * half_chord * half_chord;
+        add_bobbing(area, area * at.xz, area * vec3(at.x * at.x, at.x * at.z, at.z * at.z), volume, piece.added_mass);
+    }
+    return Submerged(volume, center);
+}
+
+// Any other piece: its facets under the plane (its height at the body's center, above it, and its slope).
+Submerged submerged_facets(WaterPiece piece, ConvexShape shape, Pose pose, float plane_height, vec2 slope)
+{
+    // The tetrahedra from a point of the plane: the facet the plane itself closes the volume with adds nothing. (A piece
+    // wholly under it: from the piece's middle.)
+    const float plane_over_piece = plane_height + dot(slope, pose.position.xz);
+    const vec3 upward = vec3(-slope.x, 1.0, -slope.y);
+    const bool under = pose.position.y + reach_along(shape, pose, upward) <= plane_over_piece;
+    const vec3 origin = under ? pose.position : vec3(pose.position.x, plane_over_piece, pose.position.z);
+    float whole = 0.0;
+    float volume = 0.0;
+    vec3 moment = vec3(0.0);
+    vec3 open_area = vec3(0.0); // the facets' under the plane together: the plane's own facet, turned around,
+    vec2 open_first = vec2(0.0); // and the moments of its upward part
+    vec3 open_second = vec3(0.0);
+    uvec2 cursor = uvec2(0U);
+    vec3 a;
+    vec3 b;
+    vec3 c;
+    while (next_facet(shape, cursor, a, b, c))
+    {
+        a = transform_point(pose, a);
+        b = transform_point(pose, b);
+        c = transform_point(pose, c);
+        whole += dot(a - pose.position, cross(b - pose.position, c - pose.position));
+        const vec3 heights = vec3(a.y, b.y, c.y) - plane_height - vec3(dot(slope, a.xz), dot(slope, b.xz), dot(slope, c.xz));
+        if (all(greaterThan(heights, vec3(0.0))))
+        {
+            continue;
+        }
+        vec3 polygon[4];
+        const uint corners = clip_under(a, b, c, heights, polygon);
+        for (uint corner = 2U; corner < corners; ++corner)
+        {
+            const vec3 second = corner == 2U ? polygon[1] : polygon[2];
+            const vec3 third = corner == 2U ? polygon[2] : polygon[3];
+            const float part = dot(polygon[0] - origin, cross(second - origin, third - origin));
+            volume += part;
+            moment += part * 0.25 * (polygon[0] + second + third + origin);
+            const vec3 area = 0.5 * cross(second - polygon[0], third - polygon[0]);
+            open_area += area;
+            const vec2 sum = polygon[0].xz + second.xz + third.xz;
+            open_first += area.y / 3.0 * sum;
+            open_second += area.y / 12.0 *
+                           vec3(polygon[0].x * polygon[0].x + second.x * second.x + third.x * third.x + sum.x * sum.x,
+                                polygon[0].x * polygon[0].z + second.x * second.z + third.x * third.z + sum.x * sum.y,
+                                polygon[0].z * polygon[0].z + second.z * second.z + third.z * third.z + sum.y * sum.y);
+            add_facet_drag(piece.drag, area, (polygon[0] + second + third) / 3.0);
+        }
+    }
+    const float share = whole != 0.0 ? clamp(volume / whole, 0.0, 1.0) : 0.0;
+    if (share <= 0.0)
+    {
+        return Submerged(0.0, pose.position);
+    }
+    const vec3 center = moment / volume;
+    if (under)
+    {
+        return Submerged(piece.volume, center);
+    }
+    const vec3 at_surface = vec3(center.x, plane_height + dot(slope, center.xz), center.z);
+    add_facet_drag(piece.drag, open_area, at_surface);
+    if (-open_area.y > 1.0e-6 * length(open_area))
+    {
+        add_bobbing(-open_area.y, -open_first, -open_second, share * piece.volume, piece.added_mass);
+    }
+    return Submerged(share * piece.volume, center);
+}
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= push.count)
+    {
+        return;
+    }
+    load_tables(WATER.shape_tables);
+    const WaterBody body = gpu_water_bodies[WATER.bodies].bodies[index];
+    const vec4 body_center = gpu_vectors[STEP.body_centers].values[body.slot];
+    const vec4 orientation = gpu_vectors[STEP.body_orientations].values[body.slot];
+
+    // Its footprint: along the one of its axes that lies flatter.
+    vec3 forward = rotate_vector(orientation, vec3(1.0, 0.0, 0.0));
+    forward = dot(forward.xz, forward.xz) < 0.25 ? rotate_vector(orientation, vec3(0.0, 0.0, 1.0)) : forward;
+    const vec2 axis = normalize(forward.xz);
+    const vec2 across = across_of(axis);
+    vec2 low = vec2(infinity());
+    vec2 high = vec2(-infinity());
+    for (uint piece_index = body.first_piece; piece_index < body.first_piece + body.piece_count; ++piece_index)
+    {
+        const WaterPiece piece = gpu_water_pieces[WATER.pieces].pieces[piece_index];
+        const ConvexShape shape = load_shape(piece.shape);
+        const Pose pose = piece_pose(piece, vec3(0.0), orientation);
+        const vec2 at = vec2(dot(pose.position.xz, axis), dot(pose.position.xz, across));
+        vec4 reach = vec4(0.0); // toward its high ends, then its low ones
+        for (uint direction = 0U; direction < 4U; ++direction)
+        {
+            const vec2 outward = (direction < 2U ? 1.0 : -1.0) * ((direction & 1U) == 0U ? axis : across);
+            reach[direction] = reach_along(shape, pose, vec3(outward.x, 0.0, outward.y));
+        }
+        const vec2 piece_low = at - reach.zw;
+        const vec2 piece_high = at + reach.xy;
+        const vec2 middle = 0.5 * (piece_low + piece_high);
+        gpu_piece_states[WATER.piece_states].states[piece_index].center = body_center.xz + middle.x * axis + middle.y * across;
+        gpu_piece_states[WATER.piece_states].states[piece_index].axis = axis;
+        gpu_piece_states[WATER.piece_states].states[piece_index].half_size = 0.5 * (piece_high - piece_low);
+        low = min(low, piece_low);
+        high = max(high, piece_high);
+    }
+    const vec2 middle = 0.5 * (low + high);
+    const Footprint footprint = Footprint(body_center.xz + middle.x * axis + middle.y * across, axis, 0.5 * (high - low));
+
+    // The surface around it.
+    const float cell_size = find_tile(footprint.center).cell_size;
+    Surface surface = Surface(true, push.level, vec2(0.0), vec2(0.0));
+    if (push.mode != LEVEL)
+    {
+        surface = surface_around(footprint, cell_size, body.level);
+    }
+    surface.height = surface.found ? surface.height : NO_LEVEL;
+
+    // What the water does to its pieces.
+    body_velocity = gpu_vectors[STEP.body_linear_velocities].values[body.slot].xyz;
+    body_spin = gpu_vectors[STEP.body_angular_velocities].values[body.slot].xyz;
+    water_around = surface.velocity;
+    drag_force = vec3(0.0);
+    drag_torque = vec3(0.0);
+    drag_change = 0.0;
+    inverse_mass = body_center.w;
+    const vec4 inverse_diagonal = gpu_vectors[STEP.body_inverse_inertias].values[2U * body.slot];
+    inverse_inertia = inverse_diagonal.x + inverse_diagonal.y + inverse_diagonal.z;
+    const float plane_height = surface.height + dot(surface.slope, body_center.xz - footprint.center) - body_center.y; // at the body's center
+    vec3 lift = vec3(0.0);
+    vec3 lift_torque = vec3(0.0);
+    float added_mass = 0.0;
+    float submerged_volume = 0.0;
+    float whole_volume = 0.0;
+    for (uint piece_index = body.first_piece; piece_index < body.first_piece + body.piece_count; ++piece_index)
+    {
+        const WaterPiece piece = gpu_water_pieces[WATER.pieces].pieces[piece_index];
+        const ConvexShape shape = load_shape(piece.shape);
+        const Pose pose = piece_pose(piece, vec3(0.0), orientation);
+        piece_drag = 0.0;
+        piece_velocity = vec2(0.0);
+        Submerged under = Submerged(0.0, pose.position);
+        if (surface.found && shape.kind == SHAPE_SPHERE)
+        {
+            const vec3 upward = vec3(-surface.slope.x, 1.0, -surface.slope.y);
+            const float steep = length(upward);
+            under = submerged_sphere(piece, shape.margin, pose.position, upward / steep,
+                                     (pose.position.y - plane_height - dot(surface.slope, pose.position.xz)) / steep);
+        }
+        else if (surface.found)
+        {
+            under = submerged_facets(piece, shape, pose, plane_height, surface.slope);
+        }
+        const vec3 lifted = WATER.density * WATER.gravity * WATER.buoyancy * under.volume * vec3(-surface.slope.x, 1.0, -surface.slope.y);
+        lift += lifted;
+        lift_torque += cross(under.center, lifted);
+        added_mass += piece.added_mass * WATER.density * under.volume;
+        submerged_volume += under.volume;
+        whole_volume += piece.volume;
+
+        // How much its columns hold of it: their scale makes that its submerged volume.
+        PieceState state = gpu_piece_states[WATER.piece_states].states[piece_index];
+        state.slope = surface.slope;
+        state.surface = surface.height + dot(surface.slope, state.center - footprint.center);
+        state.volume = under.volume;
+        state.scale = under.volume > 0.0 ? 1.0 : 0.0;
+        const uvec2 columns = uvec2(columns_along(state.half_size.x, cell_size), columns_along(state.half_size.y, cell_size));
+        if (under.volume > 0.0 && columns.x * columns.y <= 1024U)
+        {
+            const Pose placed = piece_pose(piece, body_center.xyz, orientation);
+            float held = 0.0;
+            for (uint column = 0U; column < columns.x * columns.y; ++column)
+            {
+                held += submerged_part(shape, placed, state, column_place(state, uvec2(column % columns.x, column / columns.x), columns), NO_LEVEL);
+            }
+            held *= 4.0 * state.half_size.x * state.half_size.y / float(columns.x * columns.y);
+            state.scale = held > 0.0 ? clamp(under.volume / held, 0.25, 4.0) : 1.0;
+        }
+        state.velocity = piece_drag > 0.0 ? piece_velocity / piece_drag : vec2(0.0);
+        state.rate = under.volume > 0.0 && push.mode != LEVEL ? piece_drag / (WATER.density * under.volume) : 0.0;
+        gpu_piece_states[WATER.piece_states].states[piece_index] = state;
+    }
+    if (push.mode == LEVEL)
+    {
+        return;
+    }
+
+    // The drag held to what the substep can take; the body's answer, slowed by the water moving with it.
+    const float answer = 1.0 / (1.0 + added_mass * inverse_mass);
+    const float kept = 1.0 / (1.0 + STEP.gravity.w * answer * drag_change);
+    for (uint piece_index = body.first_piece; piece_index < body.first_piece + body.piece_count; ++piece_index)
+    {
+        gpu_piece_states[WATER.piece_states].states[piece_index].rate *= kept;
+    }
+    const vec3 force = lift + kept * drag_force;
+    const vec3 torque = lift_torque + kept * drag_torque;
+    const vec3 weight = inverse_mass > 0.0 ? STEP.gravity.xyz * (inverse_diagonal.w / inverse_mass) : vec3(0.0);
+    const vec3 other_force = gpu_vectors[STEP.body_forces].values[body.slot].xyz + weight;
+    const vec3 other_torque = gpu_vectors[STEP.body_torques].values[body.slot].xyz;
+    vec3 felt_force = answer * force - (1.0 - answer) * other_force;
+    vec3 felt_torque = answer * torque - (1.0 - answer) * other_torque;
+    if (push.accumulate != 0U)
+    {
+        felt_force += gpu_vectors[STEP.water_forces].values[body.slot].xyz;
+        felt_torque += gpu_vectors[STEP.water_torques].values[body.slot].xyz;
+    }
+    gpu_vectors[STEP.water_forces].values[body.slot] = vec4(felt_force, 0.0);
+    gpu_vectors[STEP.water_torques].values[body.slot] = vec4(felt_torque, 0.0);
+    const float height = submerged_volume > 0.0 ? plane_height + body_center.y : 0.0;
+    gpu_water_body_results[WATER.body_results].results[index] =
+        BodyResult(force, submerged_volume, torque, height, surface.velocity, whole_volume > 0.0 ? submerged_volume / whole_volume : 0.0, added_mass);
+}

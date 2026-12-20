@@ -70,13 +70,15 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     }
     gfx::tests::ProfiledScene profiled = scene();
     // A water whose first fill leaves fine tiles along its edge, which the second makes useless (joined at the second step),
-    // and whose region at the other end asks for fine ones (split then, with seams between the levels); a slab in its middle.
+    // and whose region at the other end asks for fine ones (split then, with seams between the levels); a slab in its middle, a ball in it.
     const std::unique_ptr<gpu::Water> water =
         gpu::create_water(*profiled.world, {.domain = {.minimum_x = 50.0F, .size_x = 128.0F, .size_z = 32.0F}, .coarsest_level = 2, .coarsen_delay = 0.0F});
     water->set_bathymetry({.minimum_x = 50.0F, .spacing = 64.0F, .count_x = 3, .count_z = 2, .heights = {0.0F, 0.25F, 0.0F, 0.0F, 0.25F, 0.0F}});
     water->fill({.area = {{.x = 40.0F, .z = -1.0F}, {.x = 60.0F, .z = -1.0F}, {.x = 60.0F, .z = 33.0F}, {.x = 40.0F, .z = 33.0F}}, .level = 1.0F});
     water->fill({.level = 1.0F});
     profiled.colliders.push_back(profiled.bodies[profiled.bodies.size() - 2000]->add_collider({.shape = make_shape(BoxShape{.half_extents = {1.0F, 2.0F, 1.0F}})}));
+    profiled.bodies.push_back(profiled.world->create_rigid_body({.pose = {.position = {100.0F, 1.0F, 8.0F}}}));
+    profiled.colliders.push_back(profiled.bodies.back()->add_collider({.shape = make_shape(SphereShape{.radius = 0.5F}), .density = 500.0F}));
     (void)water->add_region({.area = {{.x = 170.0F, .z = 1.0F}, {.x = 172.0F, .z = 1.0F}, {.x = 172.0F, .z = 3.0F}}, .level = 0});
     const gfx::profiler::Trace trace = gfx::tests::trace_steps(profiled, 3, "GPU XPBD");
     const std::vector<std::string> framework = gfx::profiler::missing_stages(trace, gfx::tests::FRAMEWORK_STAGES);
@@ -99,8 +101,8 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     }
     EXPECT_GT(gpu_scopes, 100U);
 
-    // The step's sizes, as counters.
-    EXPECT_EQ(gfx::tests::last_counter(trace, "GPU XPBD: bodies"), gfx::tests::PROFILED_SCENE_BODIES + GPU_XPBD_COMPACT_READBACK_BODIES);
+    // The step's sizes, as counters (its bodies: the ball in the water too).
+    EXPECT_EQ(gfx::tests::last_counter(trace, "GPU XPBD: bodies"), gfx::tests::PROFILED_SCENE_BODIES + GPU_XPBD_COMPACT_READBACK_BODIES + 1);
     EXPECT_EQ(gfx::tests::last_counter(trace, "GPU XPBD: particles"), CLOTH_COLUMNS * CLOTH_COLUMNS);
     EXPECT_EQ(gfx::tests::last_counter(trace, "GPU XPBD: joints"), 3.0);
     EXPECT_GT(gfx::tests::last_counter(trace, "GPU XPBD: dispatches").value_or(0.0), 100.0);

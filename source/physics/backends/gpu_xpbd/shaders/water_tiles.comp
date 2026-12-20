@@ -83,8 +83,10 @@ void split_cell(WaterTile tile, uint slot, uint from_slot, uint coarse)
     const vec2 velocity = depth > WATER.dry_depth ? momentum / depth : vec2(0.0);
     for (uint index = 0U; index < 4U; ++index)
     {
+        // (The bodies' share of the coarse cell stays in each, until the next substep finds it again: no water moves.)
         const uvec2 inner = 2U * place + uvec2(index & 1U, index >> 1U);
         values[index] = value_index(inner.x + HALO_CELLS, inner.y + HALO_CELLS);
+        gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, values[index])] = gpu_floats[WATER.fields].values[field_word(from_slot, DISPLACEMENT, from)];
         const float side_x = (index & 1U) == 0U ? -0.25 : 0.25;
         const float side_z = (index >> 1U) == 0U ? -0.25 : 0.25;
         precise const vec3 change = side_x * slope_x + side_z * slope_z;
@@ -158,6 +160,7 @@ void join_cell(uint slot, uint command, uint cell)
     const uvec2 inner = 2U * (place % SEAM_FACES);
     precise vec3 sum = vec3(0.0);
     precise float rests = 0.0;
+    precise float displaced = 0.0;
     float depths[4] = float[4](0.0, 0.0, 0.0, 0.0);
     CellWater from[4];
     for (uint index = 0U; index < 4U; ++index)
@@ -169,12 +172,14 @@ void join_cell(uint slot, uint command, uint cell)
             from[index] = water_at(from_slot, value);
             depths[index] = gpu_floats[push.source].values[state_word(from_slot, DEPTH, value)];
             rests += depth_rest(from_slot, value);
+            displaced += gpu_floats[WATER.fields].values[field_word(from_slot, DISPLACEMENT, value)];
             sum += vec3(gpu_floats[push.source].values[state_word(from_slot, DEPTH, value)],
                         gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_X, value)],
                         gpu_floats[push.source].values[state_word(from_slot, MOMENTUM_Z, value)]);
         }
     }
     const uint value = interior_index(cell);
+    gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)] = 0.25 * displaced;
     const float bed = solid_bed(slot, value);
     const CellWater mean = mean_water(from);
     precise const float mean_depth = 0.25 * sum.x;

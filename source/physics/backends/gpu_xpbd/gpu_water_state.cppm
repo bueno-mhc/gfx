@@ -43,6 +43,47 @@ struct WaterObstacle
     LayerMask layers = LayerMask::NONE; ///< Its collider's category.
 };
 
+/// A convex piece of a dynamic body's colliders.
+struct WaterPiece
+{
+    Transform pose{};             ///< About its body's center of mass, in its frame.
+    std::uint32_t shape = 0;      ///< In the narrow phase's shape table.
+    ShapeKind kind = ShapeKind::SPHERE;
+    float volume = 0.0F;
+    float reach = 0.0F;           ///< How far it reaches from its own origin.
+    LayerMask layers = LayerMask::NONE; ///< Its collider's category.
+};
+
+/// A dynamic body that may be in the water, at the step's start.
+struct WaterBody
+{
+    RigidBodyHandle body{};
+    std::uint32_t slot = 0;        ///< In the world's arrays.
+    std::uint32_t first_piece = 0; ///< Its pieces among the world's.
+    std::uint32_t piece_count = 0;
+    float inverse_mass = 0.0F;
+    float inverse_inertia = 0.0F;  ///< The sum of the principal ones.
+    bool awake = true;
+    Vector3 center{};              ///< Of mass.
+    Quaternion orientation{};
+    Vector3 linear_velocity{};
+    Vector3 angular_velocity{};
+};
+
+/// What is around a world's waters at a step's start.
+struct WaterSurroundings
+{
+    std::span<const WaterTrigger> triggers{};   ///< Where its moving bodies go.
+    std::span<const WaterObstacle> obstacles{}; ///< What stands still or moves as told.
+    std::span<const WaterBody> bodies{};        ///< Its dynamic bodies, in slot order,
+    std::span<const WaterPiece> pieces{};       ///< and their pieces.
+    std::uint32_t shape_tables = 0;             ///< Bindless indices: the narrow phase's shape table, on the GPU when the step's passes
+                                                ///< run,
+    std::uint32_t step_parameters = 0;          ///< and the step's parameters (GpuStepParameters).
+    bool several_waters = false;                ///< The bodies' water forces are the sum of several waters' (cleared by the world before
+                                                ///< each substep's passes).
+};
+
 /// A water of a GPU world.
 class GpuWater
 {
@@ -77,6 +118,7 @@ public:
                          const WaterBoundaryDescription& boundary);
     void remove_boundary(WaterBoundaryHandle handle);
     [[nodiscard]] auto statistics() const -> WaterStatistics;
+    [[nodiscard]] auto bodies() const -> std::vector<WaterBodyState>;
     [[nodiscard]] auto read_tiles() -> std::vector<WaterTileContents>;
 
     /// The application's object is gone: the world drops the water at its next step.
@@ -92,24 +134,29 @@ public:
     /// Times its passes through @p timer.
     void set_timer(profiler::GpuTimer* timer) noexcept;
 
-    /// Takes the edits made since the last step, decides the tiles of this one (what the last left in them, @p triggers, the
-    /// @p obstacles in the water) and what the obstacles do to them, and plans the updates of its @p substeps of
-    /// @p substep_seconds each, under @p gravity (downward, positive). @p shape_tables: the bindless index of the narrow phase's
-    /// shape table, on the GPU when the step's passes run.
+    /// Takes the edits made since the last step, decides the tiles of this one (what the last left in them, what is @p around),
+    /// what the obstacles do to them and which bodies are in them, and plans the updates of its @p substeps of
+    /// @p substep_seconds each, under @p gravity (downward, positive).
     void begin_step(float substep_seconds,
                     std::uint32_t substeps,
                     float gravity,
-                    std::span<const WaterTrigger> triggers,
-                    std::span<const WaterObstacle> obstacles,
-                    std::uint32_t shape_tables);
+                    const WaterSurroundings& around);
+
+    /// The slots of the sleeping bodies whose water changed since they fell asleep (after begin_step()).
+    [[nodiscard]] auto wakes() const noexcept -> std::span<const std::uint32_t>;
+
+    /// The slots of the bodies the last completed step had in the water (a water that goes wakes them).
+    [[nodiscard]] auto coupled_bodies() const -> std::vector<std::uint32_t>;
 
     /// The uploads and the edits' passes, the summaries cleared (@p replay: the edits were made by the first attempt).
     void record_begin(ComputeRecorder& recorder,
                       bool replay,
                       std::vector<std::unique_ptr<Buffer>>& retired);
 
-    /// The water updates of a substep of the world.
-    void record_substep(ComputeRecorder& recorder);
+    /// What the water and the bodies do to each other at the start of a substep (the @p first's: recorded by record_begin()),
+    /// and the substep's water updates.
+    void record_substep(ComputeRecorder& recorder,
+                        bool first);
 
     /// The tiles' summaries and their copy into the readback buffer.
     void record_end(ComputeRecorder& recorder);

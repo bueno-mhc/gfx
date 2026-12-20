@@ -6,7 +6,9 @@
 #ifndef GPU_XPBD_WATER_GLSL
 #define GPU_XPBD_WATER_GLSL
 
+#ifndef GPU_XPBD_LOCAL_SIZE
 #define GPU_XPBD_LOCAL_SIZE 256
+#endif
 #include "common.glsl"
 
 // ===================================================================================================== constants
@@ -31,6 +33,13 @@ const uint SOLID_BED = 1U;    // the bed raised by the obstacles standing on it
 const uint DISPLACEMENT = 2U; // the submerged thickness of the bodies
 const uint OPEN_SHARE = 3U;   // a word: the shares of the width open to water running along x (low half) and along z
 const uint FIELD_PLANES = 4U;
+
+// Planes of the pushes buffer (what the bodies in a cell give its water: three per tile): per second and square meter, the
+// depth that takes their velocities, times those along x and z, and alone.
+const uint TAKEN_X = 0U;
+const uint TAKEN_Z = 1U;
+const uint TAKING_RATE = 2U;
+const uint PUSH_PLANES = 3U;
 
 // A half of OPEN_SHARE: an open cell; what a share this small is (closed).
 const uint CELL_OPEN = 0xFFFFU;
@@ -131,7 +140,21 @@ struct WaterParameters
     uint shape_tables;      // the world's shape table
     float obstacle_clearance;   // an underside no higher than this above the bed stands on it
     float minimum_open_share;   // what posts leave open at least, short of closing a cell
-    uint reserved[2];
+    uint coarsest_level;
+    uint step_parameters;   // the world's step (step.glsl: its bodies)
+    uint pushes;            // what the bodies give the water of the cells,
+    uint bodies;            // their records,
+    uint pieces;            // their convex pieces',
+    uint piece_states;      // what the substep finds of those,
+    uint body_results;      // and of the bodies;
+    uint body_lists;        // the pieces over each tile: their count by slot, then the commands, then the lists
+    uint tile_map;          // the tiles by level and place
+    uint tile_map_mask;     // (its entries less one)
+    float density;          // kg/m^3
+    float buoyancy;         // scales it
+    float slow_drag_speed;  // a body's drag falls no more below it
+    float bob_damping;      // of a floating body's bobbing, of the critical
+    uint reserved[4];
 };
 
 // GpuWaterTile in gpu_water.cpp.
@@ -230,6 +253,8 @@ layout(push_constant) uniform Push
     float level;     // a fill's surface
     float velocity_x;
     float velocity_z;
+    uint commands;   // of the first command in the bodies' lists
+    uint accumulate; // whether the bodies' forces are added to another water's
 } push;
 
 #define WATER gpu_water_parameters[push.parameters].parameters
@@ -264,6 +289,11 @@ uint field_word(uint slot, uint plane, uint value)
     return (slot * FIELD_PLANES + plane) * TILE_VALUES + value;
 }
 
+uint push_word(uint slot, uint plane, uint value)
+{
+    return (slot * PUSH_PLANES + plane) * TILE_VALUES + value;
+}
+
 uint mark_word(uint slot, uint plane, uint value)
 {
     return (slot * MARK_PLANES + plane) * TILE_VALUES + value;
@@ -290,6 +320,12 @@ vec2 center_of(ivec2 cell, float cell_size)
 {
     precise const vec2 center = vec2(WATER.minimum_x, WATER.minimum_z) + (vec2(cell) + 0.5) * cell_size;
     return center;
+}
+
+// The cell of a level a ghost cell beyond the domain's edge mirrors (others: themselves).
+int mirrored(int cell, int count)
+{
+    return cell < 0 ? -1 - cell : (cell >= count ? 2 * count - 1 - cell : cell);
 }
 
 // Whether a point is inside a polygon (count corners from points[first]; none: everywhere): crossings of a ray toward +x.

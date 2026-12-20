@@ -2521,6 +2521,16 @@ Original hard requirements (from the user's initial specification):
   tiles or none: 10 L lost in a step); a kinematic obstacle's level = the cells nothing raises (`open_surface`), else it feeds on
   itself; `falls`: no reconstruction across a brink above the lower surface (held back 1/5 of a fall). The
   narrow phase's tests cover the shared table too.
+- **Water W5 as built (2026-12-20)** — docs/water-design.md §E "W5 as built" (11 decisions, 2 diagrams). Dynamic bodies of
+  `WaterDescription::coupling` (`WaterCoupling` {layers, density, buoyancy, drag, added_mass, damping}) float: each substep
+  water_couple.comp (a body each: plane through the surface at 16 places around it, submerged volume exact by clipped facets,
+  lift, drag, added mass, waterplane damping) → water_bodies.comp (a tile each: DISPLACEMENT, what they drag) → **water_pressure.comp**
+  (what the surface over a body stands above its plane pushes back; without it a raft in a basin bobbed ever higher) →
+  xpbd_integrate → water_update. `Water::bodies()` → WaterBodyState, statistics bodies / displaced_volume, displacements in
+  read_tiles(). CPU lists of pieces per tile; sleeping bodies wake when their load changes (> 0.2 m/s², 0.5 rad/s²). Facts: the
+  waves' push is kept only against a body's way through the water (else a crate stayed slower than its river); drag divided by
+  1 + its change in the substep; `WATER_STORAGE_BUFFERS` 32. Mutation runs (scratchpad, about 100 s each): a mutation that is
+  equivalent in exact arithmetic (a ball's lift through its own center) showed a redundant special case: removed.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3153,11 +3163,14 @@ starts the next; decisions and deviations go to the design doc's §E "Wx as buil
 the well-balanced finite-volume scheme, the CFL plan and replays, statistics) committed**; **W2 (regions: rivers with flow maps,
 lakes; boundaries: inflows, outlets, sponges, weirs) committed**; **W3 (the quadtree of tiles: activated, split, joined and dropped
 from what each step leaves, seams that keep the water to rounding) committed**; **W4 (what stands in the water: rocks, piers, walls,
-gates, posts, decks, baked ground) committed** |
+gates, posts, decks, baked ground) committed**; **W5 (bodies in the water: lift, drag, added mass, waves that push back, the room
+they take of the cells, sleep) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 79 water tests (W4: + 28; in the worktree Debug 1374/1374 (514 s), Release
+Test count at last report: the main checkout's 2173 + 105 water tests (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
+1399/1400 (573 s): ProfilerOverheadTest's counter budget missed once under the full load (92 ns > 80), 3/3 alone; 2026-12-20).
+Before: 2173 + 79 (W4: + 28; in the worktree Debug 1374/1374 (514 s), Release
 1374/1374 (475 s); 2026-12-20). Before: 2173 + 51 (W3: + 16; in the worktree Debug 1346/1346 (353 s), Release
 1346/1346 (321 s); 2026-12-20). Before: 2173 + 35 (W2: + 14; in the worktree Debug 1330/1330, Release 1330/1330; 2026-12-19). Before: 2173 + 21 water tests (W1; run in the worktree `.claude/worktrees/water`, which
 builds without UI, assets and animation: Debug 1316/1316 (498 s), Release 1315/1316: GlfwEventsTest.KeysCarryThePhysicalKey… read

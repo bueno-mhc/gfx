@@ -631,8 +631,8 @@ TEST_P(GpuXpbdWaterTest, DomainsMayEndInsideTheirTiles)
 
 TEST_P(GpuXpbdWaterTest, BodiesMoveAsWithoutIt)
 {
-    // A box falls onto a floor in two worlds, one holding a water running beside it: the same bits; the water's passes are
-    // timed as a phase of their own.
+    // A box falls onto a floor in two worlds, one holding a water running over it that no body is in: the same bits; the
+    // water's passes are timed as a phase of their own.
     std::vector<RigidBodyState> states;
     for (const bool with_water : {false, true})
     {
@@ -640,7 +640,9 @@ TEST_P(GpuXpbdWaterTest, BodiesMoveAsWithoutIt)
         std::unique_ptr<gpu::Water> water;
         if (with_water)
         {
-            water = gpu::create_water(*simulated, channel(true));
+            gpu::WaterDescription description = channel(true);
+            description.coupling.layers = LayerMask::NONE;
+            water = gpu::create_water(*simulated, description);
             water->fill({.area = reservoir(true), .level = 1.0F});
         }
         const std::unique_ptr<RigidBody> ground = simulated->create_rigid_body({.kind = BodyKind::STATIC, .pose = {.position = {.y = -0.5F}}});
@@ -654,6 +656,8 @@ TEST_P(GpuXpbdWaterTest, BodiesMoveAsWithoutIt)
         if (with_water)
         {
             EXPECT_GT(water->statistics().maximum_speed, 0.5F);
+            EXPECT_EQ(water->statistics().bodies, 0U);
+            EXPECT_TRUE(water->bodies().empty());
         }
     }
     EXPECT_EQ(states[0].pose.position, states[1].pose.position);

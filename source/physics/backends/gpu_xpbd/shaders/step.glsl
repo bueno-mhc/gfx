@@ -35,9 +35,9 @@ struct StepParameters
     uint particle_previous_velocities; // velocities at the substep's start,
     uint particles;             // what changes only with edits (GpuParticle: three vectors each),
     uint soft_bodies;           // the soft bodies' settings (GpuSoftBody: two vectors each)
+    uint water_forces;          // what the water does to the bodies in the substep (INVALID_INDEX: there is none),
+    uint water_torques;
     uint reserved_0;
-    uint reserved_1;
-    uint reserved_2;
 };
 
 // GpuBodyPatch in gpu_resources.cppm.

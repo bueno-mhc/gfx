@@ -1523,7 +1523,12 @@ GpuXpbdBackend::simulate(float seconds,
     const auto body_count = static_cast<std::uint32_t>(pending.rigid_bodies.size());
     const bool soft_bodies = std::ranges::any_of(pending.soft_bodies, [](const SoftBodyRecord& record) { return record.handle.is_valid(); });
     const std::uint32_t substeps = std::max(pending.configuration.solver.sub_steps, 1U);
-    std::erase_if(m_waters, [](const std::shared_ptr<GpuWater>& water) { return water->released(); });
+    std::erase_if(m_waters, [this](const std::shared_ptr<GpuWater>& water) {
+        // (Bodies asleep in a water that goes have nothing to float on: they wake.)
+        const bool released = water->released();
+        m_water_wakes.append_range(released ? water->coupled_bodies() : std::vector<std::uint32_t>{});
+        return released;
+    });
     if (body_count == 0 && !soft_bodies && m_particle_count == 0)
     {
         // Nothing touches (the list is the backend's to replace: replaces_contacts()).
@@ -1539,7 +1544,8 @@ GpuXpbdBackend::simulate(float seconds,
 
     // RESTING_STEPS: a world at rest — nothing moved in the last step, no edit since, no particle, no trigger — steps
     // without the GPU: every body stays asleep, every pair is carried over, no event (what a step on the GPU would give).
-    const bool edited = std::exchange(m_edited, false);
+    const bool woken = wake_in_water(pending);
+    const bool edited = std::exchange(m_edited, false) || woken;
     if (has_all(m_capabilities.optimizations, GpuOptimization::RESTING_STEPS) && m_rested && !edited && !m_layouts_dirty && m_body_count == body_count && m_feed.capacity == 0 &&
         m_particle_count == 0 && !soft_bodies && m_waters.empty() && std::ranges::none_of(m_triggers, [](const TriggerEntry& trigger) { return trigger.handle.is_valid(); }))
     {
@@ -1847,7 +1853,125 @@ append_obstacles(const GpuNarrowPhase& narrow_phase,
                          .layers = layers});
 }
 
+/// Lists the convex pieces of a dynamic body's collider, posed by @p pose about the body's center of mass.
+void
+append_pieces(const GpuNarrowPhase& narrow_phase,
+              const Shape& shape,
+              std::uint32_t index,
+              const Transform& pose,
+              LayerMask layers,
+              std::vector<WaterPiece>& pieces)
+{
+    if (const auto* compound = shape.get_if<CompoundShape>())
+    {
+        for (std::uint32_t child = 0; child < compound->children().size(); ++child)
+        {
+            const CompoundChild& piece = compound->children()[child];
+            append_pieces(narrow_phase, *piece.shape, narrow_phase.child_shape(index, child), pose * piece.pose, layers, pieces);
+        }
+        return;
+    }
+    if (shape.is_convex())
+    {
+        pieces.push_back({.pose = pose, .shape = index, .kind = shape.kind(), .volume = shape.mass_properties(1.0F).mass, .reach = reach(shape), .layers = layers});
+    }
+}
+
 } // namespace
+
+void
+GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
+{
+    if (m_water_obstacles_dirty)
+    {
+        // The pieces, body by body.
+        std::vector<std::pair<std::uint32_t, WaterPiece>> found;
+        std::vector<WaterPiece> pieces;
+        const std::size_t collider_count = std::min(m_colliders.size(), pending.colliders.size());
+        for (std::size_t collider = 0; collider < collider_count; ++collider)
+        {
+            const ColliderRecord& record = pending.colliders[collider];
+            const RigidBodyRecord* body = record.handle ? find(pending, record.body) : nullptr;
+            if (body == nullptr || body->configuration.kind != BodyKind::DYNAMIC || slot(record.body) >= m_bodies.size())
+            {
+                continue;
+            }
+            const Transform& pose = record.configuration.pose;
+            pieces.clear();
+            append_pieces(m_solver.narrow_phase(), *record.configuration.shape, m_colliders[collider].shape,
+                          {.position = pose.position - effective_mass(*body).center_of_mass, .orientation = pose.orientation}, record.configuration.filter.category, pieces);
+            for (const WaterPiece& piece : pieces)
+            {
+                found.emplace_back(slot(record.body), piece);
+            }
+        }
+        std::ranges::stable_sort(found, {}, &std::pair<std::uint32_t, WaterPiece>::first);
+        m_water_bodies.clear();
+        m_water_pieces.clear();
+        for (const auto& [body_slot, piece] : found)
+        {
+            if (m_water_bodies.empty() || m_water_bodies.back().slot != body_slot)
+            {
+                // (The middle one of its principal moments: that of a long body's swing, not of its roll.)
+                const RigidBodyRecord& record = pending.rigid_bodies[body_slot];
+                const MassProperties mass = effective_mass(record);
+                const Vector3 moments = principal_axes(mass.inertia).moments;
+                const float middle = std::max(std::min(moments.x, moments.y), std::min(std::max(moments.x, moments.y), moments.z));
+                m_water_bodies.push_back({.body = record.handle,
+                                          .slot = body_slot,
+                                          .first_piece = static_cast<std::uint32_t>(m_water_pieces.size()),
+                                          .inverse_mass = mass.mass > 0.0F ? 1.0F / mass.mass : 0.0F,
+                                          .inverse_inertia = middle > 0.0F ? 1.0F / middle : 0.0F});
+            }
+            m_water_pieces.push_back(piece);
+            ++m_water_bodies.back().piece_count;
+        }
+    }
+    for (WaterBody& body : m_water_bodies)
+    {
+        const BodyEntry& entry = m_bodies[body.slot];
+        body.awake = pending.rigid_bodies[body.slot].state.awake;
+        body.center = entry.center;
+        body.orientation = entry.orientation;
+        body.linear_velocity = entry.linear_velocity;
+        body.angular_velocity = entry.angular_velocity;
+    }
+}
+
+auto
+GpuXpbdBackend::wake_in_water(WorldSnapshot& pending) -> bool
+{
+    bool woken = false;
+    std::ranges::sort(m_water_wakes);
+    const auto [last, end] = std::ranges::unique(m_water_wakes);
+    m_water_wakes.erase(last, end);
+    for (const std::uint32_t body_slot : m_water_wakes)
+    {
+        if (body_slot >= pending.rigid_bodies.size() || body_slot >= m_bodies.size())
+        {
+            continue;
+        }
+        RigidBodyRecord& record = pending.rigid_bodies[body_slot];
+        if (!record.handle || record.configuration.kind != BodyKind::DYNAMIC || record.state.awake)
+        {
+            continue;
+        }
+        m_bodies[body_slot].woken = true;
+        const GpuBodyPatch patch = make_patch(body_slot, &record, pending);
+        keep_motion(body_slot, &record);
+        if (const auto known = std::ranges::find(m_body_patches, body_slot, &GpuBodyPatch::slot); known != m_body_patches.end())
+        {
+            *known = patch;
+        }
+        else
+        {
+            m_body_patches.push_back(patch);
+        }
+        woken = true;
+    }
+    m_water_wakes.clear();
+    return woken;
+}
 
 void
 GpuXpbdBackend::update_water_obstacles(const WorldSnapshot& pending)
@@ -1881,7 +2005,7 @@ GpuXpbdBackend::update_water_obstacles(const WorldSnapshot& pending)
 }
 
 void
-GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
+GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
                              float seconds,
                              std::uint32_t substeps)
 {
@@ -1892,7 +2016,9 @@ GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
     PROFILE_SCOPE("GPU XPBD: begin the water");
     const float gravity = -pending.configuration.gravity.y;
     const std::size_t body_count = std::min({m_body_radii.size(), pending.rigid_bodies.size(), m_bodies.size()});
+    update_water_bodies(pending);
     update_water_obstacles(pending);
+    m_parameters.reserve(m_device, sizeof(GpuStepParameters), m_retired); // (The waters name it.)
     for (const std::shared_ptr<GpuWater>& water : m_waters)
     {
         // The boxes of the bodies that may move, over the way they go: a falling one's, as it falls.
@@ -1912,8 +2038,17 @@ GpuXpbdBackend::begin_waters(const WorldSnapshot& pending,
             const Vector3 radius{m_body_radii[slot], m_body_radii[slot], m_body_radii[slot]};
             triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius, .maximum = component_maximum(entry.center, goes_to) + radius});
         }
-        water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity, triggers, m_water_obstacles, m_solver.narrow_phase().table_index());
+        water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity,
+                          {.triggers = triggers,
+                           .obstacles = m_water_obstacles,
+                           .bodies = m_water_bodies,
+                           .pieces = m_water_pieces,
+                           .shape_tables = m_solver.narrow_phase().table_index(),
+                           .step_parameters = m_parameters.index(),
+                           .several_waters = m_waters.size() > 1});
+        m_water_wakes.append_range(water->wakes());
     }
+    (void)wake_in_water(pending);
 }
 
 auto
@@ -1950,7 +2085,7 @@ GpuXpbdBackend::step_water_alone(std::uint32_t substeps,
                     water->record_begin(recorder, replay, m_retired);
                     for (std::uint32_t substep = 0; substep < substeps; ++substep)
                     {
-                        water->record_substep(recorder);
+                        water->record_substep(recorder, substep == 0);
                     }
                     water->record_end(recorder);
                 }
@@ -2076,6 +2211,11 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         {
             (void)array->reserve(m_device, recorder, body_count, kept, m_retired);
         }
+        if (!m_waters.empty())
+        {
+            (void)m_water_forces.reserve(m_device, recorder, std::max(body_count, 1U), 0, m_retired);
+            (void)m_water_torques.reserve(m_device, recorder, std::max(body_count, 1U), 0, m_retired);
+        }
         for (GpuArray& backup : m_backups)
         {
             (void)backup.reserve(m_device, recorder, body_count, kept, m_retired);
@@ -2121,7 +2261,8 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         .particle_previous_velocities = m_soft_bodies.previous_velocities().index(),
         .particles = m_soft_bodies.particles().index(),
         .soft_bodies = m_soft_bodies.soft_bodies().index(),
-        .reserved = {},
+        .water_forces = m_waters.empty() ? INVALID_BINDLESS_INDEX : m_water_forces.index(),
+        .water_torques = m_waters.empty() ? INVALID_BINDLESS_INDEX : m_water_torques.index(),
     };
     std::memcpy(m_parameters.bytes().data(), &parameters, sizeof(parameters));
     m_parameters.buffer().flush_mapped_range();
@@ -2139,6 +2280,15 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
             recorder.fill_buffer(m_forces.buffer().handle(), 0, vectors, 0);
             recorder.fill_buffer(m_torques.buffer().handle(), 0, vectors, 0);
         }
+    }
+    const auto clear_water_forces = [&] {
+        recorder.fill_buffer(m_water_forces.buffer().handle(), 0, vectors, 0);
+        recorder.fill_buffer(m_water_torques.buffer().handle(), 0, vectors, 0);
+    };
+    if (!m_waters.empty() && body_count > 0)
+    {
+        // (The bodies in no water feel none; those in one: what its last substep wrote.)
+        clear_water_forces();
     }
     const std::uint32_t parameters_index = m_parameters.index();
     const auto pass = [&recorder, parameters_index](ComputePipelineHandle pipeline, std::uint32_t count) {
@@ -2220,14 +2370,21 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         // The water moves first, over the bodies as the last substep left them.
         if (!m_waters.empty())
         {
+            // Each begins with what it and the bodies do to each other (several: their forces on a body are added).
             m_phases.mark(recorder, StepPhase::WATER);
+            if (m_waters.size() > 1 && substep > 0 && body_count > 0)
+            {
+                recorder.barrier({.memory_barriers = std::span{&COMPUTE_TO_TRANSFER, 1}});
+                clear_water_forces();
+                recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
+            }
             for (const std::shared_ptr<GpuWater>& water : m_waters)
             {
                 if (substep == 0)
                 {
                     water->record_begin(recorder, replay, m_retired);
                 }
-                water->record_substep(recorder);
+                water->record_substep(recorder, substep == 0);
             }
             m_phases.mark(recorder, StepPhase::SOLVER);
         }

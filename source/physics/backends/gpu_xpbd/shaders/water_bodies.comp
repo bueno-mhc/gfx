@@ -1,0 +1,102 @@
+#version 460
+// What the world's dynamic bodies make of the cells around them (docs/water-design.md A8), after water_couple.comp: a
+// workgroup per tile of the list (a command: the slot, its pieces' first place in the lists and their count), the tile's
+// values, ghosts included, shared by its invocations:
+//   - the submerged thickness of the bodies over the cell (DISPLACEMENT): the water flows over it as over a bed that moves,
+//     so it leaves the place a body enters, and returns behind it, none lost;
+//   - how fast the water there takes the bodies' velocities, and which (the drag they feel, given back to it).
+// Every value follows from its cell's place in the domain and the pieces' states: the same bits in a tile and in its
+// neighbors' ghosts. (A command without pieces clears what a body that is gone left.)
+//   mode 1 LEVEL: the cells of a polygon only, before they are filled (their displacement only).
+#extension GL_GOOGLE_include_directive : require
+#include "water.glsl"
+#define GPU_XPBD_SOLVER_PUSH
+#include "step.glsl"
+#include "water_bodies.glsl"
+#undef PARAMETERS
+#define STEP gpu_parameters[WATER.step_parameters].parameters
+
+const uint LEVEL = 1U;
+const uint COMMAND_WORDS = 4U; // slot, first place in the lists, count, reserved
+
+// The thickness of a piece in the water over a cell: what of its columns the cell gets.
+float piece_over(WaterPiece piece, PieceState state, vec2 center, float cell_size, float ground)
+{
+    const vec2 from = center - state.center;
+    const vec2 local = vec2(dot(from, state.axis), dot(from, across_of(state.axis)));
+    const float reach = 1.4143 * cell_size;
+    if (state.scale <= 0.0 || any(greaterThan(abs(local), state.half_size + reach)))
+    {
+        return 0.0;
+    }
+    const uvec2 columns = uvec2(columns_along(state.half_size.x, cell_size), columns_along(state.half_size.y, cell_size));
+    const vec2 spacing = 2.0 * state.half_size / vec2(columns);
+    const ivec2 first = max(ivec2(ceil((local - reach + state.half_size) / spacing - 0.5)), ivec2(0));
+    const ivec2 last = min(ivec2(floor((local + reach + state.half_size) / spacing - 0.5)), ivec2(columns) - 1);
+    const uint slot = gpu_water_bodies[WATER.bodies].bodies[piece.body].slot;
+    const Pose pose = piece_pose(piece, gpu_vectors[STEP.body_centers].values[slot].xyz, gpu_vectors[STEP.body_orientations].values[slot]);
+    const ConvexShape shape = load_shape(piece.shape);
+    precise float held = 0.0;
+    for (int z = first.y; z <= last.y; ++z)
+    {
+        for (int x = first.x; x <= last.x; ++x)
+        {
+            const vec2 at = column_place(state, uvec2(x, z), columns);
+            const vec2 near = max(1.0 - abs(at - center) / cell_size, vec2(0.0));
+            const float share = near.x * near.y;
+            if (share > 0.0)
+            {
+                held += share * submerged_part(shape, pose, state, at, ground);
+            }
+        }
+    }
+    const float thickness = held * spacing.x * spacing.y / (cell_size * cell_size) * state.scale;
+    return clamp(thickness, 0.0, max(state.surface + dot(state.slope, from) - ground, 0.0));
+}
+
+void main()
+{
+    const uint command = push.commands + gl_WorkGroupID.x * COMMAND_WORDS;
+    const uint slot = gpu_words[WATER.body_lists].words[command];
+    const uint first = gpu_words[WATER.body_lists].words[command + 1U];
+    const uint count = gpu_words[WATER.body_lists].words[command + 2U];
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const ivec2 origin = ivec2(tile.x, tile.z) * int(TILE_CELLS) - int(HALO_CELLS);
+    const ivec2 cells = ivec2(WATER.finest_cells_x, WATER.finest_cells_z) >> int(tile.level);
+    const float cell_size = cell_size_of(tile.level);
+    load_tables(WATER.shape_tables);
+    for (uint value = gl_LocalInvocationIndex; value < TILE_VALUES; value += gl_WorkGroupSize.x)
+    {
+        // (Beyond the domain, the cell it mirrors: its edges are walls.)
+        const ivec2 at = origin + ivec2(value % ROW_VALUES, value / ROW_VALUES);
+        const vec2 center = center_of(ivec2(mirrored(at.x, cells.x), mirrored(at.y, cells.y)), cell_size);
+        if (push.mode == LEVEL && !inside_polygon(center, push.list, push.first, push.count))
+        {
+            continue;
+        }
+        const float ground = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, value)];
+        precise float displaced = 0.0;
+        precise vec3 taken = vec3(0.0);
+        for (uint entry = 0U; entry < count; ++entry)
+        {
+            const uint piece_index = gpu_words[WATER.body_lists].words[first + entry];
+            const WaterPiece piece = gpu_water_pieces[WATER.pieces].pieces[piece_index];
+            if (any(lessThan(center, piece.minimum - cell_size)) || any(greaterThan(center, piece.maximum + cell_size)))
+            {
+                continue;
+            }
+            const PieceState state = gpu_piece_states[WATER.piece_states].states[piece_index];
+            const float thickness = piece_over(piece, state, center, cell_size, ground);
+            displaced += thickness;
+            taken += thickness * state.rate * vec3(state.velocity, 1.0);
+        }
+        precise const float rounded = floor(displaced / BED_QUANTUM + 0.5) * BED_QUANTUM;
+        gpu_floats[WATER.fields].values[field_word(slot, DISPLACEMENT, value)] = rounded;
+        if (push.mode != LEVEL)
+        {
+            gpu_floats[WATER.pushes].values[push_word(slot, TAKEN_X, value)] = taken.x;
+            gpu_floats[WATER.pushes].values[push_word(slot, TAKEN_Z, value)] = taken.y;
+            gpu_floats[WATER.pushes].values[push_word(slot, TAKING_RATE, value)] = taken.z;
+        }
+    }
+}

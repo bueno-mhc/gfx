@@ -8,7 +8,7 @@
 //      the two beds), HLL with Einfeldt's speeds (or Rusanov's), the velocity along the face carried by the side the water
 //      leaves; a face posts leave open in part lets critical flow through its open width at most; a weir's face lets its
 //      discharge over a wall;
-//   3. its new depth and momentum, what the boundary on it gives or takes, the wind, a river's pull toward its target
+//   3. its new depth and momentum, what the boundary on it gives or takes, the drag of the bodies in it, the wind, a river's pull toward its target
 //      velocity, the friction of the bed and of the walls beside it (Manning, semi-implicit), the drag of the posts in it,
 //      the speed limit.
 // Both cells of a face compute its flux from the same bits by the same operations (precise: no fused multiply-add), so
@@ -301,9 +301,16 @@ void main()
             }
         }
 
-        // Wind, the river's pull, friction, the speed limit.
+        // The bodies in it, the wind, the river's pull, friction, the speed limit.
         if (depth > dry)
         {
+            const float taking = gpu_words[WATER.body_lists].words[slot] != 0U ? gpu_floats[WATER.pushes].values[push_word(slot, TAKING_RATE, value)] : 0.0;
+            if (taking > 0.0)
+            {
+                // The drag the bodies feel, on the water: it takes their velocities (implicit: never past them).
+                const vec2 taken = vec2(gpu_floats[WATER.pushes].values[push_word(slot, TAKEN_X, value)], gpu_floats[WATER.pushes].values[push_word(slot, TAKEN_Z, value)]);
+                momentum = (momentum + seconds * taken) / (1.0 + seconds * taking / depth);
+            }
             const WaterRegion region = gpu_water_regions[WATER.regions].regions[mark & 0xFFU];
             momentum += seconds * vec2(region.wind_x, region.wind_z);
             vec2 velocity = water_velocity(depth, momentum, dry);

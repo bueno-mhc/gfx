@@ -1,6 +1,6 @@
 #version 460
 // The prediction of an XPBD substep (Müller et al. 2020, Algorithm 2): each awake dynamic body's velocities take gravity,
-// its force and torque, the gyroscopic term (implicit) and its damping, then its center and orientation move by them; a
+// its force and torque (and the water's: water_couple.comp), the gyroscopic term (implicit) and its damping, then its center and orientation move by them; a
 // kinematic body moves by the velocities it was given. The substep's displacement and rotation vector are kept apart
 // (the constraint projections add to them too): the velocity update divides them by the substep's duration, where the
 // difference of two poses would lose most of its bits to cancellation (a body falling from 10 m gained 0.16 % of speed in
@@ -34,7 +34,9 @@ void main()
         const vec4 inverse_diagonal = gpu_vectors[PARAMETERS.body_inverse_inertias].values[2U * slot];
         const vec3 inverse_off = gpu_vectors[PARAMETERS.body_inverse_inertias].values[2U * slot + 1U].xyz;
         const float gravity_scale = inverse_diagonal.w;
-        const vec3 force = gpu_vectors[PARAMETERS.body_forces].values[slot].xyz;
+        const bool in_water = PARAMETERS.water_forces != INVALID_INDEX;
+        const vec3 water_force = in_water ? gpu_vectors[PARAMETERS.water_forces].values[slot].xyz : vec3(0.0);
+        const vec3 force = gpu_vectors[PARAMETERS.body_forces].values[slot].xyz + water_force;
         const vec3 linear_freedom = body_freedom(flags, false);
         linear.xyz += h * (PARAMETERS.gravity.xyz * gravity_scale + force * center.w);
         linear.xyz *= linear_freedom / (1.0 + h * linear.w);
@@ -49,7 +51,8 @@ void main()
         const mat3 inverse_inertia = freedom * rotation * symmetric_matrix(inverse_diagonal.xyz, inverse_off) * transpose(rotation) * freedom;
         const vec4 inertia_diagonal = gpu_vectors[PARAMETERS.body_inertias].values[2U * slot];
         const vec3 inertia_off = gpu_vectors[PARAMETERS.body_inertias].values[2U * slot + 1U].xyz;
-        const vec3 torque = gpu_vectors[PARAMETERS.body_torques].values[slot].xyz;
+        const vec3 water_torque = in_water ? gpu_vectors[PARAMETERS.water_torques].values[slot].xyz : vec3(0.0);
+        const vec3 torque = gpu_vectors[PARAMETERS.body_torques].values[slot].xyz + water_torque;
         angular.xyz += h * (inverse_inertia * torque);
         const mat3 body_inertia = symmetric_matrix(inertia_diagonal.xyz, inertia_off);
         const vec3 body_spin = transpose(rotation) * angular.xyz;

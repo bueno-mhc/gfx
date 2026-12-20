@@ -41,10 +41,4 @@ float finest_bed(ivec2 finest_cell)
     return rounded;
 }
 
-// The cell of a level a ghost cell beyond the domain's edge mirrors (others: themselves).
-int mirrored(int cell, int count)
-{
-    return cell < 0 ? -1 - cell : (cell >= count ? 2 * count - 1 - cell : cell);
-}
-
 #endif
