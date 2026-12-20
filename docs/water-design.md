@@ -1011,3 +1011,110 @@ inside); no lift of a body moving through the water (planing, wings); a body of 
 | Balls of three layers, two waters | each floats in the waters of its layers only |
 | Sixty bodies of every shape thrown into the surf of a beach, 20 s | every value finite, no body through the ground or thrown away, the volume kept to 3e-5; the same bits twice |
 | A body over the seam of two tiles | the same room in both tiles' ghosts and cells, to the bit |
+
+### W6 as built (2026-12-20): what the water shows
+
+**Built.** A renderer draws the water from what each step leaves (`Water::set_rendering()`, `render_data()`): a record and
+33 × 33 vertices per active tile, the curtains of water that falls, and their draw. `Water::set_debug_enabled()` and
+`set_debug_view()` switch the 25 views of `WaterDebugView`, one by one: heatmaps over the cells, arrows and seams made on the GPU
+(`debug_data()`), lines made on the CPU (`debug_lines()`), figures. `request_samples()` / `samples()` and `set_query_batch()` find
+the water at places. Shaders read it all through **`gfx/physics/water.glsl`** (the CMake variable
+`GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY` names its directory). At the end of a step, after the water's own passes:
+
+```mermaid
+flowchart TB
+    state[the step's state: depth, momentum, bed, room of the bodies, shares, marks] --> surface
+    state --> curtains
+    state --> heat
+    state --> arrows
+    read[the state the last update read] --> heat
+    read --> seams
+    state --> query
+    subgraph drawn [a renderer asks for it]
+        surface[water_render: tiles and vertices] --> curtains[water_render: curtains, then their draw's arguments]
+    end
+    subgraph shown [the master switch is on]
+        heat[water_debug: the heatmap]
+        arrows[water_debug: arrows of the velocity]
+        seams[water_seams mode 1: the fluxes of both sides of each seam, found again]
+    end
+    subgraph asked [places are asked for]
+        query[water_query: the batch, the samples]
+    end
+    surface --> copy[one of two copies: the renderer reads the other]
+    curtains --> copy
+    heat --> copy
+    arrows --> copy
+    seams --> copy
+    heat --> figures[figures read back: range, residual, imbalance]
+    seams --> figures
+    query --> answers[the application's buffer, or read back]
+```
+
+Who may read a copy, and when:
+
+```mermaid
+sequenceDiagram
+    participant App as application
+    participant World as GPU world
+    participant Frame as graphics queue
+    App->>World: step n (writes copy A)
+    World-->>App: completed: render_data() is copy A
+    App->>World: step n + 1 begins (writes copy B)
+    App->>Frame: frame reads copy A, waits for step_signal()
+    Note over World,Frame: at the same time
+    World-->>App: completed: render_data() is copy B
+    App->>World: wait_before_next_step(frame's signal)
+    App->>World: step n + 2 (writes copy A, after that frame)
+```
+
+**Decisions** (what §A9 to §A11 left open, or changed):
+
+1. **Passes of their own, reading the water and writing only their buffers.** Nothing they make is read by the simulation, no
+   pass of which knows of them: the valley's test runs 90 steps with everything shown and with nothing, and the cells, the loads and
+   the bodies are the same bits. With the views off no pass of theirs is recorded and no buffer exists (the trace's test).
+2. **A vertex looks its water up by its place**, the four quarters around it, whatever tiles they are in — not through the ghost
+   cells, which are an update old at a step's end. Two tiles that share a vertex therefore give it the same bits; one in the middle
+   of a coarser tile's edge takes the mean of its two neighbors: no crack, to the bit.
+3. **Dry vertices lie a quarter of a cell under the ground**; what is dry is neither averaged into a surface nor counted in its
+   velocity, so a shore does not pull the surface down. The share of wet quarters is a vertex's `wet`.
+4. **The shore's value comes from the 4 × 4 cells around a vertex**: 1 beside dry ground or what stands in the water, 0 two
+   cells away (for foam and the contact line).
+5. **Curtains** hang where the surface above a face is over its crest and the surface behind lies under it by more than 1.5 cells
+   (5 cm at a weir): an instance a face, with critical depth and speed at the crest; the sheet falls freely in the include's
+   `gfx_water_curtain_vertex()`. They are appended, so their order changes from run to run; nothing but the picture reads them.
+6. **One heatmap at a time** (§0 row 24): the first of the enabled ones, in the enumeration's order, with the range its colors
+   span, found on the GPU with ordered bits. The tiles and vertices are written for it when no renderer asked for them.
+7. **`LEVEL_SEAM_FLUX` finds the fluxes again** from the state the last update read and compares them with those the coarse cells
+   took: 0, to the bit, or the seams leak. `WELL_BALANCED_RESIDUAL` compares the depths before and after the last update where
+   the water rests.
+8. **The lines of things the CPU knows are drawn by the CPU**: the tree, its seams, what refines it (influence boxes), tiles
+   that came, split, joined and went (a pulse of one second), the colliders' classes against the surface over them, the flood
+   envelopes, the boundaries, and the bodies' forces, submerged volumes and added masses.
+9. **Samples are tickets**: asked for from any thread, answered by the next step, given once; the 256 last answers are kept for
+   tickets nobody took. Up to 16 384 places a step; what does not fit waits for the next.
+10. **The figures of `CFL` and `MASS_CONSERVATION` are the statistics** the water has anyway; `WET_DRY`, `NAN_OVERLAY` and the
+    others color the cells.
+11. `water_lookup.glsl`'s tile map, written for the bodies, serves the passes that look places up: it is kept when no body is in
+    the water and something is shown.
+
+**Deviations**: 25 views, which is what the request lists (§A10 counted one too many); it is not the vertex shader that snaps the
+surface onto a coarser edge but the pass that writes it.
+
+**Measured** (10 scenarios on both GPUs with the validation layers, and the include against the library):
+
+| Case | Result |
+|---|---|
+| The surface of a river, its banks, its fall and its pool, tiles of several levels | every vertex the mean of the wet cells around it within 0.01 mm, its slope within 0.2 %, its velocity within 5 mm/s; the copy of a step unchanged while the next one runs, and never a third |
+| Vertices of two tiles, along x and along z, a wave crossing the seams | the same height, to the bit; those on a coarser edge exactly in its middle |
+| A weir in a channel, a cliff in another | a curtain for each of their 32 faces and no more, from the critical depth over the crest to the water below; none when nothing falls |
+| 400 places | at centers the cell's own water, to the bit; between four cells their bilinear water within 0.01 mm; the same from the CPU and through a batch |
+| Each heatmap alone | what it names, cell by cell, within the range it gives |
+| Arrows, seams and lines | arrows along the water, at its surface; every line view draws; the two sides of each seam differ by 0, to the bit |
+| A lake at rest over hills, tiles of several levels | residual 0 and imbalance 0, exactly |
+| Everything shown against nothing shown, 90 steps of a river with bodies | the same cells, loads, poses and velocities, to the last bit |
+| The switch off | no pass recorded, no buffer, no line, whatever views are asked for |
+| A shader of the application reading through the include | tiles, vertices, curtains, heat and lines as the CPU reads the buffers |
+
+The tests were checked by 16 changes to the passes, one at a time (a crack left open, a curtain counted twice, one copy instead
+of two...): each fails at least one of them.

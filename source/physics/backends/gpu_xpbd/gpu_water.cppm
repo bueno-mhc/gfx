@@ -14,13 +14,18 @@
 /// // Its dynamic bodies float or sink in it by their density, push it aside and drift with it (WaterDescription::coupling).
 /// world->step(1.0F / 60.0F);            // the water moves with the world
 /// const WaterStatistics now = water->statistics();
+/// water->set_rendering(true);           // from the next step on, its surface as tiles of vertices: render_data()
 /// @endcode
 export module gfx.physics.gpu_xpbd:water;
 
 import std;
 import gfx.core.math;
+import gfx.enums;
+import gfx.handles;
+import gfx.interface;
 import gfx.physics.enums;
 import gfx.physics.handles;
+import gfx.physics.debug_draw;
 
 namespace gfx::physics::gpu_xpbd
 {
@@ -249,6 +254,105 @@ struct WaterBodyState
     constexpr bool operator==(const WaterBodyState&) const = default;
 };
 
+/// @brief A buffer of what a water shows.
+struct WaterBuffer
+{
+    BufferHandle buffer{};                        ///< Null: nothing is there.
+    std::uint32_t index = INVALID_BINDLESS_INDEX; ///< Among the device's bindless storage buffers.
+};
+
+/// @brief What a renderer draws of a water (Water::set_rendering()), as a completed step left it; shaders read it through
+///        `gfx/physics/water.glsl` (the CMake variable GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY names its directory). Two copies take
+///        turns: this one stays as it is while the next step runs; the one after writes it again — it waits for the frames that
+///        read it when told so (GpuWorldServices::wait_before_next_step()). Submissions that read it wait for
+///        GpuWorldServices::step_signal().
+struct WaterRenderData
+{
+    std::uint64_t step = 0;          ///< The water's step it shows (0: none yet, or rendering is off).
+    std::uint32_t copy = 0;          ///< Which of the two copies (0 or 1).
+    std::uint32_t tile_count = 0;    ///< Tiles to draw: instances of a grid of water_grid_indices().
+    WaterBuffer tiles{};             ///< WATER_RENDER_TILE_WORDS each (GfxWaterTile).
+    WaterBuffer vertices{};          ///< (WATER_TILE_CELLS + 1)² of WATER_VERTEX_WORDS a tile (GfxWaterVertex).
+    WaterBuffer curtains{};          ///< The water falling over weirs and drops: WATER_CURTAIN_WORDS each (GfxWaterCurtain).
+    WaterBuffer curtain_arguments{}; ///< The arguments of their draw_indirect(): an instance each.
+};
+
+/// @brief What the debug views found on the GPU in a completed step (Water::set_debug_view()).
+struct WaterDebugData
+{
+    std::uint64_t step = 0;                        ///< The water's step (0: the views are off).
+    WaterDebugView views = WaterDebugView::NONE;   ///< Those shown.
+    WaterDebugView heatmap = WaterDebugView::NONE; ///< The one the heatmap shows: the first of them that is one.
+    WaterBuffer heat{};                            ///< Its value in each cell of the render data's tiles (gfx_water_heat()).
+    float heat_minimum = 0.0F;                     ///< The range its colors span.
+    float heat_maximum = 1.0F;
+    WaterBuffer lines{};                           ///< The lines made on the GPU (gfx_water_line_vertex()),
+    std::uint32_t line_vertices = 0;               ///< two vertices each; those made on the CPU: Water::debug_lines().
+    float rest_residual = 0.0F;                    ///< WELL_BALANCED_RESIDUAL: the fastest change of the depth of water at rest,
+                                                   ///< in m/s.
+    float seam_imbalance = 0.0F;                   ///< LEVEL_SEAM_FLUX: the largest difference between what left the finer cells of
+                                                   ///< a seam and what entered the coarser ones, in m²/s.
+};
+
+/// @brief Places whose water is asked for at the end of every step, in buffers (Water::set_query_batch()): the application's
+///        passes or the CPU write the requests, its passes read the results.
+struct WaterQueryBatchDescription
+{
+    const Buffer* requests = nullptr;  ///< At requests_offset: the request count (a word; WATER_QUERY_HEADER_BYTES), then
+                                       ///< WATER_QUERY_REQUEST_BYTES per request: x, z (floats), 2 unused words.
+    std::uint64_t requests_offset = 0; ///< 16-byte aligned.
+    const Buffer* results = nullptr;   ///< At results_offset: WATER_QUERY_RESULT_BYTES per request: the surface's height, the
+                                       ///< depth, the velocity along x and z, the ground's height (floats), the cells' level, flags
+                                       ///< (bit 0: in a tile, bit 1: wet, bits 8 to 15: the region), an unused word.
+    std::uint64_t results_offset = 0;  ///< 16-byte aligned.
+    std::uint32_t capacity = 0;        ///< Requests at most (WATER_MAXIMUM_QUERIES at most; 0: no batch).
+};
+
+/// @brief Names the places of a Water::request_samples() call.
+struct WaterSampleTicket
+{
+    std::uint64_t value = 0; ///< (0: none.)
+
+    constexpr bool operator==(const WaterSampleTicket&) const = default;
+};
+
+/// @brief The water at a place.
+struct WaterSample
+{
+    float surface = 0.0F;     ///< The surface's height (the ground's where it is dry).
+    float depth = 0.0F;       ///< In meters.
+    WaterPoint velocity{};    ///< In m/s.
+    float ground = 0.0F;      ///< The bed's height, raised by the obstacles on it.
+    std::uint32_t level = 0;  ///< Of the cells there.
+    std::uint32_t region = 0; ///< The region there, counted from 1 in the order they were added (0: none).
+    bool covered = false;     ///< Whether a tile of the water is there (dry ground far from water has none).
+    bool wet = false;         ///< Whether there is water.
+
+    constexpr bool operator==(const WaterSample&) const = default;
+};
+
+/// @brief The triangles of a tile's grid of (WATER_TILE_CELLS + 1)² vertices, counterclockwise seen from above: the index
+///        buffer a water's surface is drawn with, an instance per tile (WaterRenderData::tile_count).
+[[nodiscard]] constexpr auto
+water_grid_indices() noexcept -> std::array<std::uint16_t, std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS * 6>
+{
+    std::array<std::uint16_t, std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS * 6> indices{};
+    std::size_t next = 0;
+    for (std::uint32_t z = 0; z < WATER_TILE_CELLS; ++z)
+    {
+        for (std::uint32_t x = 0; x < WATER_TILE_CELLS; ++x)
+        {
+            const std::uint32_t corner = z * (WATER_TILE_CELLS + 1) + x;
+            const std::uint32_t after = corner + WATER_TILE_CELLS + 1;
+            for (const std::uint32_t index : {corner, after, corner + 1, corner + 1, after, after + 1})
+            {
+                indices[next++] = static_cast<std::uint16_t>(index);
+            }
+        }
+    }
+    return indices;
+}
+
 /// @brief A water of a GPU world (create_water()): it moves inside the world's steps, and stops existing when destroyed.
 ///        Its edits may be made from any thread at any time and take effect at the start of the world's next step; what it
 ///        reports is the last completed step's. Once its world is destroyed, its operations throw a PhysicsError.
@@ -318,6 +422,47 @@ public:
     ///        every frame). Call between steps.
     /// @throws PhysicsError when the world is destroyed; the graphics library's errors when the GPU fails.
     [[nodiscard]] auto read_tiles() const -> std::vector<WaterTileContents>;
+
+    // What it shows. Passes of their own at the end of a step read the water and write buffers of their own: the simulation is
+    // the same, to the last bit, whatever is shown, and what is off records nothing.
+
+    /// @brief Whether the steps from the next one on write what a renderer draws (off at first).
+    /// @throws PhysicsError when the world is destroyed (as everything below).
+    void set_rendering(bool enabled);
+
+    /// @brief What a renderer draws, of the last completed step.
+    [[nodiscard]] auto render_data() const -> WaterRenderData;
+
+    /// @brief The switch of every debug view (off at first: none runs, whatever set_debug_view() asks).
+    void set_debug_enabled(bool enabled);
+
+    /// @brief Shows or hides debug views (each bit of @p views one; none is shown at first), from the next step on.
+    void set_debug_view(WaterDebugView views,
+                        bool shown);
+
+    /// @brief The views set_debug_view() asks for.
+    [[nodiscard]] auto debug_views() const -> WaterDebugView;
+
+    /// @brief What the views' passes found in the last completed step.
+    [[nodiscard]] auto debug_data() const -> WaterDebugData;
+
+    /// @brief The lines of the views the CPU draws, as of the last completed step.
+    [[nodiscard]] auto debug_lines() const -> DebugLines;
+
+    /// @brief Answers @p batch's requests at the end of every step from now on (a capacity of 0: no more). Its buffers are
+    ///        storage buffers of the world's device that outlive the batch, made with SharingMode::CONCURRENT when a queue of
+    ///        another family than the world's writes or reads them.
+    /// @throws PhysicsError for a capacity past WATER_MAXIMUM_QUERIES, a missing or too small buffer, an offset not 16-byte
+    ///         aligned.
+    void set_query_batch(const WaterQueryBatchDescription& batch);
+
+    /// @brief Asks for the water at @p points at the end of the next step (a float, a footstep): samples() gives it then.
+    /// @throws PhysicsError for more than WATER_MAXIMUM_QUERIES points.
+    [[nodiscard]] auto request_samples(std::span<const WaterPoint> points) -> WaterSampleTicket;
+
+    /// @brief What was found at the points of @p ticket, in their order — once: it is given away (none: not answered yet, or
+    ///        given before; the oldest answers nobody took are dropped past 256 tickets).
+    [[nodiscard]] auto samples(WaterSampleTicket ticket) -> std::optional<std::vector<WaterSample>>;
 
 private:
     std::shared_ptr<GpuWater> m_water;

@@ -80,6 +80,15 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     profiled.bodies.push_back(profiled.world->create_rigid_body({.pose = {.position = {100.0F, 1.0F, 8.0F}}}));
     profiled.colliders.push_back(profiled.bodies.back()->add_collider({.shape = make_shape(SphereShape{.radius = 0.5F}), .density = 500.0F}));
     (void)water->add_region({.area = {{.x = 170.0F, .z = 1.0F}, {.x = 172.0F, .z = 1.0F}, {.x = 172.0F, .z = 3.0F}}, .level = 0});
+    // What it shows: its surface, a heatmap, arrows, the seams checked, places asked for on the CPU and through a batch.
+    water->set_rendering(true);
+    water->set_debug_enabled(true);
+    water->set_debug_view(WaterDebugView::HEIGHT | WaterDebugView::VELOCITY | WaterDebugView::LEVEL_SEAM_FLUX, true);
+    (void)water->request_samples(std::array{gpu::WaterPoint{.x = 100.0F, .z = 8.0F}});
+    const std::unique_ptr<gfx::Buffer> places = m_device->create_buffer(
+        {.size = 256, .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::TRANSFER_DESTINATION, .sharing = gfx::SharingMode::CONCURRENT, .debug_name = "water places"});
+    run([&](gfx::GraphicsRecorder& recorder) { recorder.fill_buffer(places->handle(), 0, gfx::WHOLE_SIZE, 0); });
+    water->set_query_batch({.requests = places.get(), .results = places.get(), .results_offset = 128, .capacity = 4});
     const gfx::profiler::Trace trace = gfx::tests::trace_steps(profiled, 3, "GPU XPBD");
     const std::vector<std::string> framework = gfx::profiler::missing_stages(trace, gfx::tests::FRAMEWORK_STAGES);
     const std::vector<std::string> backend = gfx::profiler::missing_stages(trace, gpu::stage_coverage());

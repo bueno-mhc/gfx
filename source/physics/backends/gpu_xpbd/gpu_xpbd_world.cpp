@@ -2087,7 +2087,7 @@ GpuXpbdBackend::step_water_alone(std::uint32_t substeps,
                     {
                         water->record_substep(recorder, substep == 0);
                     }
-                    water->record_end(recorder);
+                    water->record_end(recorder, m_retired);
                 }
                 m_phases.end(recorder);
             }
@@ -2449,7 +2449,7 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         m_phases.mark(recorder, StepPhase::WATER);
         for (const std::shared_ptr<GpuWater>& water : m_waters)
         {
-            water->record_end(recorder);
+            water->record_end(recorder, m_retired);
         }
         m_phases.mark(recorder, StepPhase::SOLVER);
     }

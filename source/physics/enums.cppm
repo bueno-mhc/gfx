@@ -525,6 +525,48 @@ enum class WaterFlux : std::uint8_t
     RUSANOV, ///< One wave of the fastest speed both ways: more diffusive (comparisons, debugging).
 };
 
+/// @brief What a water of the GPU backend shows of itself (gpu_xpbd::Water::set_debug_view()): heatmaps over its surface (one at a
+///        time: the first in this order), lines, figures. None changes the simulation.
+enum class WaterDebugView : std::uint64_t
+{
+    NONE = 0, ///< No bit.
+    QUADTREE = 1ULL << 0, ///< Lines: the edges of the tiles, a color per level (dry tiles: darker).
+    LOD_LEVELS = 1ULL << 1, ///< Heatmap: the tiles' levels.
+    LOD_SEAMS = 1ULL << 2, ///< Lines: the edges of tiles beside coarser ones.
+    LOD_REFINEMENT_TRIGGERS = 1ULL << 3, ///< Lines: what asks for finer tiles: moving bodies' ways, obstacles, the tiles at the water's edge.
+    TILE_ACTIVITY = 1ULL << 4, ///< Lines: the tiles that came (green) and went (red) in the last moments.
+    OBSTACLE_FLAGS = 1ULL << 5, ///< Heatmap: what the cells are (WaterCellClass).
+    POROSITY = 1ULL << 6, ///< Heatmap: the share of the cells open to water.
+    FORM_DRAG = 1ULL << 7, ///< Heatmap: the speed posts take from the water, in m/s per second.
+    VERTICAL_OVERLAP = 1ULL << 8, ///< Lines: obstacles and moving bodies above the surface (gray), through it (orange), under it (blue).
+    FLOOD_ENVELOPE = 1ULL << 9, ///< Lines: the ground water may rise to, whose tiles stay while dry.
+    HEIGHT = 1ULL << 10, ///< Heatmap: the water's depth.
+    SURFACE = 1ULL << 11, ///< Heatmap: the surface's height.
+    VELOCITY = 1ULL << 12, ///< Lines (made on the GPU): the water's velocity, an arrow per 4 x 4 cells.
+    FROUDE = 1ULL << 13, ///< Heatmap: the water's speed over that of its waves (above 1 it shoots).
+    WET_DRY = 1ULL << 14, ///< Heatmap: wet cells (1), films (one half), dry ones (0).
+    BOUNDARY_CONDITIONS = 1ULL << 15, ///< Lines: the boundaries (inflow green, outflow red, weir yellow) and their sponges.
+    CFL = 1ULL << 16, ///< Heatmap: the share of a cell water and waves cross in an update.
+    BUOYANCY_FORCES = 1ULL << 17, ///< Lines: what lifts each body (green), drags it (red), both together (white).
+    SUBMERGED_VOLUME = 1ULL << 18, ///< Lines: balls of each body's volume and of its volume under the surface.
+    BODY_SOURCES = 1ULL << 19, ///< Heatmap: the height bodies take up in the cells' water.
+    ADDED_MASS = 1ULL << 20, ///< Lines: a ball of the water moving with each body.
+    MASS_CONSERVATION = 1ULL << 21, ///< Figures: the water's volume and what each step changes of it (WaterStatistics).
+    LEVEL_SEAM_FLUX = 1ULL << 22, ///< Lines (made on the GPU): what passes the seams between levels, red where their sides differ.
+    WELL_BALANCED_RESIDUAL = 1ULL << 23, ///< Heatmap: how fast the depth of water at rest changes: 0, or the solver is at fault.
+    NAN_OVERLAY = 1ULL << 24, ///< Heatmap: the cells whose state is not a number.
+};
+
+/// @brief What a cell of water is (WaterDebugView::OBSTACLE_FLAGS).
+enum class WaterCellClass : std::uint8_t
+{
+    DRY, ///< Ground above the water.
+    WET, ///< Water over the bed.
+    SUBMERGED, ///< Water over an obstacle.
+    PIERCED, ///< An obstacle that stands out of the water.
+    NARROWED, ///< Posts, a gate or an underside leave a part of it open.
+};
+
 /// @brief A constraint between soft-body particles.
 enum class SoftBodyConstraintKind : std::uint8_t
 {
@@ -952,8 +994,27 @@ inline constexpr float WATER_WAKE_ACCELERATION = 0.2F;
 /// @brief and of the angular acceleration, in rad/s².
 inline constexpr float WATER_WAKE_ANGULAR_ACCELERATION = 0.5F;
 
+/// @brief Words of what a water gives a renderer (gfx/physics/water.glsl): a tile, a vertex of its surface,
+inline constexpr std::uint32_t WATER_RENDER_TILE_WORDS = 8;
+inline constexpr std::uint32_t WATER_VERTEX_WORDS = 5;
+/// @brief a curtain (water falling over an edge one cell wide; the pieces it is drawn in), a vertex of the debug lines.
+inline constexpr std::uint32_t WATER_CURTAIN_WORDS = 12;
+inline constexpr std::uint32_t WATER_CURTAIN_SEGMENTS = 8;
+inline constexpr std::uint32_t WATER_LINE_WORDS = 4;
+
+/// @brief Curtains a water draws at most (the others are left out).
+inline constexpr std::uint32_t WATER_MAXIMUM_CURTAINS = 16384;
+
+/// @brief Places a water's query batch, or the samples a step answers, hold at most.
+inline constexpr std::uint32_t WATER_MAXIMUM_QUERIES = 16384;
+
+/// @brief Bytes of a water query batch's header (its request count, then padding), of a request and of a result.
+inline constexpr std::uint32_t WATER_QUERY_HEADER_BYTES = 16;
+inline constexpr std::uint32_t WATER_QUERY_REQUEST_BYTES = 16;
+inline constexpr std::uint32_t WATER_QUERY_RESULT_BYTES = 32;
+
 /// @brief Bindless storage buffers a water needs free in its device's table.
-inline constexpr std::uint32_t WATER_STORAGE_BUFFERS = 32;
+inline constexpr std::uint32_t WATER_STORAGE_BUFFERS = 48;
 
 } // namespace gfx::physics
 
@@ -1567,6 +1628,52 @@ struct EnumerationTraits<physics::WaterFlux>
 };
 
 template<>
+struct EnumerationTraits<physics::WaterDebugView>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{physics::WaterDebugView::QUADTREE, "QUADTREE"},
+        EnumeratorName{physics::WaterDebugView::LOD_LEVELS, "LOD_LEVELS"},
+        EnumeratorName{physics::WaterDebugView::LOD_SEAMS, "LOD_SEAMS"},
+        EnumeratorName{physics::WaterDebugView::LOD_REFINEMENT_TRIGGERS, "LOD_REFINEMENT_TRIGGERS"},
+        EnumeratorName{physics::WaterDebugView::TILE_ACTIVITY, "TILE_ACTIVITY"},
+        EnumeratorName{physics::WaterDebugView::OBSTACLE_FLAGS, "OBSTACLE_FLAGS"},
+        EnumeratorName{physics::WaterDebugView::POROSITY, "POROSITY"},
+        EnumeratorName{physics::WaterDebugView::FORM_DRAG, "FORM_DRAG"},
+        EnumeratorName{physics::WaterDebugView::VERTICAL_OVERLAP, "VERTICAL_OVERLAP"},
+        EnumeratorName{physics::WaterDebugView::FLOOD_ENVELOPE, "FLOOD_ENVELOPE"},
+        EnumeratorName{physics::WaterDebugView::HEIGHT, "HEIGHT"},
+        EnumeratorName{physics::WaterDebugView::SURFACE, "SURFACE"},
+        EnumeratorName{physics::WaterDebugView::VELOCITY, "VELOCITY"},
+        EnumeratorName{physics::WaterDebugView::FROUDE, "FROUDE"},
+        EnumeratorName{physics::WaterDebugView::WET_DRY, "WET_DRY"},
+        EnumeratorName{physics::WaterDebugView::BOUNDARY_CONDITIONS, "BOUNDARY_CONDITIONS"},
+        EnumeratorName{physics::WaterDebugView::CFL, "CFL"},
+        EnumeratorName{physics::WaterDebugView::BUOYANCY_FORCES, "BUOYANCY_FORCES"},
+        EnumeratorName{physics::WaterDebugView::SUBMERGED_VOLUME, "SUBMERGED_VOLUME"},
+        EnumeratorName{physics::WaterDebugView::BODY_SOURCES, "BODY_SOURCES"},
+        EnumeratorName{physics::WaterDebugView::ADDED_MASS, "ADDED_MASS"},
+        EnumeratorName{physics::WaterDebugView::MASS_CONSERVATION, "MASS_CONSERVATION"},
+        EnumeratorName{physics::WaterDebugView::LEVEL_SEAM_FLUX, "LEVEL_SEAM_FLUX"},
+        EnumeratorName{physics::WaterDebugView::WELL_BALANCED_RESIDUAL, "WELL_BALANCED_RESIDUAL"},
+        EnumeratorName{physics::WaterDebugView::NAN_OVERLAY, "NAN_OVERLAY"},
+    };
+};
+
+template<>
+struct EnumerationTraits<physics::WaterCellClass>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{physics::WaterCellClass::DRY, "DRY"},
+        EnumeratorName{physics::WaterCellClass::WET, "WET"},
+        EnumeratorName{physics::WaterCellClass::SUBMERGED, "SUBMERGED"},
+        EnumeratorName{physics::WaterCellClass::PIERCED, "PIERCED"},
+        EnumeratorName{physics::WaterCellClass::NARROWED, "NARROWED"},
+    };
+};
+
+template<>
 struct EnumerationTraits<physics::SoftBodyConstraintKind>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1776,6 +1883,8 @@ static_assert(verify<physics::StepPhase>(), "EnumerationTraits<physics::StepPhas
 static_assert(verify<physics::WaterRegionMode>(), "EnumerationTraits<physics::WaterRegionMode>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::WaterBoundaryKind>(), "EnumerationTraits<physics::WaterBoundaryKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::WaterFlux>(), "EnumerationTraits<physics::WaterFlux>::NAMES is out of sync with the enumeration");
+static_assert(verify<physics::WaterDebugView>(), "EnumerationTraits<physics::WaterDebugView>::NAMES is out of sync with the enumeration");
+static_assert(verify<physics::WaterCellClass>(), "EnumerationTraits<physics::WaterCellClass>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::SoftBodyConstraintKind>(), "EnumerationTraits<physics::SoftBodyConstraintKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::AxisPlane>(), "EnumerationTraits<physics::AxisPlane>::NAMES is out of sync with the enumeration");
 static_assert(verify<physics::MotionLock>(), "EnumerationTraits<physics::MotionLock>::NAMES is out of sync with the enumeration");

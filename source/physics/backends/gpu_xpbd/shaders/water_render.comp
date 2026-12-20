@@ -1,0 +1,210 @@
+#version 460
+// What a renderer draws of the water (docs/water-design.md A9), at the step's end, into the copy no frame reads:
+//   mode 0 SURFACE: a workgroup per active tile: its record and its vertices. A vertex takes the water of the four quarters
+//          around it, whatever tiles they are in: two tiles that share it give it the same height. One that lies in the middle of
+//          the edge of a coarser tile lies on that edge: no crack opens.
+//   mode 1 CURTAINS: a workgroup per active tile: the faces of its cells water falls over, over a weir or a drop of the bed, each
+//          counted once (between two levels by the finer tile); appended in no given order.
+//   mode 2 ARGUMENTS: one invocation: the arguments of the curtains' draw.
+// The layouts: include/gfx/physics/water.glsl.
+#extension GL_GOOGLE_include_directive : require
+#include "water_views.glsl"
+#include "include/gfx/physics/water.glsl"
+
+const uint SURFACE = 0U;
+const uint CURTAINS = 1U;
+const uint ARGUMENTS = 2U;
+const uint TILE_VERTICES = GFX_WATER_TILE_VERTICES * GFX_WATER_TILE_VERTICES;
+
+// push.arguments: the draw's arguments {vertices, instances, first vertex, first instance}, then how many curtains there are.
+const uint CURTAIN_COUNT_WORD = 4U;
+
+// A drop of more than this many cells is a fall; a weir's, of this many meters.
+const float FALL_CELLS = 1.5;
+const float FALL_OVER_WEIR = 0.05;
+
+// The place of a vertex in the world.
+vec2 corner_at(ivec2 vertex)
+{
+    precise const vec2 at = vec2(WATER.minimum_x, WATER.minimum_z) + vec2(ivec2(own_corner) + vertex) * own_size;
+    return at;
+}
+
+// How near a vertex is to dry ground or to something that stands in the water: 1 beside it, 0 two cells away.
+float shore_at(vec2 corner)
+{
+    float nearest = 3.0;
+    for (uint near = 0U; near < 16U; ++near)
+    {
+        const vec2 offset = vec2(near % 4U, near / 4U) - 1.5;
+        const vec2 at = corner + offset * own_size;
+        const vec2 domain = (at - vec2(WATER.minimum_x, WATER.minimum_z)) / WATER.finest_cell_size;
+        if (any(lessThan(domain, vec2(0.0))) || any(greaterThanEqual(domain, vec2(WATER.finest_cells_x, WATER.finest_cells_z))))
+        {
+            continue; // (the water's edge is no shore)
+        }
+        const Cell cell = cell_at(at);
+        bool dry = !cell.found;
+        if (cell.found)
+        {
+            const uint shares = gpu_words[WATER.fields].words[field_word(cell.slot, OPEN_SHARE, cell.value)];
+            dry = !water_in(cell, push.state).wet || shares != 0xFFFFFFFFU;
+        }
+        nearest = dry ? min(nearest, length(offset)) : nearest;
+    }
+    return clamp((2.2 - nearest) / 1.5, 0.0, 1.0);
+}
+
+void write_vertex(uint vertex)
+{
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[own_slot];
+    const ivec2 place = min(ivec2(vertex % GFX_WATER_TILE_VERTICES, vertex / GFX_WATER_TILE_VERTICES), ivec2(own_cells));
+    // Beside a coarser tile, every second vertex lies between two of that tile's.
+    const bool low_x = place.x == 0;
+    const bool high_x = place.x == int(TILE_CELLS);
+    const bool low_z = place.y == 0;
+    const bool high_z = place.y == int(TILE_CELLS);
+    const uint upper_x = place.x >= int(TILE_CELLS / 2U) ? 1U : 0U;
+    const uint upper_z = place.y >= int(TILE_CELLS / 2U) ? 1U : 0U;
+    ivec2 between = ivec2(0);
+    if ((place.y & 1) != 0 && ((low_x && beyond_of(tile, SIDE_LOW_X, upper_z) == BEYOND_COARSER) || (high_x && beyond_of(tile, SIDE_HIGH_X, upper_z) == BEYOND_COARSER)))
+    {
+        between = ivec2(0, 1);
+    }
+    else if ((place.x & 1) != 0 && ((low_z && beyond_of(tile, SIDE_LOW_Z, upper_x) == BEYOND_COARSER) || (high_z && beyond_of(tile, SIDE_HIGH_Z, upper_x) == BEYOND_COARSER)))
+    {
+        between = ivec2(1, 0);
+    }
+    CornerWater water;
+    if (between == ivec2(0))
+    {
+        water = water_around(corner_at(place));
+    }
+    else
+    {
+        const CornerWater before = water_around(corner_at(place - between));
+        const CornerWater after = water_around(corner_at(place + between));
+        water = CornerWater(0.5 * (before.wet + after.wet), 0.5 * (before.surface + after.surface), 0.5 * (before.slope + after.slope), 0.5 * (before.depth + after.depth),
+                            0.5 * (before.velocity + after.velocity));
+    }
+    const float froude = water.depth > 0.0 ? length(water.velocity) / sqrt(WATER.gravity * water.depth) : 0.0;
+    const uint word = gl_WorkGroupID.x * TILE_VERTICES * GFX_WATER_VERTEX_WORDS + vertex * GFX_WATER_VERTEX_WORDS;
+    gpu_words[push.arguments].words[word] = floatBitsToUint(water.surface);
+    gpu_words[push.arguments].words[word + 1U] = packHalf2x16(water.slope);
+    gpu_words[push.arguments].words[word + 2U] = packHalf2x16(water.velocity);
+    gpu_words[push.arguments].words[word + 3U] = packHalf2x16(vec2(water.depth, froude));
+    gpu_words[push.arguments].words[word + 4U] = packUnorm4x8(vec4(shore_at(corner_at(place)), water.wet, 0.0, 0.0));
+}
+
+void write_tile()
+{
+    const uint word = gl_WorkGroupID.x * GFX_WATER_TILE_WORDS;
+    gpu_words[push.written].words[word] = floatBitsToUint(own_minimum.x);
+    gpu_words[push.written].words[word + 1U] = floatBitsToUint(own_minimum.y);
+    gpu_words[push.written].words[word + 2U] = floatBitsToUint(own_size);
+    gpu_words[push.written].words[word + 3U] = own_level;
+    gpu_words[push.written].words[word + 4U] = gl_WorkGroupID.x * TILE_VERTICES * GFX_WATER_VERTEX_WORDS;
+    gpu_words[push.written].words[word + 5U] = own_cells.x | (own_cells.y << 16U);
+    gpu_words[push.written].words[word + 6U] = gl_WorkGroupID.x * INTERIOR_CELLS;
+    gpu_words[push.written].words[word + 7U] = own_slot;
+}
+
+// The face of a cell of this tile toward a side, if water falls over it.
+void write_curtain(uvec2 place, ivec2 side)
+{
+    const Cell own = cell_at(own_minimum + (vec2(place) + 0.5) * own_size);
+    const Cell beyond = cell_at(own.center + vec2(side) * (0.5 * own_size + 0.25 * WATER.finest_cell_size));
+    const bool forward = side.x + side.y > 0;
+    if (!own.found || !beyond.found || beyond.size < own.size || (!forward && beyond.size == own.size))
+    {
+        return; // (the finer tile's, or the one before's)
+    }
+    const CellWater mine = water_in(own, push.state);
+    const CellWater theirs = water_in(beyond, push.state);
+    const bool down = mine.surface > theirs.surface; // toward the side
+    const CellWater upper = down ? mine : theirs;
+    const CellWater lower = down ? theirs : mine;
+    if (!upper.wet)
+    {
+        return;
+    }
+    float crest = upper.ground;
+    float least = FALL_CELLS * own.size;
+    if (forward)
+    {
+        const uint mark = gpu_words[WATER.marks].words[mark_word(own.slot, MARK, own.value)];
+        const uint weir = (mark >> (side.x != 0 ? 16U : 24U)) & 0xFFU;
+        if (weir != 0U)
+        {
+            crest = max(max(mine.ground, theirs.ground), gpu_water_boundaries[WATER.boundaries].boundaries[weir - 1U].level);
+            least = FALL_OVER_WEIR;
+        }
+    }
+    const float head = upper.surface - crest;
+    if (head <= film_depth(WATER.dry_depth) || crest - lower.surface < least)
+    {
+        return;
+    }
+    const vec2 toward = vec2(side) * (down ? 1.0 : -1.0);
+    const float critical = sqrt(WATER.gravity * head * (2.0 / 3.0));
+    const float speed = max(dot(upper.velocity, toward), critical);
+    const vec2 center = own.center + vec2(side) * (0.5 * own.size);
+    const uint index = atomicAdd(gpu_words[push.arguments].words[CURTAIN_COUNT_WORD], 1U);
+    if (index >= push.count)
+    {
+        return;
+    }
+    const uint word = index * GFX_WATER_CURTAIN_WORDS;
+    const float values[GFX_WATER_CURTAIN_WORDS] = float[GFX_WATER_CURTAIN_WORDS](center.x, center.y, toward.x, toward.y, own.size, crest + head * (2.0 / 3.0), lower.surface,
+                                                                                 speed, head * (2.0 / 3.0), WATER.gravity, 0.0, 0.0);
+    for (uint value = 0U; value < GFX_WATER_CURTAIN_WORDS; ++value)
+    {
+        gpu_words[push.written].words[word + value] = floatBitsToUint(values[value]);
+    }
+}
+
+void main()
+{
+    if (push.mode == ARGUMENTS)
+    {
+        if (gl_GlobalInvocationID.x == 0U)
+        {
+            gpu_words[push.arguments].words[0] = 6U * GFX_WATER_CURTAIN_SEGMENTS;
+            gpu_words[push.arguments].words[1] = min(gpu_words[push.arguments].words[CURTAIN_COUNT_WORD], push.count);
+            gpu_words[push.arguments].words[2] = 0U;
+            gpu_words[push.arguments].words[3] = 0U;
+        }
+        return;
+    }
+    take_tile(gpu_words[push.list].words[gl_WorkGroupID.x]);
+    if (push.mode == SURFACE)
+    {
+        if (gl_LocalInvocationIndex == 0U)
+        {
+            write_tile();
+        }
+        for (uint vertex = gl_LocalInvocationIndex; vertex < TILE_VERTICES; vertex += gl_WorkGroupSize.x)
+        {
+            write_vertex(vertex);
+        }
+        return;
+    }
+    for (uint cell = gl_LocalInvocationIndex; cell < INTERIOR_CELLS; cell += gl_WorkGroupSize.x)
+    {
+        const uvec2 place = uvec2(cell % TILE_CELLS, cell / TILE_CELLS);
+        if (any(greaterThanEqual(place, own_cells)))
+        {
+            continue;
+        }
+        write_curtain(place, ivec2(1, 0));
+        write_curtain(place, ivec2(0, 1));
+        if (place.x == 0U)
+        {
+            write_curtain(place, ivec2(-1, 0));
+        }
+        if (place.y == 0U)
+        {
+            write_curtain(place, ivec2(0, -1));
+        }
+    }
+}

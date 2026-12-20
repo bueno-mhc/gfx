@@ -2531,6 +2531,18 @@ Original hard requirements (from the user's initial specification):
   waves' push is kept only against a body's way through the water (else a crate stayed slower than its river); drag divided by
   1 + its change in the substep; `WATER_STORAGE_BUFFERS` 32. Mutation runs (scratchpad, about 100 s each): a mutation that is
   equivalent in exact arithmetic (a ball's lift through its own center) showed a redundant special case: removed.
+- **Water W6 as built (2026-12-20)** — docs/water-design.md §E "W6 as built" (11 decisions, 2 diagrams). What the water shows, made
+  by passes of their own at the step's end that the simulation never reads (the same bits whatever is shown; off = no pass, no
+  buffer): `Water::set_rendering()` → `render_data()` {tiles, 33 × 33 vertices a tile (WATER_VERTEX_WORDS), curtains + draw
+  arguments}; `set_debug_enabled()` (master) + `set_debug_view(WaterDebugView, bool)` (25 views) → `debug_data()` (one heatmap at a
+  time: the first enabled; GPU lines: arrows, seam checks; residual, imbalance) + `debug_lines()` (CPU lines); `request_samples()` →
+  ticket → `samples()` once; `set_query_batch()`. Two copies take turns: a frame that reads one waits on
+  `GpuWorldServices::step_signal()` and the world waits for it (`wait_before_next_step()`). Internal partition `:water_views`
+  (gpu_water_views.cppm/.cpp, CPU lines in gpu_water_debug.cpp), shaders water_render/water_debug/water_query.comp, water_seams mode 1;
+  applications read through **`gfx/physics/water.glsl`** (CMake `GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY`; a test compares its #defines
+  with the constants). Facts: ghosts are an update old at a step's end → views look cells up by their place (tile map of
+  water_lookup.glsl); `WATER_STORAGE_BUFFERS` 48. A mutation script must not restore by replacing text that also occurs elsewhere
+  (the last one left `writes_surface()` twice: restore from a copy).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3164,11 +3176,13 @@ the well-balanced finite-volume scheme, the CFL plan and replays, statistics) co
 lakes; boundaries: inflows, outlets, sponges, weirs) committed**; **W3 (the quadtree of tiles: activated, split, joined and dropped
 from what each step leaves, seams that keep the water to rounding) committed**; **W4 (what stands in the water: rocks, piers, walls,
 gates, posts, decks, baked ground) committed**; **W5 (bodies in the water: lift, drag, added mass, waves that push back, the room
-they take of the cells, sleep) committed** |
+they take of the cells, sleep) committed**; **W6 (what it shows: surface and curtains for renderers, 25 debug views, samples and
+query batches, the include for applications' shaders) committed** |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 105 water tests (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
+Test count at last report: the main checkout's 2173 + 127 water tests (W6: + 22; in the worktree Debug 1422/1422 (559 s), Release
+1422/1422 (519 s); 2026-12-20). Before: 2173 + 105 (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
 1399/1400 (573 s): ProfilerOverheadTest's counter budget missed once under the full load (92 ns > 80), 3/3 alone; 2026-12-20).
 Before: 2173 + 79 (W4: + 28; in the worktree Debug 1374/1374 (514 s), Release
 1374/1374 (475 s); 2026-12-20). Before: 2173 + 51 (W3: + 16; in the worktree Debug 1346/1346 (353 s), Release

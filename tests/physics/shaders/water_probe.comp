@@ -1,0 +1,49 @@
+#version 460
+// Test shader of gfx/physics/water.glsl (tests/physics/gpu_xpbd_water_views_test.cpp): an invocation per index writes 24 floats:
+// the vertex of that index of a tile (position, normal, velocity, depth, Froude number, shore, wet), the heatmap's value in the
+// cell of that index, the debug line vertex of that index (position, red), a vertex of the first curtain (position, uv), zeros.
+#extension GL_GOOGLE_include_directive : require
+
+#include "gfx/physics/water.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 3, std430) buffer Results
+{
+    float values[];
+} result_buffers[];
+
+layout(push_constant) uniform Push
+{
+    uint tiles;
+    uint vertices;
+    uint curtains;
+    uint heat;
+    uint lines;
+    uint results;
+    uint tile;
+    uint count;
+} push;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= push.count)
+    {
+        return;
+    }
+    const GfxWaterTile tile = gfx_water_tile(push.tiles, push.tile);
+    const GfxWaterVertex vertex = gfx_water_vertex(push.vertices, tile, index);
+    vec4 color;
+    const vec3 line = gfx_water_line_vertex(push.lines, index, color);
+    vec2 uv;
+    const vec3 sheet = gfx_water_curtain_vertex(gfx_water_curtain(push.curtains, 0u), index % (6u * GFX_WATER_CURTAIN_SEGMENTS), uv);
+    const float values[24] =
+        float[24](vertex.position.x, vertex.position.y, vertex.position.z, vertex.normal.x, vertex.normal.y, vertex.normal.z, vertex.velocity.x, vertex.velocity.y,
+                  vertex.depth, vertex.froude, vertex.shore, vertex.wet, gfx_water_heat(push.heat, tile, uvec2(index % GFX_WATER_TILE_CELLS, index / GFX_WATER_TILE_CELLS)),
+                  line.x, line.y, line.z, color.r, sheet.x, sheet.y, sheet.z, uv.x, uv.y, 0.0, 0.0);
+    for (uint value = 0u; value < 24u; ++value)
+    {
+        result_buffers[push.results].values[index * 24u + value] = values[value];
+    }
+}

@@ -241,6 +241,23 @@ layout(set = 0, binding = 3, std430) buffer GpuFloatBuffer
     float values[];
 } gpu_floats[];
 
+#ifdef WATER_VIEWS_PUSH // the passes that show the water (water_views.glsl): WaterViewPush in gpu_water_views.cpp
+layout(push_constant) uniform Push
+{
+    uint parameters; // bindless index of the water's parameters
+    uint state;      // of its state at the step's end,
+    uint other;      // and of another: as the step began, or as its last update read it
+    uint mode;
+    uint list;       // of the active tiles' slots (the queries': of their requests)
+    uint written;    // of what the pass writes,
+    uint arguments;  // and of its second buffer
+    uint count;
+    uint first;
+    float scale;
+    float seconds;
+    uint reserved;
+} push;
+#else
 layout(push_constant) uniform Push
 {
     uint parameters; // bindless index of the water's parameters
@@ -256,6 +273,7 @@ layout(push_constant) uniform Push
     uint commands;   // of the first command in the bodies' lists
     uint accumulate; // whether the bodies' forces are added to another water's
 } push;
+#endif
 
 #define WATER gpu_water_parameters[push.parameters].parameters
 

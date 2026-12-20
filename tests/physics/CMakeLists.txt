@@ -107,7 +107,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     gfx_add_test(gfx_physics_gpu_xpbd_tests
         SOURCES gpu_xpbd_test.cpp gpu_primitives_test.cpp gpu_bvh_test.cpp gpu_narrow_phase_test.cpp gpu_xpbd_rigid_test.cpp gpu_xpbd_joint_test.cpp
             gpu_xpbd_soft_body_test.cpp gpu_xpbd_event_test.cpp gpu_xpbd_profiling_test.cpp gpu_xpbd_water_test.cpp gpu_xpbd_water_levels_test.cpp
-            gpu_xpbd_water_obstacles_test.cpp gpu_xpbd_water_bodies_test.cpp
+            gpu_xpbd_water_obstacles_test.cpp gpu_xpbd_water_bodies_test.cpp gpu_xpbd_water_views_test.cpp
         MODULES ${PROJECT_SOURCE_DIR}/tests/graphics/interface/fake_backend.cppm
         MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/graphics/interface
         LIBRARIES gfx::physics gfx::physics_gpu_xpbd gfx::gfx
@@ -117,7 +117,15 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
         set(_gfx_physics_layer_directory "${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
     endif()
     target_compile_definitions(gfx_physics_gpu_xpbd_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_physics_layer_directory}"
-                                                                  GFX_TEST_TETRAHEDRAL_DIRECTORY="${_gfx_tetrahedral_directory}")
+                                                                  GFX_TEST_TETRAHEDRAL_DIRECTORY="${_gfx_tetrahedral_directory}"
+                                                                  GFX_TEST_WATER_GLSL="${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY}/gfx/physics/water.glsl")
+    # What a water shows, read through the include applications use.
+    include(GfxShaders)
+    gfx_add_shaders(gfx_physics_gpu_xpbd_tests
+        MODULE gfx.tests.water_shaders
+        NAMESPACE gfx::tests::water_shaders
+        INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY}
+        SHADERS shaders/water_probe.comp)
     if(Python3_Interpreter_FOUND)
         # The tetrahedralized torus on the GPU needs the fixture too.
         set(_gfx_gpu_tetrahedral_properties "${CMAKE_CURRENT_BINARY_DIR}/gfx_physics_gpu_xpbd_tests_tetrahedral.cmake")

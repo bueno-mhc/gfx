@@ -14,6 +14,7 @@ import gfx.profiler.graphics;
 import gfx.core.math;
 import gfx.physics.enums;
 import gfx.physics.handles;
+import gfx.physics.debug_draw;
 import :settings;
 import :resources;
 import :water;
@@ -120,6 +121,17 @@ public:
     [[nodiscard]] auto statistics() const -> WaterStatistics;
     [[nodiscard]] auto bodies() const -> std::vector<WaterBodyState>;
     [[nodiscard]] auto read_tiles() -> std::vector<WaterTileContents>;
+    void set_rendering(bool enabled);
+    [[nodiscard]] auto render_data() const -> WaterRenderData;
+    void set_debug_enabled(bool enabled);
+    void set_debug_view(WaterDebugView views,
+                        bool shown);
+    [[nodiscard]] auto debug_views() const -> WaterDebugView;
+    [[nodiscard]] auto debug_data() const -> WaterDebugData;
+    [[nodiscard]] auto debug_lines() const -> DebugLines;
+    void set_query_batch(const WaterQueryBatchDescription& batch);
+    [[nodiscard]] auto request_samples(std::span<const WaterPoint> points) -> WaterSampleTicket;
+    [[nodiscard]] auto samples(WaterSampleTicket ticket) -> std::optional<std::vector<WaterSample>>;
 
     /// The application's object is gone: the world drops the water at its next step.
     void release() noexcept;
@@ -158,8 +170,9 @@ public:
     void record_substep(ComputeRecorder& recorder,
                         bool first);
 
-    /// The tiles' summaries and their copy into the readback buffer.
-    void record_end(ComputeRecorder& recorder);
+    /// The tiles' summaries, what the water shows (gpu_water_views.cppm), and their copies into the readback buffers.
+    void record_end(ComputeRecorder& recorder,
+                    std::vector<std::unique_ptr<Buffer>>& retired);
 
     /// Reads the summaries of the attempt the GPU completed: whether its updates were short enough (else more are planned
     /// and the step must be run again).

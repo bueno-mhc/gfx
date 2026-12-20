@@ -3,6 +3,9 @@
 // the list (a tile's slot * 4 + its side). Each face of the fine tile's edge finds its flux as water_update.comp does for
 // that tile (the same cells and ghosts, the same operations: the same bits); two of them make the flux of the coarse face
 // they cover, which the coarse tile takes instead of its own. So what leaves the fine cells enters the coarse ones.
+// Mode 1 is a debug view's (WaterDebugView::LEVEL_SEAM_FLUX), at a step's end, from what the last update read: the fluxes the
+// fine cells took, found again, against those the coarse ones did; a line each, red where they differ, into the lines
+// push.target from vertex push.count on, the largest difference into word 1 of push.commands.
 #extension GL_GOOGLE_include_directive : require
 #include "water.glsl"
 
@@ -15,6 +18,36 @@ shared uint open_shares[SPAN_VALUES];
 shared uint marks[SPAN_VALUES];
 
 #include "water_flux.glsl"
+
+const uint CHECK = 1U;
+
+void write_check(uint slot, WaterTile tile, uint side, uint face, float mass, vec4 beside)
+{
+    const bool across_x = side == SIDE_LOW_X || side == SIDE_HIGH_X;
+    const bool high = side == SIDE_HIGH_X || side == SIDE_HIGH_Z;
+    const float cell_size = cell_size_of(tile.level);
+    const float difference = abs(mass - gpu_floats[WATER.seams].values[seam_word(slot, side, face)]);
+    atomicMax(gpu_words[push.commands].words[1], floatBitsToUint(difference));
+
+    // From the middle of the coarse face, the way the water goes: longer where it is faster.
+    const float edge = high ? float(TILE_CELLS) * cell_size : 0.0;
+    const float along = (2.0 * float(face) + 1.0) * cell_size;
+    const vec2 at = vec2(WATER.minimum_x, WATER.minimum_z) + vec2(uvec2(tile.x, tile.z) * TILE_CELLS) * cell_size + (across_x ? vec2(edge, along) : vec2(along, edge));
+    const float speed = mass / max(beside.y, 10.0 * WATER.dry_depth);
+    const float reach = (mass < 0.0 ? -1.0 : 1.0) * clamp(0.4 * abs(speed), 0.2 * cell_size, 3.0 * cell_size);
+    const vec3 from = vec3(at.x, beside.x + 0.06, at.y);
+    const vec3 to = from + (across_x ? vec3(reach, 0.0, 0.0) : vec3(0.0, 0.0, reach));
+    const uint color = packUnorm4x8(difference > 0.0 ? vec4(1.0, 0.1, 0.1, 1.0) : vec4(0.2, 1.0, 0.5, 1.0));
+    uint word = (push.count + (gl_WorkGroupID.x * SEAM_FACES + face) * 2U) * 4U;
+    for (uint end = 0U; end < 2U; ++end, word += 4U)
+    {
+        const vec3 place = end == 0U ? from : to;
+        gpu_words[push.target].words[word] = floatBitsToUint(place.x);
+        gpu_words[push.target].words[word + 1U] = floatBitsToUint(place.y);
+        gpu_words[push.target].words[word + 2U] = floatBitsToUint(place.z);
+        gpu_words[push.target].words[word + 3U] = color;
+    }
+}
 
 void main()
 {
@@ -64,6 +97,11 @@ void main()
     precise const float mass = 0.5 * (pair[0].mass + pair[1].mass);
     precise const float across = high ? 0.5 * (pair[0].across_high + pair[1].across_high) : 0.5 * (pair[0].across_low + pair[1].across_low);
     precise const float along = 0.5 * (pair[0].along + pair[1].along);
+    if (push.mode == CHECK)
+    {
+        write_check(slot, tile, side, face, mass, cells[2U * face * ACROSS + 1U]);
+        return;
+    }
     const uint word = seam_word(slot, side, face);
     gpu_floats[WATER.seams].values[word] = mass;
     gpu_floats[WATER.seams].values[word + 1U] = across;

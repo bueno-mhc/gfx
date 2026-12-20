@@ -204,7 +204,8 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_solver.cppm
                 backends/gpu_xpbd/gpu_soft_bodies.cppm
                 backends/gpu_xpbd/gpu_water_quadtree.cppm
-            backends/gpu_xpbd/gpu_water_state.cppm
+                backends/gpu_xpbd/gpu_water_state.cppm
+                backends/gpu_xpbd/gpu_water_views.cppm
                 backends/gpu_xpbd/gpu_xpbd_backend.cppm
         PRIVATE
             backends/gpu_xpbd/gpu_xpbd.cpp
@@ -218,6 +219,8 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/gpu_soft_bodies.cpp
             backends/gpu_xpbd/gpu_water.cpp
             backends/gpu_xpbd/gpu_water_quadtree.cpp
+            backends/gpu_xpbd/gpu_water_views.cpp
+            backends/gpu_xpbd/gpu_water_debug.cpp
             backends/gpu_xpbd/gpu_events.cpp
             backends/gpu_xpbd/gpu_queries.cpp
             backends/gpu_xpbd/gpu_xpbd_world.cpp)
@@ -291,7 +294,14 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/shaders/water_seams.comp
             backends/gpu_xpbd/shaders/water_update.comp
             backends/gpu_xpbd/shaders/water_summaries.comp
+            backends/gpu_xpbd/shaders/water_render.comp
+            backends/gpu_xpbd/shaders/water_debug.comp
+            backends/gpu_xpbd/shaders/water_query.comp
         INCLUDE_DIRECTORIES backends/gpu_xpbd/shaders)
+    # The GLSL include of what a water shows (gfx/physics/water.glsl): shaders drawing it add this directory to their
+    # gfx_add_shaders() include directories.
+    set(GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/backends/gpu_xpbd/shaders/include
+        CACHE INTERNAL "Include directory of the GPU physics backend's GLSL headers")
     gfx_require_decoupled(gfx_physics_gpu_xpbd FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
 endif()
 
