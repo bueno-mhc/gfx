@@ -973,3 +973,57 @@ Reproducing:
 build\release\tests\physics\gfx_physics_gpu_xpbd_tests.exe --gtest_filter=*WaterMeasurement*
 build\release\examples\physics_sandbox\gfx_water_example.exe --script
 ```
+
+### 13.1 The stress test (2026-12-20)
+
+The water playground's stress test (`gfx_water_playground --scene stress`, launch configuration "gfx: Water stress test
+(profiled)"): a pond fed by a flooded river, 300 things afloat and one thrown every other step (the oldest removed past 260), four
+wave machines, a reservoir's gate opening and closing every 12 s, 120 posts in the river and 180 posts and stones in the pond — 900
+bodies, 530 of them in 88 tiles of the finest level (90 000 cells), 330 obstacles; 4 substeps of 1/240 s. The profile build (Release
+with the profiler), RTX 5060 Laptop.
+
+| ms a step | Before | First round | Now |
+|---|---|---|---|
+| **The water on the GPU, alone**: median (95 % under) | **2.03** (3.10) | **1.31** (2.43) | **1.26–1.39** (1.99–2.43) |
+| **The same beside a drawn frame**: median (95 % under) | | 2.21 (2.46) | **1.97–2.05** (2.19–2.26) |
+| `water_body_cells`, `water_bodies`: the room bodies take of the cells | 0.73 | 0.24 | 0.17, 0.08 |
+| `water_couple`: lift, drag, added mass | 0.38 | 0.35 | 0.37 |
+| `water_obstacles`: open shares; raised beds | 0.24; 0.08 | 0.15; 0.04 | 0.06; 0.03 |
+| `water_update`, `water_ghosts`: the flow | 0.18, 0.06 | 0.18, 0.07 | 0.18–0.24, 0.07–0.09 |
+| `water_pressure` | 0.14 | 0.13 | 0.13 |
+| `water_render`: surface; curtains (for the renderer) | 0.12; 0.03 | 0.12; 0.03 | 0.07; 0.04 |
+| **The water's planning on the CPU** (the physics thread) | **1.16** | **0.55** | **0.40–0.44** |
+
+"Alone" is 8 steps a frame (most steps have no frame drawn beside them), "beside a drawn frame" one step a frame, whose drawing
+(4 ms of GPU: 840 bodies, the water's surface, 4x MSAA at 1600 x 900) runs on the graphics queue while the step runs on the compute
+queue: the water's passes then share the GPU's cores and their timestamps stretch, while the drawing goes on. Medians and the
+95th percentile over 3 200 and 400 steps, four runs each; the passes are the profiler's means over 600 steps. The planning on the
+CPU rose to 0.6–0.85 ms in runs where the editor's indexer kept the processor busy.
+
+What changed ([water-design.md §E](water-design.md), "Follow-up after W8"): the bodies' pass split in two — a workgroup per tile
+and piece over it clips the piece's columns once and writes its share of each cell, then a workgroup per part of a tile sums them in
+the lists' order (a tile walked up to 50 pieces in turn while most of the GPU waited); a tile's values in six workgroups in the
+obstacles' passes; the obstacles' boxes in shared memory; a hull's planes read four at a time; the lanes' sums by halves; on the
+CPU, the static obstacles listed again only when a static collider changes (each body destroyed re-listed them: 0.72 ms), the
+tiles visited through templates instead of `std::function` (allocated at every visit), as far as the coarsest tile present needs.
+Then: the renderer's shore found once a cell instead of sixteen lookups a vertex; the thick obstacles' sixteen samples a cell taken
+by the whole workgroup instead of the few invocations beside a rock.
+
+What is left is mostly latency, not work. Each pass of a workgroup per body starts with a chain of reads that depend on each other
+(the shape tables, the body's record, its pieces, their shapes), about 0.04 ms a dispatch for 530 bodies whatever the pass does
+after; a pass with no work takes 0.02 ms. A substep has six such dependent passes. Measured and dropped: the look around a body
+split into a pass of its own (the two took what the one did), its walks taken four steps at a time, the pressure run beside the
+ghosts without a barrier, the graphics queue given a lower priority than the physics (no change from any).
+
+**Frames.** The playground's summary breaks a frame down (`frames: their own work on the CPU ..., waiting for the display ...;
+drawn in ... ms of GPU`). With the workstation locked, presentation is paced at about four frames a second: 248 ms a frame of
+waiting for the display, against 0.5–1.0 ms of the frame's own work on the CPU and 4 ms of drawing on the GPU. A frame costs those
+4–5 ms; the physics' step, 60 a second whatever the frame rate, adds its share (the water's 1.3–2.0 ms a step).
+
+The slowest twentieth are the steps that need two updates a substep (the flood and the gate's water reach 18 m/s) and those whose
+timestamps the frame's rendering stretched. The GPU world's whole step (6 ms) is the solver of the 900 rigid bodies.
+
+```powershell
+build\profile\examples\physics_sandbox\gfx_water_playground.exe --scene stress --profile --trace water_stress_trace.json --budget 2
+build\release\examples\physics_sandbox\gfx_water_playground.exe --script
+```

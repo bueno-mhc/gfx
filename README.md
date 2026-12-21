@@ -2211,6 +2211,26 @@ the flood and checks the result (CTest: `WaterExample.SDL3`, `WaterExample.GLFW`
 build/release/examples/physics_sandbox/gfx_water_example.exe --camera boat --views ripples
 ```
 
+The **water playground** (`gfx_water_playground`) puts a character in that water, seen from behind: it walks, wades (slower the
+deeper it stands) and swims with its head out (WASD, Shift to run, Space to jump or swim up, C to dive, the right mouse button turns
+the camera, the wheel zooms), and throws things of eight densities, from a beach ball to a stone (1-8 to choose, F or a click to
+throw along the arc drawn to where it aims), that float as deep as their density says or sink. A row of eight blocks roped to the
+pond's bed shows the same from 100 to 1 200 kg/m³; a reservoir's gate opens down a spillway (G), a wave machine's paddle makes waves
+run up a beach (B), the river floods (L). The panel shows what the water does to the character and to what it threw (the share
+under water, lift against weight, drag, the water that moves with it), the stations, every debug view and the coupling's settings.
+`--script` walks, swims, throws one of each kind, opens the gate, runs the waves and checks ten things (CTest:
+`WaterPlayground.SDL3`, `WaterPlayground.GLFW`). `--scene stress` is the water's stress test: 300 things afloat, one thrown every
+other step, four wave machines, the gate opening and closing, a flood, 300 posts and stones — 900 bodies, 530 of them in the water;
+`--profile` (a build with the profiler) prints what each of the water's passes takes on the GPU and its planning on the CPU, `--trace`
+writes a Chrome trace, `--budget 2` fails when the water takes more than 2 ms of the GPU a step (on the RTX 5060 it takes 1.3,
+2.0 while the frames are drawn beside it: [PERFORMANCE.md §13.1](docs/PERFORMANCE.md)); the summary also breaks a frame down into its
+own work, the waits for the display, the step and the GPU, and its drawing's GPU time. Launch configurations "gfx: Water playground (third person)" (Debug),
+"gfx: Water playground (Release, no debugger)" and "gfx: Water stress test (profiled)".
+
+```bash
+build/profile/examples/physics_sandbox/gfx_water_playground.exe --scene stress --profile --budget 2
+```
+
 `examples/assets` holds the asset manager's examples, each a window with a HUD over content it generates and cooks on its
 first run (sources and `.meta` sidecars written into `build/<config>/examples/assets/<example>_content/source`, cooked through
 a derived-data cache into a pack beside them, the pack mounted and streamed through an `AssetManager`). The **basics example**
@@ -2371,7 +2391,8 @@ gfx/
 ├── examples/physics_sandbox/  every library in one window: a physics world (Box3D, the reference or the GPU backend)
 │                              drawn with Vulkan, nine scenes, interaction, live controls, debug views, a panel; and the
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed; the
-│                              animation example; the water example (a river, a lake and what floats in them)
+│                              animation example; the water example (a river, a lake and what floats in them) and
+│                              the water playground (a third-person character in it; the water's stress test)
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
 │                         virtual_texture/, virtual_geometry/, world_streaming/, virtual_world/, open_world/ (common/

@@ -13,6 +13,11 @@
 #                     [--threads <count>] [--frames <count>] [--real-time] [--script] [--validation] [--capture <file.ppm>]
 #                     [--capture-frame <index>]
 #     (the GPU backend's water: a river, a lake and what floats in them; built with that backend)
+#   gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--views <list>|all] [--no-panel] [--sub-steps <count>]
+#                        [--device <index>] [--threads <count>] [--frames <count>] [--fast <steps>] [--real-time] [--script]
+#                        [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
+#                        [--capture-frame <index>]
+#     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -32,12 +37,15 @@ set(_gfx_sandbox_programs gfx_physics_sandbox gfx_physics_comparison)
 if(TARGET gfx_animation_physics)
     list(APPEND _gfx_sandbox_programs gfx_animation_example)
 endif()
-set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_scene.cpp)
-set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm)
+set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_scene.cpp water_interface.cpp)
+set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm water_interface.cppm)
 set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
     INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY})
+set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp)
+set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm)
+set(_gfx_shaders_gfx_water_playground ${_gfx_shaders_gfx_water_example})
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
-    list(APPEND _gfx_sandbox_programs gfx_water_example)
+    list(APPEND _gfx_sandbox_programs gfx_water_example gfx_water_playground)
 endif()
 
 include(GfxDependencies)
@@ -217,6 +225,29 @@ if(GFX_BUILD_TESTS)
                 gfx_use_gpu_in_tests(WaterExample.${_gfx_backend})
             endif()
         endforeach()
+    endif()
+
+    # The water playground's script on each platform backend (the character walks, wades and swims; one thing of each density
+    # thrown; the gate opened; the wave machine; the views; then its checks), and the stress test for a few frames.
+    if(TARGET gfx_water_playground)
+        foreach(_gfx_backend IN ITEMS SDL3 GLFW)
+            if(GFX_PLATFORM_BACKEND_${_gfx_backend})
+                string(TOLOWER ${_gfx_backend} _gfx_backend_name)
+                add_test(NAME WaterPlayground.${_gfx_backend}
+                         COMMAND gfx_water_playground --backend ${_gfx_backend_name} --script --fast 4 ${_gfx_sandbox_validation})
+                set_tests_properties(WaterPlayground.${_gfx_backend} PROPERTIES
+                    ENVIRONMENT "${_gfx_sandbox_environment}"
+                    LABELS example
+                    TIMEOUT 900)
+                gfx_use_gpu_in_tests(WaterPlayground.${_gfx_backend})
+            endif()
+        endforeach()
+        add_test(NAME WaterPlayground.Stress COMMAND gfx_water_playground --scene stress --frames 120 --fast 2 ${_gfx_sandbox_validation})
+        set_tests_properties(WaterPlayground.Stress PROPERTIES
+            ENVIRONMENT "${_gfx_sandbox_environment}"
+            LABELS example
+            TIMEOUT 900)
+        gfx_use_gpu_in_tests(WaterPlayground.Stress)
     endif()
 
     # The comparison on a small pile (size 0.25: 500 bodies), 120 frames in lockstep on the first platform backend: Box3D

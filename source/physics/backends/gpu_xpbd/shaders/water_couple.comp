@@ -1,7 +1,7 @@
 #version 460
 // What the water does to the world's dynamic bodies (docs/water-design.md A8), before each substep: a workgroup per body,
-// whose invocations share the places around it, its pieces' facets and their columns (each sums its share, the first adds
-// the shares up, always in the same order: the same bits whoever runs them).
+// whose invocations share the places around it, its pieces' facets and their columns (each sums its share; the shares are
+// added by halves, always in the same order: the same bits whoever runs them).
 //   1. The surface around it: a plane through the water beside its footprint (sixteen places, each the first outward that no
 //      body covers), so that what it pushes up under itself is not taken for the water it floats on.
 //   2. Its volume under that plane and that volume's center, piece by piece: the pieces' facets clipped by the plane, the
@@ -600,27 +600,34 @@ Submerged submerged_facets(WaterPiece piece, Pose pose, Share sum, float plane_h
     return Submerged(share * piece.volume, center);
 }
 
-// Every lane's sums, in the lanes' order.
+// Every lane's sums (each lane's in shares[]), by halves: each lane below the half adds the one a half above it, the first's
+// last — a fixed order, so the same bits every time (a lane adding all of them was a sixth of the pass). Every lane calls it.
 Share summed_shares()
 {
-    Share sum = shares[0];
-    for (uint lane = 1U; lane < LANES; ++lane)
+    for (uint half_lanes = LANES / 2U; half_lanes > 0U; half_lanes /= 2U)
     {
-        const Share share = shares[lane];
-        sum.whole += share.whole;
-        sum.volume += share.volume;
-        sum.moment += share.moment;
-        sum.open_area += share.open_area;
-        sum.open_first += share.open_first;
-        sum.open_second += share.open_second;
-        sum.drag.force += share.drag.force;
-        sum.drag.torque += share.drag.torque;
-        sum.drag.change += share.drag.change;
-        sum.drag.rate += share.drag.rate;
-        sum.drag.velocity += share.drag.velocity;
-        sum.held += share.held;
+        barrier();
+        if (gl_LocalInvocationIndex < half_lanes)
+        {
+            const Share share = shares[gl_LocalInvocationIndex + half_lanes];
+            Share sum = shares[gl_LocalInvocationIndex];
+            sum.whole += share.whole;
+            sum.volume += share.volume;
+            sum.moment += share.moment;
+            sum.open_area += share.open_area;
+            sum.open_first += share.open_first;
+            sum.open_second += share.open_second;
+            sum.drag.force += share.drag.force;
+            sum.drag.torque += share.drag.torque;
+            sum.drag.change += share.drag.change;
+            sum.drag.rate += share.drag.rate;
+            sum.drag.velocity += share.drag.velocity;
+            sum.held += share.held;
+            shares[gl_LocalInvocationIndex] = sum;
+        }
     }
-    return sum;
+    barrier();
+    return shares[0];
 }
 
 // The footprint of a piece in its body's axes, about the body's center.
@@ -728,13 +735,8 @@ void main()
             }
         }
         shares[gl_LocalInvocationIndex] = share;
-        barrier();
-        Share sum = share;
-        if (first_lane)
-        {
-            sum = summed_shares();
-        }
-        barrier(); // (the first lane read them: the next piece's may take their place)
+        const Share sum = summed_shares();
+        barrier(); // (every lane read them: the next piece's may take their place)
         if (!first_lane)
         {
             continue;

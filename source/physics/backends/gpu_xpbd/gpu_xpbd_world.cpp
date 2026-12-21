@@ -1152,6 +1152,10 @@ GpuXpbdBackend::update_colliders(const WorldSnapshot& pending)
     const bool data_changed = !same_bytes(std::span<const GpuCollider>{data}, std::span<const GpuCollider>{m_collider_data}) ||
                               !same_bytes(std::span<const std::uint32_t>{triggers}, std::span<const std::uint32_t>{m_trigger_list});
     const bool statics_changed = lists_changed || m_statics_dirty || !same_bytes(signature_bytes, std::span<const std::byte>{m_static_signature});
+    // (The water's static obstacles: the static colliders and their bodies' poses, which their list and signature hold — not a
+    // body that came or went, which marks the statics dirty whatever its kind.)
+    const bool static_colliders_changed = !same_bytes(std::span<const std::uint32_t>{statics}, std::span<const std::uint32_t>{m_static_list}) ||
+                                          !same_bytes(signature_bytes, std::span<const std::byte>{m_static_signature});
     if (lists_changed || data_changed || statics_changed)
     {
         m_solver.set_colliders(data, moving, statics, triggers, statics_changed);
@@ -1162,7 +1166,8 @@ GpuXpbdBackend::update_colliders(const WorldSnapshot& pending)
         m_static_signature.assign(signature_bytes.begin(), signature_bytes.end());
     }
     m_lists_changed = m_lists_changed || lists_changed;
-    m_water_obstacles_dirty = true;
+    m_water_pieces_dirty = true;
+    m_water_obstacles_dirty = m_water_obstacles_dirty || static_colliders_changed;
     m_colliders_dirty = false;
     m_lists_dirty = false;
     m_statics_dirty = false;
@@ -1888,8 +1893,9 @@ append_pieces(const GpuNarrowPhase& narrow_phase,
 void
 GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
 {
-    if (m_water_obstacles_dirty)
+    if (m_water_pieces_dirty)
     {
+        PROFILE_SCOPE("GPU XPBD: water: list the bodies' pieces");
         // The pieces, body by body.
         std::vector<std::pair<std::uint32_t, WaterPiece>> found;
         std::vector<WaterPiece> pieces;
@@ -1932,6 +1938,7 @@ GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
             m_water_pieces.push_back(piece);
             ++m_water_bodies.back().piece_count;
         }
+        m_water_pieces_dirty = false;
     }
     for (WaterBody& body : m_water_bodies)
     {
@@ -2001,6 +2008,7 @@ GpuXpbdBackend::update_water_obstacles(const WorldSnapshot& pending)
     };
     if (m_water_obstacles_dirty)
     {
+        PROFILE_SCOPE("GPU XPBD: water: list the static obstacles");
         m_water_obstacles.clear();
         append(BodyKind::STATIC);
         m_static_water_obstacles = m_water_obstacles.size();
@@ -2029,6 +2037,7 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
     {
         // The boxes of the bodies that may move, over the way they go: a falling one's, as it falls.
         const float ahead = water->description().look_ahead;
+        PROFILE_SCOPE("GPU XPBD: water: the bodies' ways");
         std::vector<WaterTrigger> triggers;
         for (std::size_t slot = 0; slot < body_count; ++slot)
         {

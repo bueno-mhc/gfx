@@ -1,6 +1,6 @@
 # gfx physics: shallow water on the GPU, coupled to GPU XPBD — architecture, decisions and plan
 
-Status: **built: W1 to W8, 2026-12-19 and 20** (§E; how to use it: the [README](../README.md#water-on-the-gpu), how it is
+Status: **built: W1 to W8, 2026-12-19 and 20**, then a third-person playground and a stress test (§E, "Follow-up after W8"; how to use it: the [README](../README.md#water-on-the-gpu), how it is
 made: [architecture.md §8.7](architecture.md#87-water), what it costs: [PERFORMANCE.md §13](PERFORMANCE.md#13-water-on-the-gpu-2026-12-20)).
 Accepted 2026-12-19: every answer of §D as recommended. The user, the same day: "Always accept everything as
 recommended. After each step, commit the changes and proceed. Do not wait for user input. Register every important decision
@@ -1303,3 +1303,116 @@ request's scene and budget, each pass before and after the workgroups per body, 
 the figure. The 56 diagrams of the overview render in Mermaid 10.9.1 and 11.4.1.
 
 **Deviations**: none. Every phase of §B is built; each was committed on `claude/water` and merged into `main` (the user, 2026-12-20).
+
+### Follow-up after W8 (2026-12-20): a third-person playground, a stress test, and the water under 2 ms in it
+
+**Asked** (the user): a demo in launch.json with a third-person character that interacts with the water, throws objects and
+shows buoyancy and every other property; performance tests and the code optimized as far as it goes (not at the level of bits); a
+stress test in launch.json, profiled, in which the water takes less than 2 ms of the GPU, so that the rest of a frame has its time.
+
+**Built.** `gfx_water_playground` (beside the water example, sharing the sandbox's modules and the water example's renderer; the
+water example's panel sections moved into a module both use, `physics_sandbox.water_interface`):
+
+- **A character** (`physics_sandbox.water_character`): a capsule of 1.8 m and 950 kg/m³ (it floats with its head out), rotations
+  locked, moved toward the velocity its keys ask for within limits of acceleration; walking, wading (slowed by how deep it stands),
+  swimming (up and down on keys, buoyancy doing the rest) and falling, decided from what the water reports of it
+  (`Water::bodies()`: the share of it under water, the surface over it). A camera over its shoulder that a ray pulls in before
+  walls and that stays above the surface.
+- **Things to throw**, eight densities from 60 to 2 600 kg/m³ (beach ball, foam, crate, barrel, log, ice, brick, stone), along a
+  ballistic arc to where the camera aims (a click or F); light ones meet air drag (linear damping), so a beach ball does not skip
+  across the pond. **A row of eight blocks**, 100 to 1 200 kg/m³, roped to the pond's bed: how deep each floats is its density.
+- **Stations**: a reservoir behind a kinematic gate that opens down a spillway (G), a wave machine whose paddle (kinematic) makes waves
+  run up a beach (B), a flood of the river (L), the river's discharge, the weir's crest, roughness, wind, ripple reach.
+- **A panel**: the water's figures, what it does to the character (share under water, lift against weight, drag, added mass,
+  the surface over it), to what was thrown last, the density row, every station, every debug view (V) and the coupling's settings.
+- **`--script`**: walks, wades, swims, throws one of each kind, opens the gate, runs the wave machine, shows every view, and checks
+  ten things (the motions; swimming with its head out; what was thrown floats as deep as its density says, in the mean of its last
+  hundred frames, or sinks; the row; the gate holds then lets the reservoir down the spillway; waves reach the beach; the water kept;
+  no cell not a number; the views; a surface after every step). CTest `WaterPlayground.{SDL3,GLFW}` (with the validation layers).
+- **`--scene stress`**: the same valley with 300 things afloat, a thing thrown every other step (the oldest removed past 260), four
+  wave machines, the gate opening and closing every 12 s, a flood running in, 120 posts in the river and 180 posts and stones in the
+  pond: 900 bodies, 530 of them in 88 tiles of the finest level, 330 obstacles. `--profile` records 600 frames after 120 and prints,
+  per step, each of the water's passes on the GPU and its planning on the CPU; `--trace` writes them as a Chrome trace; `--budget M`
+  makes the exit code 1 when the water's GPU time a step exceeds M ms at the median. CTest `WaterPlayground.Stress` (a few frames).
+  Launch configurations: *Water playground (third person)* (Debug), *(Release, no debugger)*, *Water stress test (profiled)* (the
+  profile build, `--budget 2`).
+
+**What the stress test cost, and costs** (RTX 5060 Laptop, Release with the profiler, 4 substeps, ms a step; "first round": decisions
+1–8, "now": 9–12 too):
+
+| ms a step | Before | First round | Now |
+|---|---|---|---|
+| **The water on the GPU, alone**: median (95 % under) | **2.03** (3.10) | **1.31** (2.43) | **1.26–1.39** (1.99–2.43) |
+| **The same beside a drawn frame**: median (95 % under) | | 2.21 (2.46) | **1.97–2.05** (2.19–2.26) |
+| `water_body_cells`, `water_bodies`: the room bodies take of the cells | 0.73 | 0.24 | 0.17, 0.08 |
+| `water_couple`: lift, drag, added mass | 0.38 | 0.35 | 0.37 |
+| `water_obstacles`: open shares; raised beds | 0.24; 0.08 | 0.15; 0.04 | 0.06; 0.03 |
+| `water_update`, `water_ghosts`: the flow | 0.18, 0.06 | 0.18, 0.07 | 0.18–0.24, 0.07–0.09 |
+| `water_pressure` | 0.14 | 0.13 | 0.13 |
+| `water_render`: surface; curtains (for the renderer) | 0.12; 0.03 | 0.12; 0.03 | 0.07; 0.04 |
+| **The water's planning on the CPU** (the physics thread) | **1.16** | **0.55** | **0.40–0.44** |
+
+"Alone" is 8 steps a frame (most steps have no frame drawn beside them), "beside a drawn frame" one step a frame, whose drawing
+(4 ms of GPU: 840 bodies, the water's surface, 4x MSAA at 1600 x 900) runs on the graphics queue while the step runs on the compute
+queue: the water's passes then share the GPU's cores and their timestamps stretch, while the drawing goes on. Medians and the
+95th percentile over 3 200 and 400 steps, four runs each; the passes are the profiler's means over 600 steps. The planning on the
+CPU rose to 0.6–0.85 ms in runs where the editor's indexer kept the processor busy.
+
+The slowest twentieth of the steps are those that need two updates a substep (the flood and the gate's water reach 18 m/s: the
+CFL number asks for it) and those whose timestamps the frame's rendering stretched. The whole step of the GPU world (6 ms) is the
+solver of 900 rigid bodies, not the water.
+
+**Decisions**:
+
+1. **The bodies' pass in two** (`water_body_cells.comp`, then `water_bodies.comp`). A tile of the stress test holds up to 50 pieces
+   and only ~47 tiles hold any: a workgroup per tile walked its pieces one after the other (several barriers each) while most of the
+   GPU waited. Now a workgroup per entry of the lists — a tile and a piece over it, with the rectangle of the tile's values the piece
+   may be over (`GpuBodyEntry`, from its box: a cell more each way, the ghosts that mirror cells of the domain included) — clips the
+   piece's columns once into shared memory (1 024 at a time, by rows) and writes each value's share (thickness, and what the water
+   takes of the piece's velocity), or −1 where the piece is not over the cell, into `body_cells`; then a workgroup per part of a tile
+   sums the shares in the lists' order. A cell's arithmetic is the same in a tile and in its neighbors' ghosts (the same pieces in
+   the same order, each share the same function of the cell's place), so the bits are too. (Clipping each column once — each was
+   clipped by the four or so cells that see it — alone saved only 6 %: the pass was waiting, not working.)
+2. **A tile's values in six parts**, a workgroup each (216 values: one per invocation), in the obstacles' passes and the sums:
+   a workgroup per tile walked 1 296 values in six rounds.
+3. **The obstacles' boxes in shared memory** (`may_be_beside()`): a cell passes over those far from it without reading their
+   records; the tests are those of `beside()`, on the same floats.
+4. **A hull's planes read four at a time** in `water_columns.glsl` (each read waited for the clip before it): clipping a part that
+   is already empty leaves it empty, so what is found is the same.
+5. **The lanes' sums by halves** in `water_couple.comp` and `water_pressure.comp` (the first lane added all 64 in turn): still a fixed
+   order, so the bits are the same every time — not those of W7.
+6. **The water's static obstacles listed again only when a static collider changed** (their list or signature): a body destroyed
+   marked the statics dirty whatever its kind, and the stress test destroys one every few steps (0.72 ms each time).
+7. **The tiles visited through a template**, not a `std::function` (whose target, capturing more than a few references, was
+   allocated at each of the thousands of visits a step), **as far as the coarsest tile there is needs** (a piece looked 6 m around
+   itself, the coarsest level's reach, when every tile was of the finest).
+8. **The script's floating measured as a mean** over its last hundred frames: a thing bobs; at one moment a block of ice had only
+   5 cm out of the water.
+9. **A frame's time broken down** in the playground's panel and summary (`FrameParts`): its own work on the CPU, waiting for the
+   display (acquiring an image, presenting it), for the step it draws, for the GPU's frame before last, and its drawing's GPU time
+   (`gfx::GpuProfiler`). Asked by the user, who read 266 ms a frame off a picture: a locked workstation paces presentation to about
+   four frames a second, and that was 248 ms of waiting for the display; the frame's own work was 0.55 ms, its drawing 4.4 ms of GPU.
+10. **The renderer's shore found once a cell** (`water_render.comp`): a vertex's shore looks at the 4 × 4 cells around it, which were
+    sixteen lookups a vertex (1 089 vertices a tile); the tile's 36 × 36 cells (its own and two rows of its neighbors') are now
+    classified once into shared memory, each by its center, and read from there. 0.15 → 0.07 ms a step.
+11. **The open shares' thick obstacles sampled by the whole workgroup** (`water_obstacles.comp`, mode OPEN): a thick obstacle beside
+    a cell is sixteen columns clipped against its shape, and only the few invocations whose cells lie beside a rock or a paddle did
+    them, one after another, while the rest of their group waited (with one sample instead of sixteen the pass took 0.040 ms
+    instead of 0.15). Each cell lists its first four thick obstacles (`THICK_AT_ONCE`); the 256 invocations take sixteen obstacles'
+    samples at a time, and each sum is taken in the samples' order. A cell's share is now the product of its thin obstacles', then
+    of those past its first four thick ones, then of those four: another order than before, but the same in a tile and in its
+    neighbors' ghosts (the same obstacles, in the lists' order). 0.15 → 0.06 ms a step.
+12. **The bodies' two passes timed apart** (`water_body_cells`, `water_bodies`): the shares of the cells are two thirds of it.
+
+**Measured, not kept**: the look around a body walked four steps of all its walks at once (no change: the walks are short); a hull's
+four reaches in one pass over its vertices (no change); the look around split from the coupling into a pass of its own, on the
+guess that the coupling's registers let few bodies run at once (the two passes took what the one did: 0.233 + 0.120 ms; the new
+pass's footprint alone was 0.155 ms). Every pass of a workgroup per body starts with a chain of reads that depend on each other —
+the shape tables, the body's record, its pieces, their shapes — about 0.04 ms a dispatch for 530 bodies: those passes are bound by
+the memory's latency, not by their work, and a pass more is a chain more.
+
+**Not done** (measured, left): a body's pieces are listed again when any body comes or goes (0.1 ms, every other step in the
+stress test). What would go further is structural: fewer passes of a workgroup per body in a substep (the coupling, the shares of
+the cells and the pressure each start with the same chain of dependent reads; the sums between them need every body's shares, so
+merging them means a body's workgroup writing its own cells' shares), or the coupling taken less often than every substep (a
+change of the model).

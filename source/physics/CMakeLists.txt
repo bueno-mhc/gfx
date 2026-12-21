@@ -288,6 +288,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/shaders/water_marks.comp
             backends/gpu_xpbd/shaders/water_obstacles.comp
             backends/gpu_xpbd/shaders/water_couple.comp
+            backends/gpu_xpbd/shaders/water_body_cells.comp
             backends/gpu_xpbd/shaders/water_bodies.comp
             backends/gpu_xpbd/shaders/water_pressure.comp
             backends/gpu_xpbd/shaders/water_ghosts.comp

@@ -145,10 +145,22 @@ public:
     [[nodiscard]] auto neighbors(std::uint32_t slot,
                                  TileSide side) const noexcept -> Neighbors;
 
-    /// Calls @p visitor with every active slot overlapping a rectangle of finest cells (inclusive).
+    /// Calls @p visitor with every active slot overlapping a rectangle of finest cells (inclusive). (A template: through a
+    /// std::function, a visitor capturing more than a few references was allocated at every call, thousands a step.)
+    template<class Visitor>
     void visit(std::array<std::uint32_t, 2> first_cell,
                std::array<std::uint32_t, 2> last_cell,
-               const std::function<void(std::uint32_t)>& visitor) const;
+               Visitor&& visitor) const
+    {
+        const std::uint32_t size = WATER_TILE_CELLS << m_coarsest_level;
+        for (std::uint32_t z = first_cell[1] / size; z <= std::min(last_cell[1] / size, m_counts[m_coarsest_level][1] - 1); ++z)
+        {
+            for (std::uint32_t x = first_cell[0] / size; x <= std::min(last_cell[0] / size, m_counts[m_coarsest_level][0] - 1); ++x)
+            {
+                visit_below({.level = m_coarsest_level, .x = x, .z = z}, first_cell, last_cell, visitor);
+            }
+        }
+    }
 
     // ------------------------------------------------------------------------------------------------ a step's changes, in order
 
@@ -214,6 +226,35 @@ private:
                                     std::uint32_t index) noexcept -> TilePlace
     {
         return {.level = place.level - 1, .x = 2 * place.x + (index & 1U), .z = 2 * place.z + (index >> 1U)};
+    }
+
+    /// visit() under a place.
+    template<class Visitor>
+    void visit_below(const TilePlace& place,
+                     std::array<std::uint32_t, 2> first_cell,
+                     std::array<std::uint32_t, 2> last_cell,
+                     Visitor& visitor) const
+    {
+        const std::uint32_t found = node(place);
+        if (is_slot(found))
+        {
+            visitor(found);
+            return;
+        }
+        if (found != DIVIDED)
+        {
+            return;
+        }
+        const std::uint32_t size = WATER_TILE_CELLS << (place.level - 1);
+        for (std::uint32_t index = 0; index < 4; ++index)
+        {
+            const TilePlace inner = child(place, index);
+            if (exists(inner) && inner.x * size <= last_cell[0] && (inner.x + 1) * size > first_cell[0] && inner.z * size <= last_cell[1] &&
+                (inner.z + 1) * size > first_cell[1])
+            {
+                visit_below(inner, first_cell, last_cell, visitor);
+            }
+        }
     }
 
     [[nodiscard]] static auto parent(const TilePlace& place) noexcept -> TilePlace

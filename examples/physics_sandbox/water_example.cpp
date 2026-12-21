@@ -39,6 +39,7 @@ import physics_sandbox.scene;
 import physics_sandbox.interaction;
 import physics_sandbox.water_renderer;
 import physics_sandbox.water_scene;
+import physics_sandbox.water_interface;
 
 namespace
 {
@@ -119,10 +120,7 @@ constexpr std::uint32_t FRAMES_IN_FLIGHT = 2;
 constexpr float TURN_RADIANS_PER_PIXEL = 0.006F;
 constexpr float PUSH_METERS_PER_WHEEL_STEP = 0.5F;
 constexpr float INTERFACE_FONT_SIZE = 14.0F; ///< UI units (points) per em.
-constexpr std::size_t PLOTTED_STEPS = 180;   ///< Steps plotted.
 constexpr float PANEL_OFFSET = 0.22F;        ///< A view turns around a point this fraction of its distance left of its target (the panel is on the left).
-constexpr std::uint64_t MEASURED_AFTER = 120; ///< Steps before the water's time counts in the summary.
-constexpr double TOLD_DRIFT = 1e-3;          ///< The share of the water that may go missing before the panel warns.
 
 /// Places to look from.
 struct Place
@@ -138,61 +136,6 @@ constexpr std::array PLACES{Place{"valley", {12.0F, 0.0F, 0.0F}, 95.0F, 0.35F, -
                             Place{"meadow", {-8.0F, 2.6F, -11.0F}, 28.0F, 0.2F, -0.6F},   Place{"lake", {36.0F, 0.0F, 0.0F}, 44.0F, 0.6F, -0.5F},
                             Place{"boat", {0.0F, 0.0F, 0.0F}, 17.0F, 0.9F, -0.34F}};
 constexpr std::size_t BOAT_PLACE = PLACES.size() - 1; ///< Its target counts from the boat, and goes with it.
-
-/// The debug views, as the panel groups them.
-struct ViewGroup
-{
-    std::string_view name{};
-    std::span<const std::pair<WaterDebugView, std::string_view>> views{};
-};
-constexpr std::array<std::pair<WaterDebugView, std::string_view>, 5> TREE_VIEWS{{{WaterDebugView::QUADTREE, "tiles"},
-                                                                                {WaterDebugView::LOD_LEVELS, "levels*"},
-                                                                                {WaterDebugView::LOD_SEAMS, "seams"},
-                                                                                {WaterDebugView::LOD_REFINEMENT_TRIGGERS, "what refines"},
-                                                                                {WaterDebugView::TILE_ACTIVITY, "activity"}}};
-constexpr std::array<std::pair<WaterDebugView, std::string_view>, 5> OBSTACLE_VIEWS{{{WaterDebugView::OBSTACLE_FLAGS, "classes*"},
-                                                                                    {WaterDebugView::POROSITY, "open share*"},
-                                                                                    {WaterDebugView::FORM_DRAG, "form drag*"},
-                                                                                    {WaterDebugView::VERTICAL_OVERLAP, "above, in, under"},
-                                                                                    {WaterDebugView::FLOOD_ENVELOPE, "flood envelope"}}};
-constexpr std::array<std::pair<WaterDebugView, std::string_view>, 7> SOLVER_VIEWS{{{WaterDebugView::HEIGHT, "depth*"},
-                                                                                  {WaterDebugView::SURFACE, "surface*"},
-                                                                                  {WaterDebugView::VELOCITY, "velocity"},
-                                                                                  {WaterDebugView::FROUDE, "Froude number*"},
-                                                                                  {WaterDebugView::WET_DRY, "wet and dry*"},
-                                                                                  {WaterDebugView::BOUNDARY_CONDITIONS, "boundaries"},
-                                                                                  {WaterDebugView::CFL, "CFL number*"}}};
-constexpr std::array<std::pair<WaterDebugView, std::string_view>, 5> COUPLING_VIEWS{{{WaterDebugView::RIPPLES, "ripples*"},
-                                                                                    {WaterDebugView::BUOYANCY_FORCES, "forces"},
-                                                                                    {WaterDebugView::SUBMERGED_VOLUME, "submerged volume"},
-                                                                                    {WaterDebugView::BODY_SOURCES, "room of the bodies*"},
-                                                                                    {WaterDebugView::ADDED_MASS, "added mass"}}};
-constexpr std::array<std::pair<WaterDebugView, std::string_view>, 4> CONSERVATION_VIEWS{{{WaterDebugView::MASS_CONSERVATION, "volume"},
-                                                                                        {WaterDebugView::LEVEL_SEAM_FLUX, "fluxes of the seams"},
-                                                                                        {WaterDebugView::WELL_BALANCED_RESIDUAL, "residual at rest*"},
-                                                                                        {WaterDebugView::NAN_OVERLAY, "not a number*"}}};
-constexpr std::array VIEW_GROUPS{ViewGroup{"Quadtree and levels", TREE_VIEWS}, ViewGroup{"Obstacles", OBSTACLE_VIEWS}, ViewGroup{"Solver", SOLVER_VIEWS},
-                                 ViewGroup{"Bodies", COUPLING_VIEWS}, ViewGroup{"Conservation", CONSERVATION_VIEWS}};
-
-/// The heatmaps: one is shown at a time, the first of them that is on.
-constexpr std::array HEATMAPS{WaterDebugView::LOD_LEVELS, WaterDebugView::OBSTACLE_FLAGS, WaterDebugView::POROSITY, WaterDebugView::FORM_DRAG,
-                              WaterDebugView::HEIGHT, WaterDebugView::SURFACE, WaterDebugView::FROUDE, WaterDebugView::WET_DRY,
-                              WaterDebugView::CFL, WaterDebugView::BODY_SOURCES, WaterDebugView::WELL_BALANCED_RESIDUAL, WaterDebugView::NAN_OVERLAY, WaterDebugView::RIPPLES};
-
-constexpr auto
-every_view() -> WaterDebugView
-{
-    WaterDebugView views = WaterDebugView::NONE;
-    for (const ViewGroup& group : VIEW_GROUPS)
-    {
-        for (const auto& [view, name] : group.views)
-        {
-            views |= view;
-        }
-    }
-    return views;
-}
-static_assert(std::popcount(std::to_underlying(every_view())) == static_cast<int>(gfx::EnumerationTraits<WaterDebugView>::NAMES.size()), "a view is missing from the panel");
 
 /// What the command line asks for.
 struct Options
@@ -214,15 +157,6 @@ struct Options
     std::optional<std::string> capture{};
     std::optional<std::uint64_t> capture_frame{};
 };
-
-/// @p name in capitals (enumerator names).
-auto
-upper(std::string_view name) -> std::string
-{
-    std::string result{name};
-    std::ranges::transform(result, result.begin(), [](char character) { return static_cast<char>(std::toupper(static_cast<unsigned char>(character))); });
-    return result;
-}
 
 /// The command line, or std::nullopt after printing what is wrong with it.
 auto
@@ -306,22 +240,12 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         }
         else if (argument == "--views" && has_value)
         {
-            const std::string_view list = arguments[++index];
-            if (list == "all")
+            const std::optional<WaterDebugView> views = parse_views(arguments[++index]);
+            if (!views)
             {
-                options.views = every_view();
-                continue;
+                return std::nullopt;
             }
-            for (const auto part : list | std::views::split(','))
-            {
-                const std::optional<WaterDebugView> view = gfx::from_string<WaterDebugView>(upper(std::string_view{part.begin(), part.end()}));
-                if (!view)
-                {
-                    std::println(std::cerr, "unknown view '{}' (the names of WaterDebugView, separated by commas, or all)", std::string_view{part.begin(), part.end()});
-                    return std::nullopt;
-                }
-                options.views |= *view;
-            }
+            options.views = *views;
         }
         else
         {
@@ -332,41 +256,6 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
     }
     return options;
 }
-
-/// The swapchain format: B8G8R8A8_SRGB when the window's surface offers it, else its first sRGB format.
-auto
-choose_format(const gfx::SurfaceSupport& support) -> gfx::Format
-{
-    constexpr gfx::SurfaceFormat PREFERRED{.format = gfx::Format::B8G8R8A8_SRGB, .color_space = gfx::ColorSpace::SRGB_NONLINEAR};
-    if (std::ranges::contains(support.formats, PREFERRED))
-    {
-        return PREFERRED.format;
-    }
-    const auto found = std::ranges::find(support.formats, gfx::ColorSpace::SRGB_NONLINEAR, &gfx::SurfaceFormat::color_space);
-    return found != support.formats.end() ? found->format : gfx::Format::B8G8R8A8_SRGB;
-}
-
-/// Counts the errors the validation layers report (from any thread).
-class ValidationErrors
-{
-public:
-    void report(const gfx::DebugMessage& message)
-    {
-        std::println(std::cerr, "[{} {}] {}", message.severity, message.type, message.text);
-        if (message.severity == gfx::DebugMessageSeverity::CRITICAL)
-        {
-            m_count.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-
-    [[nodiscard]] auto count() const noexcept -> std::uint32_t
-    {
-        return m_count.load(std::memory_order_relaxed);
-    }
-
-private:
-    std::atomic<std::uint32_t> m_count{0};
-};
 
 // ------------------------------------------------------------------------------------------------- the mouse and keyboard
 
@@ -445,145 +334,6 @@ struct WaterPanel
     std::optional<std::size_t> place{};           ///< Where to look from next.
 };
 
-/// What the water did, step after step.
-class WaterRecord
-{
-public:
-    /// Takes the figures of a completed step.
-    void add(const gpu::WaterStatistics& water,
-             const physics::StepStatistics& step)
-    {
-        if (water.step == m_last_step || water.step == 0)
-        {
-            return;
-        }
-        // (The first steps fill the valley.)
-        if (m_last_step > 0)
-        {
-            m_unexplained += water.volume_change - water.boundary_volume + water.dropped_volume;
-            m_worst_change = std::max(m_worst_change, std::abs(water.volume_change - water.boundary_volume + water.dropped_volume));
-        }
-        m_last_step = water.step;
-        const auto milliseconds = static_cast<float>(step.phase_seconds[std::to_underlying(physics::StepPhase::WATER)] * 1000.0);
-        m_water_milliseconds[m_plotted % PLOTTED_STEPS] = milliseconds;
-        m_changes[m_plotted % PLOTTED_STEPS] = static_cast<float>(water.volume_change * 1000.0);
-        ++m_plotted;
-        if (water.step > MEASURED_AFTER)
-        {
-            m_measured.push_back(milliseconds);
-            double total = 0.0;
-            for (const double seconds : step.phase_seconds)
-            {
-                total += seconds * 1000.0;
-            }
-            m_steps_measured.push_back(static_cast<float>(total));
-        }
-        m_replays += water.replays;
-        m_split += water.split_tiles;
-        m_joined += water.joined_tiles;
-        m_non_finite += water.non_finite_cells;
-        m_clamped += water.clamped_cells;
-        m_most_tiles = std::max(m_most_tiles, water.active_tiles);
-        m_most_updates = std::max(m_most_updates, water.updates_per_substep);
-        m_fastest = std::max(m_fastest, water.maximum_speed);
-        for (std::size_t level = 0; level < water.level_tiles.size(); ++level)
-        {
-            m_levels |= water.level_tiles[level] > 0 ? 1U << level : 0U;
-        }
-    }
-
-    /// The last values of a series, the oldest first.
-    [[nodiscard]] static auto in_order(const std::array<float, PLOTTED_STEPS>& series,
-                                       std::uint64_t next) -> std::array<float, PLOTTED_STEPS>
-    {
-        std::array<float, PLOTTED_STEPS> ordered{};
-        for (std::size_t index = 0; index < PLOTTED_STEPS; ++index)
-        {
-            ordered[index] = series[(next + index) % PLOTTED_STEPS];
-        }
-        return ordered;
-    }
-    [[nodiscard]] auto water_milliseconds() const -> std::array<float, PLOTTED_STEPS>
-    {
-        return in_order(m_water_milliseconds, m_plotted);
-    }
-    [[nodiscard]] auto volume_changes() const -> std::array<float, PLOTTED_STEPS> ///< In liters.
-    {
-        return in_order(m_changes, m_plotted);
-    }
-    [[nodiscard]] auto measured() const noexcept -> const std::vector<float>&
-    {
-        return m_measured;
-    }
-    [[nodiscard]] auto steps_measured() const noexcept -> const std::vector<float>&
-    {
-        return m_steps_measured;
-    }
-    [[nodiscard]] auto unexplained() const noexcept -> double ///< Cubic meters that came or went through no boundary.
-    {
-        return m_unexplained;
-    }
-    [[nodiscard]] auto worst_change() const noexcept -> double
-    {
-        return m_worst_change;
-    }
-    [[nodiscard]] auto replays() const noexcept -> std::uint64_t
-    {
-        return m_replays;
-    }
-    [[nodiscard]] auto split() const noexcept -> std::uint64_t ///< Tiles made finer,
-    {
-        return m_split;
-    }
-    [[nodiscard]] auto joined() const noexcept -> std::uint64_t ///< and wider.
-    {
-        return m_joined;
-    }
-    [[nodiscard]] auto non_finite() const noexcept -> std::uint64_t
-    {
-        return m_non_finite;
-    }
-    [[nodiscard]] auto clamped() const noexcept -> std::uint64_t
-    {
-        return m_clamped;
-    }
-    [[nodiscard]] auto most_tiles() const noexcept -> std::uint32_t
-    {
-        return m_most_tiles;
-    }
-    [[nodiscard]] auto most_updates() const noexcept -> std::uint32_t
-    {
-        return m_most_updates;
-    }
-    [[nodiscard]] auto fastest() const noexcept -> float
-    {
-        return m_fastest;
-    }
-    [[nodiscard]] auto levels() const noexcept -> int ///< How many levels had tiles.
-    {
-        return std::popcount(m_levels);
-    }
-
-private:
-    std::uint64_t m_last_step = 0;
-    std::uint64_t m_plotted = 0;
-    std::array<float, PLOTTED_STEPS> m_water_milliseconds{};
-    std::array<float, PLOTTED_STEPS> m_changes{};
-    std::vector<float> m_measured{};
-    std::vector<float> m_steps_measured{};
-    double m_unexplained = 0.0;
-    double m_worst_change = 0.0;
-    std::uint64_t m_replays = 0;
-    std::uint64_t m_split = 0;
-    std::uint64_t m_joined = 0;
-    std::uint64_t m_non_finite = 0;
-    std::uint64_t m_clamped = 0;
-    std::uint32_t m_most_tiles = 0;
-    std::uint32_t m_most_updates = 0;
-    std::uint32_t m_levels = 0;
-    float m_fastest = 0.0F;
-};
-
 // ------------------------------------------------------------------------------------------------- the panel
 
 /// The water's figures of the last step, its views and what can be changed of it.
@@ -599,24 +349,7 @@ water_panel(gfx::ui::UiFrame& frame,
     frame.set_next_window_position({.x = 12, .y = 12}, gfx::ui::UiCondition::FIRST_USE_EVER);
     if (frame.begin_window("Water", gfx::ui::UiWindowFlag::ALWAYS_AUTO_RESIZE))
     {
-        const gpu::WaterStatistics water = valley.water().statistics();
-        const gpu::WaterDebugData debug = valley.water().debug_data();
-        const physics::StepStatistics step = scene.statistics();
-        const std::array<float, PLOTTED_STEPS> milliseconds = record.water_milliseconds();
-        frame.text_unformatted(device);
-        frame.text("frame {:.2f} ms ({:.0f} a second), {} steps dropped", frame_seconds * 1000.0, frame_seconds > 0.0 ? 1.0 / frame_seconds : 0.0, scene.dropped_steps());
-        const std::string overlay = std::format("{:.2f} ms of the GPU's, {:.2f} at most", milliseconds.back(), std::ranges::max(milliseconds));
-        frame.plot_lines("water", milliseconds, {.overlay = overlay, .minimum = 0.0F, .size = {.x = 260, .y = 34}});
-        frame.text("{} tiles ({} / {} / {} / {} by level), {} wet cells", water.active_tiles, water.level_tiles[0], water.level_tiles[1], water.level_tiles[2], water.level_tiles[3],
-                   water.wet_cells);
-        frame.text("{} updates a substep of {:.2f} ms, CFL number {:.2f}, {:.1f} m/s at most", water.updates_per_substep, water.update_seconds * 1000.0F, water.cfl, water.maximum_speed);
-        frame.text("{:.1f} m3, {} bodies displace {:.2f} m3; {} obstacles", water.volume, water.bodies, water.displaced_volume, water.obstacles);
-        frame.text("bodies {} ({} awake), contact points {}", step.rigid_bodies, step.awake_bodies, step.contacts);
-        const double missing = water.volume > 0.0 ? record.unexplained() / water.volume : 0.0;
-        if (std::abs(missing) > TOLD_DRIFT || water.non_finite_cells > 0)
-        {
-            frame.text_colored({.red = 1.0F, .green = 0.35F, .blue = 0.3F}, "the water is not kept: {:+.3f} % unexplained, {} cells are not numbers", missing * 100.0, water.non_finite_cells);
-        }
+        water_figures(frame, scene, valley.water(), record, frame_seconds, device);
 
         if (frame.collapsing_header("Look", gfx::ui::TreeNodeFlag::DEFAULT_OPEN))
         {
@@ -644,59 +377,7 @@ water_panel(gfx::ui::UiFrame& frame,
             static_cast<void>(frame.slider("relief of the waves", panel.relief, 1.0F, 12.0F, "{:.1f}x"));
             frame.item_tooltip("shades the surface steeper than it is, so that small waves stand out; the water stays the same");
         }
-        if (frame.collapsing_header("Debug views", panel.shows_views ? gfx::ui::TreeNodeFlag::DEFAULT_OPEN : gfx::ui::TreeNodeFlag::NONE))
-        {
-            static_cast<void>(frame.checkbox("show the views (V)", panel.shows_views));
-            frame.same_line();
-            if (frame.button("none"))
-            {
-                panel.views = WaterDebugView::NONE;
-            }
-            for (const ViewGroup& group : VIEW_GROUPS)
-            {
-                frame.separator_text(group.name);
-                for (std::size_t index = 0; index < group.views.size(); ++index)
-                {
-                    const auto& [view, name] = group.views[index];
-                    if (index % 3 != 0)
-                    {
-                        frame.same_line(static_cast<float>(index % 3) * 130.0F);
-                    }
-                    bool shown = (panel.views & view) != WaterDebugView::NONE;
-                    if (frame.checkbox(name, shown))
-                    {
-                        panel.views = shown ? panel.views | view : panel.views & ~view;
-                    }
-                }
-            }
-            frame.text_unformatted("* colors the surface: the first of them that is on");
-            if (debug.heatmap != WaterDebugView::NONE)
-            {
-                frame.text("{}: {:.4g} to {:.4g}", debug.heatmap, debug.heat_minimum, debug.heat_maximum);
-            }
-            if ((debug.views & WaterDebugView::WELL_BALANCED_RESIDUAL) != WaterDebugView::NONE)
-            {
-                frame.text("the depth of water at rest changes by {:.2g} m/s at most", debug.rest_residual);
-            }
-            if ((debug.views & WaterDebugView::LEVEL_SEAM_FLUX) != WaterDebugView::NONE)
-            {
-                frame.text("the two sides of a seam differ by {:.2g} m2/s at most", debug.seam_imbalance);
-            }
-            if ((debug.views & WaterDebugView::MASS_CONSERVATION) != WaterDebugView::NONE)
-            {
-                const std::array<float, PLOTTED_STEPS> changes = record.volume_changes();
-                const std::string last = std::format("{:+.1f} l in the last step", changes.back());
-                frame.plot_lines("volume", changes, {.overlay = last, .size = {.x = 260, .y = 34}});
-                frame.text("through the boundaries {:+.1f} l; unexplained so far {:+.3f} l", water.boundary_volume * 1000.0, record.unexplained() * 1000.0);
-            }
-            if ((debug.views & (WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS | WaterDebugView::BUOYANCY_FORCES)) != WaterDebugView::NONE)
-            {
-                for (const gpu::WaterBodyState& body : valley.water().bodies() | std::views::take(8))
-                {
-                    frame.text("{}: {:3.0f} % under water, {:7.0f} N, {:5.0f} kg of water with it", body.body, body.submerged_share * 100.0F, gfx::length(body.force), body.added_mass);
-                }
-            }
-        }
+        debug_views_section(frame, valley.water(), record, panel.shows_views, panel.views);
         if (frame.collapsing_header("What moves the water"))
         {
             WaterSettings& settings = panel.settings;
@@ -714,16 +395,7 @@ water_panel(gfx::ui::UiFrame& frame,
             static_cast<void>(frame.slider("wind on the lake, x", settings.lake.wind_stress.x, -2.0F, 2.0F, "{:.2f} N/m2"));
             static_cast<void>(frame.slider("wind on the lake, z", settings.lake.wind_stress.z, -2.0F, 2.0F, "{:.2f} N/m2"));
         }
-        if (frame.collapsing_header("Bodies in the water"))
-        {
-            gpu::WaterCoupling& coupling = panel.settings.coupling;
-            static_cast<void>(frame.slider("water's density", coupling.density, 300.0F, 3000.0F, "{:.0f} kg/m3"));
-            static_cast<void>(frame.slider("lift", coupling.buoyancy, 0.0F, 2.0F, "{:.2f}"));
-            static_cast<void>(frame.slider("drag", coupling.drag, 0.0F, 4.0F, "{:.2f}"));
-            static_cast<void>(frame.slider("added mass", coupling.added_mass, 0.0F, 4.0F, "{:.2f}"));
-            static_cast<void>(frame.slider("damping", coupling.damping, 0.0F, 1.0F, "{:.2f}"));
-            static_cast<void>(frame.slider("time", panel.time_scale, 0.05F, 2.0F, "{:.2f}x", gfx::ui::SliderFlag::LOGARITHMIC));
-        }
+        coupling_section(frame, panel.settings.coupling, panel.time_scale);
         if (frame.collapsing_header("Controls"))
         {
             frame.text_unformatted("left drag: drag a body (wheel: push, pull)");
@@ -878,66 +550,8 @@ private:
 
 // ------------------------------------------------------------------------------------------------- capture
 
-/// Writes @p pixels (B8G8R8A8 or R8G8B8A8 words of @p extent) to @p path as a binary PPM.
-void
-write_capture(const std::string& path,
-              std::span<const std::uint32_t> pixels,
-              gfx::Extent extent,
-              bool blue_first)
-{
-    std::ofstream file{path, std::ios::binary};
-    file << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
-    std::vector<char> row(std::size_t{extent.width} * 3);
-    for (std::uint32_t y = 0; y < extent.height; ++y)
-    {
-        for (std::uint32_t x = 0; x < extent.width; ++x)
-        {
-            const std::uint32_t pixel = pixels[std::size_t{y} * extent.width + x];
-            const auto first = static_cast<char>(pixel & 0xFFU);
-            const auto second = static_cast<char>((pixel >> 8U) & 0xFFU);
-            const auto third = static_cast<char>((pixel >> 16U) & 0xFFU);
-            row[std::size_t{x} * 3] = blue_first ? third : first;
-            row[std::size_t{x} * 3 + 1] = second;
-            row[std::size_t{x} * 3 + 2] = blue_first ? first : third;
-        }
-        file.write(row.data(), static_cast<std::streamsize>(row.size()));
-    }
-}
-
 // ------------------------------------------------------------------------------------------------- the program
 
-/// The bodies that move through the water around them, faster than floating bodies at rest do.
-auto
-bodies_stirring(const Scene& scene,
-                const WaterScene& valley) -> std::vector<physics::RigidBodyHandle>
-{
-    constexpr float STIRRING = 0.25F; // m/s
-    std::vector<physics::RigidBodyHandle> found;
-    for (const gpu::WaterBodyState& in_water : valley.water().bodies())
-    {
-        if (const SceneBody* body = scene.find(in_water.body); body != nullptr)
-        {
-            const gfx::Vector3 velocity = body->body->state().linear_velocity;
-            if (gfx::length(velocity - gfx::Vector3{in_water.water_velocity.x, 0.0F, in_water.water_velocity.z}) > STIRRING)
-            {
-                found.push_back(in_water.body);
-            }
-        }
-    }
-    return found;
-}
-
-/// The middle of a series, and the value 95 % of it stay under.
-auto
-middle_and_high(std::vector<float> values) -> std::pair<float, float>
-{
-    if (values.empty())
-    {
-        return {};
-    }
-    std::ranges::sort(values);
-    return {values[values.size() / 2], values[values.size() * 95 / 100]};
-}
 
 auto
 run(Options options) -> int
@@ -1166,7 +780,7 @@ run(Options options) -> int
 
         // The bodies (between the last two steps; those that stir the water stand out beside its ripples), the debug views'
         // lines, the mouse's.
-        const std::vector<physics::RigidBodyHandle> stirring = (debug.views & WaterDebugView::RIPPLES) != WaterDebugView::NONE ? bodies_stirring(scene, valley) : std::vector<physics::RigidBodyHandle>{};
+        const std::vector<physics::RigidBodyHandle> stirring = (debug.views & WaterDebugView::RIPPLES) != WaterDebugView::NONE ? bodies_stirring(scene, valley.water()) : std::vector<physics::RigidBodyHandle>{};
         for (const SceneBody& body : scene.bodies())
         {
             const gfx::Transform pose = scene.drawn_pose(body);

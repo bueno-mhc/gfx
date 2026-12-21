@@ -135,7 +135,8 @@ Scene::add_body(const RigidBodyDescription& description,
             body.colliders.push_back({.collider = body.body->add_collider({.shape = specification.shape,
                                                                            .pose = specification.pose,
                                                                            .material = specification.material,
-                                                                           .density = specification.density}),
+                                                                           .density = specification.density,
+                                                                           .filter = specification.filter}),
                                       .shape = specification.shape,
                                       .pose = specification.pose});
         }

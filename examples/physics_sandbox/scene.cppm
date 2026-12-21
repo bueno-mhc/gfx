@@ -99,6 +99,7 @@ struct ColliderSpecification
     gfx::Transform pose{};                              ///< In the body's frame.
     gfx::physics::SurfaceMaterial material{};           ///< Friction and restitution.
     float density = 1000.0F;                            ///< Kilograms per cubic meter.
+    gfx::physics::CollisionFilter filter{};             ///< The layers it is in and collides with.
 };
 
 /// The shapes bodies share (one mesh each in the renderer, whatever the number of bodies).

@@ -148,14 +148,16 @@ struct WaterParameters
     uint pieces;            // their convex pieces',
     uint piece_states;      // what the substep finds of those,
     uint body_results;      // and of the bodies;
-    uint body_lists;        // the pieces over each tile: their count by slot, then the commands, then the lists
+    uint body_lists;        // the pieces over each tile: their count by slot, then the commands, then the entries
     uint tile_map;          // the tiles by level and place
     uint tile_map_mask;     // (its entries less one)
     float density;          // kg/m^3
     float buoyancy;         // scales it
     float slow_drag_speed;  // a body's drag falls no more below it
     float bob_damping;      // of a floating body's bobbing, of the critical
-    uint reserved[4];
+    uint body_cells;        // the pieces' shares of the cells (water_body_cells.comp),
+    uint body_entries;      // and the first word of the entries in the bodies' lists
+    uint reserved[2];
 };
 
 // GpuWaterTile in gpu_water.cpp.

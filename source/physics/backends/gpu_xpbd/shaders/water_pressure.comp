@@ -1,7 +1,7 @@
 #version 460
 // What the water a body pushes pushes back (docs/water-design.md A8), after water_bodies.comp gave the body its place in the
-// cells and before the water moves: a workgroup per body, whose invocations share its pieces' columns (each sums its share,
-// the first adds the shares up, always in the same order).
+// cells and before the water moves: a workgroup per body, whose invocations share its pieces' columns (each sums its share;
+// the shares are added by halves, always in the same order).
 //
 // water_couple.comp lifts a body by the water around it: the plane through the surface beside it. The water under it is not
 // that: a body that sinks raises it (it has not run off yet), one that rises lowers it, one that moves heaps it up before
@@ -185,23 +185,28 @@ void main()
             share.wave_torque += cross(arm, waved);
         }
     }
+    // Every lane's sums, by halves (a fixed order: the same bits every time).
     shares[gl_LocalInvocationIndex] = share;
-    barrier();
+    for (uint half_lanes = LANES / 2U; half_lanes > 0U; half_lanes /= 2U)
+    {
+        barrier();
+        if (gl_LocalInvocationIndex < half_lanes)
+        {
+            const Share other = shares[gl_LocalInvocationIndex + half_lanes];
+            shares[gl_LocalInvocationIndex].force += other.force;
+            shares[gl_LocalInvocationIndex].torque += other.torque;
+            shares[gl_LocalInvocationIndex].wave_force += other.wave_force;
+            shares[gl_LocalInvocationIndex].wave_torque += other.wave_torque;
+        }
+    }
     if (gl_LocalInvocationIndex != 0U)
     {
         return;
     }
-    vec3 force = share.force;
-    vec3 torque = share.torque;
-    vec3 wave_force = share.wave_force;
-    vec3 wave_torque = share.wave_torque;
-    for (uint lane = 1U; lane < LANES; ++lane)
-    {
-        force += shares[lane].force;
-        torque += shares[lane].torque;
-        wave_force += shares[lane].wave_force;
-        wave_torque += shares[lane].wave_torque;
-    }
+    vec3 force = shares[0].force;
+    vec3 torque = shares[0].torque;
+    vec3 wave_force = shares[0].wave_force;
+    vec3 wave_torque = shares[0].wave_torque;
 
     // Of its waves: what holds back its way through the water (the more the straighter).
     BodyResult result = gpu_water_body_results[WATER.body_results].results[index];

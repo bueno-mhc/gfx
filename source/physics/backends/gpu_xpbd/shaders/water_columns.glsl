@@ -166,7 +166,22 @@ LinePart line_part(ConvexShape shape, vec3 origin, vec3 direction)
     }
     if (shape.kind == SHAPE_HULL)
     {
-        for (uint face = 0U; face < shape.face_count && !is_empty(part); ++face)
+        // Four faces at a time, their planes read together (one by one, each read waited for the clip before it). Clipping
+        // an empty part leaves it empty.
+        uint face = 0U;
+        for (; face + 4U <= shape.face_count && !is_empty(part); face += 4U)
+        {
+            const uint first = 2U * (shape.first_face + face);
+            const vec4 plane_0 = gpu_vectors[hull_faces].values[first];
+            const vec4 plane_1 = gpu_vectors[hull_faces].values[first + 2U];
+            const vec4 plane_2 = gpu_vectors[hull_faces].values[first + 4U];
+            const vec4 plane_3 = gpu_vectors[hull_faces].values[first + 6U];
+            clip_plane(plane_0.xyz, plane_0.w + shape.margin, origin, direction, part);
+            clip_plane(plane_1.xyz, plane_1.w + shape.margin, origin, direction, part);
+            clip_plane(plane_2.xyz, plane_2.w + shape.margin, origin, direction, part);
+            clip_plane(plane_3.xyz, plane_3.w + shape.margin, origin, direction, part);
+        }
+        for (; face < shape.face_count && !is_empty(part); ++face)
         {
             const vec4 plane = gpu_vectors[hull_faces].values[2U * (shape.first_face + face)];
             clip_plane(plane.xyz, plane.w + shape.margin, origin, direction, part);

@@ -115,6 +115,7 @@ constexpr std::array STAGES{
     profiler::StageCoverage{"water: tiles split", RECORDED, "water_tiles (split)", {}},
     profiler::StageCoverage{"water: tiles joined", RECORDED, "water_tiles (join)", {}},
     profiler::StageCoverage{"water: what it does to the bodies", RECORDED, "water_couple", {}},
+    profiler::StageCoverage{"water: the pieces' shares of the cells", RECORDED, "water_body_cells", {}},
     profiler::StageCoverage{"water: the bodies' place in the cells", RECORDED, "water_bodies", {}},
     profiler::StageCoverage{"water: what it pushes back with", RECORDED, "water_pressure", {}},
     profiler::StageCoverage{"water: seams between levels", RECORDED, "water_seams", {}},

@@ -379,6 +379,60 @@
             "preLaunchTask": "gfx: Build Release (water example)"
         },
         {
+            // The water playground (examples/physics_sandbox): a character seen from behind (WASD, Shift to run, Space to jump or
+            // swim up, C to dive, right mouse button to turn the camera, wheel to zoom) walks, wades and swims in a pond fed by a
+            // river; it throws things of eight densities (1-8 to choose, F or a click to throw) that float as deep as their
+            // density says or sink; the reservoir's gate (G), the wave machine (B) and a flood (L) on keys; the panel shows what
+            // the water does to the character and to what it threw (lift, drag, added mass, how deep), every debug view (V) and
+            // the coupling's settings.
+            "name": "gfx: Water playground (third person)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/debug/examples/physics_sandbox/gfx_water_playground.exe",
+            "args": ["--backend", "${input:platformBackend}", "--validation"],
+            "cwd": "${workspaceFolder}/build/debug",
+            "environment": [
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
+                { "name": "_NO_DEBUG_HEAP", "value": "1" }
+            ],
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ],
+            "preLaunchTask": "gfx: Build Debug"
+        },
+        {
+            "name": "gfx: Water playground (Release, no debugger)",
+            "type": "node-terminal",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/build/release",
+            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_water_playground.exe' --backend ${input:platformBackend}; exit $LASTEXITCODE",
+            "preLaunchTask": "gfx: Build Release (water playground)"
+        },
+        {
+            // The water's stress test, profiled (the profile build: Release with the profiler): the playground with 300 things
+            // afloat, a thing thrown every other step, four wave machines, the reservoir's gate opening and closing every 12 s,
+            // 300 posts and stones, a flood running in. It records 600 frames after the first 120; when the window closes it
+            // prints what each of the water's passes took on the GPU and its planning on the CPU, per step, what a frame's time
+            // went to, and whether the water took less than 2 ms of the GPU a step at the median (exit code 1 if not; measured
+            // while the frames are drawn beside the steps, about 2.0 ms on the RTX 5060, 1.3 alone). The trace (Chrome's
+            // format) goes to build/profile/water_stress_trace.json.
+            "name": "gfx: Water stress test (profiled)",
+            "type": "node-terminal",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/build/profile",
+            "command": "& '${workspaceFolder}/build/profile/examples/physics_sandbox/gfx_water_playground.exe' --scene stress --profile --trace water_stress_trace.json --budget 2 --backend ${input:platformBackend}; exit $LASTEXITCODE",
+            "preLaunchTask": "gfx: Build Profile (water playground)"
+        },
+        {
             // The physics example (examples/physics): a headless scene stepped for four seconds, then checked
             // (each check printed; the exit code is 1 when one fails). Asks for the physics backend.
             "name": "gfx: Physics example",

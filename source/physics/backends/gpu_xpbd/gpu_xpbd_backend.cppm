@@ -618,7 +618,8 @@ private:
     std::vector<std::shared_ptr<GpuWater>> m_waters{}; ///< Those whose Water lives (dropped at the step after it goes).
     std::vector<WaterObstacle> m_water_obstacles{};    ///< What stands in them: the static pieces, then the kinematic ones.
     std::size_t m_static_water_obstacles = 0;
-    bool m_water_obstacles_dirty = true;               ///< A collider changed since the static ones were listed.
+    bool m_water_obstacles_dirty = true;               ///< A static collider changed since the static ones were listed.
+    bool m_water_pieces_dirty = true;                  ///< A collider changed since the dynamic bodies' pieces were listed.
     std::vector<WaterBody> m_water_bodies{};           ///< The dynamic bodies with convex pieces, in slot order,
     std::vector<WaterPiece> m_water_pieces{};          ///< and these.
     std::vector<std::uint32_t> m_water_wakes{};        ///< Slots of sleeping bodies the waters wake.

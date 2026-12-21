@@ -1,0 +1,180 @@
+#version 460
+// What a piece of a body gives the cells of a tile (docs/water-design.md A8, "Follow-up after W8"), after water_couple.comp:
+// a workgroup per entry of the bodies' lists (a tile and a piece over it), whatever the mode. An entry names the values of
+// the tile the piece may be over (a rectangle, from the piece's box) and where their shares go: for each, the submerged
+// thickness of the piece over the cell and what the water there takes of its velocity (thickness x rate x (velocity, 1)),
+// or -1 where the piece is not over it. water_bodies.comp sums them, tile by tile, in the lists' order.
+//
+// The piece's columns are clipped once, by the whole workgroup, into shared memory (COLUMN_CACHE of them at a time: rows of
+// its grid), then each cell sums those around it. Every value follows from its cell's place in the domain and the piece's
+// state: the same bits in a tile and in its neighbors' ghosts.
+#extension GL_GOOGLE_include_directive : require
+#define GPU_XPBD_LOCAL_SIZE 64
+#include "water.glsl"
+#define GPU_XPBD_SOLVER_PUSH
+#include "step.glsl"
+#include "water_bodies.glsl"
+#undef PARAMETERS
+#define STEP gpu_parameters[WATER.step_parameters].parameters
+
+const uint LANES = GPU_XPBD_LOCAL_SIZE;
+const uint ENTRY_WORDS = 4U; // piece, values (lowest x, z, highest x, z: a byte each), first share, slot
+
+// The columns clipped at a time.
+const uint COLUMN_CACHE = 1024U;
+
+shared float column_tops[COLUMN_CACHE];    // a column's top, under the surface (-infinity: it misses the piece)
+shared float column_bottoms[COLUMN_CACHE]; // and its bottom (infinity: it misses the piece)
+shared int seen_columns[4];                // the columns the cells look at: the lowest x and z, the highest x and z
+
+layout(set = 0, binding = 3, std430) buffer GpuBodyCellBuffer
+{
+    vec4 shares[];
+} gpu_body_cells[];
+
+// Whether a piece is over a cell (it gives it a thickness), and the columns of its grid the cell looks at.
+bool sees_columns(WaterPiece piece, PieceState state, vec2 center, float cell_size, uvec2 columns, vec2 spacing, out ivec4 seen)
+{
+    seen = ivec4(0);
+    if (any(lessThan(center, piece.minimum - cell_size)) || any(greaterThan(center, piece.maximum + cell_size)))
+    {
+        return false;
+    }
+    const vec2 from = center - state.center;
+    const vec2 local = vec2(dot(from, state.axis), dot(from, across_of(state.axis)));
+    const float reach = 1.4143 * cell_size;
+    if (state.scale <= 0.0 || any(greaterThan(abs(local), state.half_size + reach)))
+    {
+        return false;
+    }
+    const ivec2 first = max(ivec2(ceil((local - reach + state.half_size) / spacing - 0.5)), ivec2(0));
+    const ivec2 last = min(ivec2(floor((local + reach + state.half_size) / spacing - 0.5)), ivec2(columns) - 1);
+    seen = ivec4(first, last);
+    return true;
+}
+
+void main()
+{
+    const uint entry = WATER.body_entries + (push.first + gl_WorkGroupID.x) * ENTRY_WORDS;
+    const uint piece_index = gpu_words[WATER.body_lists].words[entry];
+    const uint packed = gpu_words[WATER.body_lists].words[entry + 1U];
+    const uint first_share = gpu_words[WATER.body_lists].words[entry + 2U];
+    const uint slot = gpu_words[WATER.body_lists].words[entry + 3U];
+    const ivec4 values = ivec4(packed & 0xFFU, (packed >> 8U) & 0xFFU, (packed >> 16U) & 0xFFU, packed >> 24U);
+    const uint width = uint(values.z - values.x + 1);
+    const uint value_count = width * uint(values.w - values.y + 1);
+    const WaterTile tile = gpu_water_tiles[WATER.tiles].tiles[slot];
+    const ivec2 origin = ivec2(tile.x, tile.z) * int(TILE_CELLS) - int(HALO_CELLS);
+    const ivec2 cells = ivec2(WATER.finest_cells_x, WATER.finest_cells_z) >> int(tile.level);
+    const float cell_size = cell_size_of(tile.level);
+    load_tables(WATER.shape_tables);
+    const WaterPiece piece = gpu_water_pieces[WATER.pieces].pieces[piece_index];
+    const PieceState state = gpu_piece_states[WATER.piece_states].states[piece_index];
+    const uvec2 columns = uvec2(columns_along(state.half_size.x, cell_size), columns_along(state.half_size.y, cell_size));
+    const vec2 spacing = 2.0 * state.half_size / vec2(columns);
+
+    // The columns the cells it is over look at.
+    if (gl_LocalInvocationIndex == 0U)
+    {
+        seen_columns[0] = 0x7FFFFFFF;
+        seen_columns[1] = 0x7FFFFFFF;
+        seen_columns[2] = -1;
+        seen_columns[3] = -1;
+    }
+    barrier();
+    for (uint index = gl_LocalInvocationIndex; index < value_count; index += LANES)
+    {
+        // (Beyond the domain, the cell it mirrors: its edges are walls.)
+        const ivec2 at = origin + values.xy + ivec2(index % width, index / width);
+        const vec2 center = center_of(ivec2(mirrored(at.x, cells.x), mirrored(at.y, cells.y)), cell_size);
+        ivec4 seen;
+        if (sees_columns(piece, state, center, cell_size, columns, spacing, seen))
+        {
+            atomicMin(seen_columns[0], seen.x);
+            atomicMin(seen_columns[1], seen.y);
+            atomicMax(seen_columns[2], seen.z);
+            atomicMax(seen_columns[3], seen.w);
+        }
+    }
+    barrier();
+    const ivec4 all_seen = ivec4(seen_columns[0], seen_columns[1], seen_columns[2], seen_columns[3]);
+    const bool none = all_seen.z < all_seen.x || all_seen.w < all_seen.y;
+
+    // The columns' submerged parts, rows of them at a time: each cell sums the shares of those around it (the sum so far
+    // kept in its place between the rows).
+    const uint body_slot = gpu_water_bodies[WATER.bodies].bodies[piece.body].slot;
+    const Pose pose = piece_pose(piece, gpu_vectors[STEP.body_centers].values[body_slot].xyz, gpu_vectors[STEP.body_orientations].values[body_slot]);
+    const ConvexShape shape = load_shape(piece.shape);
+    const int columns_wide = none ? 1 : all_seen.z - all_seen.x + 1;
+    const int band_rows = max(int(COLUMN_CACHE) / columns_wide, 1);
+    const int last_row = none ? all_seen.y : all_seen.w;
+    for (int band = none ? 0 : all_seen.y; band <= (none ? 0 : last_row); band += band_rows)
+    {
+        const int band_last = min(band + band_rows - 1, last_row);
+        const bool first_band = none || band == all_seen.y;
+        const bool last_band = none || band_last == last_row;
+        if (!none)
+        {
+            if (!first_band)
+            {
+                barrier(); // (the last band's columns are read)
+            }
+            const uint band_columns = uint(columns_wide * (band_last - band + 1));
+            for (uint column = gl_LocalInvocationIndex; column < band_columns; column += LANES)
+            {
+                const uvec2 place = uvec2(all_seen.x + int(column % uint(columns_wide)), band + int(column / uint(columns_wide)));
+                precise const vec2 at = column_place(state, place, columns);
+                const LinePart part = column_of(shape, pose, at);
+                precise const float surface = state.surface + dot(state.slope, at - state.center);
+                precise const float top = is_empty(part) ? -infinity() : min(part.end, surface);
+                precise const float bottom = is_empty(part) ? infinity() : part.begin;
+                column_tops[column] = top;
+                column_bottoms[column] = bottom;
+            }
+            barrier();
+        }
+        for (uint index = gl_LocalInvocationIndex; index < value_count; index += LANES)
+        {
+            const ivec2 value_place = values.xy + ivec2(index % width, index / width);
+            const ivec2 at = origin + value_place;
+            const vec2 center = center_of(ivec2(mirrored(at.x, cells.x), mirrored(at.y, cells.y)), cell_size);
+            ivec4 seen;
+            if (none || !sees_columns(piece, state, center, cell_size, columns, spacing, seen))
+            {
+                if (last_band)
+                {
+                    gpu_body_cells[WATER.body_cells].shares[first_share + index] = vec4(-1.0, 0.0, 0.0, 0.0);
+                }
+                continue;
+            }
+            const float ground = gpu_floats[WATER.fields].values[field_word(slot, SOLID_BED, uint(value_place.y) * ROW_VALUES + uint(value_place.x))];
+            precise float held = first_band ? 0.0 : gpu_body_cells[WATER.body_cells].shares[first_share + index].x;
+            for (int z = max(seen.y, band); z <= min(seen.w, band_last); ++z)
+            {
+                for (int x = seen.x; x <= seen.z; ++x)
+                {
+                    precise const vec2 place = column_place(state, uvec2(x, z), columns);
+                    const vec2 near = max(1.0 - abs(place - center) / cell_size, vec2(0.0));
+                    const float share = near.x * near.y;
+                    if (share > 0.0)
+                    {
+                        const uint cached = uint((z - band) * columns_wide + (x - all_seen.x));
+                        held += share * max(column_tops[cached] - max(column_bottoms[cached], ground), 0.0);
+                    }
+                }
+            }
+            if (!last_band)
+            {
+                gpu_body_cells[WATER.body_cells].shares[first_share + index] = vec4(held, 0.0, 0.0, 0.0);
+                continue;
+            }
+
+            // What of its columns the cell gets: its thickness, and the velocity its water takes.
+            const vec2 from = center - state.center;
+            precise const float thickness = clamp(held * spacing.x * spacing.y / (cell_size * cell_size) * state.scale, 0.0,
+                                                  max(state.surface + dot(state.slope, from) - ground, 0.0));
+            precise const vec3 taken = thickness * state.rate * vec3(state.velocity, 1.0);
+            gpu_body_cells[WATER.body_cells].shares[first_share + index] = vec4(thickness, taken);
+        }
+    }
+}

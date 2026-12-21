@@ -175,43 +175,6 @@ WaterQuadtree::neighbors(std::uint32_t slot,
     return result;
 }
 
-void
-WaterQuadtree::visit(std::array<std::uint32_t, 2> first_cell,
-                     std::array<std::uint32_t, 2> last_cell,
-                     const std::function<void(std::uint32_t)>& visitor) const
-{
-    const auto descend = [&](const auto& self, const TilePlace& place) -> void {
-        const std::uint32_t found = node(place);
-        if (is_slot(found))
-        {
-            visitor(found);
-            return;
-        }
-        if (found != DIVIDED)
-        {
-            return;
-        }
-        const std::uint32_t size = WATER_TILE_CELLS << (place.level - 1);
-        for (std::uint32_t index = 0; index < 4; ++index)
-        {
-            const TilePlace inner = child(place, index);
-            if (exists(inner) && inner.x * size <= last_cell[0] && (inner.x + 1) * size > first_cell[0] && inner.z * size <= last_cell[1] &&
-                (inner.z + 1) * size > first_cell[1])
-            {
-                self(self, inner);
-            }
-        }
-    };
-    const std::uint32_t size = WATER_TILE_CELLS << m_coarsest_level;
-    for (std::uint32_t z = first_cell[1] / size; z <= std::min(last_cell[1] / size, m_counts[m_coarsest_level][1] - 1); ++z)
-    {
-        for (std::uint32_t x = first_cell[0] / size; x <= std::min(last_cell[0] / size, m_counts[m_coarsest_level][0] - 1); ++x)
-        {
-            descend(descend, {.level = m_coarsest_level, .x = x, .z = z});
-        }
-    }
-}
-
 // ===================================================================================================== a step's changes
 
 void

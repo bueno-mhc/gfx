@@ -2573,6 +2573,39 @@ Original hard requirements (from the user's initial specification):
   and the module diagram name the water; 63 compute shaders; CTest table row) — **56 diagrams render in Mermaid 10.9.1 + 11.4.1**;
   PERFORMANCE.md **§13 "Water on the GPU"** (the request's scene, passes before/after, still tiles on a lake of 256 m, the CFL limit);
   water-design.md status "built: W1 to W8". Every phase of the water plan is built.
+- **Water follow-up after W8 (2026-12-20; user: third-person demo in launch.json, performance, a profiled stress test with the water
+  < 2 ms of GPU)** — water-design.md §E "Follow-up after W8", PERFORMANCE.md **§13.1**. **`gfx_water_playground`**
+  (examples/physics_sandbox: water_playground_example.cpp, modules `physics_sandbox.water_playground` (WaterPlayground: valley
+  128 × 96 m, pond bowl + beach ramp, river, reservoir behind a kinematic gate + spillway, outlet, wave machine paddles, density row
+  of 8 roped blocks, throwables Throwable {BEACH_BALL … STONE} 60–2 600 kg/m³, light ones with air drag; each channel's cut only
+  within its banks — the outlet's capped the reservoir's rim once), `physics_sandbox.water_character` (WaterCharacter capsule 950
+  kg/m³, angular locks, mass from the capsule's volume (mass_properties() is 0 before the first step), motions from
+  `Water::bodies()`; ThirdPersonCamera over the shoulder; `throwing_velocity(from, to, speed, lob)`), `physics_sandbox.water_interface`
+  (the water example's panel sections, shared), `ColliderSpecification::filter`. Options `--scene playground|stress`, `--fast N`
+  (N steps a frame with --frames/--script: windows present ~3 fps while the workstation is locked), `--profile`, `--trace`,
+  `--budget M`; `--script` 10 checks (floating measured as the mean of the last 100 frames: things bob). CTest
+  `WaterPlayground.{SDL3,GLFW}` (`--script --fast 4`), `WaterPlayground.Stress`; launch "gfx: Water playground (third person)",
+  "(Release, no debugger)", "gfx: Water stress test (profiled)" (profile build, `--budget 2`) + tasks Build Release/Profile (water
+  playground). **Stress test** (900 bodies, 530 in 88 finest tiles, 330 obstacles): water GPU **2.03 → 1.31 ms** a step (p95 3.10 →
+  2.43: two updates a substep + rendering on the other queue), CPU planning **1.16 → 0.55 ms**. Changes: **`water_body_cells.comp`**
+  (a workgroup per entry `GpuBodyEntry` {piece, values rect bytes, first_share, slot}; columns clipped once into shared memory, 1024
+  at a time; shares vec4 {thickness, taken} or −1 into GpuArray `body_cells`; `values_under()` on the CPU, mirrored ghosts included)
+  + **`water_bodies.comp` sums** them per tile part in list order (WaterParameters body_cells, body_entries); **TILE_PARTS 6**
+  workgroups per tile in water_obstacles/water_bodies; obstacle boxes in shared memory (`may_be_beside()`); hull planes read 4 at a
+  time (water_columns.glsl); lane sums by halves (couple, pressure: bits differ from W7's, still fixed); water static obstacles listed
+  only when the static list/signature change (`m_water_pieces_dirty` apart; DestroyRigidBody marks statics dirty whatever the kind);
+  `WaterQuadtree::visit` / `State::visit_tiles` templates (a std::function capturing > 2 pointers allocates per call); search margin
+  from `coarsest_active_level()`. Finding: latency, not work, bound the tile passes (clipping each column once saved only 6 %).
+  **Then (user: "frames take 256 ms?"; the whole water ≤ 2 ms)**: the 266 ms frames were a locked workstation pacing presentation
+  (~4/s) — the playground now prints `FrameParts` (own CPU work 0.5–1 ms, waiting for the display, the step, the GPU; drawing's GPU
+  time via `gfx::GpuProfiler` 4 ms). `water_render.comp` classifies a tile's 36 × 36 cells once in shared memory for the vertices'
+  shore (16 lookups a vertex before: 0.15 → 0.07 ms); `water_obstacles.comp` OPEN: a value per invocation, each cell lists its
+  first `THICK_AT_ONCE` 4 thick obstacles, the workgroup takes 16 obstacles' 16 samples at a time (`hanging_sample`,
+  `hanging_factor` precise, sums in sample order; product order thin × beyond × first four: consistent between a tile and its
+  neighbors' ghosts): 0.15 → 0.06 ms; GPU scope `water_body_cells` apart (stage coverage). Measured and dropped: parallel walks of
+  the look around, a hull's four reaches in one pass, a separate surroundings pass (0.233 + 0.120 = the old 0.37: each per-body
+  pass starts with ~0.04 ms of dependent reads for 530 bodies), pressure without its barrier beside the ghosts, graphics queue
+  priority 0 (ignored). Now: water GPU 1.26–1.39 ms alone, 1.97–2.05 beside a drawn frame, CPU 0.40–0.44 ms.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3217,7 +3250,9 @@ merged into main |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
+Test count at last report: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
+1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/
+Device0 missed under the full load, 3/3 alone; 2026-12-21). Before: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
 examples and the profiler, Debug 1826/1826 (732 s), Release 1826/1826 (642 s); 2026-12-20). Before: 2173 + 127
 (W6: + 22; in the worktree Debug 1422/1422 (559 s), Release 1422/1422 (519 s); 2026-12-20). Before: 2173 + 105 (W5: + 26; in the worktree Debug 1400/1400 (561 s), Release
 1399/1400 (573 s): ProfilerOverheadTest's counter budget missed once under the full load (92 ns > 80), 3/3 alone; 2026-12-20).

@@ -1316,7 +1316,7 @@ flowchart TB
         entry["gfx.physics.gpu_xpbd<br/>capabilities(), to_string(), unavailable_reason(),<br/>create_physics_world(description, device, settings)"]
         exported["exported partitions<br/>:settings, :primitives (GpuPrimitives),<br/>:bvh (GpuBvh), :narrow_phase (GpuNarrowPhase),<br/>:water (Water, §8.7)"]
         internal["internal partitions<br/>:probing, :resources (GpuArray, GpuPipelines,<br/>GpuPipelineLibrary, PhaseTimer, PassTimer),<br/>:solver (GpuConstraintSolver), :soft_bodies,<br/>:water_state, :water_views,<br/>:backend (GpuXpbdBackend, GpuBroadPhase)"]
-        shaders["63 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
+        shaders["64 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
     end
     entry --> internal
     internal --> exported
