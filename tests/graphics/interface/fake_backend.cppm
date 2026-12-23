@@ -870,8 +870,12 @@ public:
         std::uint64_t submission = 0;
     };
 
-    explicit FakeQueue(FakeGpuProgress& progress)
+    explicit FakeQueue(FakeGpuProgress& progress,
+                       QueueType type = QueueType::GRAPHICS,
+                       std::uint32_t family = 0)
         : m_progress{progress}
+        , m_type{type}
+        , m_family{family}
     {}
 
     [[nodiscard]] auto handle() const noexcept -> QueueHandle override
@@ -881,17 +885,17 @@ public:
 
     [[nodiscard]] auto type() const noexcept -> QueueType override
     {
-        return QueueType::GRAPHICS;
+        return m_type;
     }
 
     [[nodiscard]] auto family_index() const noexcept -> std::uint32_t override
     {
-        return 0;
+        return m_family;
     }
 
     [[nodiscard]] auto capabilities() const noexcept -> QueueCapability override
     {
-        return queue_type_capabilities(QueueType::GRAPHICS);
+        return queue_type_capabilities(m_type);
     }
 
     void submit(std::span<const SubmitDescription> batches,
@@ -941,6 +945,8 @@ public:
 
 private:
     FakeGpuProgress& m_progress;
+    QueueType m_type = QueueType::GRAPHICS;
+    std::uint32_t m_family = 0;
     std::vector<SubmittedWait> m_waits;
     std::vector<std::uint32_t> m_presented;
     SwapchainStatus m_present_status = SwapchainStatus::OPTIMAL;
@@ -1225,12 +1231,38 @@ public:
 
     [[nodiscard]] auto queue(QueueType type, std::uint32_t index) -> Queue& override
     {
+        const auto& queue = m_queues[static_cast<std::size_t>(std::to_underlying(type))];
+        if (queue && index == 0)
+        {
+            return *queue;
+        }
         return Device::queue(type, index);
     }
 
-    [[nodiscard]] auto queue_count(QueueType /*type*/) const noexcept -> std::uint32_t override
+    [[nodiscard]] auto queue_count(QueueType type) const noexcept -> std::uint32_t override
     {
-        return 0;
+        return m_queues[static_cast<std::size_t>(std::to_underlying(type))] ? 1U : 0U;
+    }
+
+    /// Gives the device one queue of each type whose family is set (graphics, compute, transfer, in QueueType order);
+    /// without it the device reports no queue (Device::queue() then throws).
+    void use_queue_families(std::array<std::optional<std::uint32_t>, 3> families)
+    {
+        for (std::size_t type = 0; type < families.size(); ++type)
+        {
+            m_queues[type].reset();
+            if (families[type])
+            {
+                m_queues[type] = std::make_unique<FakeQueue>(m_progress, static_cast<QueueType>(type), *families[type]);
+            }
+        }
+    }
+
+    /// Makes memory_requirements() answer (it throws otherwise, as a backend without them): buffers' sizes rounded to 256
+    /// bytes, images' to 1 KiB from their texel bytes; memory types 0b011 for images and 0b101 for buffers.
+    void use_memory_requirements(bool used = true) noexcept
+    {
+        m_memory_requirements = used;
     }
 
     [[nodiscard]] auto deleter() noexcept -> Deleter& override
@@ -1281,12 +1313,32 @@ public:
 
     [[nodiscard]] auto memory_requirements(const BufferDescription& description) const -> MemoryRequirements override
     {
-        return Device::memory_requirements(description);
+        if (!m_memory_requirements)
+        {
+            return Device::memory_requirements(description);
+        }
+        return {.size = (description.size + 255) / 256 * 256, .alignment = 256, .memory_type_bits = 0b101};
     }
 
     [[nodiscard]] auto memory_requirements(const ImageDescription& description) const -> MemoryRequirements override
     {
-        return Device::memory_requirements(description);
+        if (!m_memory_requirements)
+        {
+            return Device::memory_requirements(description);
+        }
+        const FormatProperties& format = format_properties(description.format);
+        std::uint64_t bytes = 0;
+        for (std::uint32_t level = 0; level < description.mip_level_count; ++level)
+        {
+            const std::uint64_t width = std::max(1U, description.extent.width >> level);
+            const std::uint64_t height = std::max(1U, description.extent.height >> level);
+            const std::uint64_t depth = std::max(1U, description.extent.depth >> level);
+            const std::uint64_t blocks = ((width + format.block_width - 1) / format.block_width) *
+                                         ((height + format.block_height - 1) / format.block_height) * depth;
+            bytes += blocks * format.bytes_per_block;
+        }
+        bytes *= description.array_layer_count * static_cast<std::uint64_t>(std::to_underlying(description.samples));
+        return {.size = (bytes + 1023) / 1024 * 1024, .alignment = 1024, .memory_type_bits = 0b011};
     }
 
     [[nodiscard]] auto allocate_memory(const DeviceMemoryDescription& description) -> std::unique_ptr<DeviceMemory> override
@@ -1586,6 +1638,8 @@ private:
     FakeGpuProgress m_progress{};
     FakeDeleter m_deleter;
     FakeQueue m_queue;
+    std::array<std::unique_ptr<FakeQueue>, 3> m_queues{};
+    bool m_memory_requirements = false;
     FakeSwapchain::NextImage m_next_swapchain_image{};
     FakeSwapchain* m_last_swapchain = nullptr;
     std::uint32_t m_semaphores_created = 0;

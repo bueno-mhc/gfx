@@ -219,3 +219,30 @@ if(GFX_BUILD_PHYSICS)
         EXPECTED_DIAGNOSTIC "ConvexShape.*(not satisfied|evaluated to 'false')"
         LIBRARIES gfx::physics_common)
 endif()
+# ------------------------------------------------------------------------------ render graph
+if(GFX_BUILD_RENDER_GRAPH)
+    gfx_add_compilation_failure_test(RenderGraphComputePassesCannotTakeRenderingCommands
+        SOURCES render_graph/compute_pass_cannot_take_rendering_commands.cpp
+        EXPECTED_DIAGNOSTIC "PassExecute.*(not satisfied|evaluated to 'false')"
+        LIBRARIES gfx::render_graph)
+
+    gfx_add_compilation_failure_test(RenderGraphHostPassesCannotRecordCommands
+        SOURCES render_graph/host_pass_cannot_record_commands.cpp
+        EXPECTED_DIAGNOSTIC "PassExecute.*(not satisfied|evaluated to 'false')"
+        LIBRARIES gfx::render_graph)
+
+    gfx_add_compilation_failure_test(RenderGraphBuffersAreNotReadAsTextures
+        SOURCES render_graph/buffers_are_not_read_as_textures.cpp
+        EXPECTED_DIAGNOSTIC "no matching function for call to .*read"
+        LIBRARIES gfx::render_graph)
+
+    gfx_add_compilation_failure_test(RenderGraphHandlesOfDifferentKindsDoNotCompare
+        SOURCES render_graph/graph_handles_of_different_kinds_do_not_compare.cpp
+        EXPECTED_DIAGNOSTIC "no match for 'operator=='"
+        LIBRARIES gfx::render_graph)
+
+    gfx_add_compilation_failure_test(RenderGraphAttachmentsAreTextures
+        SOURCES render_graph/attachments_are_textures.cpp
+        EXPECTED_DIAGNOSTIC "(cannot convert|no matching function for call to).*(GraphBuffer|color_attachment)"
+        LIBRARIES gfx::render_graph)
+endif()

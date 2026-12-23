@@ -7,6 +7,15 @@
 > accepted as recommended; the shared-hardware-queue limitation to be documented and detected
 > (done: `Queue::submit`/`bind_sparse` throw); defect 7 got its detector. Committed by the user (e839407).
 
+> **Autonomous task IN PROGRESS (2026-12-23): render graph + PBR renderer.** User prompt of 2026-12-23: do not wait; state
+> options, take the recommendation, record it; after each phase commit on branch `claude/render` (worktree
+> `.claude/worktrees/render`, made because the main checkout holds a foreign uncommitted GPU XPBD experiment) and fast-forward
+> local `main` (`git merge --ff-only claude/render` in the main checkout), then go on; never push unless the workspace is
+> temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
+> toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
+> §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
+> `_deps` sources + the nlohmann header copied). Phases done: R0, R1. Next: R2 (execution).
+
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
 [session-history.md](session-history.md).
@@ -2606,6 +2615,19 @@ Original hard requirements (from the user's initial specification):
   the look around, a hull's four reaches in one pass, a separate surroundings pass (0.233 + 0.120 = the old 0.37: each per-body
   pass starts with ~0.04 ms of dependent reads for 530 bodies), pressure without its barrier beside the ghosts, graphics queue
   priority 0 (ignored). Now: water GPU 1.26–1.39 ms alone, 1.97–2.05 beside a drawn frame, CPU 0.40–0.44 ms.
+- **Render graph R1 as built (2026-12-23)** — docs/render-design.md §E "R1". Target `gfx::render_graph` (source/render_graph, option
+  `GFX_BUILD_RENDER_GRAPH` ON, graphics only, decoupled): modules gfx.render_graph.enums/handles/errors + gfx.render_graph
+  (:descriptions, :plan, :graph, internal :state); compiler.cpp (validate → pieces (texture mip×layer cells, buffer segments at
+  every access boundary) → version analysis (data edges producer→reader, WAR reader→next write, WAW) → cycles → queues → cull →
+  **bridge_culled** (paths through culled passes become order edges) → order → sharing → placement/aliasing → per-piece simulation
+  (layout transitions and acquires are pseudo-writes; reads in one layout merged into one barrier/acquire; releases after the owning
+  family's last access; final barriers wait for reads pending on other queues; history pieces unified at frame end) → batches);
+  dump.cpp. `TextureSizeKind::IN_TEXELS/SCALED` (ABSOLUTE/RELATIVE are windows.h macros). Tests gfx_render_graph_tests (39:
+  compile 19, validation 17, random 3 ≈ 10 000 graphs, `GFX_TEST_SEED`), support module gfx.tests.render_graph_support (GraphTestDevice
+  with 4 queue setups, GraphSpec/declare, reference scheduler, cell-by-cell hazard checker, generator, describe_spec/describe_plan),
+  5 compile-failure tests, RenderGraphDecoupling import scan; fake backend: FakeQueue type/family, FakeDevice::use_queue_families/
+  use_memory_requirements. 11 compiler defects found by the tests and fixed; 8 mutations all caught (scratchpad rg_mutate.py).
+  Gotcha: Python heredocs read non-ASCII (→) as cp1252 in this shell — match by line or keep patches ASCII.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3247,6 +3269,7 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R1 (compiler) built**; R2–R14 to do |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 

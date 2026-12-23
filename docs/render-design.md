@@ -1,0 +1,447 @@
+# Render graph and PBR renderer — design and log
+
+Status: **R0 (design) and R1 (the graph's compiler) built 2026-12-23**; phases R2–R14 follow, each committed on branch `claude/render` and fast-forwarded into
+`main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
+log: one "as built" section per phase.
+
+The request: (1) a render graph with automatic management of GPU resources, proven by unit, randomized and GPU tests and by seven
+example pipelines; (2) a PBR renderer on that graph, as complete as a commercial renderer, using the systems the repository has
+(virtualized geometry, virtual texturing, world streaming, GPU skinning, GPU physics, water, UI, profiler).
+
+## 0. Where the request meets the code (verified 2026-12-23 at 7839c7f)
+
+| # | The request says | The code has | Consequence |
+|---|---|---|---|
+| 1 | C++23, modules, `import std`, Vulkan 1.3 | Yes; GCC 16.1 MSYS2, CMake 4.4.0-rc2, Ninja; §6 of CLAUDE.md lists 20 toolchain defects | Every new module follows the known workarounds (no lambdas in cross-partition constructors, table lookups in .cpp units, members `{}`-initialized) |
+| 2 | Graphics has bindless, sync2 barriers, ResourceState, placed memory, async queues, timelines, deleter, per-thread pools, parallel passes, timestamps, RT, mesh shaders, hot reload | Yes (`gfx.interface`, 45 partitions). `ResourceState` has 35 states and a constexpr table of stages/accesses/layouts; `ImageCreationOption::ALIASED`, `MemoryPlacement`, `Device::memory_requirements()`, events with `set_event`/`wait_events` | The render graph expresses accesses as `ResourceState` and derives barriers from the table; aliasing places `ALIASED` images in `DeviceMemory` |
+| 3 | No render graph | None | New target `gfx::render_graph` |
+| 4 | Synchronization validation must report nothing | `InstanceDescription::enable_validation` turns the layer on; nothing enables synchronization validation | Interface addition: `InstanceDescription::validation_features` (`ValidationFeature::SYNCHRONIZATION`, `GPU_ASSISTED`, `BEST_PRACTICES`), Vulkan through `VkValidationFeaturesEXT` (R2) |
+| 5 | Missing states for mesh/task shaders, ray tracing shaders | `ResourceState` has vertex/fragment/compute/any-shader reads; no task/mesh-only or ray-tracing-only states | The `SHADER_*` (any stage) states cover them; specific states are added only where a measured stall shows the need |
+| 6 | Intel UHD: no mesh shaders | Confirmed (CLAUDE.md §4 / AM questions); Intel has one queue family of one queue: every gfx queue shares it | Async compute on Intel runs on the graphics queue (no overlap is possible); the graph's queue policy (A9) decides per device |
+| 7 | GPU tests with validation on both GPUs | `tests/graphics/vulkan/vulkan_test.hpp`: `VulkanDeviceTest`, parameterized fixtures over `usable_physical_devices()`, validation messages fail the test | Render graph and renderer GPU tests reuse the fixture |
+| 8 | MaterialAsset has five slots, no extended models, no virtual textures | `MaterialAsset` (gfx.assets.types `:mesh`, `GMAT` 128 bytes): factors, alpha mode, flags, five `MaterialTextureSlot` | Material format v2 with extension blocks and virtual-texture references (R5, R9) |
+| 9 | VT: no anisotropic filtering, sampled only from compute in tests | `gfx/assets/virtual_texture.glsl`: trilinear `gfx_virtual_texture_sample()`; the VT and virtual-world examples sample it from fragment shaders, the GPU tests from compute | Anisotropic sampling added to the include (R9) |
+| 10 | Geometry include: position, normal, UV0; no culling, no cross-fade | `gfx/assets/geometry.glsl`: those three attributes; traversal by error only; no frustum/occlusion/cone culling | Tangents in the page format (version bump), culling in the renderer's traversal (R8) |
+| 11 | One feedback buffer serves VT or geometry, not both | `VirtualTextureFeedbackReadback` has `entries()` and `geometry_entries()`: one buffer is read as either | A combined feedback layout (two regions, one readback) in R9 |
+| 12 | Virtualized geometry not skinned, not ray traced | Confirmed | R8 (proxies for ray tracing), R13 (skinning stays on traditional meshes: recorded decision A33) |
+| 13 | Integrate camera, physics (GPU XPBD), animation, water, UI, platform, profiler | All exist: `gfx::camera`, `gfx::physics_gpu_xpbd` (body states on the GPU), `gfx::animation_gpu` (skinned vertex output buffers, palettes, bone textures), `gpu_xpbd::Water::render_data()`, `gfx::ui` `UiRenderer::prepare/record`, `gfx::profiler` + `gfx::profiler_graphics` | Bridges as separate targets (A20) |
+| 14 | Loading only through the asset manager | `AssetManager`, `GraphicsGpuSink`, typed assets, cooker, hot reload | The renderer's asset bridge consumes assets; new formats go into the cooker |
+| 15 | Steady frame allocation-free | Other libraries test it with a replaced global `operator new` | Same test for the graph and the renderer |
+| 16 | `JobScheduler` | `gfx.core.jobs`: `parallel_for` takes a `std::function` (two pointers fit its small buffer) | Recording jobs capture one pointer: no allocation |
+
+## 1. Architecture
+
+```mermaid
+flowchart TB
+    subgraph core_layer [core and graphics]
+        core[gfx::core]
+        graphics[gfx::graphics]
+        camera[gfx::camera]
+    end
+    graph_library[gfx::render_graph]
+    renderer[gfx::renderer]
+    subgraph bridges [bridges, one option each]
+        renderer_assets[gfx::renderer_assets]
+        renderer_physics[gfx::renderer_physics]
+        renderer_animation[gfx::renderer_animation]
+        renderer_water[gfx::renderer_water]
+        renderer_ui[gfx::renderer_ui]
+    end
+    graphics --> graph_library
+    core --> graphics
+    graph_library --> renderer
+    camera --> renderer
+    renderer --> renderer_assets
+    renderer --> renderer_physics
+    renderer --> renderer_animation
+    renderer --> renderer_water
+    renderer --> renderer_ui
+```
+
+- **gfx::render_graph** (`source/render_graph/`, module `gfx.render_graph`, namespace `gfx::render_graph`): core and graphics only,
+  checked by `gfx_require_decoupled` and an import scan.
+- **gfx::renderer** (`source/renderer/`, module `gfx.renderer`, namespace `gfx::renderer`): on the render graph and `gfx::camera`
+  (views, frusta, projections; it brings the physics primitives library, `gfx::physics_common`, which is geometry only). Forbidden:
+  assets, animation, physics (simulation), water, UI, platform.
+- **Bridges** (each a target with an option `GFX_BUILD_RENDERER_<NAME>`, on by default when its library is built):
+  `gfx::renderer_assets` (meshes, materials, textures, virtual textures, virtualized geometry, world cells → renderables),
+  `gfx::renderer_physics` (bodies, soft bodies and cloth drawn from GPU XPBD buffers; debug views),
+  `gfx::renderer_animation` (skinned vertex buffers and previous positions from the GPU resolver),
+  `gfx::renderer_water` (the water surface and curtains), `gfx::renderer_ui` (the UI as the last graph pass).
+
+### 1.1 The render graph, from declaration to submission
+
+```mermaid
+flowchart LR
+    declare[Declare: passes and their accesses] --> key[Topology key]
+    key -->|unchanged| cached[Cached plan]
+    key -->|changed| validate[Validate]
+    validate --> cull[Cull dead passes]
+    cull --> order[Order: dependency DAG, stable topological sort]
+    order --> queues[Assign queues, batches, semaphores]
+    queues --> barriers[Derive barriers, layouts, load and store]
+    barriers --> alias[Lifetimes, aliasing, heap placement]
+    alias --> cached
+    cached --> bind[Bind imported resources of the frame]
+    bind --> record[Record chunks in parallel]
+    record --> submit[Submit batches in order]
+```
+
+### 1.2 The renderer's frame
+
+```mermaid
+flowchart TB
+    scene[Scene updates: instances, lights, materials] --> upload[GPU scene upload and scatter]
+    upload --> cull1[Culling phase 1: last frame's visible, Hi-Z of last frame]
+    cull1 --> vis1[Visibility buffer: meshes, clusters]
+    vis1 --> hiz[Hi-Z build]
+    hiz --> cull2[Culling phase 2: the rest against the new Hi-Z]
+    cull2 --> vis2[Visibility buffer: newly visible]
+    vis2 --> resolve[Material resolve: thin G-buffer, VT and geometry feedback]
+    resolve --> lighting[Clustered lighting, shadows, AO, reflections, GI]
+    lighting --> transparency[Forward transparency, particles, water]
+    transparency --> temporal[Temporal anti-aliasing and upscaling]
+    temporal --> post[Exposure, bloom, depth of field, motion blur, grading, tonemapping]
+    post --> ui[UI]
+    ui --> present[Present]
+```
+
+## A. Decisions
+
+### Render graph
+
+**A1. Library.** `gfx::render_graph` links `gfx::graphics` PUBLIC; nothing else. Per-pass GPU timings use graphics `QueryPool`
+timestamps; the renderer forwards them to `gfx::profiler` (the graph itself does not link the profiler, as the request requires).
+
+**A2. Declaration.** The graph is declared every frame and compiled into a plan cached while its topology does not change (A10).
+`add_pass(name, kind, setup, execute)`: `setup(PassBuilder&)` runs at once and declares the accesses; `execute` is stored by value in
+a per-frame byte arena with a function-pointer thunk (no `std::function`, no allocation once the arena has grown to the frame's
+size). Raster passes receive `RenderingCommands&` (the graph begins the pass from the declared attachments); compute and ray
+tracing passes receive the recorder of the queue they run on: an execute callable that accepts `auto& recorder` runs on either
+queue, one that accepts only `ComputeRecorder&` or only `GraphicsRecorder&` pins the pass to that queue (checked at compile time
+with `std::invocable`). Transfer passes receive the recorder of their queue too. Host passes run on the CPU, in order, while the
+frame is recorded (uploads into host-visible buffers).
+
+**A3. Resources.** Textures, buffers and acceleration structures are virtual resources named by typed, versioned handles
+(`GraphTexture`, `GraphBuffer`, `GraphAccelerationStructure`: a resource index and a version; a write returns the next version).
+Lifetimes: **transient** (created and placed by the graph), **imported** (a swapchain image, an asset's texture, an external buffer:
+initial and final states declared, optional semaphores to wait for and signal), **history** (two physical resources that swap each
+frame: `previous` holds last frame's `current`). A transient's usage flags are the union of its declared accesses; an imported
+resource's usage must contain them (a mismatch is a validation error).
+
+**A4. Accesses.** An access is a `ResourceState` and a subresource range (mip levels, array layers; buffers whole or a byte
+range). Attachments are declared with `color_attachment(texture, location, load)` / `depth_attachment(texture, load, read_only)`;
+the graph picks DONT_CARE loads for first writes not asked to clear and DONT_CARE stores for contents nobody reads later.
+
+**A5. Ordering.** Dependencies per subresource: read after write, write after read, write after write, plus explicit
+`depends_on()`. A stable topological sort keeps declaration order where it is valid. With reordering on, a list scheduler moves
+each pass as early as its dependencies allow on its queue and groups async compute work; the result is checked to give the same
+images (R2 GPU tests). A read of a superseded version is legal (the reader runs before the newer writer); a cycle (through explicit
+dependencies or such reads) is a validation error naming the passes on the cycle. *As built (R1):* order edges link neighbors (a
+read and the next write of its subresource, consecutive writes); when culling removes the pass between two kept passes, every path
+through culled passes becomes an order edge (`bridge_culled()`; found by the randomized test: a read on the transfer queue and a
+later write on the graphics queue were left unordered).
+
+**A6. Culling.** Passes reachable backwards from sinks survive: passes writing imported or history resources, passes marked
+`side_effect()`, host passes. The others are culled (and reported in the statistics and the dumps). Switch: `culling`.
+
+**A7. Barriers.** The compiler tracks each subresource's state (stages, accesses, layout, queue) through the order. Consecutive
+reads in one layout share one barrier whose destination is the union of the readers' stages. A barrier is placed before the
+consumer; with split barriers on (and at least one other pass between producer and consumer on the same queue, in one submission),
+the producer's side is an event set after the producer and waited for before the consumer. Barriers are recorded as
+`BarrierBatch`es precomputed at compile time; per frame, only imported image and buffer handles are patched in. *As built (R1):* a
+layout transition made for a read is a write for everything after it: later reads on other queues get a semaphore from it, reads on
+other queues before it are waited for. An ownership acquire is treated the same way (later accesses on the acquiring queue are in
+its destination scope — the reads that follow it in the same layout join its destination like any barrier's —, accesses on other
+queues of the acquiring family wait for it by semaphore). A final barrier that changes the layout (or releases ownership) after the
+last use waits by semaphore for reads still pending on other queues. The used pieces of a history texture that end in another
+layout than the resource's final one are moved to it in the frame-end batch.
+
+**A8. Aliasing.** A transient's lifetime is its first and last pass. Two transients may share memory only when every pass using one
+happens-before every pass using the other (reachability over the dependency DAG and each queue's submission order: passes on
+different queues that may run at the same time never alias). Placement: largest first, lowest offset that does not overlap an
+alias-conflicting resource, per memory-type class, in one `DeviceMemory` heap per class that grows (the old one released through
+the deleter, never waited for). The first access of an aliased resource discards (UNDEFINED) and waits for the previous occupant's
+last accesses (aliasing barrier, or the semaphore that already orders them). Without aliasing (switch), transients come from a pool
+keyed by description. Images are created `ALIASED` and placed.
+
+**A9. Queues.** Kinds: `RASTER`, `COMPUTE`, `ASYNC_COMPUTE`, `TRANSFER`, `ASYNC_TRANSFER`, `RAY_TRACING`, `HOST`. `ASYNC_COMPUTE`
+runs on the device's compute queue when its family differs from the graphics family and the switch is on; otherwise on the
+graphics queue (on Intel UHD every queue shares one hardware queue: semaphores would serialize without overlap). The graph owns a
+timeline semaphore per queue; work is split into batches at cross-queue dependencies; batches are submitted in an order where every
+signal precedes its waits (safe even on one hardware queue). Resources crossing queue families get release and acquire barriers
+(EXCLUSIVE sharing); switch `concurrent_sharing` creates them CONCURRENT instead. The frame's last batch waits for the other
+queues' last batches and signals the application's frame timeline value. *As built (R1):* a release is recorded after the last
+access of the owning *family* (its queues may be several: compute and transfer queues sharing a family), the family's other pending
+accesses ordered before it by semaphores. An EXCLUSIVE imported resource first read on another family than its `initial_queue` is
+refused (CONFLICTING_ACCESS): the application imports it where it is used, or CONCURRENT.
+
+**A10. Caching.** A 64-bit topology key hashes the declarations: kinds, flags, accesses (resource index, version, state,
+subresources), resource descriptions, imported resources' descriptions and states (not their handles), the options. An unchanged key
+reuses the plan: physical transients, views, barriers, batches. Imported handles are bound per frame.
+
+**A11. Execution.** Each batch's passes are cut into recording chunks recorded by jobs of an optional `JobScheduler` (inline
+otherwise); chunk slot *i* of a queue always records into command pool *i* of the frame in flight's set: no pool is shared by two
+jobs, no lock is taken while recording. Debug labels name each pass; timestamps bracket each pass.
+
+**A12. Timings and statistics.** `RenderGraphStatistics`: passes (declared, culled), barriers, transient bytes requested, heap
+bytes (aliasing saves the difference), compile time, cache hits, per-pass GPU milliseconds (read once the frame's timeline value
+passed, frames in flight later).
+
+**A13. Resolution.** Transient extents are absolute or relative to the graph's reference extent (`TextureSize`). Changing the
+reference extent recompiles; old resources leave through the deleter: no stall. Dynamic resolution keeps physical extents at the
+maximum scale and reports the active area to passes (`PassContext::render_area()`), so a scale change recompiles nothing.
+
+**A14. Errors.** `RenderGraphError` (a `gfx::Error`) lists every problem found, each naming the pass and the resource:
+`RenderGraphProblem` READ_BEFORE_WRITE, CYCLE, CONFLICTING_ACCESS, CONFLICTING_WRITE, FORMAT_MISMATCH, USAGE_MISMATCH,
+UNDECLARED_ACCESS, QUEUE_MISMATCH, HOST_READ_OF_GPU_WRITE, INVALID_SUBRESOURCE, INVALID_DESCRIPTION, … Access in `execute` is
+checked against the declarations at `ValidationLevel::COMMANDS` (Debug). *As built (R1):* the problems are INVALID_HANDLE,
+INVALID_DESCRIPTION, INVALID_STATE, INVALID_SUBRESOURCE, READ_BEFORE_WRITE (also a read of an imported texture whose initial state is
+UNDEFINED before anything wrote it: its contents are undefined), CYCLE, CONFLICTING_ACCESS, CONFLICTING_WRITE, FORMAT_MISMATCH,
+USAGE_MISMATCH, STAGE_MISMATCH (a stage the pass's queue cannot run), HOST_READ_OF_GPU_WRITE, MISSING_ATTACHMENT, HISTORY_NOT_WRITTEN,
+UNDECLARED_ACCESS (R2). Validation goes on past invalid ranges (clamped) so one error lists every problem.
+
+**A15. Tooling.** `mermaid()` and `graphviz()` of the compiled plan: passes (queue, culled), resources, accesses, lifetimes, barrier
+counts, aliasing (heap offsets). Switches in `RenderGraphOptions`: aliasing, reordering, async compute, culling, split barriers,
+concurrent sharing.
+
+**A16. Interface additions.** `InstanceDescription::validation_features` (synchronization, GPU-assisted, best practices; Vulkan
+through `VkValidationFeaturesEXT`, other backends throw when asked). Further additions are recorded where made.
+
+**A17. Tests.** A recording fake device for unit tests (ordering, culling, barriers, lifetimes, aliasing, queue transfers, every
+validation error); compile-failure tests for typed misuse; a randomized test (seeded) checking each compiled plan against a
+reference scheduler and an independent hazard checker that simulates accesses, barriers, semaphores and memory overlaps; GPU tests
+reading images back on both GPUs with every switch combination, synchronization validation on.
+
+### Renderer
+
+**A20. Targets** as in §1. The renderer owns no device: the application passes `Device&` (with its queues) and a frame timeline.
+
+**A21. Frame.** A GPU scene (persistent buffers: instances with current and previous transforms, meshes, materials, lights; updated
+incrementally by scatter passes from a per-frame upload ring) feeds GPU-driven culling per view (frustum, then two-phase Hi-Z
+occlusion: last frame's visible set drawn first, Hi-Z built, the rest tested against it), indirect draws into a **visibility buffer**
+(R32G32_UINT: draw record and triangle; reversed D32 depth), a **material resolve** compute pass that rebuilds barycentrics and
+derivatives analytically and writes a thin G-buffer, **clustered lighting** (froxels; light lists built in compute), **forward**
+passes for transparency, then temporal and post passes. Every stage is a graph pass.
+
+**A22. Large worlds.** Camera-relative rendering: instance transforms are uploaded relative to the frame's origin (a
+`WorldPosition`), in float; the previous frame's transforms are re-expressed relative to the same origin.
+
+**A23. Geometry paths.** Traditional meshes (MeshAsset, skinned meshes, instances) are culled per instance and drawn with
+`draw_indexed_indirect_count`; virtualized geometry is culled per cluster (frustum, occlusion, backface cone) and drawn by vertex
+pulling (one instance per cluster) everywhere, by mesh shaders where offered, and tiny triangles by a compute software rasterizer
+(64-bit atomics where offered, else a 32-bit depth-then-payload scheme). Both write the same visibility buffer and share the
+material resolve.
+
+**A24. Shading.** GGX, height-correlated Smith visibility, multiple-scattering energy compensation from a precomputed DFG table
+(Fdez-Agüera / Kulla–Conty), energy-preserving diffuse (Lambert scaled by the specular albedo's complement); specular anti-aliasing
+(Tokuyoshi–Kaplanyan) from normal variance. Extended lobes follow KHR_materials_* (clearcoat, sheen, anisotropy, transmission, volume,
+IOR, specular, iridescence, dispersion) and OpenPBR where they overlap; subsurface (skin), cloth, hair, eyes and foliage are shading
+models selected per material.
+
+**A25. Materials.** MaterialAsset version 2 (versioned): the version-1 record, then extension blocks and texture slots for every
+map, each slot naming a regular or a virtual texture, UV set and transform. The renderer's GPU material table holds fixed-size
+records whose layout is described once in C++ (as the asset GPU records are) and generated as GLSL. Shading models are tiled by a
+classification pass and resolved by one indirect dispatch per model (no divergent uber-shader); pipelines are created at load
+(pipeline cache file, pre-warming of every model × feature permutation the scene uses).
+
+**A26. Lights.** Directional, point, spot, rectangle, disk and tube lights in physical units (lux, lumens/candela, nits); IES
+profiles cooked into 1D/2D textures; emissive surfaces through the G-buffer and GI.
+
+**A27. Sky.** Hillaire's atmosphere (transmittance, multiple scattering, sky-view and aerial perspective LUTs in compute), time of
+day driving the sun; volumetric fog in froxels; volumetric clouds raymarched at low resolution, temporally reprojected.
+
+**A28. Shadows.** Cascaded shadow maps with PCF and contact shadows first (R7); virtual shadow maps (16k virtual pages, cached static
+pages, invalidation by moved instances) as the second step of R7, on the same culling and visibility code.
+
+**A29. Indirect light.** GTAO; screen-space reflections on the Hi-Z; DDGI-style probe volumes (probe rays traced with ray queries
+where offered, else rasterized probe captures at low frequency); hardware ray traced shadows, reflections, GI and AO behind
+capability checks with the screen-space or probe fallbacks; a reference path tracer (ray queries; RTX) validating the real-time
+images.
+
+**A30. Temporal.** Own TAA and temporal upscaling (reprojection with motion vectors, YCoCg neighborhood clipping, Catmull-Rom history
+sampling, reactive masks for transparency, jitter sequence Halton 2,3); dynamic resolution through A13; FXAA optional; MSAA only for
+the forward transparent pass where requested.
+
+**A31. Output.** Histogram auto exposure, dual-filter bloom, gather depth of field, tile-based motion blur, lens effects, 3D grading
+LUTs, tonemapping ACES (fitted), AgX and Khronos PBR Neutral; SDR sRGB, HDR10 (PQ, BT.2020) and scRGB swapchains; linear scene-referred
+color end to end.
+
+**A32. Image tests.** References in `tests/<library>/references/` (PNG). Metric: per-pixel CIEDE2000 on images pre-filtered by a
+Gaussian approximating the eye's contrast sensitivity at the test's viewing distance, plus mean SSIM of luminance; each test states
+its tolerances (e.g. 99th percentile ΔE < 2, mean SSIM > 0.98). Every test image is also looked at when a phase is reported.
+
+**A33. Skinning and virtualized geometry.** Skinned meshes stay traditional meshes (skinned by the GPU resolver, drawn through the same
+visibility path); virtualized geometry is static or rigidly moving (instances). Recorded as a deviation from "virtualized geometry is
+not skinned" being closed: skinning clustered LOD hierarchies breaks their error bounds.
+
+## B. Phases
+
+Each phase ends with: -Wall -Wextra -Werror builds; every test in Debug and Release; GPU tests clean with validation on both GPUs;
+documents; a commit on `claude/render`; local `main` fast-forwarded.
+
+| Phase | Builds | Tests and exit criteria |
+|---|---|---|
+| R0 | This document; worktree baseline | Debug and Release suites pass on the baseline |
+| R1 | `gfx::render_graph`: handles, descriptions, builder, validation, culling, ordering, barrier derivation, lifetimes, aliasing plan, queue and batch plan, topology key; recording fake device | Unit tests per topic; every RenderGraphProblem; compile-failure tests; randomized graphs vs reference scheduler and hazard checker |
+| R2 | Execution: physical resources, heaps, views, arena, parallel chunk recording, submission with semaphores and ownership transfers, split barriers, timestamps, statistics, Mermaid/Graphviz, switches, dynamic resolution, history; `validation_features` | GPU tests on both GPUs: identical read-backs for every switch combination; synchronization validation clean; allocation-free steady frames |
+| R3 | `examples/render_graph`: pixel-art 3D, toon, bloom/DoF/motion blur, CRT/aberration/vignette/grain, heat haze + dissolve, async compute simulation, multi-view | One headless screenshot test per pipeline per GPU against stored references; windowed program with run-time selection |
+| R4 | `gfx::renderer` foundations: scene API, views, GPU scene, culling (frustum + two-phase Hi-Z), visibility buffer, resolve, debug views | Culling vs CPU reference; visibility IDs read back; image tests |
+| R5 | Materials v2 (asset format, cooker, glTF extensions), material table, classification, metallic-roughness shading, direct lights, IES | White furnace, BRDF integrals vs analytic, CPU/GLSL agreement; glTF sample materials image tests |
+| R6 | IBL (GPU prefilter, DFG LUT, probes with parallax), sky/atmosphere, aerial perspective, time of day | LUTs vs CPU reference; image tests |
+| R7 | Cascaded shadows, contact shadows; virtual shadow maps | Shadow tests vs analytic occluders; image tests |
+| R8 | Virtualized geometry in the renderer: cluster culling, vertex pulling / mesh shaders / software raster, tangents, material slots, shadows, RT proxies | Cut vs CPU; watertightness; image tests on both GPUs |
+| R9 | Virtual texturing in materials: anisotropic sampling, combined feedback, UDIM, runtime virtual textures | VT vs reference sampling; feedback coexistence |
+| R10 | GTAO, SSR, probe GI, RT shadows/reflections/GI/AO with fallbacks, reference path tracer | Path tracer vs real time; furnace |
+| R11 | TAA, upscaling, dynamic resolution, post chain, HDR output | Temporal stability metrics; image tests |
+| R12 | Transparency (sorted, OIT), refraction, particles, extended material models, decals, volumetrics | Image tests |
+| R13 | Bridges: assets, physics, animation, water, world streaming, UI | Integration tests; streaming stress |
+| R14 | Showcase, performance pass and gates, soak, README, architecture diagrams, final report | Benchmarks in PERFORMANCE.md; soak; allocation-free |
+
+Honest scope note: §4 of the request lists more features than a team builds in a year. Each phase ships working, tested features in
+depth first; what a phase leaves is recorded in its "as built" section and collected in the final report's list of what is not
+built or only partly built.
+
+## C. API (as designed; §E records the shape as built)
+
+```cpp
+import gfx.render_graph;
+using namespace gfx::render_graph;
+
+RenderGraph graph{device, {.frames_in_flight = 2, .scheduler = &jobs}};
+// every frame
+graph.begin_frame(frame);
+const GraphTexture backbuffer = graph.import_texture(swapchain_image, swapchain_view,
+    {.initial_state = ResourceState::UNDEFINED, .final_state = ResourceState::PRESENT,
+     .wait = acquire_semaphore, .signal = render_finished});
+GraphTexture color{};
+GraphTexture depth{};
+graph.add_pass("scene", PassKind::RASTER,
+    [&](PassBuilder& pass)
+    {
+        color = pass.create_texture({.format = Format::R16G16B16A16_SFLOAT, .size = TextureSize::relative(1.0F), .debug_name = "color"});
+        depth = pass.create_texture({.format = Format::D32_SFLOAT, .size = TextureSize::relative(1.0F), .debug_name = "depth"});
+        color = pass.color_attachment(color, 0, Load::clear({0, 0, 0, 1}));
+        depth = pass.depth_attachment(depth, Load::clear_depth(0.0F));
+    },
+    [=](PassContext& context, RenderingCommands& commands) { /* draws */ });
+graph.add_pass("tonemap", PassKind::COMPUTE,
+    [&](PassBuilder& pass)
+    {
+        pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+        pass.write(backbuffer, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+    },
+    [=](PassContext& context, auto& recorder) { recorder.dispatch(...); });
+graph.execute({.frame_signal = timeline.frame_signal()});
+```
+
+```cpp
+import gfx.renderer;
+gfx::renderer::Renderer renderer{device, {.preset = QualityPreset::HIGH}};
+Scene& scene = renderer.scene();
+const InstanceHandle rock = scene.add_instance({.mesh = mesh, .material = material, .transform = pose});
+const LightHandle sun = scene.add_light(DirectionalLight{.direction = ..., .illuminance = 100'000.0F});
+const ViewHandle main = renderer.add_view({.camera = camera, .output = swapchain_target});
+renderer.render(frame);
+```
+
+## D. Questions, with the answers taken (the request: take the recommendation and record it)
+
+| # | Question | Answer taken |
+|---|---|---|
+| D1 | Names | Module `gfx.render_graph`, namespace `gfx::render_graph`; handles `GraphTexture`/`GraphBuffer`/`GraphAccelerationStructure` (distinct from `gfx::ImageHandle`/`gfx::BufferHandle`, so both namespaces can be used at once) |
+| D2 | Access vocabulary: a new enumeration or `ResourceState` | `ResourceState` (its table already gives stages, accesses, layouts); extended only where needed |
+| D3 | Async compute where the compute queue shares the graphics hardware queue | Run on the graphics queue unless a test forces the compute queue |
+| D4 | Ownership transfers or CONCURRENT sharing | Transfers by default (EXCLUSIVE); CONCURRENT as a switch |
+| D5 | Split barriers | Built behind a switch; on by default only if R2's measurements show a gain (recorded) |
+| D6 | Retained or rebuilt graph | Rebuilt each frame; the compiled plan is cached by topology key |
+| D7 | Opaque path | Visibility buffer resolved into a thin G-buffer (A21) |
+| D8 | Meshlets for traditional meshes | No: instance culling; meshes above the cooker's threshold are cooked as virtualized geometry already |
+| D9 | Mesh shaders | For virtualized clusters where offered (RTX); vertex pulling elsewhere (Intel) |
+| D10 | Shadows | Cascades first, virtual shadow maps second (R7) |
+| D11 | Upscaler | Own TAAU (A30); third-party upscalers not used (FSR 2 is MIT, but its SDK's build does not target MinGW: recorded) |
+| D12 | Reference path tracer | GPU path tracer with ray queries (RTX); on Intel the comparison is skipped and reported |
+| D13 | Perceptual metric | Own (A32): CSF-filtered CIEDE2000 + SSIM; no new dependency |
+| D14 | Showcase | A new program under `examples/renderer/` on the open-world content (physics, characters, water, streaming), with a settings panel |
+| D15 | Shader language | GLSL through `gfx_add_shaders()`; CPU/GPU records described once in C++ and generated as GLSL |
+| D16 | Device ownership | The application's; the graph and the renderer take `Device&` |
+| D17 | Camera dependency | The renderer links `gfx::camera` (views, projections, frusta) |
+| D18 | Steady-frame allocations | Zero, tested for the graph (R2) and the renderer (R4 onwards) |
+
+## E. As built
+
+### R0 — design (2026-12-23)
+
+- Worktree `.claude/worktrees/render`, branch `claude/render` from `main` at 7839c7f. The main checkout holds an uncommitted GPU XPBD
+  experiment from 2026-12-19 (`contact_solve.comp`, `contact_velocity.comp`, `gpu_xpbd_rigid_test.cpp`, a "TEMPORARY EXPERIMENT (wall
+  buckling)"); it is not this task's and is left alone, which is why the work happens in a worktree.
+- Worktree build trees configured by `configure_render.py` (session scratchpad): `cmake --preset debug|release` plus
+  `FETCHCONTENT_SOURCE_DIR_<NAME>` for every `-src` directory of the main checkout's `build/debug/_deps`, and the nlohmann header copied
+  into the tree's own `_deps/nlohmann_json_header/nlohmann` (its include directory is the build tree's).
+- Baseline (Debug, worktree at 7839c7f plus R1's first files): 2331 tests, 2330 passed (11 skipped: the usual opt-in tests), 1 failed:
+  `CompilationCheck.NamesDoNotCollideWithPlatformMacros`, caused by R1's own `TextureSizeKind::ABSOLUTE/RELATIVE` (both are
+  `<windows.h>` macros); renamed `IN_TEXELS`/`SCALED` (decision recorded in R1 below). The Release baseline was not run on its own: R1's
+  Release run covers every existing test with the new code (time spent once rather than twice).
+
+### R1 — the render graph's compiler (2026-12-23)
+
+**Built.** Target `gfx::render_graph` (`source/render_graph/`, option `GFX_BUILD_RENDER_GRAPH` ON, links `gfx::graphics` only;
+`gfx_require_decoupled` forbids the profiler, platform, UI, physics, camera, animation and asset targets; CTest
+`RenderGraphDecoupling.SourcesImportOnlyCoreAndGraphics` scans its imports). Modules: `gfx.render_graph.enums` (PassKind, PassQueue,
+GraphResourceKind, ResourceLifetime, TextureSizeKind, AccessMode, AttachmentRole, LoadKind, AsyncQueuePolicy, BarrierRole,
+RenderGraphProblem, constants), `.handles` (`GraphResource<Tag>` = resource index (20 bits) and version (12 bits); `GraphTexture`,
+`GraphBuffer`, `GraphAccelerationStructure`, `GraphPass`, `History<Handle>`), `.errors` (`RenderGraphError` listing `GraphIssue`s),
+`gfx.render_graph` with partitions `:descriptions` (TextureSize, Graph*Description, TextureRange, BufferRange, Load, Imported*,
+RenderGraphOptions, RenderGraphDescription), `:plan` (CompiledGraph: passes, barriers, events, attachments, batches, waits, binary
+semaphores, resources with heap placement and final states, heaps, dependencies, statistics), `:graph` (RenderGraph, PassBuilder,
+PassContext, `PassExecute<Kind>` concept, `add_pass<PassKind>(name, setup, execute)` and one `add_<kind>_pass` per kind; execute
+callables stored in a byte arena behind function-pointer thunks, functions kept as pointers), internal `:state`. Units `graph.cpp`
+(declaration, frames, histories, cache), `compiler.cpp` (validation, pieces, analysis, cycles, queues, culling, bridging of culled
+passes, order, sharing, placement and aliasing, per-piece simulation of states, semaphores, batches, events, assembly; the topology
+key), `dump.cpp` (Mermaid and Graphviz). R1 compiles; recording and submission are R2's (`PassContext`'s functions, `execute()`).
+
+**Tests** (`tests/render_graph`, executable `gfx_render_graph_tests`, 39 cases; + 5 compile-failure tests + the import scan):
+`compile_test.cpp` (19: order and barriers, culling and its switch, mip chains, disjoint buffer ranges, reads sharing one barrier,
+cross-queue write-after-read, async compute with ownership transfers and semaphores, one family, no compute queue, concurrent
+sharing, the frame-end batch, aliasing and its switch with the ALIASING barrier, history carried over frames, swapchain images with
+binary semaphores and PRESENT, the plan cache, split barriers with events, load/store selection, host passes, reordering, dumps),
+`validation_test.cpp` (17: every RenderGraphProblem R1 can find, each error naming its pass and resource; one error listing every
+problem; frames that go backwards), `random_graph_test.cpp` (3: ≈10 000 random valid graphs with a fixed seed, `GFX_TEST_SEED` to
+explore, under 4 queue setups × 32 switch combinations; larger graphs with history; stale reads that the compiler must order or refuse
+as cycles exactly when the reference finds one). Test support module `gfx.tests.render_graph_support`: `GraphTestDevice` (the
+graphics tests' fake device with chosen queue families — graphics only, one family, separate families, compute and transfer sharing a
+family — and memory requirements), `GraphSpec` + `declare()` driving the real API, an independent **reference scheduler**
+(dependencies and culling per cell by brute force; the plan's order must respect reachability among kept passes), a **hazard
+checker** replaying the plan cell by cell (layouts and old layouts, contents discarded, ownership with release/acquire pairs and
+their semaphores, same-queue barrier chains with availability and visibility, cross-queue order from the batches' waits, layout
+transitions as writes, final states, history final layouts, aliased memory used at the same time, batch signals and the frame-end
+batch), a generator, and printers of specs and plans for failure reports. Shared fake backend: `FakeQueue` with a type and family,
+`FakeDevice::use_queue_families()` and `use_memory_requirements()` (opt-in; other test executables unchanged).
+
+**Defects the tests found in the compiler, fixed** (each now has a test that fails without the fix): the plan was built and never
+stored; a function (not a lambda) as execute callable did not compile (function type stored by value); a layout transition made for
+a read on one queue was not waited for by a later read on another queue; an ownership acquire's scope held only the acquiring
+access's stages (the reads after it in the same layout now join it, as for any barrier); order edges through a culled pass were lost
+(a read on the transfer queue and a later write on the graphics queue ran unordered); a final barrier changing an imported texture's
+layout did not wait for reads pending on other queues; used pieces of a history texture could end in different layouts (the next
+frame assumes one); with compute and transfer queues sharing a family, a release could precede that family's other queue's access,
+and accesses on the other queue were not ordered after the acquire; invalid ranges crashed the analysis (now clamped, still
+reported); a read of an imported texture whose initial state is UNDEFINED was accepted (now READ_BEFORE_WRITE).
+
+**Mutation check** (session scratchpad `rg_mutate.py`: each mutation of `compiler.cpp` built and the tests run): no read merging,
+no sync edge before a transition, aliasing ignoring order, writes not waiting for same-queue writes, batches without waits, no release
+barrier, culled passes not bridged, acquire not a pseudo-write — all 8 caught (the last two first escaped the default seed: the random
+counts were raised from 8 to 64 graphs per configuration and hand tests added for both).
+
+**Decisions.** `TextureSizeKind::IN_TEXELS`/`SCALED` (ABSOLUTE and RELATIVE are `<windows.h>` macros). The fake backend was extended
+rather than a separate recording device written: R1 records nothing; R2's GPU tests and a recording fake cover execution. The §C sketch
+became `add_pass<PassKind>(name, setup, execute)` plus `add_raster_pass`, `add_compute_pass`, … helpers; resources are created on the
+graph (and the builder).
+
+**Deviations / left for R2.** Execution (physical resources, heaps, views, command recording, submission, split barriers on the GPU,
+timestamps), `UNDECLARED_ACCESS`, the compile-time benchmark (200 passes < 1 ms target) and the allocation test of steady frames.
+
+**Test counts.** Debug: 2376 tests (45 new: 39 cases, 5 compile-failure tests, the import scan), 2363 passed, 11 skipped (opt-in),
+2 failed under the full parallel load and passed alone twice each: `GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0`
+(a timing comparison, 2.08 vs 2.06 ms) and `GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` (54–68 s alone on
+Intel, past its 300 s limit under load) — water tests the render graph does not touch. Release: 2376 tests, all passed (53 skipped: the Debug-only shader compiler and hot reload, the profiler compiled out, opt-in tests).

@@ -62,6 +62,10 @@ cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
                        "Build the animation importers and asset compiler (cgltf, ufbx and assimp; gfx_animation_importer)" ON
                        "GFX_BUILD_ANIMATION" OFF)
 
+# The render graph (docs/render-design.md): passes and resources compiled into queues, barriers and shared memory;
+# it depends on the core and graphics libraries only.
+option(GFX_BUILD_RENDER_GRAPH "Build the render graph (automatic barriers, lifetimes, aliasing, queues)" ON)
+
 # The asset libraries (docs/asset-manager-design.md): the runtime depends on gfx::core and the profiler only.
 option(GFX_BUILD_ASSETS "Build the asset libraries (asset manager: typed requests, residency, streaming)" ON)
 cmake_dependent_option(GFX_BUILD_ASSET_IMPORT
