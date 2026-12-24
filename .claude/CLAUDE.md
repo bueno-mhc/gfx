@@ -14,7 +14,8 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2. Next: R3 (examples/render_graph: seven pipelines with headless screenshot tests).
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3. **User 2026-12-24 (latest): after R3, continue to the next phases without
+> stopping** (an earlier "wait at R4" was withdrawn). Next: R4 (renderer foundations).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2647,6 +2648,17 @@ Original hard requirements (from the user's initial specification):
   access, timings, resizes + render scales), gfx_render_graph_allocation_tests (0 allocations, × 2); 5 executor mutations caught
   (scratchpad rg_mutate_execution.py). The clang64 layer words hazards ("READ_AFTER_WRITE hazard detected") where ucrt64's names the
   VUID (tests accept both). Split barriers stay off by default (D5: measured in R14).
+- **Render graph R3 as built (2026-12-24)** — docs/render-design.md §E "R3". `examples/render_graph` (`gfx_render_graph_examples`):
+  modules render_graph_examples.scene (procedural scene animated by frame number, gfx::camera views, constants 64 words/view + 48
+  words/instance), .image (PNG stored deflate + stb decode; **A32 metric**: blurred CIEDE2000 mean/p99/max + SSIM of encoded luma —
+  reuse it for the renderer's image tests), .pipelines (`ExamplePipelines::declare(graph, pipeline, frame)`: pixel_art, toon,
+  cinematic, retro, heat_haze, particles (async compute + history buffer), multi_view), 15 shaders. `--headless` (48 frames 480 × 270,
+  `--output/--reference/--plain/--split-barriers/--validation`, exit 77 missing device) or a window (keys 1–7, `--cycle`). CTests
+  `RenderGraphExamples.<pipeline>.Device<0|1>` against `examples/render_graph/references/` (written on the RTX 5060, recompressed by
+  `tools/compress_png.py`), `RenderGraphExamples.Window`; tolerance p99 ΔE ≤ 1.5, SSIM ≥ 0.99 (GPUs differ ≤ 0.31 / 0.9976; each GPU
+  byte-identical run to run and with --plain/--split-barriers). launch.json "gfx: Render graph examples". **Driver defect found and
+  fixed in the Vulkan backend** (§6 defect 21). Floats on GPUs: integer texel mapping (NVIDIA's division rounds exact multiples down),
+  `precise` + no transcendental functions for cross-GPU-identical simulations.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3060,6 +3072,14 @@ Original hard requirements (from the user's initial specification):
    FileIsHeld` (tests/toolchain/defects/module_write_held_file.cpp: compile a module, hold its `.gcm`, compile again directly →
    the message; through the launcher with the file released after 0.6 s → success after several runs).
 
+21. **Intel's Windows Vulkan driver (UHD Graphics, RaptorLake, 2026-12) ignores the synchronization2 shader read bits** in a barrier's
+   destination: after a storage-image write, a barrier naming VK_ACCESS_2_SHADER_SAMPLED_READ_BIT (or SHADER_STORAGE_READ_BIT) does not
+   invalidate the texture cache — sampled reads return the previous texels, a workgroup's tile at a time (the render graph examples'
+   bloom changed from run to run; synchronization validation clean; NVIDIA right). VK_ACCESS_2_SHADER_READ_BIT (their union by the
+   specification) works. Workaround: `portable_shader_reads()` in vulkan_commands.cpp names VK_ACCESS_2_SHADER_READ_BIT in every
+   barrier, on every vendor. Test `Gpu/VulkanEveryDeviceTest.SampledReadsSeeStorageWritesAfterABarrier` (tests/graphics/vulkan/
+   synchronization_test.cpp; without the workaround it fails on the Intel GPU every run: round 1 reads round 0's texels).
+
 ## 7. Repository layout (current)
 
 ```
@@ -3288,11 +3308,12 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed**; R3–R14 to do |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed**; R4–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: render worktree after R2 (2026-12-24): 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
+Test count at last report: render worktree after R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
+passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
 (3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
 1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/
 Device0 missed under the full load, 3/3 alone; 2026-12-21). Before: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the

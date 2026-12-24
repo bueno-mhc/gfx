@@ -1,0 +1,43 @@
+#version 460
+// Depth of field: each pixel gathers a disc of samples whose radius is its circle of confusion (from its distance to the focus
+// plane); a sample counts when its own circle reaches back to the pixel, so sharp foreground does not bleed into the blur.
+//   parameters: x focus distance, y aperture (circle per relative distance), z largest radius in pixels
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint SAMPLES = 32u;
+
+float circle_of_confusion(float depth)
+{
+    return clamp(abs(depth - push.parameters.x) / max(depth, 0.001) * push.parameters.y, 0.0, 1.0) * push.parameters.z;
+}
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const vec2 uv = pixel_uv(pixel);
+    const vec2 texel = 1.0 / vec2(push.size);
+    const float radius = circle_of_confusion(fetch_texel(push.second, ivec2(pixel)).w);
+    vec3 sum = fetch_texel(push.source, ivec2(pixel)).rgb;
+    float weight = 1.0;
+    for (uint index = 0u; index < SAMPLES; ++index)
+    {
+        // Golden-angle spiral, evenly over the disc.
+        const float distance_fraction = sqrt((float(index) + 0.5) / float(SAMPLES));
+        const float angle = float(index) * 2.39996323;
+        const vec2 offset = vec2(cos(angle), sin(angle)) * distance_fraction * radius;
+        const ivec2 sample_pixel = ivec2(pixel) + ivec2(round(offset));
+        const float sample_radius = circle_of_confusion(fetch_texel(push.second, sample_pixel).w);
+        const float reaches = smoothstep(length(offset) - 1.0, length(offset) + 1.0, sample_radius);
+        sum += sample_texture(push.source, push.sampler_index, uv + offset * texel).rgb * reaches;
+        weight += reaches;
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(sum / weight, 1.0));
+}

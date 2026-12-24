@@ -1,0 +1,28 @@
+#version 460
+// Reads a bindless sampled image (texelFetch through the sampler path) into round `push.round`'s part of a bindless storage
+// buffer, one packed RGBA8 word per texel.
+#extension GL_GOOGLE_include_directive : require
+#include "bindless.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push
+{
+    uint image;
+    uint sampler_index;
+    uint target;
+    uint round;
+    uint size;
+} push;
+
+void main()
+{
+    const uvec2 texel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(texel, uvec2(push.size))))
+    {
+        return;
+    }
+    const vec4 value = texelFetch(sampler2D(gfx_sampled_images[nonuniformEXT(push.image)], gfx_samplers[nonuniformEXT(push.sampler_index)]),
+                                  ivec2(texel), 0);
+    gfx_storage_buffers[nonuniformEXT(push.target)].words[(push.round * push.size + texel.y) * push.size + texel.x] = packUnorm4x8(value);
+}

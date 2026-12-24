@@ -10,6 +10,13 @@ if(GFX_BACKEND_VULKAN)
     add_subdirectory(headless)
 endif()
 
+# The render graph examples: seven pipelines (pixel art, toon, cinematic, retro, heat haze, particles on the asynchronous
+# compute queue, four views) as passes of one render graph, in a window or headless with a screenshot test each (render graph +
+# platform + camera).
+if(GFX_BACKEND_VULKAN AND TARGET gfx_render_graph AND TARGET gfx_platform_graphics AND TARGET gfx_camera)
+    add_subdirectory(render_graph)
+endif()
+
 # A window presenting Vulkan frames driven by a compile-time input schema (platform + graphics).
 if(GFX_BUILD_PLATFORM AND GFX_BACKEND_VULKAN AND (GFX_PLATFORM_BACKEND_SDL3 OR GFX_PLATFORM_BACKEND_GLFW))
     add_subdirectory(windowed)

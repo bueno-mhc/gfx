@@ -1,0 +1,88 @@
+#version 460
+// The particle simulation (on the asynchronous compute queue): each particle's state is 8 floats (position, remaining life,
+// velocity, lifetime) in a history buffer — read from last frame's version, written to this frame's. Dead particles are born
+// again at the emitter with a velocity from their index and the frame (the same bits on every GPU); the living fall, drag and
+// bounce on the ground.
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint previous;  // last frame's states (unused when has_previous is 0)
+    uint current;   // this frame's states
+    uint count;     // particles
+    uint frame;     // frame number
+    uint has_previous;
+    float delta;    // seconds per frame
+    float pad0;
+    float pad1;
+    vec4 emitter;   // center (xyz) and radius (w)
+} push;
+
+void main()
+{
+    const uint particle = gl_GlobalInvocationID.x;
+    if (particle >= push.count)
+    {
+        return;
+    }
+    const uint word = particle * 8u;
+    // Additions and multiplications only, never contracted (precise), and no transcendental function: the same bits on every GPU.
+    precise vec3 position = vec3(0.0);
+    precise vec3 velocity = vec3(0.0);
+    // Without a previous frame, particles start dead with their birth spread over the first second and a half.
+    precise float life = -hash_unit(particle, 7u) * 1.5;
+    precise float lifetime = 1.0;
+    if (push.has_previous != 0u)
+    {
+        position = vec3(gfx_floats[nonuniformEXT(push.previous)].values[word], gfx_floats[nonuniformEXT(push.previous)].values[word + 1u],
+                        gfx_floats[nonuniformEXT(push.previous)].values[word + 2u]);
+        life = gfx_floats[nonuniformEXT(push.previous)].values[word + 3u];
+        velocity = vec3(gfx_floats[nonuniformEXT(push.previous)].values[word + 4u], gfx_floats[nonuniformEXT(push.previous)].values[word + 5u],
+                        gfx_floats[nonuniformEXT(push.previous)].values[word + 6u]);
+        lifetime = gfx_floats[nonuniformEXT(push.previous)].values[word + 7u];
+    }
+
+    if (life <= 0.0)
+    {
+        // Waiting to be born (negative life counts up), or born now.
+        life += push.delta;
+        if (life > 0.0)
+        {
+            precise const vec3 direction = vec3((hash_unit(particle, push.frame * 3u + 1u) * 2.0 - 1.0) * 0.75, 1.0,
+                                                (hash_unit(particle, push.frame * 3u + 2u) * 2.0 - 1.0) * 0.75);
+            position = push.emitter.xyz + direction * push.emitter.w;
+            velocity = direction * (2.6 + 2.2 * hash_unit(particle, push.frame * 3u + 3u));
+            lifetime = 1.6 + 1.2 * hash_unit(particle, push.frame + 11u);
+            life = lifetime;
+        }
+    }
+    else
+    {
+        velocity += vec3(0.0, -9.81, 0.0) * push.delta;
+        velocity *= 1.0 - 0.35 * push.delta;
+        position += velocity * push.delta;
+        if (position.y < 0.05 && velocity.y < 0.0)
+        {
+            position.y = 0.05;
+            velocity.y = -velocity.y * 0.45;
+            velocity.xz *= 0.8;
+        }
+        life -= push.delta;
+        if (life <= 0.0)
+        {
+            life = -hash_unit(particle, push.frame + 5u) * 0.3;
+        }
+    }
+
+    gfx_floats[nonuniformEXT(push.current)].values[word] = position.x;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 1u] = position.y;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 2u] = position.z;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 3u] = life;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 4u] = velocity.x;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 5u] = velocity.y;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 6u] = velocity.z;
+    gfx_floats[nonuniformEXT(push.current)].values[word + 7u] = lifetime;
+}

@@ -114,6 +114,21 @@ accesses_of_stages(VkAccessFlags2 access,
     return kept;
 }
 
+/// @brief @p access with the synchronization2 shader read bits (sampled, storage) replaced by VK_ACCESS_2_SHADER_READ_BIT, which
+///        the specification defines as their union (with shader binding table reads): the same dependency.
+/// Intel's Windows driver (UHD Graphics of a RaptorLake processor, 2026-12) does not make writes visible to a barrier's destination
+/// that names VK_ACCESS_2_SHADER_SAMPLED_READ_BIT or VK_ACCESS_2_SHADER_STORAGE_READ_BIT: a compute pass sampling a level of an
+/// image that the previous pass wrote as a storage image read stale texels, a workgroup's tile at a time, differently on each run
+/// (the render graph examples' bloom; synchronization validation clean, the NVIDIA driver right). With VK_ACCESS_2_SHADER_READ_BIT
+/// the same barriers give the same pictures on every run (render-design.md §E R3; test
+/// Gpu/VulkanEveryDeviceTest.SampledReadsSeeStorageWritesAfterABarrier, which fails on that GPU without it).
+constexpr auto
+portable_shader_reads(VkAccessFlags2 access) noexcept -> VkAccessFlags2
+{
+    constexpr VkAccessFlags2 FINE_READS = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    return (access & FINE_READS) != 0 ? (access & ~FINE_READS) | VK_ACCESS_2_SHADER_READ_BIT : access;
+}
+
 /// @brief A clear color for an image of @p format: float for normalized and float formats, integers
 ///        for integer formats.
 auto
@@ -847,14 +862,15 @@ VulkanCommandBuffer::dependency(const BarrierBatch& barriers,
     HandleTables& handles = m_device.handles();
     const VkAccessFlags2 supported_access = m_device.supported_access();
 
-    // Stages masked to the queue; accesses to what those stages perform.
+    // Stages masked to the queue; accesses to what those stages perform; shader reads named by the bit every driver handles.
     const auto translate = [&](PipelineStage source_stages, MemoryAccess source_access, PipelineStage destination_stages,
                                MemoryAccess destination_access)
     {
         const VkPipelineStageFlags2 source = stages(source_stages);
         const VkPipelineStageFlags2 destination = stages(destination_stages);
-        return std::array<std::uint64_t, 4>{source, accesses_of_stages(to_vulkan(source_access) & supported_access, source), destination,
-                                            accesses_of_stages(to_vulkan(destination_access) & supported_access, destination)};
+        return std::array<std::uint64_t, 4>{source, portable_shader_reads(accesses_of_stages(to_vulkan(source_access) & supported_access, source)),
+                                            destination,
+                                            portable_shader_reads(accesses_of_stages(to_vulkan(destination_access) & supported_access, destination))};
     };
 
     // Global memory barriers.

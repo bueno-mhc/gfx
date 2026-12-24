@@ -1,0 +1,43 @@
+#version 460
+// A CRT: the half-resolution image bent by the tube's curvature, its colors pulled apart toward the edges (chromatic
+// aberration), scanlines and an aperture grille, a vignette and film grain that changes every frame.
+//   parameters: x curvature, y aberration, z scanline depth, w vignette; more: x grain
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    // Barrel distortion about the center.
+    const vec2 centered = pixel_uv(pixel) * 2.0 - 1.0;
+    const vec2 bent = centered * (1.0 + push.parameters.x * dot(centered, centered));
+    vec3 color = vec3(0.0);
+    if (all(lessThanEqual(abs(bent), vec2(1.0))))
+    {
+        const vec2 uv = bent * 0.5 + 0.5;
+        const vec2 aberration = bent * push.parameters.y;
+        color.r = sample_texture(push.source, push.sampler_index, uv - aberration).r;
+        color.g = sample_texture(push.source, push.sampler_index, uv).g;
+        color.b = sample_texture(push.source, push.sampler_index, uv + aberration).b;
+
+        // Scanlines at the source's rows, the grille's red, green and blue stripes.
+        const float rows = float(textureSize(gfx_sampled_images[nonuniformEXT(push.source)], 0).y);
+        const float scanline = 1.0 - push.parameters.z * (0.5 + 0.5 * cos(uv.y * rows * 6.2831853));
+        const uint stripe = pixel.x % 3u;
+        const vec3 grille = mix(vec3(0.7), vec3(1.15), vec3(stripe == 0u, stripe == 1u, stripe == 2u));
+        color *= scanline * grille;
+
+        // Vignette and grain.
+        const float edge = 1.0 - dot(centered, centered) * 0.5;
+        color *= mix(1.0, edge * edge, push.parameters.w);
+        color += (hash_unit(pixel.x + pixel.y * 4096u, push.frame) - 0.5) * push.more.x;
+    }
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(clamp(color, 0.0, 1.0), 1.0));
+}

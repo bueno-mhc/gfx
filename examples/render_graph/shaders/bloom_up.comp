@@ -1,0 +1,31 @@
+#version 460
+// Bloom, up: a level of the chain plus the level below it, upsampled with a 3x3 tent (the level is read and written in place).
+//   parameters: x radius (in texels of the level below)
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const vec2 uv = pixel_uv(pixel);
+    const vec2 texel = push.parameters.x / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.source)], 0));
+    vec3 sum = vec3(0.0);
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            const float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0;
+            sum += sample_texture(push.source, push.sampler_index, uv + vec2(x, y) * texel).rgb * weight;
+        }
+    }
+    const ivec2 target = push.offset + ivec2(pixel);
+    const vec3 current = imageLoad(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], target).rgb;
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], target, vec4(current + sum, 1.0));
+}

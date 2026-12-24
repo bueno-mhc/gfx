@@ -1,0 +1,42 @@
+#version 460
+// Toon ink: edges where depth or normals change, drawn in ink over the tonemapped cel-shaded colors. Depth edges are drawn on
+// their far side only (a pixel nearer than its nearest neighbor by the threshold), so an outline surrounds an object and small,
+// distant objects keep their color; normal edges are creases (the largest 1 - cos of the angle to a neighbor's normal), so
+// smooth curved surfaces are not inked however small they appear.
+//   parameters: x exposure, y depth edge threshold (relative), z crease threshold (1 - cos)
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const ivec2 center = ivec2(pixel);
+    const float depth = fetch_texel(push.second, center).w;
+    const vec3 normal = fetch_texel(push.second, center).xyz;
+    float nearest = depth;
+    float crease = 0.0;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            const vec4 sample_value = fetch_texel(push.second, center + ivec2(x, y));
+            nearest = min(nearest, sample_value.w);
+            crease = max(crease, 1.0 - dot(normal, sample_value.xyz));
+        }
+    }
+    const float depth_edge = smoothstep(push.parameters.y, push.parameters.y * 2.0, (depth - nearest) / max(depth, 0.001));
+    const float normal_edge = smoothstep(push.parameters.z, push.parameters.z * 2.0, crease);
+    const float edge = max(depth_edge, normal_edge);
+
+    const vec3 hdr = fetch_texel(push.source, center).rgb;
+    const vec3 encoded = encode_srgb(aces_fitted(hdr * push.parameters.x));
+    const vec3 inked = mix(encoded, vec3(0.05, 0.04, 0.07), edge);
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.destination)], push.offset + center, vec4(inked, 1.0));
+}

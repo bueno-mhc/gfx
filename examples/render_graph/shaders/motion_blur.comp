@@ -1,0 +1,33 @@
+#version 460
+// Motion blur: the color averaged along the pixel's screen-space motion since last frame (centered on the pixel).
+//   parameters: x shutter (fraction of the frame's motion), y longest blur in pixels
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint SAMPLES = 12u;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const vec2 uv = pixel_uv(pixel);
+    vec2 motion = fetch_texel(push.second, ivec2(pixel)).xy * push.parameters.x;
+    const float pixels = length(motion * vec2(push.size));
+    if (pixels > push.parameters.y)
+    {
+        motion *= push.parameters.y / pixels;
+    }
+    vec3 sum = vec3(0.0);
+    for (uint index = 0u; index < SAMPLES; ++index)
+    {
+        const float t = (float(index) + 0.5) / float(SAMPLES) - 0.5;
+        sum += sample_texture(push.source, push.sampler_index, uv - motion * t).rgb;
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(sum / float(SAMPLES), 1.0));
+}

@@ -1,5 +1,7 @@
 #include "vulkan_test.hpp"
 
+import gfx.tests.vulkan_shaders;
+
 namespace
 {
 
@@ -7,6 +9,7 @@ using namespace gfx;
 using gfx::tests::VulkanDeviceTest;
 using gfx::tests::VulkanInstanceTest;
 using namespace std::chrono_literals;
+namespace shaders = gfx::tests::vulkan_shaders;
 
 auto
 contains(std::string_view text,
@@ -85,6 +88,118 @@ TEST_F(VulkanSynchronizationValidationTest, AMissingBarrierIsReportedAsAHazard)
                                     }))
         << (messages.empty() ? std::string{"no message"} : messages.front());
 }
+
+/// @brief A device on each GPU of the machine.
+class VulkanEveryDeviceTest : public VulkanDeviceTest,
+                              public testing::WithParamInterface<std::size_t>
+{
+protected:
+    [[nodiscard]] auto physical_device() -> PhysicalDevice& override
+    {
+        return m_instance->physical_device(GetParam());
+    }
+};
+
+struct PatternPush
+{
+    std::uint32_t image = 0;
+    std::uint32_t round = 0;
+    std::uint32_t size = 0;
+};
+
+struct SampledCopyPush
+{
+    std::uint32_t image = 0;
+    std::uint32_t sampler = 0;
+    std::uint32_t target = 0;
+    std::uint32_t round = 0;
+    std::uint32_t size = 0;
+};
+
+TEST_P(VulkanEveryDeviceTest, SampledReadsSeeStorageWritesAfterABarrier)
+{
+    // Rounds of: a compute pass writes a new pattern into a storage image, a barrier (storage write → sampled read), a compute pass
+    // reads the image through the sampler path into the round's part of a buffer, a barrier back (the sampled reads complete
+    // before the next write). Every round must read its own pattern, not the previous round's from a cache. Intel's Windows driver
+    // read stale texels with the synchronization2 bits VK_ACCESS_2_SHADER_SAMPLED_READ_BIT / SHADER_STORAGE_READ_BIT in the
+    // destination (the backend names VK_ACCESS_2_SHADER_READ_BIT instead; render-design.md §E R3).
+    constexpr std::uint32_t SIZE = 64;
+    constexpr std::uint32_t ROUNDS = 32;
+    std::unique_ptr<ShaderModule> pattern_shader = m_device->create_shader_module(shaders::storage_pattern_comp);
+    std::unique_ptr<ShaderModule> copy_shader = m_device->create_shader_module(shaders::sampled_copy_comp);
+    std::unique_ptr<ComputePipeline> pattern = m_device->create_compute_pipeline({.shader = pattern_shader->handle(), .debug_name = "pattern"});
+    std::unique_ptr<ComputePipeline> copy = m_device->create_compute_pipeline({.shader = copy_shader->handle(), .debug_name = "sampled copy"});
+    std::unique_ptr<Image> image = m_device->create_image({.format = Format::R8G8B8A8_UNORM,
+                                                           .extent = {.width = SIZE, .height = SIZE, .depth = 1},
+                                                           .usage = ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                                                           .debug_name = "patterns"});
+    std::unique_ptr<ImageView> view = m_device->create_image_view({.image = image->handle(), .debug_name = "patterns view"});
+    std::unique_ptr<Sampler> sampler = m_device->create_sampler({.magnification_filter = Filter::NEAREST,
+                                                                 .minification_filter = Filter::NEAREST,
+                                                                 .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                                 .debug_name = "nearest"});
+    std::unique_ptr<Buffer> words = m_device->create_buffer({.size = std::uint64_t{ROUNDS} * SIZE * SIZE * sizeof(std::uint32_t),
+                                                             .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE,
+                                                             .debug_name = "read patterns"});
+
+    run<QueueType::COMPUTE>([&](ComputeRecorder& recorder)
+    {
+        for (std::uint32_t round = 0; round < ROUNDS; ++round)
+        {
+            const std::array to_write{image_barrier(image->handle(), round == 0 ? ResourceState::UNDEFINED : ResourceState::COMPUTE_SHADER_SAMPLED_READ,
+                                                    ResourceState::COMPUTE_SHADER_STORAGE_WRITE)};
+            recorder.barrier({.image_barriers = to_write});
+            recorder.bind_pipeline(pattern->handle());
+            recorder.push_constants(PatternPush{.image = view->storage_index().value(), .round = round, .size = SIZE});
+            recorder.dispatch(SIZE / 8, SIZE / 8);
+            const std::array to_read{
+                image_barrier(image->handle(), ResourceState::COMPUTE_SHADER_STORAGE_WRITE, ResourceState::COMPUTE_SHADER_SAMPLED_READ)};
+            recorder.barrier({.image_barriers = to_read});
+            recorder.bind_pipeline(copy->handle());
+            recorder.push_constants(SampledCopyPush{.image = view->sampled_index().value(),
+                                                    .sampler = sampler->bindless_index().value(),
+                                                    .target = words->bindless_index().value(),
+                                                    .round = round,
+                                                    .size = SIZE});
+            recorder.dispatch(SIZE / 8, SIZE / 8);
+        }
+    });
+
+    const std::vector<std::uint32_t> result =
+        read_buffer<std::uint32_t>(*words, std::size_t{ROUNDS} * SIZE * SIZE, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+    std::uint32_t wrong = 0;
+    std::string first;
+    for (std::uint32_t round = 0; round < ROUNDS; ++round)
+    {
+        for (std::uint32_t y = 0; y < SIZE; ++y)
+        {
+            for (std::uint32_t x = 0; x < SIZE; ++x)
+            {
+                std::uint32_t expected = 0;
+                for (std::uint32_t component = 0; component < 4; ++component)
+                {
+                    expected |= ((round * 37 + x * 3 + y * 5 + component * 11) & 255U) << (component * 8);
+                }
+                const std::uint32_t found = result[(std::size_t{round} * SIZE + y) * SIZE + x];
+                if (found != expected)
+                {
+                    if (wrong == 0)
+                    {
+                        first = std::format("round {} texel ({}, {}): {:#010x} instead of {:#010x}", round, x, y, found, expected);
+                    }
+                    ++wrong;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(wrong, 0U) << "first: " << first;
+}
+
+INSTANTIATE_TEST_SUITE_P(Gpu,
+                         VulkanEveryDeviceTest,
+                         testing::ValuesIn(gfx::tests::usable_physical_devices()),
+                         [](const testing::TestParamInfo<std::size_t>& parameter) { return std::format("Device{}", parameter.param); });
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(VulkanEveryDeviceTest);
 
 TEST_F(VulkanInstanceTest, ValidationFeaturesNeedTheValidation)
 {

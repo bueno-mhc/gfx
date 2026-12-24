@@ -1,0 +1,30 @@
+#version 460
+// Tonemapping into the output: exposure, bloom added (when flags bit 0), ACES fitted, sRGB-encoded; written over the area at
+// push.offset (multi-view writes one view into each quarter), with a dark frame around it when flags bit 1.
+//   parameters: x exposure, y bloom strength
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const vec2 uv = pixel_uv(pixel);
+    vec3 hdr = sample_texture(push.source, push.sampler_index, uv).rgb;
+    if ((push.flags & 1u) != 0u)
+    {
+        hdr += sample_texture(push.second, push.sampler_index, uv).rgb * push.parameters.y;
+    }
+    vec3 encoded = encode_srgb(aces_fitted(hdr * push.parameters.x));
+    if ((push.flags & 2u) != 0u && (pixel.x == 0u || pixel.y == 0u || pixel.x + 1u == push.size.x || pixel.y + 1u == push.size.y))
+    {
+        encoded = vec3(0.02);
+    }
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(encoded, 1.0));
+}

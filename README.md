@@ -2140,6 +2140,37 @@ build/debug/examples/headless/gfx_headless_example.exe --device 0 --validation -
 77 when the GPU asked for does not exist. CTest runs it on physical devices 0 and 1 with `--validation`
 (`HeadlessExample.Device0`, `.Device1`; a missing device is reported as skipped).
 
+`examples/render_graph` declares seven pipelines as passes of one [render graph](#render-graph), over the same small scene
+(a checkered ground, pillars, a tumbling cube, a torus, a ring of balls, a glowing sphere; the animation advances a sixtieth of a
+second a frame, so a frame number is always the same picture):
+
+| Pipeline | Passes |
+|---|---|
+| `pixel_art` | the scene at a quarter of the resolution, tonemapped, quantized to six levels with an ordered dither, outlined, shown as blocks |
+| `toon` | cel-shaded scene (three light bands, a highlight step, a rim), ink where depth jumps (on the far side) or normals crease |
+| `cinematic` | depth of field (a golden-angle disc sized by the circle of confusion), motion blur along motion vectors, a 5-level bloom chain down and up the mips of one texture, tonemapping |
+| `retro` | the scene at half resolution tonemapped into a small screen, then a cathode-ray tube: curvature, chromatic aberration, scanlines, vignette, grain |
+| `heat_haze` | dissolving objects with glowing edges, a raster pass drawing the hot air's thickness into a mask against the scene's depth, a distortion pass |
+| `particles` | 4096 particles simulated on the **asynchronous compute queue** in a history buffer (last frame's states in, this frame's out), drawn as additive billboards over the scene at dusk, bloom |
+| `multi_view` | four views (orbit, top, side, chase) rendered and tonemapped into the quarters of one output |
+
+```bash
+build/debug/examples/render_graph/gfx_render_graph_examples.exe --pipeline cinematic --validation
+build/debug/examples/render_graph/gfx_render_graph_examples.exe --headless --pipeline all --output screenshots
+```
+
+In the window, keys 1 to 7 choose the pipeline and Left and Right step through them; the title shows the pipeline, the frame time
+and the passes. `--headless` renders `--frames` frames (48) of each pipeline at `--size` (480x270), writes the last as
+`<output>/<pipeline>.png` and compares it with `--reference <directory>`'s: CIEDE2000 of the two pictures blurred like the eye at a
+normal distance (99th percentile at most 1.5) and SSIM (at least 0.99). `--plain` turns the graph's reordering, aliasing and
+asynchronous queues off and `--split-barriers` turns split barriers on: the pictures do not change (byte for byte on each GPU).
+CTest runs every pipeline on physical devices 0 and 1 with the validation layers' synchronization validation against
+`examples/render_graph/references` (`RenderGraphExamples.<pipeline>.Device<N>`) and the window cycling through them
+(`RenderGraphExamples.Window`). The two GPUs differ by less than a 99th-percentile ΔE of 0.6. Writing these examples found a
+driver defect: Intel's Windows driver does not make storage writes visible to sampled reads named by the synchronization2 bits
+`VK_ACCESS_2_SHADER_SAMPLED_READ_BIT`/`SHADER_STORAGE_READ_BIT`, so the Vulkan backend names `VK_ACCESS_2_SHADER_READ_BIT`, their
+union ([render-design.md §E R3](docs/render-design.md)).
+
 `examples/windowed` is a complete program: a window (title, icon, size limits, resize handling), an
 input schema with three contexts declared at compile time, and Vulkan frames presented through
 `WindowSwapchain`. A square moves with W A S D, the arrow keys or a gamepad's left stick; Space or
@@ -2511,9 +2542,11 @@ gfx/
 ├── benchmarks/physics/   gfx_physics_benchmark: seven scenes on Box3D and the GPU backend, quality checks, reports,
 │                         a baseline per machine; pareto.py (solver settings against their error)
 ├── tools/                tetrahedralize.py: any surface mesh to a tetrahedral mesh for XPBD soft bodies;
-│                         coverage_summary.py: line coverage per source file from the coverage preset's build
+│                         coverage_summary.py: line coverage per source file from the coverage preset's build;
+│                         compress_png.py: the render graph examples' references recompressed (standard library only)
 ├── benchmarks/animation/ gfx_animation_benchmark: raw sampling, the system, the adaptive layers; budgets, baseline, gate
 ├── examples/headless/    the graphics library without a window: compute, transfer and graphics queues, checked readbacks
+├── examples/render_graph/  seven pipelines as passes of one render graph, windowed or headless with screenshot tests
 ├── examples/windowed/    a window, compile-time input contexts and Vulkan presentation
 ├── examples/ui_editor/   an editor-like UI (docking, menus, a table, a text panel) drawn by a render thread
 ├── examples/physics/     a headless physics scene on Box3D, the reference backend or the GPU backend, with two cameras, checked

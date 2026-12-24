@@ -563,3 +563,95 @@ validation test (the clang64 layer, Release's, words the hazard "READ_AFTER_WRIT
 `AssetAllocationTest.TheWholePipelineAllocatesNothingOnceWarm` (tests R2 does not touch; 3/3 alone each; the asset test counts
 frames, not time, while other threads do the work it expects) —; then the resize test (2) and the render graph's 62 tests passed in
 Release.
+
+**Commit.** 0d94e7b, local `main` fast-forwarded to it.
+
+### R3 — the examples (2026-12-24)
+
+**Built.** `examples/render_graph` (`gfx_render_graph_examples`, links `gfx::render_graph`, `gfx::platform_graphics`, `gfx::camera`;
+added by `examples/CMakeLists.txt` when those targets and the Vulkan backend exist). The program compiles its own modules:
+
+- `render_graph_examples.scene` (`common/scene.cppm/.cpp`): plane, cube, sphere and torus meshes in two host-visible storage buffers
+  (vertex pulling: six floats a vertex), the instances of one small scene (ground with a checker, seven pillars, a tumbling cube, a
+  torus, a fast sphere, a ring of ten balls, a glowing sphere that is the bloom's source and the particles' emitter, and an
+  ellipsoid of hot air past the surfaces), animated **by frame number** (1/60 s a frame: a frame is the same picture on every run), an
+  orbit camera and three more views (top orthographic, side, chase) made with `gfx::camera` (reversed depth, +Y down), and
+  `write_constants()`: 64 words a view (view-projection, last frame's, eye, light, right and up, sky, frame, size) then 48 words an
+  instance. Options: dissolve (heat haze), four views, dusk (particles: a dark sky so emitted light shows).
+- `render_graph_examples.image` (`common/image.cppm/.cpp`): RGBA images, a PNG encoder with stored deflate blocks (no zlib in the
+  program), decoding through the platform library's stb_image, and **A32's metric**: each picture's linear channels blurred
+  (Gaussian σ 1 px — the eye at a normal distance from a 480-pixel image), CIEDE2000 per pixel (mean, 99th percentile, largest), and
+  mean SSIM of the encoded luma (σ 1.5 windows). Built in R3 to be reused by the renderer's image tests.
+- `render_graph_examples.pipelines` (`common/pipelines.cppm/.cpp`): `ExamplePipelines::declare(graph, pipeline, frame)` declares one
+  pipeline's passes and returns its output (R8G8B8A8_UNORM holding sRGB-encoded values, the reference extent). Shared passes: a host
+  pass writing the frame's constants into a HOST_UPLOAD transient, the geometry imported read-only, a raster scene pass (HDR color,
+  normal + eye distance, motion vectors, reversed D32 depth, relative sizes), compute post passes (sampled inputs, a storage output,
+  workgroups of 8 × 8 over `scaled_extent()`), a bloom chain (thresholded 13-tap down into each mip of one texture, tent-filtered up
+  added in place: `read_write` of a mip while the next is sampled). Pipelines, passes per frame (NVIDIA): pixel art 4, toon 4,
+  cinematic 15, retro 5, heat haze 5 (a raster pass drawing the hot air's thickness into an R16 mask with the scene's depth read-only),
+  particles 13 (4096 particles simulated by an **asynchronous compute** pass in a 128 KiB history buffer, drawn as additive billboards
+  into the scene's color with `Load::keep()`, depth read-only: 3 submissions on the RTX 5060, 1 on the Intel GPU), multi view 10 (four
+  scene passes at half size, four tonemaps into the quarters of one output, the last three `read_write`).
+- 15 shaders (`gfx_add_shaders`, module `render_graph_examples.shaders`, include directory `shaders/include`: `examples.glsl`
+  bindless declarations and helpers, `scene_push.glsl`, `post_push.glsl`).
+- The program: `--headless` renders `--frames` (48) frames of each `--pipeline` (all) at `--size` (480 × 270), reads the last back
+  through a transfer pass, writes `<output>/<pipeline>.png`, compares it with `<reference>/<pipeline>.png`; `--plain` (no
+  reordering, aliasing or asynchronous queues) and `--split-barriers`; exit 1 on a validation error or a picture beyond the tolerance,
+  77 when the device is missing. Without `--headless`: a window (SDL3 or GLFW, `--backend`), `WindowSwapchain` and `FrameTimeline`,
+  the graph's reference extent following the swapchain's, the output blitted into the imported swapchain image (its acquisition and
+  presentation semaphores on the import); keys 1–7 choose the pipeline, Left/Right step, the title shows the pipeline, the frame time
+  and the passes; `--cycle N` steps every N frames.
+- `tools/compress_png.py` (standard library): the references recompressed with filters and deflate (518 KB each → 4–320 KB; the
+  retro picture's grain does not compress).
+- `.vscode/launch.json`: "gfx: Render graph examples" (asks for the first pipeline and the GPU).
+
+**Tests.** `RenderGraphExamples.<pipeline>.Device<0|1>` (14: every pipeline on both GPUs, validation layers with synchronization
+validation, against `examples/render_graph/references/`, written on the RTX 5060) and `RenderGraphExamples.Window` (140 frames
+cycling through every pipeline every 20 frames, validation). Tolerance `SCREENSHOT_TOLERANCE`: CIEDE2000 99th percentile ≤ 1.5,
+SSIM ≥ 0.99. Measured between the two GPUs: largest 99th percentile 0.31 (multi view), lowest SSIM 0.9976; each GPU gives the same
+bytes on every run, and the same bytes with `--plain` and with `--split-barriers` (checked on both GPUs, Release).
+`Gpu/VulkanEveryDeviceTest.SampledReadsSeeStorageWritesAfterABarrier` (below).
+
+**Found while looking at the pictures (fixed).**
+- *Intel's Windows driver ignores the synchronization2 shader read bits.* On the Intel GPU the cinematic and particle pictures changed
+  from run to run; the bloom alone showed workgroup-sized tiles missing the coarser levels. Synchronization validation was clean and
+  the NVIDIA pictures never changed. Bisected by experiment: not aliasing (`--plain`), not the mip ranges (levels as separate
+  textures), not layout transitions (every sampled read in GENERAL), not `coherent` images; a full global barrier before each pass
+  fixed it, and among global barriers with the compute stage only, MEMORY_WRITE → MEMORY_READ|MEMORY_WRITE fixed it while
+  SHADER_STORAGE_WRITE → SHADER_SAMPLED_READ|SHADER_STORAGE_READ|SHADER_STORAGE_WRITE did not. Then in the backend's barrier
+  translation: the destination's VK_ACCESS_2_SHADER_SAMPLED_READ_BIT / VK_ACCESS_2_SHADER_STORAGE_READ_BIT replaced by
+  VK_ACCESS_2_SHADER_READ_BIT (the specification defines it as their union, with shader binding table reads) fixed it; the write bit
+  replaced alone did not. The driver does not invalidate the texture cache for those bits. **Fix** (Vulkan backend,
+  `portable_shader_reads()` in `vulkan_commands.cpp`): every barrier names VK_ACCESS_2_SHADER_READ_BIT for shader reads — the same
+  dependency by the specification, on every vendor. **Test** `Gpu/VulkanEveryDeviceTest.SampledReadsSeeStorageWritesAfterABarrier`
+  (`tests/graphics/vulkan/synchronization_test.cpp`, shaders `storage_pattern.comp`, `sampled_copy.comp`; every GPU): 32 rounds of a
+  storage-image write, a barrier, a sampled read into a buffer; without the fix it fails on the Intel GPU every run (round 1 reads round
+  0's texels), passes on the RTX 5060. The render graph needed no change: its barriers were right. A first hypothesis (the graph's
+  layout transition after a sampled read naming no source access) was tried in the compiler and dropped: it changed nothing.
+- *A floating-point division on the GPU differs between vendors at exact multiples.* The pixel-art pass mapped output pixels to
+  low-resolution texels with `pixel * low_size / size` in floats: the NVIDIA driver rounded the multiples of 4 down (approximate
+  division), one column in four took another texel and dither (20 % of the pixels differed from the Intel GPU's). Now in integers.
+- *Particles in exact arithmetic.* Births used `cos`, `sin` and `normalize` (results differ between GPUs); now a direction from two
+  hashes with additions and multiplications only, `precise`: the same states on both GPUs.
+- *Looks* (from the screenshots): the cinematic bloom took the whole lit ground (threshold 1.6 under a sun of 3) — threshold 3,
+  strength 0.25; particles at full sun were a white cloud — dusk, smaller intensity; the dissolve was nearly complete at frame 48 — phase
+  shifted; the heat haze was invisible — noise 40 cells across, strength 0.07; the toon ink swallowed small distant balls — depth edges
+  on their far side only and normal edges as creases (1 − cos between neighbors), not a Sobel magnitude.
+
+**Deviations.** The examples are one program with run-time selection rather than seven programs (the request's "windowed program with
+run-time selection" is that program). References live in `examples/render_graph/references/`, not `tests/render_graph/references/`
+(A32): they belong to the examples. The scene is procedural (no asset): the asset manager comes with the renderer (R4).
+
+**Test counts.** 2413 tests (17 new: 14 screenshot tests, the window test, the regression test on 2 GPUs). The new tests pass in Debug
+and Release, alone and in the full runs. Debug full run: 2411 passed, 2 failed under the full parallel load, both passing alone —
+`Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` (timeout, 300 s) and
+`Gpu/GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device1`. Release full runs (four): every one had the same fence test
+time out on the Intel GPU (300 s), and now and then one more load failure of a test that waits for an asset by a count of pumps while
+other threads load it (`VirtualTextureTest.SidecarsCookVirtualTexturesIntoPacksReadByRanges`,
+`AnimationBridgeTest.ReloadsReachTheLibraryBehindTheSameHandles`, `UiAtlasBridgeTest.AtlasesLoadThroughTheManagerIntoAFontLibrary`;
+the pattern CLAUDE.md warns about), `CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld`. **The fence test's timeouts are not
+R3's**: a full Release run without the backend fix (an A/B with everything else equal) timed out the same way, and a full Release run
+without R3's new tests too; alone it takes 46 s (Release) / 49 s (Debug), under the water tests' parallel load 131 s with the fix and
+126 s without. Its average in R2's full runs was 130–163 s against a 300 s limit: the machine's full parallel load (20 min a run
+today against 12 before) pushes it past. Not changed (a longer limit would only hide the load); recorded for R14's performance pass
+on the test infrastructure.

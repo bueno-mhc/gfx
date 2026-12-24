@@ -1,0 +1,26 @@
+#version 460
+// Heat haze: the scene seen through moving hot air — its coordinates pushed by scrolling noise where the haze mask says hot
+// air lies in front — then tonemapped into the output.
+//   parameters: x strength (in texture coordinates), y exposure, z noise scale; more: x time
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    const vec2 uv = pixel_uv(pixel);
+    const float mask = sample_texture(push.second, push.sampler_index, uv).r;
+    const vec3 position = vec3(uv * push.parameters.z, push.more.x * 0.7) + vec3(0.0, push.more.x * 1.3, 0.0);
+    const vec2 noise = vec2(value_noise(position), value_noise(position + vec3(17.3, 5.1, 9.7))) - 0.5;
+    const vec2 distorted = uv + noise * push.parameters.x * min(mask, 1.5);
+    const vec3 hdr = sample_texture(push.source, push.sampler_index, distorted).rgb;
+    const vec3 encoded = encode_srgb(aces_fitted(hdr * push.parameters.y));
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(encoded, 1.0));
+}

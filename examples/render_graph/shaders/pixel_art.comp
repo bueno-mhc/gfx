@@ -1,0 +1,45 @@
+#version 460
+// Pixel art: the scene rendered at a quarter of the resolution, tonemapped, quantized to a few levels per channel with an
+// ordered (Bayer) dither, outlined where the depth jumps toward the camera, then shown with each low-resolution texel as a
+// block of pixels (nearest).
+//   parameters: x exposure, y levels per channel, z outline threshold (relative depth jump)
+#extension GL_GOOGLE_include_directive : require
+#include "examples.glsl"
+#include "post_push.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float BAYER[16] = float[](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, push.size)))
+    {
+        return;
+    }
+    // In integers: a floating-point division may round a multiple of the ratio down on one GPU and not on another.
+    const uvec2 low_size = uvec2(textureSize(gfx_sampled_images[nonuniformEXT(push.source)], 0));
+    const ivec2 texel = ivec2(pixel * low_size / push.size);
+
+    // Tonemapped, then quantized in sRGB with the dither of the texel's place.
+    const vec3 hdr = fetch_texel(push.source, texel).rgb;
+    const vec3 encoded = encode_srgb(aces_fitted(hdr * push.parameters.x));
+    const float levels = push.parameters.y - 1.0;
+    const float dither = (BAYER[(texel.y & 3) * 4 + (texel.x & 3)] + 0.5) / 16.0;
+    vec3 quantized = floor(encoded * levels + dither) / levels;
+
+    // Outline: a neighbor much farther away means this texel is an edge of something in front.
+    const float depth = fetch_texel(push.second, texel).w;
+    float farthest = 0.0;
+    const ivec2 neighbors[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int index = 0; index < 4; ++index)
+    {
+        farthest = max(farthest, fetch_texel(push.second, texel + neighbors[index]).w);
+    }
+    if (farthest - depth > push.parameters.z * depth)
+    {
+        quantized = vec3(0.08, 0.06, 0.12);
+    }
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.destination)], push.offset + ivec2(pixel), vec4(quantized, 1.0));
+}

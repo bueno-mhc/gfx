@@ -102,6 +102,34 @@
             "preLaunchTask": "gfx: Build Debug"
         },
         {
+            // The render graph examples (examples/render_graph): seven pipelines declared as passes of one render graph, in a
+            // window, with the Vulkan validation layers and their synchronization validation. Asks for the first pipeline and
+            // the GPU; keys 1 to 7 choose the pipeline, Left and Right step through them, Escape closes.
+            "name": "gfx: Render graph examples",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/debug/examples/render_graph/gfx_render_graph_examples.exe",
+            "args": ["--pipeline", "${input:renderGraphPipeline}", "--device", "${input:physicalDevice}", "--validation"],
+            "cwd": "${workspaceFolder}/build/debug",
+            "environment": [
+                { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
+                { "name": "_NO_DEBUG_HEAP", "value": "1" }
+            ],
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "symbolLoadInfo": { "loadAll": true, "exceptionList": "nvgpucomp64.dll" },
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ],
+            "preLaunchTask": "gfx: Build Debug"
+        },
+        {
             // The windowed example (examples/windowed), with the Vulkan validation layers. Asks for the
             // platform backend; close the window (or press Escape, then Return) to end it.
             "name": "gfx: Windowed example",
@@ -681,6 +709,13 @@
             "description": "Physical device of the headless and asset examples (its index in the Vulkan instance; on this laptop 0 is the Intel GPU, 1 the RTX 5060)",
             "options": ["0", "1"],
             "default": "1"
+        },
+        {
+            "id": "renderGraphPipeline",
+            "type": "pickString",
+            "description": "First pipeline of the render graph examples (keys 1 to 7 change it)",
+            "options": ["pixel_art", "toon", "cinematic", "retro", "heat_haze", "particles", "multi_view"],
+            "default": "cinematic"
         },
         {
             "id": "platformBackend",
