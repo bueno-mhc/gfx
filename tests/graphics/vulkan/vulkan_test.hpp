@@ -117,6 +117,7 @@ protected:
             .application_name = "gfx Vulkan tests",
             .validation_level = ValidationLevel::COMMANDS,
             .enable_validation = validation_requested(),
+            .validation_features = validation_requested() ? validation_features() : ValidationFeature::NONE,
             .debug_message_severities = DebugMessageSeverity::WARNING | DebugMessageSeverity::CRITICAL,
             .debug_callback = [this](const DebugMessage& message) { m_validation_messages.add(message); },
         };
@@ -132,9 +133,11 @@ protected:
             }
             std::cout << "note: running without the Vulkan validation layers: " << error.reason() << '\n';
             description.enable_validation = false;
+            description.validation_features = ValidationFeature::NONE;
             m_instance = create_instance(BackendKind::VULKAN, description);
         }
         m_validation_enabled = description.enable_validation;
+        m_validation_features = description.validation_features;
     }
 
     void TearDown() override
@@ -150,6 +153,13 @@ protected:
 
     /// @brief Releases the objects of derived fixtures before the instance is destroyed.
     virtual void release() {}
+
+    /// @brief Extra checks of the validation layers the fixture asks for (synchronization validation for render graph
+    ///        tests); used only when the layers are found.
+    [[nodiscard]] virtual auto validation_features() const -> ValidationFeature
+    {
+        return ValidationFeature::NONE;
+    }
 
     /// @brief The physical device the tests run on (GFX_TEST_PHYSICAL_DEVICE, or the best one); fixtures
     ///        parameterized over the machine's GPUs return theirs.
@@ -170,6 +180,7 @@ protected:
 
     std::unique_ptr<Instance> m_instance;
     bool m_validation_enabled = false;
+    ValidationFeature m_validation_features = ValidationFeature::NONE;
 
 private:
     ValidationMessages m_validation_messages;

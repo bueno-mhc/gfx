@@ -111,7 +111,8 @@ struct HistorySlot
     MemoryAccess final_access{MemoryAccess::NONE};
     ImageLayout final_layout{ImageLayout::UNDEFINED};
     PassQueue final_queue{PassQueue::GRAPHICS};
-    std::string description_key{};        // the description it was made with (a change starts it again)
+    GraphTextureDescription made_texture{}; // the texture description it holds, resolved (a change starts it again)
+    GraphBufferDescription made_buffer{};   // the buffer description it holds (a change starts it again)
 };
 
 /// One of the device's queues.
@@ -119,6 +120,148 @@ struct QueueInformation
 {
     bool available{false};
     std::uint32_t family{0};
+};
+
+// ------------------------------------------------------------------------------------------------- execution
+
+/// A view of a physical texture: made with the frame slot's resources (the ranges the plan uses, every mip level, the whole
+/// texture), the first time a pass asks for another range, or for imported images the first time they are viewed.
+struct PhysicalView
+{
+    ImageHandle image{};
+    TextureRange range{};            // resolved
+    bool attachment{false};          // depth and stencil aspects together (depth/stencil attachments); else one aspect
+    std::unique_ptr<ImageView> view{};
+    ImageViewHandle handle{};
+    SampledImageIndex sampled{};
+    StorageImageIndex storage{};
+    std::uint64_t last_used_frame{0}; // imported images' views: dropped when unused for a few frames
+};
+
+/// The objects behind a transient or history resource.
+struct PhysicalResource
+{
+    std::unique_ptr<Image> image{};
+    std::unique_ptr<Buffer> buffer{};
+    std::unique_ptr<AccelerationStructure> acceleration_structure{};
+    std::vector<PhysicalView> views{};  // textures: made with the resource
+    ImageUsage image_usage{ImageUsage::NONE};
+    BufferUsage buffer_usage{BufferUsage::NONE};
+};
+
+/// What a declared resource is bound to in the frame being executed.
+struct BoundResource
+{
+    GraphResourceKind kind{GraphResourceKind::TEXTURE};
+    ImageHandle image{};
+    BufferHandle buffer{};
+    AccelerationStructureHandle acceleration_structure{};
+    ImageDimension dimension{ImageDimension::TWO_DIMENSIONAL};
+    Format format{Format::UNDEFINED};
+    Extent extent{};
+    std::uint32_t mip_levels{1};
+    std::uint32_t layers{1};
+    ImageAspect aspects{ImageAspect::COLOR};
+    std::uint64_t size{0};                         // buffers
+    std::span<std::byte> mapped{};                 // host-visible buffers
+    StorageBufferIndex storage_index{};            // buffers
+    AccelerationStructureIndex structure_index{};  // top-level acceleration structures
+    std::vector<PhysicalView>* views{nullptr};     // transients and history; null for imported textures
+    ImageViewHandle imported_view{};               // imported textures: the application's view of every subresource
+    SampledImageIndex imported_sampled{};          // imported textures: the application's sampled index
+    bool imported{false};
+};
+
+/// A recording chunk: consecutive passes of one batch recorded by one job into one command buffer.
+struct RecordingChunk
+{
+    std::uint32_t batch{0};
+    std::uint32_t first{0};   // first entry in CompiledGraph::passes_of(batch)
+    std::uint32_t count{0};
+    PassQueue queue{PassQueue::GRAPHICS};
+    std::uint32_t pool{0};    // its command pool in the slot's pools of its queue
+    bool last_of_batch{false};
+};
+
+/// What one chunk's recording needs to itself (several chunks record at once).
+struct ChunkScratch
+{
+    std::vector<ImageBarrier> image_barriers{};
+    std::vector<BufferBarrier> buffer_barriers{};
+    std::vector<GlobalMemoryBarrier> memory_barriers{};
+};
+
+/// A pass timed in a frame slot: where its timestamps are.
+struct TimedPass
+{
+    std::uint32_t position{0};
+    std::uint32_t query{0};    // its first timestamp (the second follows)
+    PassQueue queue{PassQueue::GRAPHICS};
+};
+
+/// The objects of one frame in flight: its transients (frames in flight never share a transient, so a frame's first
+/// accesses discard what an earlier frame left without waiting for it), command pools, events and timestamps. Reused once
+/// the GPU finished the frame that last used it.
+struct FrameSlot
+{
+    std::uint64_t frame{0};                                   // the last frame executed with it (0: none)
+    std::uint64_t plan_key{0};                                // the plan its transients were made for
+    bool built{false};
+    std::uint64_t memory_bytes{0};                            // heaps and host-visible buffers of its transients
+    std::vector<std::unique_ptr<DeviceMemory>> heaps{};
+    std::vector<PhysicalResource> resources{};                // by declaration index (transients only)
+    std::vector<std::unique_ptr<PhysicalView>> extra_views{}; // views of transients asked for beyond the planned ranges
+    std::array<std::vector<std::unique_ptr<CommandPool>>, GRAPH_QUEUE_COUNT> pools{};
+    std::array<std::vector<std::unique_ptr<CommandBuffer>>, GRAPH_QUEUE_COUNT> command_buffers{};
+    std::array<std::uint32_t, GRAPH_QUEUE_COUNT> pools_used{};
+    std::vector<std::unique_ptr<Event>> events{};
+    std::uint32_t events_used{0};
+    std::unique_ptr<QueryPool> timestamps{};
+    std::uint32_t timestamps_used{0};
+    std::vector<TimedPass> timed{};
+    std::vector<std::string> timed_names{};                   // names of the passes timed (the plan may change before they are read)
+};
+
+/// The physical pair of a history resource (index 0 and 1; HistorySlot::current says which is this frame's).
+struct HistoryPhysical
+{
+    std::array<PhysicalResource, 2> resources{};
+    GraphTextureDescription texture{}; // what they were made for (resolved)
+    GraphBufferDescription buffer{};
+    std::uint64_t memory_bytes{0};     // both versions
+    bool made{false};
+};
+
+/// What execution keeps from frame to frame.
+struct ExecutionState
+{
+    std::array<std::unique_ptr<TimelineSemaphore>, GRAPH_QUEUE_COUNT> queue_timelines{};
+    std::array<std::uint64_t, GRAPH_QUEUE_COUNT> queue_values{};  // the last value each queue's timeline is signaled to
+    std::unique_ptr<TimelineSemaphore> frame_timeline{};          // value N: the GPU finished frame N
+    std::uint64_t last_submitted_frame{0};
+    std::vector<FrameSlot> slots{};
+    std::vector<HistoryPhysical> history{};                       // by history slot
+    std::vector<std::unique_ptr<PhysicalView>> imported_views{};  // views the graph made of imported images
+    std::mutex views_mutex{};                                     // guards extra_views and imported_views while passes record
+    std::vector<BoundResource> bound{};                           // by declaration index, this frame
+    FrameSlot* current_slot{nullptr};                             // the slot of the frame being recorded
+    std::vector<RecordingChunk> chunks{};
+    std::vector<std::uint32_t> chunk_of{};                        // by pass position: the chunk recording it
+    std::vector<std::uint8_t> event_recorded{};                   // by event: 1 = set and waited, 0 = a plain barrier at its consumer
+    std::vector<ChunkScratch> scratch{};
+    std::vector<CommandBufferHandle> command_buffer_handles{};    // by chunk
+    std::vector<TimelineSemaphoreWait> timeline_waits{};
+    std::vector<TimelineSemaphoreSignal> timeline_signals{};
+    std::vector<SemaphoreWait> binary_waits{};
+    std::vector<SemaphoreSignal> binary_signals{};
+    std::vector<std::uint32_t> timestamp_of{};                    // by position: first timestamp query (NO_TIMESTAMP: untimed)
+    std::vector<std::uint64_t> timestamp_values{};
+    std::vector<PassTiming> timings{};
+    std::vector<std::string> timing_names{};
+    std::array<bool, GRAPH_QUEUE_COUNT> queue_timestamps{};       // whether each queue's family writes timestamps
+    double nanoseconds_per_tick{1.0};
+
+    static constexpr std::uint32_t NO_TIMESTAMP = ~0U;
 };
 
 /// The graph's state.
@@ -138,7 +281,11 @@ struct RenderGraphState
     std::array<QueueInformation, GRAPH_QUEUE_COUNT> queues{};
     CompiledGraph plan{};
     bool has_plan{false};
+    std::uint64_t compiled_frame{0};  // the frame compile() last ran for
+    std::uint64_t executed_frame{0};  // the frame execute() last submitted
+    float render_scale{1.0F};
     RenderGraphStatistics statistics{};
+    std::unique_ptr<ExecutionState> execution{}; // made by the first execute()
 
     /// @p name copied into the names arena (valid until the next frame).
     auto copy_name(std::string_view name) -> std::string_view;

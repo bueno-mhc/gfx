@@ -1,0 +1,46 @@
+#version 460
+// Images from words and their mip levels, checked against the same arithmetic on the CPU (render_graph_gpu_test.cpp):
+//   mode 0: texel (x, y) of the storage image = the four bytes of source word y * width + x
+//   mode 1: texel (x, y) = the mean (rounded down) of texels (2x, 2y) to (2x + 1, 2y + 1) of the sampled view of the level above
+#extension GL_GOOGLE_include_directive : require
+#include "graph_bindless.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push
+{
+    uint mode;
+    uint source;
+    uint destination;
+    uint width;
+    uint height;
+} push;
+
+void main()
+{
+    const uvec2 texel = gl_GlobalInvocationID.xy;
+    if (texel.x >= push.width || texel.y >= push.height)
+    {
+        return;
+    }
+    uvec4 bytes = uvec4(0u);
+    if (push.mode == 0u)
+    {
+        const uint word = gfx_storage_buffers[nonuniformEXT(push.source)].words[texel.y * push.width + texel.x];
+        bytes = uvec4(word, word >> 8u, word >> 16u, word >> 24u) & 255u;
+    }
+    else
+    {
+        const ivec2 corner = ivec2(texel * 2u);
+        uvec4 sum = uvec4(0u);
+        for (int y = 0; y < 2; ++y)
+        {
+            for (int x = 0; x < 2; ++x)
+            {
+                sum += texel_bytes(texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], corner + ivec2(x, y), 0));
+            }
+        }
+        bytes = sum / 4u;
+    }
+    imageStore(gfx_storage_images[nonuniformEXT(push.destination)], ivec2(texel), bytes_texel(bytes));
+}

@@ -78,6 +78,36 @@ TEST(RecorderTest, RecordingBeginsAndEndsWithTheRecorder)
     EXPECT_EQ(command_buffer.log(), (std::vector<std::string>{"begin", "dispatch 4 2 1", "end"}));
 }
 
+template<class Type, QueueType Other>
+concept CanNarrow = requires(Type& recorder) { recorder.template narrow<Other>(); };
+
+TEST(RecorderTest, NarrowedRecordersContinueTheRecordingOfTheWiderOne)
+{
+    static_assert(CanNarrow<GraphicsRecorder, QueueType::COMPUTE> && CanNarrow<GraphicsRecorder, QueueType::TRANSFER>);
+    static_assert(CanNarrow<ComputeRecorder, QueueType::TRANSFER>);
+    static_assert(!CanNarrow<ComputeRecorder, QueueType::GRAPHICS> && !CanNarrow<TransferRecorder, QueueType::COMPUTE>,
+                  "a recorder narrows only to queue types whose work its queue runs");
+    static_assert(!CanNarrow<GraphicsRecorder, QueueType::GRAPHICS>, "narrowing to its own type is pointless");
+
+    // Code written against a compute recorder records into a graphics command buffer, which begins and ends once.
+    FakeCommandBuffer command_buffer{QueueType::GRAPHICS};
+    {
+        GraphicsRecorder recorder{command_buffer};
+        recorder.begin_debug_label("compute pass");
+        {
+            ComputeRecorder compute = recorder.narrow<QueueType::COMPUTE>();
+            compute.dispatch(8, 4);
+            TransferRecorder transfer = compute.narrow<QueueType::TRANSFER>();
+            transfer.fill_buffer(BufferHandle{}, 0, 16, 7);
+        }
+        recorder.end_debug_label();
+    }
+    EXPECT_EQ(command_buffer.log(), (std::vector<std::string>{"begin", "begin_debug_label compute pass", "dispatch 8 4 1",
+                                                              "fill_buffer 0 16 7", "end_debug_label", "end"}));
+    EXPECT_EQ(command_buffer.statistics().dispatches, 1U);
+    EXPECT_EQ(command_buffer.statistics().transfers, 1U);
+}
+
 TEST(RecorderTest, RenderingScopeHoldsTheDrawsOfOnePass)
 {
     FakeCommandBuffer command_buffer{QueueType::GRAPHICS};

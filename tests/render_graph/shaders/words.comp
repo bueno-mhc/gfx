@@ -1,0 +1,43 @@
+#version 460
+// Word arithmetic on storage buffers, checked against the same arithmetic on the CPU (render_graph_gpu_test.cpp):
+//   mode 0 (derive):  destination[i] = source[i] * 3 + parameter
+//   mode 1 (history): destination[i] = (parameter != 0 ? previous[i] : 0) * 5 + source[i] + 1
+//   mode 2 (fill):    destination[i] = parameter + i
+#extension GL_GOOGLE_include_directive : require
+#include "graph_bindless.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint mode;
+    uint source;
+    uint destination;
+    uint count;
+    uint parameter;
+    uint previous;
+} push;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= push.count)
+    {
+        return;
+    }
+    uint value = 0u;
+    if (push.mode == 0u)
+    {
+        value = gfx_storage_buffers[nonuniformEXT(push.source)].words[index] * 3u + push.parameter;
+    }
+    else if (push.mode == 1u)
+    {
+        const uint previous = push.parameter != 0u ? gfx_storage_buffers[nonuniformEXT(push.previous)].words[index] : 0u;
+        value = previous * 5u + gfx_storage_buffers[nonuniformEXT(push.source)].words[index] + 1u;
+    }
+    else
+    {
+        value = push.parameter + index;
+    }
+    gfx_storage_buffers[nonuniformEXT(push.destination)].words[index] = value;
+}

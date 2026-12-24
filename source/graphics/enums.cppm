@@ -842,6 +842,16 @@ enum class DebugMessageType : std::uint8_t
     PERFORMANCE = 1U << 2, ///< Suboptimal usage.
 };
 
+/// @brief Extra checks of the native API's validation (InstanceDescription::validation_features; they need
+///        InstanceDescription::enable_validation). Bitmask.
+enum class ValidationFeature : std::uint8_t
+{
+    NONE            = 0,       ///< The validation's default checks only.
+    SYNCHRONIZATION = 1U << 0, ///< Hazards between commands: missing barriers, semaphores and layout transitions.
+    GPU_ASSISTED    = 1U << 1, ///< Checks run by instrumented shaders (out-of-bounds descriptor indexing, buffer accesses).
+    BEST_PRACTICES  = 1U << 2, ///< Valid but suboptimal usage (performance warnings).
+};
+
 /// @brief Why a shader's interface does not match a pipeline layout, vertex layout or attachments.
 enum class LayoutMismatch : std::uint8_t
 {
@@ -2044,6 +2054,17 @@ struct EnumerationTraits<DebugMessageType>
 };
 
 template<>
+struct EnumerationTraits<ValidationFeature>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{ValidationFeature::SYNCHRONIZATION, "SYNCHRONIZATION"},
+        EnumeratorName{ValidationFeature::GPU_ASSISTED, "GPU_ASSISTED"},
+        EnumeratorName{ValidationFeature::BEST_PRACTICES, "BEST_PRACTICES"},
+    };
+};
+
+template<>
 struct EnumerationTraits<LayoutMismatch>
 {
     static constexpr bool IS_BITMASK = false;
@@ -2551,6 +2572,7 @@ static_assert(verify<ColorSpace>(), "EnumerationTraits<ColorSpace>::NAMES is out
 static_assert(verify<SwapchainStatus>(), "EnumerationTraits<SwapchainStatus>::NAMES is out of sync with the enumeration");
 static_assert(verify<DebugMessageSeverity>(), "EnumerationTraits<DebugMessageSeverity>::NAMES is out of sync with the enumeration");
 static_assert(verify<DebugMessageType>(), "EnumerationTraits<DebugMessageType>::NAMES is out of sync with the enumeration");
+static_assert(verify<ValidationFeature>(), "EnumerationTraits<ValidationFeature>::NAMES is out of sync with the enumeration");
 static_assert(verify<LayoutMismatch>(), "EnumerationTraits<LayoutMismatch>::NAMES is out of sync with the enumeration");
 static_assert(verify<ShaderReloadResult>(), "EnumerationTraits<ShaderReloadResult>::NAMES is out of sync with the enumeration");
 static_assert(verify<BindlessResourceKind>(), "EnumerationTraits<BindlessResourceKind>::NAMES is out of sync with the enumeration");

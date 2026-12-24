@@ -1822,6 +1822,7 @@ Compiler::place()
     std::vector<std::uint32_t> sorted = placed;
     std::ranges::stable_sort(sorted, [this](std::uint32_t a, std::uint32_t b) { return m_plan.resources[a].size > m_plan.resources[b].size; });
     std::vector<std::vector<std::uint32_t>> members;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> busy;
     for (const std::uint32_t index : sorted)
     {
         PlannedResource& planned = m_plan.resources[index];
@@ -1840,29 +1841,28 @@ Compiler::place()
             members.emplace_back();
         }
 
-        // Candidate offsets: 0 and the aligned end of each member; the first where no member in use at the same time overlaps.
-        std::vector<std::uint64_t> candidates{0};
+        // The lowest aligned offset where no member in use at the same time overlaps: 0 or the aligned end of such a member
+        // (the offset one alignment lower overlaps a member that ends at most here). A sweep over those members by offset.
+        busy.clear();
         for (const std::uint32_t member : members[heap])
         {
-            const PlannedResource& other = m_plan.resources[member];
-            const std::uint64_t end = other.offset + other.size;
-            candidates.push_back((end + planned.alignment - 1) / planned.alignment * planned.alignment);
-        }
-        std::ranges::sort(candidates);
-        std::uint64_t chosen = candidates.back();
-        for (const std::uint64_t candidate : candidates)
-        {
-            const bool fits = std::ranges::none_of(members[heap], [&](std::uint32_t member)
-                                                   {
-                                                       const PlannedResource& other = m_plan.resources[member];
-                                                       const bool overlap =
-                                                           candidate < other.offset + other.size && other.offset < candidate + planned.size;
-                                                       return overlap && !before(member, index) && !before(index, member);
-                                                   });
-            if (fits)
+            if (!before(member, index) && !before(index, member))
             {
-                chosen = candidate;
+                const PlannedResource& other = m_plan.resources[member];
+                busy.emplace_back(other.offset, other.offset + other.size);
+            }
+        }
+        std::ranges::sort(busy);
+        std::uint64_t chosen = 0;
+        for (const auto& [start, end] : busy)
+        {
+            if (start >= chosen + planned.size)
+            {
                 break;
+            }
+            if (end > chosen)
+            {
+                chosen = (end + planned.alignment - 1) / planned.alignment * planned.alignment;
             }
         }
         planned.heap = heap;

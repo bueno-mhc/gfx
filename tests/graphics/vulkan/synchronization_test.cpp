@@ -31,6 +31,74 @@ signal_of(const TimelineSemaphore& semaphore,
     return {TimelineSemaphoreSignal{.semaphore = semaphore.handle(), .value = value}};
 }
 
+/// @brief A device whose validation layers also check synchronization.
+class VulkanSynchronizationValidationTest : public VulkanDeviceTest
+{
+protected:
+    [[nodiscard]] auto validation_features() const -> ValidationFeature override
+    {
+        return ValidationFeature::SYNCHRONIZATION;
+    }
+
+    /// Fills a buffer then copies it into another, with or without the barrier between them.
+    void fill_then_copy(bool with_barrier)
+    {
+        const std::unique_ptr<Buffer> source = m_device->create_buffer(
+            {.size = 256, .usage = BufferUsage::TRANSFER_SOURCE | BufferUsage::TRANSFER_DESTINATION, .debug_name = "source"});
+        const std::unique_ptr<Buffer> destination =
+            m_device->create_buffer({.size = 256, .usage = BufferUsage::TRANSFER_DESTINATION, .debug_name = "destination"});
+        run([&](GraphicsRecorder& recorder) {
+            recorder.fill_buffer(source->handle(), 0, 256, 7);
+            if (with_barrier)
+            {
+                const std::array barriers{buffer_barrier(source->handle(), ResourceState::TRANSFER_DESTINATION,
+                                                         ResourceState::TRANSFER_SOURCE)};
+                recorder.barrier({.buffer_barriers = barriers});
+            }
+            const std::array regions{BufferCopyRegion{.size = 256}};
+            recorder.copy_buffer(source->handle(), destination->handle(), regions);
+        });
+    }
+};
+
+TEST_F(VulkanSynchronizationValidationTest, AMissingBarrierIsReportedAsAHazard)
+{
+    if (!m_validation_enabled)
+    {
+        GTEST_SKIP() << "the validation layers were not found";
+    }
+    ASSERT_EQ(m_validation_features, ValidationFeature::SYNCHRONIZATION);
+
+    // With the barrier: nothing to report.
+    fill_then_copy(true);
+    EXPECT_TRUE(take_validation_messages().empty());
+
+    // Without it the copy reads what the fill may still be writing. The ucrt64 layer names the hazard by its identifier in the
+    // message, the clang64 one (1.4.350, the tests' layer when installed) in words.
+    fill_then_copy(false);
+    const std::vector<std::string> messages = take_validation_messages();
+    EXPECT_TRUE(std::ranges::any_of(messages,
+                                    [](const std::string& message)
+                                    {
+                                        return contains(message, "SYNC-HAZARD-READ-AFTER-WRITE") ||
+                                               contains(message, "READ_AFTER_WRITE hazard detected");
+                                    }))
+        << (messages.empty() ? std::string{"no message"} : messages.front());
+}
+
+TEST_F(VulkanInstanceTest, ValidationFeaturesNeedTheValidation)
+{
+    try
+    {
+        (void)create_instance(BackendKind::VULKAN, {.enable_validation = false, .validation_features = ValidationFeature::SYNCHRONIZATION});
+        FAIL() << "validation features without the validation were accepted";
+    }
+    catch (const InvalidUsageError& error)
+    {
+        EXPECT_TRUE(contains(error.what(), "validation_features (SYNCHRONIZATION) are set without enable_validation")) << error.what();
+    }
+}
+
 TEST_F(VulkanDeviceTest, FencesAreSignaledBySubmissionsAndReset)
 {
     std::unique_ptr<Fence> signaled = m_device->create_fence({.signaled = true, .debug_name = "signaled"});

@@ -68,6 +68,8 @@ struct GraphTextureDescription
     SampleCount samples = SampleCount::ONE;                     ///< Samples per texel.
     ImageCreationOption options = ImageCreationOption::NONE;    ///< Cube compatibility, mutable format (ALIASED is the graph's).
     std::string_view debug_name{};                              ///< Name in errors, dumps and debugging tools.
+
+    constexpr bool operator==(const GraphTextureDescription&) const = default;
 };
 
 /// @brief How to create a transient (or history) buffer. Its usage is the union of the accesses the passes declare.
@@ -76,6 +78,8 @@ struct GraphBufferDescription
     std::uint64_t size = 0;                                 ///< Bytes.
     MemoryLocation location = MemoryLocation::DEVICE_LOCAL; ///< Where its memory lives (only DEVICE_LOCAL buffers alias).
     std::string_view debug_name{};                          ///< Name in errors, dumps and debugging tools.
+
+    constexpr bool operator==(const GraphBufferDescription&) const = default;
 };
 
 /// @brief How to create a transient acceleration structure (built by a pass of the frame).
@@ -290,6 +294,15 @@ struct RenderGraphOptions
     AsyncQueuePolicy async_transfer = AsyncQueuePolicy::AUTOMATIC;///< When ASYNC_TRANSFER passes use the transfer queue.
 
     constexpr bool operator==(const RenderGraphOptions&) const = default;
+};
+
+/// @brief What RenderGraph::execute() needs from the application.
+struct GraphExecution
+{
+    std::span<const TimelineSemaphoreWait> waits{};       ///< Waited for by the frame's first submission on each queue (uploads the
+                                                          ///< frame reads, another graph's frame).
+    std::optional<TimelineSemaphoreSignal> frame_signal{};///< Signaled by the frame's last submission, after every queue's work
+                                                          ///< (FrameTimeline::frame_signal()).
 };
 
 /// @brief How to create a RenderGraph.

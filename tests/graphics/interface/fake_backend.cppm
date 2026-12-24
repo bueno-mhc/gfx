@@ -1087,6 +1087,18 @@ public:
         return true;
     }
 
+    void reset(std::uint32_t first, std::uint32_t count) override
+    {
+        std::ranges::fill(std::span{m_results}.subspan(first, count), std::uint64_t{0});
+        ++m_resets;
+    }
+
+    /// How many times reset() was called.
+    [[nodiscard]] auto resets() const noexcept -> std::uint32_t
+    {
+        return m_resets;
+    }
+
     /// Sets the value query @p query will report.
     void set_result(std::uint32_t query, std::uint64_t value)
     {
@@ -1097,6 +1109,7 @@ private:
     std::uint32_t m_index;
     QueryType m_type;
     std::vector<std::uint64_t> m_results;
+    std::uint32_t m_resets{0};
 };
 
 /// Allocates FakeCommandBuffers with increasing handle indices and counts resets.

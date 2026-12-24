@@ -29,6 +29,9 @@ struct InstanceDescription
                                                                   ///< of the instance inherits it).
     bool enable_validation = false;                               ///< Also enable the native API's validation
                                                                   ///< (Vulkan validation layers, D3D12 debug layer).
+    ValidationFeature validation_features = ValidationFeature::NONE; ///< Extra checks of that validation (synchronization,
+                                                                  ///< GPU-assisted, best practices); needs enable_validation.
+                                                                  ///< A backend that cannot run one throws BackendCapabilityError.
     DebugMessageSeverity debug_message_severities =
         DebugMessageSeverity::WARNING | DebugMessageSeverity::CRITICAL; ///< Severities forwarded to the callback.
     std::function<void(const DebugMessage&)> debug_callback{};    ///< Receives debug messages (may run on any thread).

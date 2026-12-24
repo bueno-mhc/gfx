@@ -18,6 +18,17 @@ public:
     explicit NullInstance(const InstanceDescription& description)
         : Instance{}
     {
+        // No native API, so no native validation to extend.
+        if (description.validation_features != ValidationFeature::NONE)
+        {
+            throw BackendCapabilityError({
+                .backend = BackendKind::NULL_BACKEND,
+                .operation = "create_instance",
+                .capability = std::format("validation features ({})", description.validation_features),
+                .reason = "the null backend has no native API whose validation could run extra checks",
+                .suggestion = "create the instance with validation_features = ValidationFeature::NONE, or use a backend with a GPU",
+            });
+        }
         set_validation_level(description.validation_level);
     }
 

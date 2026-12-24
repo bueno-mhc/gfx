@@ -1,7 +1,7 @@
 # Performance of the physics backends (and of the asset manager's streaming)
 
 [§9](#9-virtualized-geometry-asset-manager-am74-2026-12-06) records the asset manager's virtualized geometry: its formats,
-codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end; [§12](#12-the-asset-managers-targets-am102-2026-12-16) every target the asset manager was given, measured; [§13](#13-water-on-the-gpu-2026-12-20) the water of the GPU backend. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
+codecs, loading and traversals; [§10](#10-world-streaming-asset-manager-am83-2026-12-06) its world streaming, end to end; [§12](#12-the-asset-managers-targets-am102-2026-12-16) every target the asset manager was given, measured; [§13](#13-water-on-the-gpu-2026-12-20) the water of the GPU backend. [§14](#14-the-render-graphs-compiler-r2-2026-12-24) the render graph's compiler. The rest of this document records how fast the GPU physics backend (XPBD in compute shaders, [gpu-xpbd-design.md](gpu-xpbd-design.md))
 steps worlds against Box3D, where a step's time goes, and the optimizations that changed it. The decisions and each phase's
 full record are in [profiler-performance-design.md](profiler-performance-design.md) (phases PF0–PF6); the profiler that
 measured everything is described in the [README](../README.md#profiler) and in [architecture.md](architecture.md#10-the-profiler-and-the-physics-benchmark).
@@ -1026,4 +1026,36 @@ timestamps the frame's rendering stretched. The GPU world's whole step (6 ms) is
 ```powershell
 build\profile\examples\physics_sandbox\gfx_water_playground.exe --scene stress --profile --trace water_stress_trace.json --budget 2
 build\release\examples\physics_sandbox\gfx_water_playground.exe --script
+```
+
+## 14. The render graph's compiler (R2, 2026-12-24)
+
+The render graph ([render-design.md](render-design.md)) compiles each frame's declarations into a plan (order, barriers, aliasing,
+queues, batches) and reuses it while the declarations do not change. Targets of the request: a 200-pass frame compiles in less than
+1 ms, and a cached frame costs about nothing (set at 0.05 ms).
+
+`benchmarks/render_graph` (`gfx_render_graph_benchmark`) declares a 200-pass frame shaped like a renderer's — 8 asynchronous uploads,
+4 shadow cascades, a G-buffer, 16 decals, asynchronous light culling, lighting, a temporal history, bloom (8 down, 7 up), a post
+chain, the output — at a reference extent of 2560 × 1440 (198 passes kept, 388 barriers on the RTX 5060, 382 on the Intel GPU: its
+queues share one family). It measures declaring the frame, compiling it cold (the topology alternates between two variants so every
+frame recompiles) and compiling it cached (the same declarations again). Release build, 200 frames, medians:
+
+| | Declare | Cold compile | Cached compile |
+|---|---|---|---|
+| RTX 5060 | 0.017 ms | **0.43 ms** | **0.028 ms** |
+| Intel UHD | 0.018 ms | **0.56 ms** | **0.032 ms** |
+
+**What it took.** The first measurement (Debug) was 7.7 ms cold. Timing each compiler step showed placement at 5.5 of 6.8 ms: the
+first fit tested every candidate offset against every member of a heap (cubic in the 170 transients). A sweep over the members in
+use at the same time, sorted by offset, finds the same offset (proof in render-design.md §E R2): Debug 6.8 → 2.4 ms, Release
+0.43 ms. The memory requirements the placement asks the device for (170 queries) cost 0.1 ms. What is left, Release: placement 0.22
+ms (lifetimes as bit sets per pass, alias tests per pair), assembling the plan 0.07 ms, the version analysis 0.03 ms, the rest under
+0.02 ms a step. The cached path compares the declarations with the cached plan's (0.03 ms for 200 passes).
+
+The gate (`RenderGraphBenchmark.Gate`, label `benchmark`, run with `GFX_RUN_BENCHMARKS=1`) runs 1 000 frames with `--check-targets`
+and fails when a median misses its target; targets are judged in optimized builds only.
+
+```powershell
+build\release\benchmarks\render_graph\gfx_render_graph_benchmark.exe --frames 200 --check-targets
+build\release\benchmarks\render_graph\gfx_render_graph_benchmark.exe --frames 200 --device 0
 ```

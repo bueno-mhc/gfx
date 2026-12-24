@@ -40,6 +40,24 @@ TEST(BackendFactoryTest, NullBackendIsAlwaysAvailableAndHasNoPhysicalDevice)
     }
 }
 
+TEST(BackendFactoryTest, TheNullBackendRefusesValidationFeatures)
+{
+    if (!backend_availability(BackendKind::NULL_BACKEND).built)
+    {
+        GTEST_SKIP() << "built with GFX_BACKEND_NULL=OFF";
+    }
+    try
+    {
+        (void)create_instance(BackendKind::NULL_BACKEND, {.enable_validation = true, .validation_features = ValidationFeature::SYNCHRONIZATION});
+        FAIL() << "the null backend accepted validation features";
+    }
+    catch (const BackendCapabilityError& error)
+    {
+        EXPECT_EQ(error.capability(), "validation features (SYNCHRONIZATION)");
+        EXPECT_TRUE(contains(error.what(), "no native API")) << error.what();
+    }
+}
+
 TEST(BackendFactoryTest, UnimplementedBackendSaysItIsNotImplemented)
 {
     if (!backend_availability(BackendKind::DIRECT3D12).built)

@@ -39,6 +39,13 @@ public:
     [[nodiscard]] virtual auto results(std::uint32_t first,
                                        std::span<std::uint64_t> destination,
                                        bool wait = true) -> bool = 0;
+
+    /// @brief Resets queries @p first to @p first + @p count - 1 from the CPU, so that commands on any queue can write them
+    ///        again — also on queues that cannot reset queries themselves (transfer queues). No command using them may be
+    ///        pending on a queue.
+    /// @throws InvalidUsageError when the range is outside the pool.
+    /// @throws BackendCapabilityError when the device cannot reset queries from the CPU.
+    virtual void reset(std::uint32_t first, std::uint32_t count) = 0;
 };
 
 auto
@@ -47,6 +54,13 @@ QueryPool::results(std::uint32_t /*first*/,
                    bool /*wait*/) -> bool
 {
     throw_not_implemented("QueryPool::results");
+}
+
+void
+QueryPool::reset(std::uint32_t /*first*/,
+                 std::uint32_t /*count*/)
+{
+    throw_not_implemented("QueryPool::reset");
 }
 
 } // namespace gfx

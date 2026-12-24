@@ -14,7 +14,7 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0, R1. Next: R2 (execution).
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2. Next: R3 (examples/render_graph: seven pipelines with headless screenshot tests).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2628,6 +2628,25 @@ Original hard requirements (from the user's initial specification):
   5 compile-failure tests, RenderGraphDecoupling import scan; fake backend: FakeQueue type/family, FakeDevice::use_queue_families/
   use_memory_requirements. 11 compiler defects found by the tests and fixed; 8 mutations all caught (scratchpad rg_mutate.py).
   Gotcha: Python heredocs read non-ASCII (→) as cp1252 in this shell — match by line or keep patches ASCII.
+- **Render graph R2 as built (2026-12-24)** — docs/render-design.md §E "R2", PERFORMANCE.md §14. execution.cpp: `RenderGraph::execute(GraphExecution
+  {waits, frame_signal})`, `pass_timings()`, `set_render_scale()` ((0, 1]: render_area/scaled_extent, no recompile), `wait_idle()`,
+  PassContext lookups (image/view/sampled_index/storage_index by range, buffer, mapped_memory, …; UNDECLARED_ACCESS at COMMANDS).
+  `ExecutionState` in :state: a timeline per queue + a frame timeline; **frame slots** (one per frame in flight: own heaps, transients,
+  views, host-visible buffers, chunk pools/command buffers, events, timestamp pool; a frame waits for its slot's last frame itself —
+  graph-side pacing —; rebuilt only for a new plan, old objects through the deleter = no stall: `slot_builds`); history pairs shared,
+  CONCURRENT across families, remade for unusual usages (`history_remakes`); imported views cached, dropped after FIF + 2 frames
+  unused; host passes first; chunks ⌈passes/concurrency⌉ ≤ GRAPH_PASSES_PER_CHUNK 16 recorded by `for_each_range` on the
+  description's JobScheduler; submission in plan order (waits relative to base values, app waits on each queue's first batch, binary
+  semaphores of imported textures, last batch signals the frame). **Finding**: sync validation does not follow events set in one command
+  buffer and waited in another → an event stays within a chunk, else the consumer records a plain barrier (`joined_split_barriers`).
+  Pass data overloads `add_<kind>_pass<Data>` → `const Data&` (frame arena). Interface: `ValidationFeature` + `InstanceDescription::
+  validation_features` (Vulkan VkValidationFeaturesEXT; null throws), `QueryPool::reset(first, count)`, `Recorder<T>::narrow<U>()`.
+  Compiler: placement's first fit was cubic (5.5 of 6.8 ms Debug) → sweep over conflicting members by offset (same offsets): 200 passes
+  Release cold 0.43 ms RTX / 0.56 Intel, cached 0.028/0.032 (`gfx_render_graph_benchmark`, CTests RenderGraphBenchmark.Smoke/.Gate).
+  Tests gfx_render_graph_gpu_tests (6 × 2 GPUs, sync validation on: every switch combination vs CPU, jobs, unpaced frames, undeclared
+  access, timings, resizes + render scales), gfx_render_graph_allocation_tests (0 allocations, × 2); 5 executor mutations caught
+  (scratchpad rg_mutate_execution.py). The clang64 layer words hazards ("READ_AFTER_WRITE hazard detected") where ucrt64's names the
+  VUID (tests accept both). Split barriers stay off by default (D5: measured in R14).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3269,11 +3288,12 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R1 (compiler) built**; R2–R14 to do |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed**; R3–R14 to do |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
+Test count at last report: render worktree after R2 (2026-12-24): 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
+(3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
 1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/
 Device0 missed under the full load, 3/3 alone; 2026-12-21). Before: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
 examples and the profiler, Debug 1826/1826 (732 s), Release 1826/1826 (642 s); 2026-12-20). Before: 2173 + 127

@@ -683,6 +683,17 @@ VulkanInstance::VulkanInstance(const InstanceDescription& description)
                           "update the graphics driver (or the Vulkan runtime)");
     }
 
+    // Extra validation checks need the validation itself.
+    if (description.validation_features != ValidationFeature::NONE && !description.enable_validation)
+    {
+        throw InvalidUsageError({
+            .backend = BackendKind::VULKAN,
+            .operation = "create_instance",
+            .problem = std::format("validation_features ({}) are set without enable_validation", description.validation_features),
+            .suggestion = "set InstanceDescription::enable_validation as well (the features are checks of the validation layers)",
+        });
+    }
+
     // Layers: the validation layers when requested.
     std::uint32_t count = 0;
     check(vkEnumerateInstanceLayerProperties(&count, nullptr), "create_instance", "vkEnumerateInstanceLayerProperties");
@@ -706,6 +717,41 @@ VulkanInstance::VulkanInstance(const InstanceDescription& description)
         m_validation_layers = true;
     }
 
+    // Validation features: VK_EXT_validation_features, which the validation layer provides.
+    std::vector<VkValidationFeatureEnableEXT> enabled_features;
+    bool validation_features_extension = false;
+    if (description.validation_features != ValidationFeature::NONE)
+    {
+        check(vkEnumerateInstanceExtensionProperties(VALIDATION_LAYER.data(), &count, nullptr), "create_instance",
+              "vkEnumerateInstanceExtensionProperties");
+        std::vector<VkExtensionProperties> layer_extensions(count);
+        check(vkEnumerateInstanceExtensionProperties(VALIDATION_LAYER.data(), &count, layer_extensions.data()), "create_instance",
+              "vkEnumerateInstanceExtensionProperties");
+        validation_features_extension = std::ranges::any_of(layer_extensions, [](const VkExtensionProperties& extension)
+        {
+            return std::string_view{VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME} == extension.extensionName;
+        });
+        if (!validation_features_extension)
+        {
+            throw_unsupported("create_instance", std::format("validation features ({})", description.validation_features),
+                              std::format("{} does not offer {}", VALIDATION_LAYER, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME),
+                              "update the validation layers, or create the instance without validation_features");
+        }
+        if (has_any(description.validation_features, ValidationFeature::SYNCHRONIZATION))
+        {
+            enabled_features.push_back(VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT);
+        }
+        if (has_any(description.validation_features, ValidationFeature::GPU_ASSISTED))
+        {
+            enabled_features.push_back(VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT);
+            enabled_features.push_back(VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT);
+        }
+        if (has_any(description.validation_features, ValidationFeature::BEST_PRACTICES))
+        {
+            enabled_features.push_back(VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT);
+        }
+    }
+
     // Extensions: debug utils (names, labels, messages) and portability enumeration when available.
     check(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr), "create_instance",
           "vkEnumerateInstanceExtensionProperties");
@@ -721,6 +767,10 @@ VulkanInstance::VulkanInstance(const InstanceDescription& description)
     };
     std::vector<const char*> enabled_extensions;
     VkInstanceCreateFlags flags = 0;
+    if (validation_features_extension)
+    {
+        enabled_extensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    }
     if (has_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
     {
         enabled_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
@@ -795,9 +845,20 @@ VulkanInstance::VulkanInstance(const InstanceDescription& description)
         .engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0),
         .apiVersion = VK_API_VERSION_1_3,
     };
+    const VkValidationFeaturesEXT validation_features{
+        .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
+        .pNext = use_messenger ? &messenger : nullptr,
+        .enabledValidationFeatureCount = static_cast<std::uint32_t>(enabled_features.size()),
+        .pEnabledValidationFeatures = enabled_features.data(),
+        .disabledValidationFeatureCount = 0,
+        .pDisabledValidationFeatures = nullptr,
+    };
+    const void* const instance_chain = !enabled_features.empty() ? static_cast<const void*>(&validation_features)
+                                       : use_messenger           ? static_cast<const void*>(&messenger)
+                                                                 : nullptr;
     const VkInstanceCreateInfo create_information{
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pNext = use_messenger ? &messenger : nullptr,
+        .pNext = instance_chain,
         .flags = flags,
         .pApplicationInfo = &application,
         .enabledLayerCount = static_cast<std::uint32_t>(enabled_layers.size()),

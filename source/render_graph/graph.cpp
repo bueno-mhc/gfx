@@ -145,21 +145,34 @@ pass_label(const RenderGraphState& state,
     return pass < state.passes.size() ? state.passes[pass].name : std::string_view{"(outside passes)"};
 }
 
-/// A stable text of a texture description (history slots compare it).
+/// @p description with its size resolved against @p reference and no name (what a history slot compares: a relative size
+/// that follows a new reference extent is a new texture).
 auto
-description_key(const GraphTextureDescription& description) -> std::string
+comparable(const GraphTextureDescription& description,
+           Extent reference) noexcept -> GraphTextureDescription
 {
-    return std::format("{}/{}/{}/{}x{}x{}x{}/{}/{}/{}/{}", description.dimension, description.format, description.size.kind,
-                       description.size.extent.width, description.size.extent.height, description.size.extent.depth,
-                       description.size.scale, description.mip_level_count, description.array_layer_count, description.samples,
-                       description.options);
+    GraphTextureDescription resolved = description;
+    resolved.size = TextureSize::absolute(description.size.resolve(reference));
+    resolved.debug_name = {};
+    return resolved;
 }
 
-/// A stable text of a buffer description (history slots compare it).
+/// Whether two comparable texture descriptions describe the same texture.
 auto
-description_key(const GraphBufferDescription& description) -> std::string
+same_texture(const GraphTextureDescription& first,
+             const GraphTextureDescription& second) noexcept -> bool
 {
-    return std::format("{}/{}", description.size, description.location);
+    return first.dimension == second.dimension && first.format == second.format && first.size.extent == second.size.extent &&
+           first.mip_level_count == second.mip_level_count && first.array_layer_count == second.array_layer_count &&
+           first.samples == second.samples && first.options == second.options;
+}
+
+/// Whether two buffer descriptions describe the same buffer.
+auto
+same_buffer(const GraphBufferDescription& first,
+            const GraphBufferDescription& second) noexcept -> bool
+{
+    return first.size == second.size && first.location == second.location;
 }
 
 } // namespace
@@ -205,6 +218,14 @@ RenderGraph::RenderGraph(Device& device,
 
 RenderGraph::~RenderGraph()
 {
+    // The GPU finishes the frames it was given before their objects go (destructors never throw).
+    try
+    {
+        wait_idle();
+    }
+    catch (...)
+    {
+    }
     m_state->destroy_callables();
 }
 
@@ -363,8 +384,12 @@ auto
 history_slot(RenderGraphState& state,
              std::string_view key,
              GraphResourceKind kind,
-             const std::string& description) -> std::pair<std::uint32_t, bool>
+             const GraphTextureDescription* texture,
+             const GraphBufferDescription* buffer) -> std::pair<std::uint32_t, bool>
 {
+    const GraphTextureDescription resolved = texture != nullptr ? comparable(*texture, state.description.reference_extent)
+                                                                : GraphTextureDescription{};
+
     // Find it (few history resources: a linear search allocates nothing).
     std::uint32_t index = 0;
     for (; index < state.history.size(); ++index)
@@ -379,7 +404,8 @@ history_slot(RenderGraphState& state,
         HistorySlot& created = state.history.emplace_back();
         created.key = std::string{key};
         created.kind = kind;
-        created.description_key = description;
+        created.made_texture = resolved;
+        created.made_buffer = buffer != nullptr ? *buffer : GraphBufferDescription{};
     }
     HistorySlot& slot = state.history[index];
 
@@ -392,10 +418,12 @@ history_slot(RenderGraphState& state,
     }
     slot.declared_frame = state.frame;
 
-    // A new description starts it again (its previous contents do not fit).
-    if (slot.description_key != description)
+    // A new description (or a new size) starts it again: its previous contents do not fit.
+    const bool changed = texture != nullptr ? !same_texture(slot.made_texture, resolved) : !same_buffer(slot.made_buffer, *buffer);
+    if (changed)
     {
-        slot.description_key = description;
+        slot.made_texture = resolved;
+        slot.made_buffer = buffer != nullptr ? *buffer : GraphBufferDescription{};
         slot.last_written_frame = 0;
         slot.final_known = false;
     }
@@ -419,7 +447,7 @@ auto
 RenderGraph::history_texture(std::string_view key,
                              const GraphTextureDescription& description) -> History<GraphTexture>
 {
-    const auto [slot, previous_valid] = history_slot(*m_state, key, GraphResourceKind::TEXTURE, description_key(description));
+    const auto [slot, previous_valid] = history_slot(*m_state, key, GraphResourceKind::TEXTURE, &description, nullptr);
     m_state->history[slot].texture = description;
 
     // Two resources: last frame's contents (readable from version 0) and this frame's.
@@ -445,7 +473,7 @@ auto
 RenderGraph::history_buffer(std::string_view key,
                             const GraphBufferDescription& description) -> History<GraphBuffer>
 {
-    const auto [slot, previous_valid] = history_slot(*m_state, key, GraphResourceKind::BUFFER, description_key(description));
+    const auto [slot, previous_valid] = history_slot(*m_state, key, GraphResourceKind::BUFFER, nullptr, &description);
     m_state->history[slot].buffer = description;
 
     const std::string_view name = m_state->copy_name(key);
@@ -549,6 +577,8 @@ RenderGraph::compile() -> const CompiledGraph&
         statistics.compile_milliseconds =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
+
+    m_state->compiled_frame = m_state->frame;
 
     // The history resources written this frame, and how the frame leaves them (the next frame's previous versions start there).
     for (const PlannedResource& resource : m_state->plan.resources)

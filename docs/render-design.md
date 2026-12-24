@@ -182,7 +182,10 @@ reuses the plan: physical transients, views, barriers, batches. Imported handles
 
 **A11. Execution.** Each batch's passes are cut into recording chunks recorded by jobs of an optional `JobScheduler` (inline
 otherwise); chunk slot *i* of a queue always records into command pool *i* of the frame in flight's set: no pool is shared by two
-jobs, no lock is taken while recording. Debug labels name each pass; timestamps bracket each pass.
+jobs, no lock is taken while recording. Debug labels name each pass; timestamps bracket each pass. *As built (R2):* chunks of
+⌈passes / concurrency⌉ passes, at most 16; a split barrier whose producer and consumer fall in different chunks is recorded as one
+barrier before the consumer (synchronization validation does not follow events across command buffers); transients belong to a frame
+slot (one per frame in flight), so no frame waits for another's last accesses.
 
 **A12. Timings and statistics.** `RenderGraphStatistics`: passes (declared, culled), barriers, transient bytes requested, heap
 bytes (aliasing saves the difference), compile time, cache hits, per-pass GPU milliseconds (read once the frame's timeline value
@@ -190,7 +193,9 @@ passed, frames in flight later).
 
 **A13. Resolution.** Transient extents are absolute or relative to the graph's reference extent (`TextureSize`). Changing the
 reference extent recompiles; old resources leave through the deleter: no stall. Dynamic resolution keeps physical extents at the
-maximum scale and reports the active area to passes (`PassContext::render_area()`), so a scale change recompiles nothing.
+maximum scale and reports the active area to passes (`PassContext::render_area()`), so a scale change recompiles nothing. *As built
+(R2):* `set_render_scale(s)` with `s` in (0, 1]; raster passes get the scaled area as rendering area, viewport and scissor; a new
+reference extent rebuilds each frame slot when its own frame comes back (old objects through the deleter).
 
 **A14. Errors.** `RenderGraphError` (a `gfx::Error`) lists every problem found, each naming the pass and the resource:
 `RenderGraphProblem` READ_BEFORE_WRITE, CYCLE, CONFLICTING_ACCESS, CONFLICTING_WRITE, FORMAT_MISMATCH, USAGE_MISMATCH,
@@ -206,7 +211,9 @@ counts, aliasing (heap offsets). Switches in `RenderGraphOptions`: aliasing, reo
 concurrent sharing.
 
 **A16. Interface additions.** `InstanceDescription::validation_features` (synchronization, GPU-assisted, best practices; Vulkan
-through `VkValidationFeaturesEXT`, other backends throw when asked). Further additions are recorded where made.
+through `VkValidationFeaturesEXT`, other backends throw when asked). Further additions are recorded where made. *As built (R2):* also
+`QueryPool::reset(first, count)` (host reset of the timestamp pools) and `Recorder<Type>::narrow<Other>()` (a narrower recorder
+continuing a recording: graphics recorders handed to compute passes).
 
 **A17. Tests.** A recording fake device for unit tests (ordering, culling, barriers, lifetimes, aliasing, queue transfers, every
 validation error); compile-failure tests for typed misuse; a randomized test (seeded) checking each compiled plan against a
@@ -353,7 +360,7 @@ renderer.render(frame);
 | D2 | Access vocabulary: a new enumeration or `ResourceState` | `ResourceState` (its table already gives stages, accesses, layouts); extended only where needed |
 | D3 | Async compute where the compute queue shares the graphics hardware queue | Run on the graphics queue unless a test forces the compute queue |
 | D4 | Ownership transfers or CONCURRENT sharing | Transfers by default (EXCLUSIVE); CONCURRENT as a switch |
-| D5 | Split barriers | Built behind a switch; on by default only if R2's measurements show a gain (recorded) |
+| D5 | Split barriers | Built behind a switch; on by default only if R2's measurements show a gain (recorded). *R2:* off — its test frames are too small to show one; R14 measures on the renderer's frame |
 | D6 | Retained or rebuilt graph | Rebuilt each frame; the compiled plan is cached by topology key |
 | D7 | Opaque path | Visibility buffer resolved into a thin G-buffer (A21) |
 | D8 | Meshlets for traditional meshes | No: instance culling; meshes above the cooker's threshold are cooked as virtualized geometry already |
@@ -445,3 +452,114 @@ timestamps), `UNDECLARED_ACCESS`, the compile-time benchmark (200 passes < 1 ms 
 2 failed under the full parallel load and passed alone twice each: `GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0`
 (a timing comparison, 2.08 vs 2.06 ms) and `GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` (54–68 s alone on
 Intel, past its 300 s limit under load) — water tests the render graph does not touch. Release: 2376 tests, all passed (53 skipped: the Debug-only shader compiler and hot reload, the profiler compiled out, opt-in tests).
+
+**Commit.** f5b8413 (with R0), local `main` fast-forwarded to it.
+
+### R2 — execution (2026-12-24)
+
+**Built.** `source/render_graph/execution.cpp`: `RenderGraph::execute(GraphExecution)` (compiles first when the frame was not
+compiled), `pass_timings()`, `set_render_scale()`, `wait_idle()`, and `PassContext`'s lookups. Execution state made at the first
+frame (`ExecutionState` in `:state`): a timeline semaphore per queue the graph uses and one for its frames, one **frame slot** per
+frame in flight, the history pairs, the views of imported images, the bound resources, the recording chunks and their scratch.
+
+- **Frame slots.** A slot holds its frame's transients: heaps (one `DeviceMemory` per planned heap), images and buffers placed as
+  planned, their views (every mip/layer range a pass of the plan names, made with the resource), host-visible transients
+  (HOST_UPLOAD/HOST_READBACK buffers, mapped), command pools and command buffers per chunk, the events of split barriers, a timestamp
+  query pool. A frame first waits for the frame that last used its slot (the graph's frame timeline: the graph itself keeps a frame
+  in flight from reusing what a running frame uses, whether or not the application paces its frames), reads that frame's
+  timestamps, then reuses everything. A slot is rebuilt only when the plan changed since it was built (`slot_builds`): the old objects
+  leave through the device's deleter, so a new reference extent or plan never waits for the GPU — each slot is rebuilt on its own
+  turn. Decision: transients per slot rather than shared between frames in flight (no frame waits for another's last accesses, and
+  aliasing barriers stay within a frame); cost: transient memory × frames in flight (`transient_memory_bytes` reports it).
+- **History.** One pair per history key shared by every frame (the compiler orders a frame's first accesses after the previous
+  frame's last), CONCURRENT when the graph spans several queue families (decided in R1), with the usual usages of their kind plus what
+  the passes need; a pass needing a usage beyond them remakes the pair (`history_remakes`, contents lost — the previous version reads
+  as undefined that frame).
+- **Imported views.** Views of imported images are made on first use by a pass and kept by image handle and range; one unused for
+  frames in flight + 2 frames goes (its image may be gone).
+- **Host passes** run first, in order, on the calling thread (they fill host-visible memory the GPU passes read).
+- **Recording.** Each batch is cut into chunks of ⌈passes / concurrency⌉ passes, at most `GRAPH_PASSES_PER_CHUNK` (16); each chunk has
+  its own command pool and command buffer in the slot and its own scratch, and is recorded by a job of the description's
+  `JobScheduler` (`for_each_range`), or on the calling thread without one. No lock is taken while recording. A chunk records, per pass:
+  event waits, the barriers before it, a debug label (colored by queue) and a timestamp, the pass (raster passes inside a rendering
+  scope begun from the declared attachments, viewport and scissor set to the render area), a timestamp, the barriers after it
+  (releases, final states) and the events it sets; the batch's last chunk records the end barriers. Recorders of a wider queue type
+  hand passes a narrowed recorder (`Recorder<Type>::narrow<Other>()`, below).
+- **Split barriers across chunks (finding).** Synchronization validation reported WRITE_AFTER_WRITE and READ_AFTER_WRITE hazards for
+  `vkCmdWaitEvents2` when the event was set in another command buffer (chunks recorded by jobs; one command buffer per chunk). The
+  specification allows events across command buffers of one queue, but the layer does not follow them. Decision: an event stays within
+  one command buffer; when a split barrier's producer and consumer fall in different chunks, the consumer records the same barriers as
+  one plain barrier and the event is not set (`RenderGraphStatistics::joined_split_barriers`).
+- **Submission.** Batches in the plan's order (every signal before its waits, safe on one hardware queue): each waits for the values of
+  the other queues the plan names (relative to this frame's base values, or the previous frame's), the application's
+  `GraphExecution::waits` on its queue's first batch and the binary semaphores of imported textures (a swapchain image's acquisition
+  and presentation) where the plan placed them; signals its queue's next value; the last batch signals the graph's frame timeline and the
+  application's `frame_signal`. A frame with no batch submits an empty batch for the signals.
+- **Timings.** Two timestamps per timed pass (`RenderGraphDescription::timestamps`, when the device writes timestamps), the pool reset
+  from the CPU (`QueryPool::reset`, below) when the slot is reused, read once the slot's frame completed: `pass_timings()` names each
+  pass with its queue and GPU milliseconds, frames in flight late.
+- **Resolution.** `set_reference_extent()` changes relative sizes and recompiles (each slot is rebuilt on its turn). `set_render_scale(s)`,
+  `s` in (0, 1], recompiles nothing: textures keep their size; `PassContext::render_area()`, `render_scale()` and `scaled_extent()`
+  report the part to render, raster passes get it as their rendering area, viewport and scissor.
+- **PassContext.** `image()`, `view(texture, range)`, `sampled_index()`/`storage_index()` (bindless, by range), `extent()`,
+  `scaled_extent()`, `buffer()`, `storage_index(buffer)`, `mapped_memory()`, `acceleration_structure()`, `render_area()`, `frame()`,
+  `pass_name()`. Each checks the handle; at `ValidationLevel::COMMANDS` the resource must be one the pass declared:
+  `RenderGraphProblem::UNDECLARED_ACCESS` naming the pass and the resource.
+- **Pass data.** `add_pass<Kind, Data>(name, setup(PassBuilder&, Data&), execute(const Data&, PassContext&, commands))` and
+  `add_<kind>_pass<Data>` return `const Data&`: the data lives in the frame's arena beside the execute callable, so later setups read
+  the handles earlier passes wrote (the usual way to chain passes, as in Unreal's RDG and Frostbite's frame graph).
+- **Steady frames allocate nothing** (tested): every vector keeps its capacity, command buffers, events and query pools are reused,
+  the arena keeps its size, views are made with their resources.
+- **Compiler** (R1's): placement's first fit was cubic (each candidate offset tested against every member of the heap: 5.5 of 6.8 ms of
+  a 200-pass cold compile in Debug). Now a sweep over the conflicting members sorted by offset, which finds the same offset (the lowest
+  aligned feasible offset is 0 or the aligned end of a conflicting member: one alignment lower overlaps a member that ends at most
+  there): 200 passes 0.43 ms cold in Release.
+
+**Interface additions** (every backend; null backend throws, fake backend implements): `ValidationFeature` bitmask (SYNCHRONIZATION,
+GPU_ASSISTED, BEST_PRACTICES) and `InstanceDescription::validation_features` — Vulkan chains `VkValidationFeaturesEXT`, refuses them
+without `enable_validation` (InvalidUsageError) and throws BackendCapabilityError when the layer lacks VK_EXT_validation_features; the
+null backend refuses them. `QueryPool::reset(first, count)` (host reset; Vulkan `vkResetQueryPool`, checked against
+`hostQueryReset`). `Recorder<Type>::narrow<Other>()`: a recorder of a narrower queue type continuing the same recording (a graphics
+recorder handed to a compute pass), which does not end the recording when destroyed. Tests: `RecorderTest.NarrowedRecordersContinue…`,
+`VulkanInstanceTest.ValidationFeaturesNeedTheValidation`, `BackendFactoryTest.TheNullBackendRefusesValidationFeatures`,
+`VulkanSynchronizationValidationTest.AMissingBarrierIsReportedAsAHazard` (the layer's synchronization validation is on and catches a
+missing barrier: what the graph's GPU tests rely on); the Vulkan test fixture gained a virtual `validation_features()`.
+
+**Tests.** `gfx_render_graph_gpu_tests` (`tests/render_graph/gpu_test.cpp`, `gpu_test_frame.hpp`, shaders `words.comp`, `image.comp`,
+`combine.vert/.frag`; every GPU, validation layers with synchronization validation, any message fails): a frame of host, asynchronous
+transfer, asynchronous compute, compute with a history buffer, a mip chain made by compute and sampled by mip, a culled pass, a raster
+pass sampling two mips and a transfer pass reading everything back, compared byte for byte with the same arithmetic on the CPU, frame
+after frame — `EverySwitchCombinationGivesTheCpusResults` (the 32 combinations of culling, reordering, aliasing, split barriers and
+concurrent sharing, async compute and transfer forced on and off), `ChunksRecordedByJobsGiveTheCpusResults` (4 threads, several
+command buffers per batch, split barriers joined), `FramesInFlightWaitForTheFrameBeforeLastWithoutTheApplicationsPacing` (12 unpaced
+frames), `PassesUsingWhatTheyDidNotDeclareAreRefused`, `TimingsNameEveryPassOnceItsFrameIsRead`,
+`ResizesAndRenderScalesKeepTheResultsAndRebuildEachFrameInFlightOnItsTurn` (reference extents 64 × 48 → 40 × 30 → 64 × 48, then half
+scale: areas, copied extents and pixels; 3 compilations, 6 slot builds). `gfx_render_graph_allocation_tests`: 8 warm-up and 60
+counted frames allocate nothing on the calling thread, with jobs, and with split barriers and async queues on jobs (the counter is
+proven by the first frame's allocations). `gfx_render_graph_benchmark` (below) with CTests `RenderGraphBenchmark.Smoke` and
+`.Gate` (GFX_RUN_BENCHMARKS=1).
+
+**Mutation check** (session scratchpad `rg_mutate_execution.py`): no barriers before passes, no waits between queues, events kept
+across chunks, a frame slot reused without waiting, joined split barriers skipped — all 5 caught (the slot one only after the unpaced
+test was added: paced frames hid it).
+
+**Benchmark** (`benchmarks/render_graph`, `gfx_render_graph_benchmark [--frames N] [--passes N] [--device N] [--check-targets]`): a
+200-pass frame like a renderer's (8 async uploads, 4 shadow cascades, G-buffer, 16 decals, async light culling, lighting, temporal
+history, bloom 8 down / 7 up, a post chain, output), reference extent 2560 × 1440. Release, 200 frames: RTX 5060 declare 0.017 ms,
+cold compile 0.43 ms, cached 0.028 ms; Intel UHD 0.018, 0.56, 0.032 ms. Targets (< 1 ms cold, < 0.05 ms cached) met on both, judged
+in optimized builds only (`docs/PERFORMANCE.md` §14).
+
+**Deviations.** Split barriers stay off by default (D5): R2's frames are too small to show a gain and the measurement needs the
+renderer's frame — R14's performance pass decides. "Without stalls" is shown by construction and the slot-build counts (nothing waits
+for the device; each slot is rebuilt when its own frame comes back), not by timing. The Mermaid/Graphviz dumps, the switches and the
+statistics were built in R1; R2 added the execution statistics (frames executed, command buffers, submissions, transient and history
+memory, slot builds, history remakes, joined split barriers).
+
+**Test counts.** 2396 tests (20 new: render graph GPU tests 12 = 6 × 2 GPUs, allocation tests 2, the interface additions'
+4, the benchmark's smoke run and gate). Debug: all passed (12 skipped: opt-in, Release-only and benchmark tests). Release: the full
+run had 2394 (before the resize test was written): 2391 passed, 3 failed under the full parallel load — the new synchronization
+validation test (the clang64 layer, Release's, words the hazard "READ_AFTER_WRITE hazard detected" where the ucrt64 layer names
+`SYNC-HAZARD-READ-AFTER-WRITE`: the test now accepts both), `CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld` and
+`AssetAllocationTest.TheWholePipelineAllocatesNothingOnceWarm` (tests R2 does not touch; 3/3 alone each; the asset test counts
+frames, not time, while other threads do the work it expects) —; then the resize test (2) and the render graph's 62 tests passed in
+Release.

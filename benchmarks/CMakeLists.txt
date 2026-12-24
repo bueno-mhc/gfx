@@ -27,6 +27,10 @@ endif()
 if(TARGET gfx_animation)
     add_subdirectory(animation)
 endif()
+# The render graph's compile times (a frame of 200 passes, cold and cached).
+if(TARGET gfx_render_graph AND GFX_BACKEND_VULKAN)
+    add_subdirectory(render_graph)
+endif()
 # The asset manager's micro benchmarks (Google Benchmark): resolution, requests, the pump.
 if(TARGET gfx_assets)
     add_subdirectory(assets)

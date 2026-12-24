@@ -179,6 +179,16 @@ struct RenderGraphStatistics
     double compile_milliseconds = 0.0;     ///< CPU time of the last compilation.
     std::uint64_t compilations = 0;        ///< Compilations so far.
     std::uint64_t cache_hits = 0;          ///< Frames whose plan came from the cache.
+    std::uint64_t frames_executed = 0;     ///< Frames submitted by execute().
+    std::uint32_t command_buffers = 0;     ///< Command buffers (recording chunks) of the last executed frame.
+    std::uint32_t submissions = 0;         ///< Queue submissions of the last executed frame.
+    std::uint64_t transient_memory_bytes = 0; ///< Device memory held for transients, every frame in flight together (heaps and
+                                              ///< host-visible buffers).
+    std::uint64_t history_memory_bytes = 0;   ///< Device memory of the history resources (two of each).
+    std::uint64_t slot_builds = 0;         ///< Times a frame in flight's transients were made (a new plan, a new reference extent).
+    std::uint64_t history_remakes = 0;     ///< Times a history pair was remade for a usage beyond the usual ones (contents lost).
+    std::uint32_t joined_split_barriers = 0; ///< Split barriers of the last frame whose set and wait fell in different command
+                                             ///< buffers (chunks recorded apart): recorded as one barrier before the consumer.
 };
 
 /// @brief GPU time of one pass in a completed frame.
@@ -199,7 +209,7 @@ struct CompiledGraph
     std::vector<PlannedBarrier> barriers{};        ///< Every barrier; passes and batches name ranges of it.
     std::vector<PlannedAttachment> attachments{};  ///< Every attachment; raster passes name ranges of it.
     std::vector<PlannedEvent> events{};            ///< Split barriers' events.
-    std::vector<std::uint32_t> event_waits{};      ///< Indices of barriers waited for (split), grouped by consumer pass.
+    std::vector<std::uint32_t> event_waits{};      ///< Indices of events waited for (split barriers), grouped by consumer pass.
     std::vector<std::uint32_t> event_sets{};       ///< Indices of events set, grouped by producer pass.
     std::vector<PlannedBatch> batches{};           ///< Submissions, in submission order.
     std::vector<std::uint32_t> batch_passes{};     ///< Positions of each batch's passes; batches name ranges of it.

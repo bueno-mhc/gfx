@@ -28,6 +28,7 @@ target_sources(gfx_render_graph
         errors.cpp
         graph.cpp
         compiler.cpp
+        execution.cpp
         dump.cpp)
 
 target_compile_features(gfx_render_graph PUBLIC cxx_std_23)

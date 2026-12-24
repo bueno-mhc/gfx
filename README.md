@@ -13,6 +13,7 @@ to present frames.
 | graphics | `import gfx;` | the rendering abstraction and its backends ([below](#gfx)) |
 | platform | `import gfx.platform;` | windows, monitors, cursors, events, input devices, action mapping ([Platform library](#platform-library-windows-and-input)) |
 | bridge | `import gfx.platform.graphics;` | swapchains for platform windows ([Presenting](#presenting-to-a-window)) |
+| render graph | `import gfx.render_graph;` | a frame declared as passes and the resources they use; the graph orders them, places barriers, layouts and semaphores, aliases transient memory, spreads work over queues and records it in parallel ([Render graph](#render-graph)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, rivers and lakes too ([Physics](#physics), [on the GPU](#physics-on-the-gpu), [water](#water-on-the-gpu)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
@@ -256,6 +257,133 @@ void record_gbuffer(gfx::CommandBuffer& primary, std::span<gfx::FrameCommandPool
     pass.execute(parts);                                                   // in this order, whatever finished first
 }
 ```
+
+## Render graph
+
+`gfx::render_graph` (`import gfx.render_graph;`, [design and log](docs/render-design.md)) turns a frame declared as passes into
+work on the GPU. Each pass declares, in a setup function, the resources it reads and writes and in which state; its execute function
+records the commands. The graph compiles the declarations into a plan — passes nobody needs culled, an order, barriers and image
+layouts per subresource (split with events where asked), transient textures and buffers placed in shared memory when their lifetimes
+do not meet, asynchronous compute and transfer on their own queues with ownership transfers and semaphores — and reuses the plan
+while the declarations do not change. `execute()` makes the physical resources (per frame in flight), records the passes in chunks
+(in parallel on a `JobScheduler`), submits them and times each pass on the GPU. A pass using a resource it did not declare is an
+error naming both (Debug).
+
+```cpp
+import std;
+import gfx;
+import gfx.render_graph;
+
+using namespace gfx;
+using namespace gfx::render_graph;
+
+int main()
+{
+    const std::unique_ptr<Instance> instance = create_instance(BackendKind::VULKAN, {});
+    const std::array queues{QueueRequest{.type = QueueType::GRAPHICS}, QueueRequest{.type = QueueType::TRANSFER}};
+    const std::unique_ptr<Device> device = instance->select_physical_device().create_device({.queues = queues});
+    const std::unique_ptr<Buffer> readback = device->create_buffer(
+        {.size = 64 * 64 * 4 + 256, .usage = BufferUsage::TRANSFER_DESTINATION, .location = MemoryLocation::HOST_READBACK});
+
+    RenderGraph graph{*device, {.frames_in_flight = 2}};
+    for (std::uint64_t frame = 1; frame <= 3; ++frame)
+    {
+        graph.begin_frame(frame);   // the same declarations every frame: compiled once, then the cached plan
+        const GraphBuffer target = graph.import_buffer(
+            {.buffer = readback->handle(), .size = readback->size(), .usage = readback->usage(),
+             .initial_state = ResourceState::UNDEFINED, .final_state = ResourceState::HOST_READ});
+
+        // A host pass fills a host-visible transient the GPU passes read.
+        struct Upload
+        {
+            GraphBuffer words{};
+        };
+        const Upload& upload = graph.add_host_pass<Upload>(
+            "words",
+            [](PassBuilder& pass, Upload& data)
+            {
+                data.words = pass.write(pass.create_buffer({.size = 256, .location = MemoryLocation::HOST_UPLOAD}),
+                                        ResourceState::HOST_WRITE);
+            },
+            [frame](const Upload& data, PassContext& context)
+            { std::ranges::fill(context.mapped_memory(data.words), static_cast<std::byte>(frame)); });
+
+        // A raster pass: the graph begins and ends the rendering from the declared attachments.
+        struct Clear
+        {
+            GraphTexture image{};
+        };
+        const Clear& clear = graph.add_raster_pass<Clear>(
+            "clear",
+            [](PassBuilder& pass, Clear& data)
+            {
+                data.image = pass.create_texture({.format = Format::R8G8B8A8_UNORM, .size = TextureSize::absolute(64, 64)});
+                data.image = pass.color_attachment(data.image, 0, Load::clear({1.0F, 0.25F, 0.0F, 1.0F}));
+            },
+            [](const Clear&, PassContext&, RenderingCommands&) {});
+
+        // A pass whose result nothing reads: culled.
+        graph.add_raster_pass<Clear>(
+            "unused",
+            [](PassBuilder& pass, Clear& data)
+            {
+                data.image = pass.create_texture({.format = Format::R8G8B8A8_UNORM, .size = TextureSize::absolute(64, 64)});
+                data.image = pass.color_attachment(data.image, 0, Load::clear({0.0F, 0.0F, 1.0F, 1.0F}));
+            },
+            [](const Clear&, PassContext&, RenderingCommands&) {});
+
+        // A transfer pass reads both back; the barriers, layouts and semaphores between the passes are the graph's.
+        struct Readback
+        {
+            GraphBuffer words{};
+            GraphTexture image{};
+            GraphBuffer target{};
+        };
+        graph.add_transfer_pass<Readback>(
+            "read back",
+            [&](PassBuilder& pass, Readback& data)
+            {
+                data = {.words = upload.words, .image = clear.image, .target = target};
+                pass.read(data.words, ResourceState::TRANSFER_SOURCE);
+                pass.read(data.image, ResourceState::TRANSFER_SOURCE);
+                data.target = pass.write(data.target, ResourceState::TRANSFER_DESTINATION);
+            },
+            [](const Readback& data, PassContext& context, TransferRecorder& recorder)
+            {
+                const std::array image_region{BufferImageCopyRegion{.image_extent = {.width = 64, .height = 64, .depth = 1}}};
+                recorder.copy_image_to_buffer(context.image(data.image), ImageLayout::TRANSFER_SOURCE, context.buffer(data.target),
+                                              image_region);
+                const std::array word_region{BufferCopyRegion{.destination_offset = 64 * 64 * 4, .size = 256}};
+                recorder.copy_buffer(context.buffer(data.words), context.buffer(data.target), word_region);
+            });
+        graph.execute();
+    }
+    graph.wait_idle();
+
+    readback->invalidate_mapped_range();
+    const std::span<const std::byte> bytes = readback->mapped_memory();
+    const RenderGraphStatistics statistics = graph.statistics();
+    std::println("pixel {} {} {} {}, word byte {}; {} passes ({} culled), {} barriers, {} compilation(s), {} cached frames",
+                 std::to_integer<int>(bytes[0]), std::to_integer<int>(bytes[1]), std::to_integer<int>(bytes[2]),
+                 std::to_integer<int>(bytes[3]), std::to_integer<int>(bytes[64 * 64 * 4]), statistics.declared_passes,
+                 statistics.culled_passes, statistics.barriers, statistics.compilations, statistics.cache_hits);
+    for (const PassTiming& timing : graph.pass_timings())
+    {
+        std::println("  {}: {:.3f} ms on the GPU", timing.name, timing.milliseconds);
+    }
+}
+```
+
+It prints `pixel 255 64 0 255, word byte 3; 4 passes (1 culled), 3 barriers, 1 compilation(s), 2 cached frames` (the second
+frame onwards reuses the first frame's plan), then the GPU time of `clear` and `read back`.
+Pass kinds: `add_raster_pass` (draws inside a rendering scope the graph begins from the declared attachments), `add_graphics_pass`,
+`add_compute_pass`, `add_async_compute_pass`, `add_transfer_pass`, `add_async_transfer_pass`, `add_ray_tracing_pass`,
+`add_host_pass`; each takes a data struct (as here, returned for later passes to read) or none. Resources are transient (made by
+the graph), imported (`import_texture`, `import_buffer`: a swapchain image, an asset's texture) or history (`history_texture`,
+`history_buffer`: last frame's contents). `set_reference_extent()` resizes relative textures; `set_render_scale()` renders a
+fraction of them without recompiling. `RenderGraphOptions` switches culling, reordering, aliasing, split barriers, concurrent
+sharing and asynchronous queues; `statistics()`, `mermaid()` and `graphviz()` show what the compiler did. A 200-pass frame compiles in
+0.4–0.6 ms and costs 0.03 ms when cached ([PERFORMANCE.md](docs/PERFORMANCE.md) §14).
 
 ## Platform library: windows and input
 
@@ -2342,6 +2470,7 @@ its version, its license and what of it ends up in a program.
 | `GFX_BUILD_ASSETS` | `ON` | The asset manager (`gfx::assets`, `import gfx.assets;` — [docs/asset-manager-design.md](docs/asset-manager-design.md)), which depends on the core library and the profiler only — the build checks it; its bridges to physics, animation and UI are built with those libraries |
 | `GFX_BUILD_ASSET_IMPORT` | `ON` | The importers, the cooker and the hot reloader (`gfx::asset_import`, `import gfx.assets.import;`; tools only) and the tool `gfx_asset_cooker` behind `gfx_add_assets()` (`cmake/GfxAssets.cmake`) |
 | `GFX_BUILD_ASSETS_GRAPHICS` | `ON` | The graphics bridge (`gfx::assets_graphics`, `import gfx.assets.graphics;`): `GraphicsGpuSink`, uploads on a transfer or graphics queue of a Vulkan device |
+| `GFX_BUILD_RENDER_GRAPH` | `ON` | The render graph (`gfx::render_graph`, `import gfx.render_graph;` — [docs/render-design.md](docs/render-design.md)), which depends on the graphics library only — the build checks it |
 | `GFX_COMPILE_LAUNCHER` | `ON` | Windows with GCC: every compile runs through `gfx_compile_launcher` (built when the tree is configured), which compiles one output at a time and runs a compile again when GCC could not replace a compiled module file another process held open ("failed to write compiled module: File exists") |
 | `GFX_VULKAN_FAST_VALIDATION_LAYER` | `ON` | Tests and Debug launch configurations use MSYS2's clang64 build of the validation layer when it is installed (copied into `<build>/vulkan-validation-layer`; many times faster on multithreaded recording, [PERFORMANCE.md](docs/PERFORMANCE.md) §11), else the ucrt64 one |
 | `GFX_PROFILER` | `ON` in Debug, `OFF` otherwise | The profiler records (`gfx::profiler`, `import gfx.profiler;`, the `PROFILE_*` macros of `<gfx/profiler.hpp>`); off, its macros compile to nothing. The `profile` preset (`python build.py --profile`, into `build/profile`) is a Release build with it on, for measurements |
@@ -2450,6 +2579,8 @@ gfx/
 │   │   └── backend_factory.cppm/.cpp  create_platform(PlatformBackendKind)
 │   ├── platform_graphics/  gfx.platform.graphics: platform windows to graphics swapchains
 │   │                       (swapchain_description_for(), WindowSwapchain)
+│   ├── render_graph/     gfx.render_graph (graphics only): declarations, the compiler (compiler.cpp), execution
+│   │                     (execution.cpp), Mermaid and Graphviz dumps
 │   ├── profiler/         gfx.profiler (core only): recording rings, sessions, traces, exporters (Chrome JSON, binary),
 │   │                     reports, GPU sources; include/gfx/profiler.hpp (the PROFILE_* macros)
 │   ├── profiler_graphics/  gfx.profiler.graphics: GpuTimer (timestamps through the graphics library's query pools)

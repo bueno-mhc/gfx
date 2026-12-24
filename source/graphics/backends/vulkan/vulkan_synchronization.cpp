@@ -120,6 +120,7 @@ public:
     [[nodiscard]] auto type() const noexcept -> QueryType override;
     [[nodiscard]] auto count() const noexcept -> std::uint32_t override;
     [[nodiscard]] auto results(std::uint32_t first, std::span<std::uint64_t> destination, bool wait) -> bool override;
+    void reset(std::uint32_t first, std::uint32_t count) override;
 
 private:
     VulkanDevice& m_device;
@@ -604,6 +605,35 @@ VulkanQueryPool::results(std::uint32_t first,
         sizeof(std::uint64_t) * m_values_per_query, VK_QUERY_RESULT_64_BIT | (wait ? VkQueryResultFlags{VK_QUERY_RESULT_WAIT_BIT} : 0U));
     m_device.check_result(result, "QueryPool::results", "vkGetQueryPoolResults");
     return result == VK_SUCCESS;
+}
+
+void
+VulkanQueryPool::reset(std::uint32_t first,
+                       std::uint32_t count)
+{
+    // Inside the pool.
+    if (first > m_count || count > m_count - first)
+    {
+        throw InvalidUsageError({
+            .backend = BackendKind::VULKAN,
+            .operation = "QueryPool::reset",
+            .problem = std::format("query pool '{}' holds {} queries; queries {} to {} are outside it", m_debug_name, m_count, first,
+                                   std::uint64_t{first} + count),
+            .suggestion = "reset a range within the pool",
+        });
+    }
+
+    // Host query reset (Vulkan 1.2; every device the backend accepts reports it, checked anyway).
+    if (m_device.vulkan_physical_device().capabilities().features12.hostQueryReset != VK_TRUE)
+    {
+        throw_unsupported("QueryPool::reset", "resetting queries from the CPU",
+                          "the device does not report hostQueryReset (Vulkan 1.2)",
+                          "reset the queries with Recorder::reset_query_pool() on a graphics or compute queue");
+    }
+    if (count != 0)
+    {
+        m_device.functions().vkResetQueryPool(m_device.native(), m_pool, first, count);
+    }
 }
 
 } // namespace gfx::vulkan

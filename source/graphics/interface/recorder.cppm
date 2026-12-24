@@ -618,13 +618,27 @@ public:
 
     ~Recorder()
     {
-        m_command_buffer.record_end();
+        if (m_ends_recording)
+        {
+            m_command_buffer.record_end();
+        }
     }
 
     Recorder(const Recorder&) = delete;
     Recorder(Recorder&&) = delete;
     auto operator=(const Recorder&) -> Recorder& = delete;
     auto operator=(Recorder&&) -> Recorder& = delete;
+
+    /// @brief A recorder of the narrower queue type @p Other over the same command buffer, for code written against
+    ///        Recorder<Other>: a compute or transfer pass recorded on the graphics queue, a transfer pass on the compute queue.
+    ///        It neither begins nor ends recording (this recorder does) and counts its commands in the same statistics.
+    ///        It must not outlive this recorder.
+    template<QueueType Other>
+    [[nodiscard]] auto narrow() noexcept -> Recorder<Other>
+        requires (Other != Type && has_all(CAPABILITIES, queue_type_capabilities(Other)))
+    {
+        return Recorder<Other>{m_command_buffer, typename Recorder<Other>::ContinuedRecording{}};
+    }
 
     // ----------------------------------------------------------------------------- every queue type
 
@@ -1016,6 +1030,21 @@ public:
     }
 
 private:
+    template<QueueType>
+    friend class Recorder;
+
+    /// Tag of the constructor continuing another recorder's recording (narrow()).
+    struct ContinuedRecording
+    {
+    };
+
+    /// A recorder continuing the recording of a wider one (narrow()).
+    Recorder(CommandBuffer& command_buffer, ContinuedRecording /*tag*/) noexcept
+        : m_command_buffer{command_buffer}
+        , m_ends_recording{false}
+    {
+    }
+
     void check_shader_binding_table(const ShaderBindingTable& table) const
     {
         const ShaderBindingTableRegion& ray_generation = table.ray_generation;
@@ -1035,6 +1064,7 @@ private:
 
 private:
     CommandBuffer& m_command_buffer;
+    bool m_ends_recording{true}; // false for recorders from narrow()
 };
 
 /// @brief Recorder for graphics queues (graphics, compute and transfer commands).
