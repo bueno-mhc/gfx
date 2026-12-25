@@ -684,9 +684,11 @@ declare_access(RenderGraphState& state,
         return version;
     }
     ResourceDeclaration& resource = state.resources[resource_index];
-    const std::string name = resource_label(resource, resource_index);
+    // The resource's name for messages, made only when there is one to write (a declaration must not allocate).
+    const auto label = [&resource, resource_index] { return resource_label(resource, resource_index); };
     if (version > resource.latest_version)
     {
+        const std::string name = label();
         state.add_issue(RenderGraphProblem::INVALID_HANDLE, pass_name, name,
                         std::format("pass '{}' names version {} of '{}', which has only {} versions this frame", pass_name, version,
                                     name, resource.latest_version + 1));
@@ -703,6 +705,7 @@ declare_access(RenderGraphState& state,
     {
         if (resource.lifetime == ResourceLifetime::HISTORY_PREVIOUS)
         {
+            const std::string name = label();
             state.add_issue(RenderGraphProblem::INVALID_STATE, pass_name, name,
                             std::format("pass '{}' writes the previous version of history resource '{}', which is read only "
                                         "(write its current version)",
@@ -710,6 +713,7 @@ declare_access(RenderGraphState& state,
         }
         if (version != resource.latest_version)
         {
+            const std::string name = label();
             state.add_issue(RenderGraphProblem::CONFLICTING_WRITE, pass_name, name,
                             std::format("pass '{}' writes version {} of '{}', which another pass wrote already (the latest version "
                                         "is {})",
@@ -717,6 +721,7 @@ declare_access(RenderGraphState& state,
         }
         if (resource.latest_version >= MAXIMUM_GRAPH_RESOURCE_VERSION)
         {
+            const std::string name = label();
             state.add_issue(RenderGraphProblem::INVALID_HANDLE, pass_name, name,
                             std::format("'{}' is written more than {} times in a frame", name, MAXIMUM_GRAPH_RESOURCE_VERSION));
         }

@@ -46,6 +46,7 @@ constexpr std::array AUTOMATIC_FEATURES{
     DeviceFeature::SAMPLER_FILTER_MINMAX,      DeviceFeature::MEMORY_BUDGET,
     DeviceFeature::PRESENTATION,               DeviceFeature::FRAME_LATENCY_WAIT,
     DeviceFeature::SHADER_MEMORY_MODEL,        DeviceFeature::CALIBRATED_TIMESTAMPS,
+    DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE,
 };
 
 /// @brief Most native queues a device uses (the deleter records the progress of each).

@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Clears a view's counters and, with occlusion culling, this frame's visibility bits (atomics add to them).
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint counters;
+    uint bits;
+    uint bit_words;
+} push;
+
+void main()
+{
+    const uint invocation = gl_GlobalInvocationID.x;
+    if (invocation < RENDERER_COUNTER_WORDS)
+    {
+        gfx_renderer_words[nonuniformEXT(push.counters)].words[invocation] = 0u;
+    }
+    if (invocation < push.bit_words)
+    {
+        gfx_renderer_words[nonuniformEXT(push.bits)].words[invocation] = 0u;
+    }
+}

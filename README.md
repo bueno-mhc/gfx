@@ -14,6 +14,7 @@ to present frames.
 | platform | `import gfx.platform;` | windows, monitors, cursors, events, input devices, action mapping ([Platform library](#platform-library-windows-and-input)) |
 | bridge | `import gfx.platform.graphics;` | swapchains for platform windows ([Presenting](#presenting-to-a-window)) |
 | render graph | `import gfx.render_graph;` | a frame declared as passes and the resources they use; the graph orders them, places barriers, layouts and semaphores, aliases transient memory, spreads work over queues and records it in parallel ([Render graph](#render-graph)) |
+| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a thin G-buffer, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, rivers and lakes too ([Physics](#physics), [on the GPU](#physics-on-the-gpu), [water](#water-on-the-gpu)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
@@ -54,7 +55,9 @@ to present frames.
 > ([Animation](#animation)). The **asset manager** ([docs/asset-manager-design.md](docs/asset-manager-design.md)) loads,
 > streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
 > ([examples](#examples)) — and no library opens content files itself any more
-> ([docs/asset-migration.md](docs/asset-migration.md)).
+> ([docs/asset-migration.md](docs/asset-migration.md)). The [render graph](#render-graph) is complete; the
+> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R4 of R14 —
+> the GPU scene, culling, the visibility buffer and debug views).
 
 ```cpp
 import std;
@@ -384,6 +387,96 @@ the graph), imported (`import_texture`, `import_buffer`: a swapchain image, an a
 fraction of them without recompiling. `RenderGraphOptions` switches culling, reordering, aliasing, split barriers, concurrent
 sharing and asynchronous queues; `statistics()`, `mermaid()` and `graphviz()` show what the compiler did. A 200-pass frame compiles in
 0.4–0.6 ms and costs 0.03 ms when cached ([PERFORMANCE.md](docs/PERFORMANCE.md) §14).
+
+## Renderer
+
+`gfx::renderer` (`import gfx.renderer;`, [design and log](docs/render-design.md)) draws a scene by declaring passes on the
+application's [render graph](#render-graph); it owns no device and no frame loop. The `Scene` (CPU only) holds meshes, materials
+and instances — translations in double precision, uploaded relative to an origin that follows the first view's camera, so a scene
+a million kilometers away renders the same pictures as one at the origin. Each frame `declare()` uploads what changed within a
+budget, then for each view: GPU-driven culling (every instance tested against the view volume; with occlusion culling, last frame's
+visible instances drawn first, a depth pyramid built from them, the rest tested against it), indirect draws into a **visibility
+buffer** (instance and triangle per pixel), a resolve rebuilding barycentrics into a thin G-buffer and the color (a preview light,
+or a debug view: base color, normals, depth, instances, triangles, barycentrics, culling phase, depth pyramid), and the output.
+Culling changes no pixel (tested against frames that draw everything); steady frames allocate nothing.
+
+```cpp
+import std;
+import gfx;
+import gfx.core.math;
+import gfx.camera.interface;
+import gfx.render_graph;
+import gfx.renderer;
+
+using namespace gfx;
+using namespace gfx::render_graph;
+using namespace gfx::renderer;
+
+int main()
+{
+    const std::unique_ptr<Instance> instance = create_instance(BackendKind::VULKAN, {});
+    const std::array features{DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::MULTI_DRAW_INDIRECT,
+                              DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, DeviceFeature::GEOMETRY_SHADER};
+    const std::array queues{QueueRequest{.type = QueueType::GRAPHICS}};
+    const std::unique_ptr<Device> device =
+        instance->select_physical_device().create_device({.queues = queues, .required_features = features});
+
+    // The scene: a mesh, a material, a row of instances (translations in double precision).
+    Renderer renderer{*device};
+    Scene& scene = renderer.scene();
+    const std::array vertices{MeshVertex{.position = {.x = -1, .y = 0}, .normal = {.z = 1}},
+                              MeshVertex{.position = {.x = 1, .y = 0}, .normal = {.z = 1}},
+                              MeshVertex{.position = {.x = 1, .y = 2}, .normal = {.z = 1}},
+                              MeshVertex{.position = {.x = -1, .y = 2}, .normal = {.z = 1}}};
+    const std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
+    const MeshHandle panel = scene.add_mesh({.vertices = vertices, .indices = indices, .debug_name = "panel"});
+    const MaterialHandle red = scene.add_material({.base_color = {.x = 0.8F, .y = 0.1F, .z = 0.1F, .w = 1.0F}});
+    for (int index = 0; index < 100; ++index)
+    {
+        (void)scene.add_instance({.mesh = panel, .material = red, .transform = {.translation = {.x = 3.0 * index - 150.0, .z = -10.0}}});
+    }
+
+    // A view: a camera (the renderer uses reversed depth and +Y down whatever its clip conventions say), a size, a culling mode.
+    constexpr Extent SIZE{.width = 1280, .height = 720, .depth = 1};
+    const ViewHandle view = renderer.add_view(
+        {.camera = {.projection = camera::PerspectiveProjection{.vertical_field_of_view = 1.0F, .aspect_ratio = 16.0F / 9.0F,
+                                                                .near_plane = 0.1F, .far_plane = camera::INFINITE_FAR_PLANE},
+                    .position = {.y = 1.0F}},
+         .extent = SIZE,
+         .culling = CullingMode::FRUSTUM_AND_OCCLUSION});
+
+    RenderGraph graph{*device, {.frames_in_flight = 2, .reference_extent = SIZE}};
+    for (std::uint64_t frame = 1; frame <= 4; ++frame)
+    {
+        graph.begin_frame(frame);
+        renderer.declare(graph);   // uploads, culling, visibility buffer, resolve, output: passes of the application's graph
+        struct Present
+        {
+            GraphTexture output{};
+        };
+        graph.add_transfer_pass<Present>(   // the application's use of the picture (a blit to a swapchain image, a read back...)
+            "present",
+            [&](PassBuilder& pass, Present& data)
+            {
+                data.output = renderer.outputs(view).output;
+                pass.read(data.output, ResourceState::TRANSFER_SOURCE);
+                pass.side_effect();
+            },
+            [](const Present&, PassContext&, TransferRecorder&) {});
+        graph.execute();
+        // Counters read back once the graph waited for that frame (frames_in_flight frames later).
+        if (const std::optional<ViewCounters> counters = renderer.counters(view, frame - 2); frame > 2 && counters)
+        {
+            std::println("frame {}: {} instances tested, {} drawn, {} outside the view", frame - 2, counters->tested,
+                         counters->first_phase_draws + counters->second_phase_draws, counters->frustum_culled);
+        }
+    }
+    graph.wait_idle();
+}
+```
+
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Materials and lights (R5), image-based lighting and
+the sky (R6), shadows (R7), virtualized geometry (R8) and virtual textures (R9) come with the next phases of the plan.
 
 ## Platform library: windows and input
 
@@ -2502,6 +2595,7 @@ its version, its license and what of it ends up in a program.
 | `GFX_BUILD_ASSET_IMPORT` | `ON` | The importers, the cooker and the hot reloader (`gfx::asset_import`, `import gfx.assets.import;`; tools only) and the tool `gfx_asset_cooker` behind `gfx_add_assets()` (`cmake/GfxAssets.cmake`) |
 | `GFX_BUILD_ASSETS_GRAPHICS` | `ON` | The graphics bridge (`gfx::assets_graphics`, `import gfx.assets.graphics;`): `GraphicsGpuSink`, uploads on a transfer or graphics queue of a Vulkan device |
 | `GFX_BUILD_RENDER_GRAPH` | `ON` | The render graph (`gfx::render_graph`, `import gfx.render_graph;` — [docs/render-design.md](docs/render-design.md)), which depends on the graphics library only — the build checks it |
+| `GFX_BUILD_RENDERER` | `ON` | The renderer (`gfx::renderer`, `import gfx.renderer;`), with the render graph and the physics library's camera module — the build checks it imports nothing else |
 | `GFX_COMPILE_LAUNCHER` | `ON` | Windows with GCC: every compile runs through `gfx_compile_launcher` (built when the tree is configured), which compiles one output at a time and runs a compile again when GCC could not replace a compiled module file another process held open ("failed to write compiled module: File exists") |
 | `GFX_VULKAN_FAST_VALIDATION_LAYER` | `ON` | Tests and Debug launch configurations use MSYS2's clang64 build of the validation layer when it is installed (copied into `<build>/vulkan-validation-layer`; many times faster on multithreaded recording, [PERFORMANCE.md](docs/PERFORMANCE.md) §11), else the ucrt64 one |
 | `GFX_PROFILER` | `ON` in Debug, `OFF` otherwise | The profiler records (`gfx::profiler`, `import gfx.profiler;`, the `PROFILE_*` macros of `<gfx/profiler.hpp>`); off, its macros compile to nothing. The `profile` preset (`python build.py --profile`, into `build/profile`) is a Release build with it on, for measurements |
@@ -2614,6 +2708,8 @@ gfx/
 │   │                       (swapchain_description_for(), WindowSwapchain)
 │   ├── render_graph/     gfx.render_graph (graphics only): declarations, the compiler (compiler.cpp), execution
 │   │                     (execution.cpp), Mermaid and Graphviz dumps
+│   ├── renderer/         gfx.renderer (graphics, render graph, camera): the scene (scene.cpp), views and their passes
+│   │                     (views.cpp), the GPU records, the culling's CPU reference, shaders/ (include gfx/renderer/scene.glsl)
 │   ├── profiler/         gfx.profiler (core only): recording rings, sessions, traces, exporters (Chrome JSON, binary),
 │   │                     reports, GPU sources; include/gfx/profiler.hpp (the PROFILE_* macros)
 │   ├── profiler_graphics/  gfx.profiler.graphics: GpuTimer (timestamps through the graphics library's query pools)
@@ -2679,6 +2775,11 @@ gfx/
     │                     evaluated on the CPU), the immediate-mode UI under synthetic input (and drawn on
     │                     every GPU), the platform adapter (and a UI in visible windows), and the font
     │                     pipeline's libraries (fetched OFL fonts)
+    ├── render_graph/     the render graph's compiler on a fake device (random graphs against a reference scheduler and a
+    │                     hazard checker), its execution on every GPU, its steady frames' allocations
+    ├── renderer/         the renderer: the scene and the culling's reference on the CPU; on every GPU culling against frames
+    │                     drawing everything and against the CPU, the visibility buffer against ray casts, large worlds, the
+    │                     debug views against references/, steady frames' allocations
     └── compilation/      code that must not compile, and the platform-macro naming check
 ```
 

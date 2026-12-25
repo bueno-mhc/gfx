@@ -1,0 +1,38 @@
+# The renderer's tests. On the CPU: the scene, the records' packing, the culling's reference, the GLSL include's constants.
+gfx_add_test(gfx_renderer_tests
+    SOURCES scene_test.cpp culling_test.cpp
+    MODULES ${PROJECT_SOURCE_DIR}/tests/graphics/interface/fake_backend.cppm
+    MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/tests
+    LIBRARIES gfx::renderer gfx::gfx)
+target_compile_definitions(gfx_renderer_tests PRIVATE GFX_RENDERER_SCENE_GLSL="${GFX_RENDERER_SHADER_INCLUDE_DIRECTORY}/gfx/renderer/scene.glsl")
+
+# The renderer's sources import only the core, the graphics interface, the render graph and the camera.
+add_test(NAME RendererDecoupling.SourcesImportOnlyCoreGraphicsRenderGraphAndCamera
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/renderer
+                 "-DALLOWED=gfx.core;gfx.enums;gfx.errors;gfx.handles;gfx.interface;gfx.render_graph;gfx.camera;gfx.renderer"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
+
+# On every GPU of the machine with the validation layers and synchronization validation: culling, the visibility buffer and the
+# debug views against the CPU and reference pictures (tests/renderer/references, compared as the render graph examples' pictures).
+# A second executable counts every allocation of steady frames (it replaces the global operator new).
+if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
+    foreach(_gfx_renderer_test IN ITEMS gpu allocation)
+        set(_gfx_target gfx_renderer_${_gfx_renderer_test}_tests)
+        if(_gfx_renderer_test STREQUAL "gpu")
+            gfx_add_test(${_gfx_target}
+                SOURCES gpu_test.cpp ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cpp
+                MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/examples/render_graph/common
+                MODULES ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cppm
+                LIBRARIES gfx::renderer gfx::gfx gfx::platform
+                GPU_TESTS ^Gpu/)
+            target_compile_definitions(${_gfx_target} PRIVATE GFX_RENDERER_TEST_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/references")
+        else()
+            gfx_add_test(${_gfx_target}
+                SOURCES allocation_test.cpp
+                LIBRARIES gfx::renderer gfx::gfx
+                GPU_TESTS ^Gpu/)
+        endif()
+        target_compile_definitions(${_gfx_target} PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+        target_include_directories(${_gfx_target} PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+    endforeach()
+endif()

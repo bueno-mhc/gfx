@@ -1,0 +1,238 @@
+// The culling's CPU reference (gfx.renderer:culling) and the records' packing; the GLSL include's constants against the C++ ones.
+#include <gtest/gtest.h>
+
+import std;
+import gfx;
+import gfx.core.math;
+import gfx.camera.interface;
+import gfx.renderer;
+
+namespace
+{
+
+using namespace gfx;
+using namespace gfx::renderer;
+
+/// A view's planes and view-projection for a camera at the origin looking down -Z (the renderer's clip conventions).
+struct TestView
+{
+    std::array<float, 16> view_projection{};
+    std::array<float, 24> planes{};
+};
+
+auto
+test_view(float far_plane = 100.0F) -> TestView
+{
+    const camera::CameraDescription description{
+        .projection = camera::PerspectiveProjection{.vertical_field_of_view = 1.0F, .aspect_ratio = 1.5F, .near_plane = 0.1F, .far_plane = far_plane},
+        .clip = {.depth_range = physics::DepthRange::ZERO_TO_ONE, .reversed_depth = true, .y_axis = camera::NormalizedDeviceYAxis::DOWN}};
+    const Matrix4 view_projection = camera::view_projection_matrix(description);
+    const physics::Frustum frustum = camera::camera_frustum(view_projection, description.clip);
+    TestView view{.view_projection = matrix_array(view_projection)};
+    for (std::size_t plane = 0; plane < 6; ++plane)
+    {
+        view.planes[plane * 4] = frustum.planes[plane].normal.x;
+        view.planes[plane * 4 + 1] = frustum.planes[plane].normal.y;
+        view.planes[plane * 4 + 2] = frustum.planes[plane].normal.z;
+        view.planes[plane * 4 + 3] = -frustum.planes[plane].distance;
+    }
+    return view;
+}
+
+/// An instance at @p position (scale 1) and a unit mesh (box ±0.5, sphere radius √0.75).
+auto
+instance_at(Vector3 position) -> GpuInstance
+{
+    return GpuInstance{.model = model_rows({.translation = {.x = position.x, .y = position.y, .z = position.z}}, {}), .flags = GPU_INSTANCE_LIVE};
+}
+
+constexpr GpuMesh UNIT_MESH{.index_count = 36,
+                            .center = {0.0F, 0.0F, 0.0F},
+                            .radius = 0.8660254F,
+                            .box_minimum = {-0.5F, -0.5F, -0.5F},
+                            .box_maximum = {0.5F, 0.5F, 0.5F}};
+
+TEST(RecordPackingTest, OctahedralNormalsAndHalvesRoundTrip)
+{
+    std::mt19937 generator{7};
+    std::normal_distribution<float> gaussian{};
+    float largest = 0.0F;
+    for (std::uint32_t sample = 0; sample < 20000; ++sample)
+    {
+        const Vector3 normal = normalized(Vector3{.x = gaussian(generator), .y = gaussian(generator), .z = gaussian(generator)});
+        const Vector3 decoded = unpack_octahedral_normal(pack_octahedral_normal(normal));
+        largest = std::max(largest, length(decoded - normal));
+    }
+    EXPECT_LT(largest, 1.0e-4F);
+    for (const Vector3 axis : {Vector3{.x = 1}, Vector3{.y = -1}, Vector3{.z = 1}, Vector3{.z = -1}})
+    {
+        EXPECT_LT(length(unpack_octahedral_normal(pack_octahedral_normal(axis)) - axis), 1.0e-6F);
+    }
+    EXPECT_EQ(pack_half_pair({.x = 1.0F, .y = -2.0F}), 0x3C00U | (0xC000U << 16U));
+}
+
+TEST(CullingTest, SpheresWhollyBehindAPlaneAreCulled)
+{
+    const TestView view = test_view();
+    const auto visible = [&view](Vector3 position) { return sphere_in_frustum(view.planes, instance_sphere(instance_at(position), UNIT_MESH)); };
+    EXPECT_TRUE(visible({.z = -10.0F}));
+    EXPECT_FALSE(visible({.z = 10.0F}));         // behind the camera
+    EXPECT_FALSE(visible({.z = -200.0F}));       // past the far plane
+    EXPECT_FALSE(visible({.x = 40.0F, .z = -10.0F}));
+    EXPECT_TRUE(visible({.x = 8.6F, .z = -10.0F})); // straddling the right plane
+    // Scale grows the sphere.
+    GpuInstance large = instance_at({.x = 9.5F, .z = -10.0F});
+    EXPECT_FALSE(sphere_in_frustum(view.planes, instance_sphere(large, UNIT_MESH)));
+    large.maximum_scale = 3.0F;
+    EXPECT_TRUE(sphere_in_frustum(view.planes, instance_sphere(large, UNIT_MESH)));
+    // An infinite far plane culls nothing far away.
+    const TestView infinite = test_view(camera::INFINITE_FAR_PLANE);
+    EXPECT_TRUE(sphere_in_frustum(infinite.planes, instance_sphere(instance_at({.z = -1.0e6F}), UNIT_MESH)));
+}
+
+TEST(CullingTest, OcclusionRegionsCoverTheBoxWithAtMostTwoTexelsPerAxis)
+{
+    const TestView view = test_view();
+    constexpr std::uint32_t WIDTH = 480;
+    constexpr std::uint32_t HEIGHT = 270;
+    const std::uint32_t levels = hierarchical_depth_levels(WIDTH, HEIGHT);
+    EXPECT_EQ(levels, 9U);
+    EXPECT_EQ(hierarchical_depth_levels(1, 1), 1U);
+    EXPECT_EQ(hierarchical_depth_levels(1024, 1), 11U);
+    std::mt19937 generator{11};
+    std::uniform_real_distribution<float> lateral{-20.0F, 20.0F};
+    std::uniform_real_distribution<float> depth{-80.0F, -2.0F};
+    std::uint32_t tested = 0;
+    for (std::uint32_t sample = 0; sample < 5000; ++sample)
+    {
+        const ProjectedBox box = project_box(view.view_projection, instance_at({.x = lateral(generator), .y = lateral(generator) * 0.5F, .z = depth(generator)}), UNIT_MESH);
+        const std::optional<OcclusionRegion> region = occlusion_region(box, WIDTH, HEIGHT, levels);
+        if (!region)
+        {
+            continue;
+        }
+        ++tested;
+        EXPECT_LE(region->maximum_x - region->minimum_x, 1U);
+        EXPECT_LE(region->maximum_y - region->minimum_y, 1U);
+        // Every level-0 texel the clamped rectangle touches lies in the region at its level.
+        const auto texel = [](float coordinate, std::uint32_t size)
+        {
+            const auto index = static_cast<std::uint32_t>(std::clamp(coordinate, 0.0F, 1.0F) * static_cast<float>(size));
+            return std::min(index, size - 1);
+        };
+        for (const std::uint32_t x : {texel(box.minimum_u, WIDTH), texel(box.maximum_u, WIDTH)})
+        {
+            for (const std::uint32_t y : {texel(box.minimum_v, HEIGHT), texel(box.maximum_v, HEIGHT)})
+            {
+                const std::uint32_t level_x = std::min(x >> region->level, level_size(WIDTH, region->level) - 1);
+                const std::uint32_t level_y = std::min(y >> region->level, level_size(HEIGHT, region->level) - 1);
+                EXPECT_TRUE(level_x >= region->minimum_x && level_x <= region->maximum_x && level_y >= region->minimum_y && level_y <= region->maximum_y);
+            }
+        }
+    }
+    EXPECT_GT(tested, 2000U);
+}
+
+TEST(CullingTest, BoxesAreOccludedOnlyBehindTheFarthestDepthOfTheirRegion)
+{
+    const TestView view = test_view();
+    constexpr std::uint32_t WIDTH = 64;
+    constexpr std::uint32_t HEIGHT = 64;
+    const std::uint32_t levels = hierarchical_depth_levels(WIDTH, HEIGHT);
+    const GpuInstance instance = instance_at({.z = -20.0F});
+    const ProjectedBox box = project_box(view.view_projection, instance, UNIT_MESH);
+    ASSERT_TRUE(box.in_front);
+    EXPECT_GT(box.nearest_depth, 0.0F);
+    // A wall nearer than the box everywhere: occluded; farther, or a hole: not.
+    EXPECT_TRUE(occluded(box, WIDTH, HEIGHT, levels, [&](std::uint32_t, std::uint32_t, std::uint32_t) { return box.nearest_depth * 2.0F; }));
+    EXPECT_FALSE(occluded(box, WIDTH, HEIGHT, levels, [&](std::uint32_t, std::uint32_t, std::uint32_t) { return box.nearest_depth * 0.5F; }));
+    const OcclusionRegion region = occlusion_region(box, WIDTH, HEIGHT, levels).value();
+    EXPECT_FALSE(occluded(box, WIDTH, HEIGHT, levels, [&](std::uint32_t, std::uint32_t x, std::uint32_t y)
+                          { return x == region.minimum_x && y == region.minimum_y ? 0.0F : 1.0F; }));
+    // A box reaching behind the camera is never occluded.
+    const ProjectedBox behind = project_box(view.view_projection, instance_at({.z = 0.2F}), UNIT_MESH);
+    EXPECT_FALSE(behind.in_front);
+    EXPECT_FALSE(occluded(behind, WIDTH, HEIGHT, levels, [](std::uint32_t, std::uint32_t, std::uint32_t) { return 1.0F; }));
+}
+
+/// The #define values of the renderer's GLSL include.
+auto
+glsl_defines() -> std::map<std::string, std::string>
+{
+    std::ifstream file{GFX_RENDERER_SCENE_GLSL};
+    std::map<std::string, std::string> defines{};
+    std::string line{};
+    while (std::getline(file, line))
+    {
+        std::istringstream words{line};
+        std::string directive{};
+        std::string name{};
+        std::string value{};
+        if (words >> directive >> name >> value && directive == "#define")
+        {
+            defines[name] = value;
+        }
+    }
+    return defines;
+}
+
+TEST(RendererShaderTest, TheIncludeDefinesTheLibrarysConstants)
+{
+    const std::map<std::string, std::string> defines = glsl_defines();
+    ASSERT_FALSE(defines.empty()) << GFX_RENDERER_SCENE_GLSL;
+    const auto expect = [&defines](std::string_view name, std::uint32_t value)
+    {
+        const auto found = defines.find(std::string{name});
+        ASSERT_NE(found, defines.end()) << name;
+        EXPECT_EQ(found->second, std::format("{}u", value)) << name;
+    };
+    expect("RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS);
+    expect("RENDERER_MESH_WORDS", RENDERER_MESH_WORDS);
+    expect("RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS);
+    expect("RENDERER_INSTANCE_WORDS", RENDERER_INSTANCE_WORDS);
+    expect("RENDERER_VIEW_WORDS", RENDERER_VIEW_WORDS);
+    expect("RENDERER_DRAW_WORDS", RENDERER_DRAW_WORDS);
+    expect("RENDERER_COUNTER_WORDS", RENDERER_COUNTER_WORDS);
+    expect("RENDERER_CULLING_WORKGROUP", RENDERER_CULLING_WORKGROUP);
+    expect("RENDERER_IMAGE_WORKGROUP", RENDERER_IMAGE_WORKGROUP);
+    expect("RENDERER_OCCLUSION_TEXELS", RENDERER_OCCLUSION_TEXELS);
+    expect("RENDERER_DEBUG_DEPTH_LEVEL", RENDERER_DEBUG_DEPTH_LEVEL);
+    expect("GPU_INSTANCE_LIVE", GPU_INSTANCE_LIVE);
+    expect("GPU_INSTANCE_FLAG_SHIFT", GPU_INSTANCE_FLAG_SHIFT);
+    expect("GPU_VIEW_HISTORY_VALID", GPU_VIEW_HISTORY_VALID);
+    expect("INSTANCE_FLAG_NO_OCCLUSION_CULLING", static_cast<std::uint32_t>(InstanceFlag::NO_OCCLUSION_CULLING));
+    for (std::uint32_t counter = 0; counter < ENUMERATOR_COUNT<RendererCounter>; ++counter)
+    {
+        expect(std::format("COUNTER_{}", to_string(static_cast<RendererCounter>(counter))), counter);
+    }
+    for (std::uint32_t view = 0; view < ENUMERATOR_COUNT<DebugView>; ++view)
+    {
+        expect(std::format("DEBUG_VIEW_{}", to_string(static_cast<DebugView>(view))), view);
+    }
+    for (std::uint32_t mode = 0; mode < ENUMERATOR_COUNT<CullingMode>; ++mode)
+    {
+        expect(std::format("CULLING_{}", to_string(static_cast<CullingMode>(mode))), mode);
+    }
+    // The view's words.
+    expect("VIEW_VIEW_PROJECTION", static_cast<std::uint32_t>(offsetof(GpuView, view_projection) / 4));
+    expect("VIEW_PREVIOUS_VIEW_PROJECTION", static_cast<std::uint32_t>(offsetof(GpuView, previous_view_projection) / 4));
+    expect("VIEW_PLANES", static_cast<std::uint32_t>(offsetof(GpuView, planes) / 4));
+    expect("VIEW_CAMERA_POSITION", static_cast<std::uint32_t>(offsetof(GpuView, camera_position) / 4));
+    expect("VIEW_NEAR_PLANE", static_cast<std::uint32_t>(offsetof(GpuView, near_plane) / 4));
+    expect("VIEW_WIDTH", static_cast<std::uint32_t>(offsetof(GpuView, width) / 4));
+    expect("VIEW_HEIGHT", static_cast<std::uint32_t>(offsetof(GpuView, height) / 4));
+    expect("VIEW_DEPTH_LEVELS", static_cast<std::uint32_t>(offsetof(GpuView, hierarchical_depth_levels) / 4));
+    expect("VIEW_DEBUG_VIEW", static_cast<std::uint32_t>(offsetof(GpuView, debug_view) / 4));
+    expect("VIEW_LIGHT_DIRECTION", static_cast<std::uint32_t>(offsetof(GpuView, light_direction) / 4));
+    expect("VIEW_LIGHT_INTENSITY", static_cast<std::uint32_t>(offsetof(GpuView, light_intensity) / 4));
+    expect("VIEW_LIGHT_COLOR", static_cast<std::uint32_t>(offsetof(GpuView, light_color) / 4));
+    expect("VIEW_AMBIENT", static_cast<std::uint32_t>(offsetof(GpuView, ambient) / 4));
+    expect("VIEW_BACKGROUND", static_cast<std::uint32_t>(offsetof(GpuView, background) / 4));
+    expect("VIEW_EXPOSURE", static_cast<std::uint32_t>(offsetof(GpuView, exposure) / 4));
+    expect("VIEW_FRAME", static_cast<std::uint32_t>(offsetof(GpuView, frame) / 4));
+    expect("VIEW_FLAGS", static_cast<std::uint32_t>(offsetof(GpuView, flags) / 4));
+    expect("VIEW_CULLING", static_cast<std::uint32_t>(offsetof(GpuView, culling) / 4));
+    expect("VIEW_INSTANCE_SLOTS", static_cast<std::uint32_t>(offsetof(GpuView, instance_slots) / 4));
+}
+
+} // namespace

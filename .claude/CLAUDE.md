@@ -14,8 +14,8 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3. **User 2026-12-24 (latest): after R3, continue to the next phases without
-> stopping** (an earlier "wait at R4" was withdrawn). Next: R4 (renderer foundations).
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4. **User 2026-12-24 (latest): after R3, continue to the next phases without
+> stopping** (an earlier "wait at R4" was withdrawn). Next: R5 (materials v2, material table, metallic-roughness shading, lights, IES).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2659,6 +2659,23 @@ Original hard requirements (from the user's initial specification):
   byte-identical run to run and with --plain/--split-barriers). launch.json "gfx: Render graph examples". **Driver defect found and
   fixed in the Vulkan backend** (§6 defect 21). Floats on GPUs: integer texel mapping (NVIDIA's division rounds exact multiples down),
   `precise` + no transcendental functions for cross-GPU-identical simulations.
+- **Renderer R4 as built (2026-12-24)** — docs/render-design.md §E "R4". Target `gfx::renderer` (source/renderer, option
+  `GFX_BUILD_RENDERER`, needs render graph + physics (camera); decoupled: imports core, graphics, render graph, camera only — CTest
+  RendererDecoupling.*): modules gfx.renderer.enums/handles/errors + gfx.renderer (:records WorldPoint/InstanceTransform/GpuVertex
+  5 words/GpuMesh 16/GpuMaterial 16/GpuInstance 32 (model rows this frame + last, relative to the origin)/GpuView 96; :culling = the
+  cull shader's CPU reference; :scene `Scene` CPU only (pools first fit, uploads within budgets, moved instances re-uploaded the frame
+  after so motion settles); :views `Renderer(Device&)` + views (`camera::CameraDescription`, clip forced to [0,1] reversed +Y down,
+  camera_origin) + `declare(RenderGraph&)` + outputs/counters). Frame: host staging → scatter → per view prepare → cull phase 1 (last
+  frame's bits ∧ frustum) → visibility (R32G32_UINT instance+1, gl_PrimitiveID; draw_indexed_indirect_count) → depth pyramid (min
+  2×2, 3 at odd edges) → cull phase 2 (every instance; bits; newly visible drawn) → visibility → resolve (analytic barycentrics,
+  thin G-buffer, SHADED preview or 9 DebugViews) → output (ACES, sRGB) → counters read back (frames_in_flight + 1 buffers). Origin =
+  first view's camera snapped to 1024 m. New `DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE` (Vulkan automatic). Needs GEOMETRY_SHADER
+  (PrimitiveId). **Render graph fix**: declare_access built a std::string label per access (names > 15 chars allocated; graph test
+  frame now has a long name). Tests: gfx_renderer_tests (14 CPU, incl. the include's #defines vs C++), gfx_renderer_gpu_tests
+  (9 × 2 GPUs, sync validation: culled = unculled to the bit, decisions/counters/pyramid vs CPU, visibility vs ray casts, 2^20 m world
+  + origin crossing, add/remove, multi-view, history, debug views vs tests/renderer/references (A32 via examples/render_graph/common/
+  image.cppm), a 10 000-instance measurement), gfx_renderer_allocation_tests (0 allocations). 8 mutations caught (scratchpad
+  renderer_mutate.py). Deviation: GPU records hand-written (R5 moves GpuRecordLayout to core and generates them).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3308,11 +3325,12 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed**; R4–R14 to do (user 2026-12-24: continue without stopping) |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed**; R5–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: render worktree after R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
+Test count at last report: render worktree after R4 (2026-12-25): 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
+timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
 passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
 (3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
 1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/

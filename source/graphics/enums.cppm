@@ -116,6 +116,8 @@ enum class DeviceFeature : std::uint8_t
                                ///< scope (the Vulkan memory model), so workgroups exchange data within a dispatch.
     CALIBRATED_TIMESTAMPS,     ///< Device::calibrate_timestamps(): a GPU timestamp and the steady_clock time taken together,
                                ///< so GPU timings align with the CPU's.
+    DRAW_INDIRECT_FIRST_INSTANCE, ///< Indirect draws whose records name a first instance other than 0 (GPU-driven
+                                  ///< rendering: the record's instance names the object drawn).
 };
 
 /// @brief Subgroup (wave) operations compute shaders may use (DeviceLimits::subgroup_operations). Bitmask.
@@ -1222,6 +1224,7 @@ struct EnumerationTraits<DeviceFeature>
         EnumeratorName{DeviceFeature::SHADER_INTEGER64_ATOMICS, "SHADER_INTEGER64_ATOMICS"},
         EnumeratorName{DeviceFeature::SHADER_MEMORY_MODEL, "SHADER_MEMORY_MODEL"},
         EnumeratorName{DeviceFeature::CALIBRATED_TIMESTAMPS, "CALIBRATED_TIMESTAMPS"},
+        EnumeratorName{DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, "DRAW_INDIRECT_FIRST_INSTANCE"},
     };
 };
 

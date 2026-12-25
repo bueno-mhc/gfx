@@ -27,3 +27,6 @@ endif()
 if(GFX_BUILD_ASSETS)
     add_subdirectory(assets)  # the asset manager (`import gfx.assets;`), on core and the profiler only
 endif()
+if(GFX_BUILD_RENDERER)
+    add_subdirectory(renderer)  # the renderer (`import gfx.renderer;`), on the render graph and the camera library
+endif()

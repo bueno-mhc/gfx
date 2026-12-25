@@ -1,0 +1,62 @@
+/// @file handles.cppm
+/// @brief The renderer's typed handles: MeshHandle, MaterialHandle, InstanceHandle and ViewHandle name what a Scene or a
+///        Renderer made. Each is a gfx::Handle (a slot index and a generation, null by default); only the renderer creates
+///        them, handles of different kinds do not mix, and a handle whose object was removed is refused with a descriptive
+///        error.
+export module gfx.renderer.handles;
+
+import std;
+export import gfx.core.handles;
+
+export namespace gfx::renderer
+{
+
+/// @brief Tag of MeshHandle.
+struct MeshTag
+{
+    static constexpr std::string_view NAME = "Mesh";
+};
+
+/// @brief Tag of MaterialHandle.
+struct MaterialTag
+{
+    static constexpr std::string_view NAME = "Material";
+};
+
+/// @brief Tag of InstanceHandle.
+struct InstanceTag
+{
+    static constexpr std::string_view NAME = "Instance";
+};
+
+/// @brief Tag of ViewHandle.
+struct ViewTag
+{
+    static constexpr std::string_view NAME = "View";
+};
+
+/// @brief Geometry in the renderer's pool: vertices, triangles and bounds.
+using MeshHandle = Handle<MeshTag>;
+
+/// @brief A surface's appearance.
+using MaterialHandle = Handle<MaterialTag>;
+
+/// @brief A mesh drawn with a material at a place of the world.
+using InstanceHandle = Handle<InstanceTag>;
+
+/// @brief A camera and what the renderer draws for it.
+using ViewHandle = Handle<ViewTag>;
+
+/// @brief Any handle of the renderer.
+template<class Type>
+concept RendererHandle = std::same_as<Type, MeshHandle> || std::same_as<Type, MaterialHandle> || std::same_as<Type, InstanceHandle> ||
+                         std::same_as<Type, ViewHandle>;
+
+} // namespace gfx::renderer
+
+// Every renderer handle instantiated here, once, so that the modules using them share these instantiations (GCC 16 fails to
+// merge a handle instantiated by several modules: §6.13 of the project memory).
+template class gfx::Handle<gfx::renderer::MeshTag>;
+template class gfx::Handle<gfx::renderer::MaterialTag>;
+template class gfx::Handle<gfx::renderer::InstanceTag>;
+template class gfx::Handle<gfx::renderer::ViewTag>;

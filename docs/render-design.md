@@ -655,3 +655,127 @@ without R3's new tests too; alone it takes 46 s (Release) / 49 s (Debug), under 
 126 s without. Its average in R2's full runs was 130–163 s against a 300 s limit: the machine's full parallel load (20 min a run
 today against 12 before) pushes it past. Not changed (a longer limit would only hide the load); recorded for R14's performance pass
 on the test infrastructure.
+
+### R4 — renderer foundations (2026-12-24)
+
+**Built.** Target `gfx::renderer` (`source/renderer`, option `GFX_BUILD_RENDERER`, ON, needs `GFX_BUILD_RENDER_GRAPH` and
+`GFX_BUILD_PHYSICS` — the camera module lives under `source/physics`). `gfx_require_decoupled` forbids the profiler, platform, UI,
+physics, animation and asset targets; the import scan `RendererDecoupling.SourcesImportOnlyCoreGraphicsRenderGraphAndCamera` allows
+gfx.core, the graphics modules, gfx.render_graph, gfx.camera and gfx.renderer. Modules:
+
+- `gfx.renderer.enums`: `RendererSubsystem` {SCENE, VIEWS, FRAME, DEVICE} (`BACKEND_LIBRARY` "gfx::renderer"), `DebugView` {SHADED,
+  BASE_COLOR, NORMALS, DEPTH, INSTANCES, TRIANGLES, BARYCENTRICS, CULLING_PHASE, HIERARCHICAL_DEPTH}, `CullingMode` {NONE, FRUSTUM,
+  FRUSTUM_AND_OCCLUSION}, `InstanceFlag` {HIDDEN, NO_OCCLUSION_CULLING}, `RendererCounter` (six counters); capacities
+  (`DEFAULT_MAXIMUM_INSTANCES` 65 536 …), record sizes in words (vertex 5, mesh 16, material 16, instance 32, view 96, draw 5, counters
+  8), workgroups, `RENDERER_ORIGIN_GRID` 1024 m, `RENDERER_OCCLUSION_TEXELS` 2, `MAXIMUM_HIERARCHICAL_DEPTH_LEVELS` 16, the formats of
+  every image (visibility R32G32_UINT, depth D32_SFLOAT, pyramid R32_SFLOAT, color and normal RGBA16F, base color and output RGBA8).
+- `gfx.renderer.handles` (MeshHandle, MaterialHandle, InstanceHandle, ViewHandle; explicit instantiations, §6 defect 13),
+  `gfx.renderer.errors` (InvalidUsageError / InvalidHandleError / BackendCapabilityError with the subsystem in the origin:
+  "[gfx::renderer::SCENE]").
+- `gfx.renderer:records`: `WorldPoint` (doubles; `relative_to`, `snapped`), `InstanceTransform` (double translation, rotation, scale
+  per axis), the GPU records `GpuVertex` (float3 position, octahedral snorm16 normal, half2 UV), `GpuMesh` (ranges, bounding sphere
+  about the box center, box), `GpuMaterial`, `GpuInstance` (3 × 4 model rows of this frame and the last relative to the origin, mesh,
+  material, flags, largest scale), `GpuView` (96 words: view-projection of this frame and the last, planes, camera, sizes, levels,
+  debug view, light, background, exposure, frame, flags, culling, instance slots), packing functions, `model_rows()` (doubles, each
+  element rounded once), `hierarchical_depth_levels()` = bit_width(max(width, height)).
+- `gfx.renderer:culling`: the CPU reference of the cull shader, operation by operation: `instance_sphere`, `frustum_margin` /
+  `sphere_in_frustum`, `project_box` (eight corners; a corner at w ≤ `RENDERER_NEAR_W` makes the box never occluded),
+  `occlusion_region` (the finest level whose region is at most 2 × 2 texels, Vulkan's floor mip sizes), `occluded()` over any texel
+  source.
+- `gfx.renderer:scene`: `Scene` (CPU only: no device), meshes (checked whole — every problem listed —, geometry in a vertex and an
+  index pool by first fit with merging, uploaded within a per-frame budget and drawn only once whole), materials, instances (slots
+  reused LIFO with generations; set_transform with `teleport`; flags; set_material), queries, and the renderer's side: `plan_geometry()`,
+  `write_records()` (dirty slots written as (slot, record) entries; what does not fit waits for the next frame; a moved instance is
+  uploaded again the frame after with last frame's place = its place, so motion vectors settle).
+- `gfx.renderer:views`: `Renderer(Device&, RendererDescription)` (refuses a device without DRAW_INDIRECT_COUNT, MULTI_DRAW_INDIRECT,
+  DRAW_INDIRECT_FIRST_INSTANCE, GEOMETRY_SHADER), views (`ViewDescription`: a `gfx::camera::CameraDescription` whose clip
+  conventions the renderer replaces by depth [0, 1] reversed and +Y down, `camera_origin` for large worlds, extent, debug view,
+  culling, preview light, background, exposure), `declare(RenderGraph&)`, `outputs(view)` (output, color, visibility, depth,
+  pyramid, normal, base color, counters, visibility bits — graph handles of the frame), `counters(view, frame)` (read back),
+  `origin()`, `view_constants()`, `statistics()`.
+- 8 shaders (`gfx_add_shaders`, module `gfx.renderer.shaders`; include `gfx/renderer/scene.glsl`, directory in the cache variable
+  `GFX_RENDERER_SHADER_INCLUDE_DIRECTORY`): `renderer_scatter.comp`, `renderer_prepare.comp`, `renderer_cull.comp` (mode 0 single
+  pass, 1 first phase, 2 second phase), `renderer_depth_pyramid.comp`, `renderer_visibility.vert/.frag`, `renderer_resolve.comp`,
+  `renderer_output.comp`.
+
+**A frame** (every pass a graph pass on the graphics queue). Inputs: the persistent buffers imported (vertices, indices, mesh,
+material and instance records, view constants); a host pass copies the frame's staging (records, constants, geometry) into
+HOST_UPLOAD transients; the first frame zero-fills the record buffers (a transfer pass); a transfer pass copies pending geometry; a
+compute scatter pass writes the (slot, record) entries (declared every frame: the plan stays cached). The frame's origin is the
+first live view's camera snapped to the 1024 m grid; when it moves, every instance is uploaded again relative to it. Per view:
+prepare (counters and this frame's visibility bits cleared) → cull first phase (instances visible last frame — a history buffer of
+one bit per slot — that are in the frustum) → visibility pass (draw_indexed_indirect_count, one draw per instance, gl_InstanceIndex
+from the first instance; writes instance + 1 and gl_PrimitiveID, depth GREATER, cull back faces) → depth pyramid (level 0 a copy of
+depth, each level the minimum of the 2 × 2 texels it covers, three at an odd edge) → cull second phase (every live instance: frustum,
+then the box against the pyramid; visible ones set their bit; those not visible last frame are drawn) → visibility pass again
+(attachments kept) → resolve (barycentrics and their screen derivatives rebuilt from the three vertices; thin G-buffer; the SHADED
+preview or a debug view into the color) → output (exposure, ACES fit for SHADED, sRGB encoding into RGBA8) → counters copied into a
+read-back buffer (one per frame in flight, plus one). With CullingMode::FRUSTUM a single cull pass and draw; with NONE every live
+instance is drawn.
+
+**Tests** (`tests/renderer`).
+- `gfx_renderer_tests` (14, CPU): handles and generations, meshes checked whole and the pool full, objects in use not removable,
+  geometry planned in a 200-byte budget (4 frames, bytes and packing checked), last frame's place carried until it settles, teleports,
+  hidden and removed records, uploads beyond the budget carried over, records of a scene 3 × 2^20 m away equal to those near the
+  origin, freed geometry reused, a device without DRAW_INDIRECT_COUNT refused; octahedral normals (20 000 directions within 1e-4) and
+  halves; sphere culling (behind, past the far plane, beside, straddling, scale, infinite far plane); occlusion regions (5 000 random
+  boxes: at most 2 × 2 texels, covering the box); occlusion against nearer/farther walls and holes; the GLSL include's `#define`s
+  against every C++ constant and the view's word offsets.
+- `gfx_renderer_gpu_tests` (8 × 2 GPUs, validation layers with synchronization validation): culled frames (FRUSTUM,
+  FRUSTUM_AND_OCCLUSION) equal frames drawing everything — visibility and output to the bit — over 16 frames of a moving camera and
+  instance, with instances culled both ways; every instance's decision, the counters and the depth pyramid against the CPU reference
+  (an odd extent, 237 × 133; decisions on an edge — flipped by a 1e-4 perturbation — excluded: under 5 %); the visibility buffer
+  against rays through every pixel center (192 × 108, ≥ 99.5 % equal, the rest beside an edge); a scene 2^20 m away and a camera
+  crossing a cell of the origin's grid give the same pictures as near the origin / a renderer that started there; instances removed
+  and added (a freed slot reused) leave and appear at once, and the grid behind a removed wall appears in the same frame; three views
+  rendered together equal one rendered alone; the first frame (no history) equals the third; every debug view against its reference
+  picture (`tests/renderer/references/*.png`, written on the RTX 5060, A32's metric through the render graph examples' image module,
+  tolerance 99th percentile ΔE ≤ 1.5, SSIM ≥ 0.99; the Intel GPU's pictures differ by at most 0.38 at the 99th percentile, SSIM ≥
+  0.9997; the RTX 5060's equal the references to the bit in Debug and Release); a measurement of 10 000 instances.
+- `gfx_renderer_allocation_tests` (1 × 2 GPUs): 60 steady frames (moving camera and instance, two views, counters read) after 8
+  warm-up frames allocate nothing.
+- Mutations (scratchpad `renderer_mutate.py`), each caught: over-eager occlusion (`nearest <= farthest + 0.002`), one row of the
+  region, one column, a level too coarse, the pyramid without its odd edges, the origin moved without uploading the instances again,
+  second-phase draws duplicated. The row mutation was **not caught at first**: every occluder of the test scene was uniform, so a
+  wrong row never changed a decision; the wall now stands 0.6 m above the ground, the grid's front row peeks under it and its regions
+  straddle the wall's edge.
+
+**Found and fixed.**
+- *The render graph allocated in every pass declaration*: `declare_access()` built the resource's label (`std::string`) for its error
+  messages on every access, and names longer than a string's inline buffer (15 characters) allocated — 94 allocations a frame in the
+  renderer's steady frames. R2's allocation test missed it: its names were short. Now the label is made only when an issue is
+  reported; the graph's test frame has a resource named longer than the buffer (the graph's allocation test fails without the fix).
+- *A view's counters could never be read in a normal loop*: the renderer kept one read-back buffer per frame in flight, so declaring
+  frame N reused frame N − 2's — the only one the graph had waited for. Now one more.
+- *Looks*: the DEPTH view showed every distance in a narrow band of grays (log of distance over near plane ÷ 14): now 1 m (white) to
+  128 m (black) on a logarithmic scale, even steps after the sRGB encoding; the CULLING_PHASE picture showed one phase only (a still
+  camera): the test adds an instance in the last frame, drawn by the second phase.
+
+**Deviations.**
+1. *GPU records described by hand.* A25 asks for record layouts described once in C++ and generated as GLSL; R4's records are C++
+   structs with static_asserted sizes and a GLSL include whose `#define`s a test compares with the C++ constants and offsets. The
+   asset manager's `GpuRecordLayout` (gfx.assets.core) cannot be used: the renderer must not depend on the asset manager. R5's
+   material table (A25) moves that machinery to core (it uses only the standard library) and generates the renderer's records with it.
+2. *No frame timeline.* A20 says the application passes a frame timeline: the renderer declares passes on the application's render
+   graph, which paces frames itself (R2), so it needs none.
+3. *Preview materials and light.* Materials hold base color, emissive, metallic, roughness; the SHADED view uses one directional light
+   and an ambient term (`PreviewLight`). The material table, the metallic-roughness shading and the lights are R5's.
+4. *Meshes in memory.* The scene takes vertices and indices from the application; loading through the asset manager (MeshAsset,
+   MaterialAsset) is the bridge of R13.
+5. *gl_PrimitiveID needs geometry shaders* in Vulkan (the PrimitiveId capability of fragment shaders); both GPUs here have them. A
+   device without them is refused for now; a barycentric-extension path is left for a later phase if a target needs it.
+
+**Measurements** (`Gpu/RendererTest.AFieldOfTenThousandInstancesIsMeasured`, Release, validation layers on — they cost the CPU, not
+the GPU's passes; 10 000 cubes, spheres and tori, 3.4 million triangles, rows of walls with gaps, 1920 × 1080 from 3 m above the
+ground). 564 instances show in the picture; the culled view draws 1196 (conservative: boxes, regions of 2 × 2 texels), culls 2273 by
+the frustum and 6531 by occlusion, and its picture equals the reference view's (every instance drawn) to the bit. GPU times per
+frame (RTX 5060 / Intel UHD): visibility 0.081 / 0.67 ms against 0.57 / 3.90 ms drawing everything; both cull passes 0.018 / 0.15
+ms; depth pyramid 0.09 / 0.43 ms (level 0's copy 0.036 / 0.23); resolve 0.084 / 1.08 ms; output 0.035 / 0.48 ms. The resolve and
+output are per pixel (2 million): the Intel GPU's bandwidth.
+
+**Test counts.** 2448 tests (35 new: 14 CPU, 9 × 2 GPU, 1 × 2 allocation, the decoupling scan). Debug full run: 2447 passed; the
+one failure is `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` timing out under the full load, as
+in R3. Release full run: 2446 passed; the same fence timeout and `GlfwEventsTest.KeysCarryThePhysicalKeyTheSymbolAndTheModifiers`
+(seen failing under load before: W1's log); both pass alone, three times each. The renderer's tests pass on both GPUs in both
+builds; the measurement test's scene was changed after the full runs (its first scene put the test scene's wall in front of the
+field) and passes again in both builds.

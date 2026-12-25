@@ -511,6 +511,8 @@ VulkanPhysicalDevice::supports(DeviceFeature feature) const noexcept -> bool
             return features12.vulkanMemoryModel == VK_TRUE && features12.vulkanMemoryModelDeviceScope == VK_TRUE;
         case DeviceFeature::CALIBRATED_TIMESTAMPS:
             return calibrates_timestamps();
+        case DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE:
+            return features.drawIndirectFirstInstance == VK_TRUE;
     }
     return false;
 }

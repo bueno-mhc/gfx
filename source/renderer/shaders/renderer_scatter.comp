@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Scatters a frame's uploaded records into the GPU scene: the upload buffer holds a table of `count` entries, each a slot then
+// `record_words` words; invocation i copies word i % record_words of entry i / record_words.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint upload;
+    uint upload_word;
+    uint destination;
+    uint record_words;
+    uint count;
+} push;
+
+void main()
+{
+    const uint invocation = gl_GlobalInvocationID.x;
+    const uint entry = invocation / push.record_words;
+    if (entry >= push.count)
+    {
+        return;
+    }
+    const uint word = invocation % push.record_words;
+    const uint source = push.upload_word + entry * (push.record_words + 1u);
+    const uint slot = load_word(push.upload, source);
+    gfx_renderer_words[nonuniformEXT(push.destination)].words[slot * push.record_words + word] = load_word(push.upload, source + 1u + word);
+}

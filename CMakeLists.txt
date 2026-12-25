@@ -65,6 +65,9 @@ cmake_dependent_option(GFX_BUILD_ANIMATION_IMPORT
 # The render graph (docs/render-design.md): passes and resources compiled into queues, barriers and shared memory;
 # it depends on the core and graphics libraries only.
 option(GFX_BUILD_RENDER_GRAPH "Build the render graph (automatic barriers, lifetimes, aliasing, queues)" ON)
+# The renderer (docs/render-design.md): GPU-driven rendering on the render graph and the camera library.
+cmake_dependent_option(GFX_BUILD_RENDERER "Build the renderer (GPU scene, culling, visibility buffer, resolve)" ON
+                       "GFX_BUILD_RENDER_GRAPH;GFX_BUILD_PHYSICS" OFF)
 
 # The asset libraries (docs/asset-manager-design.md): the runtime depends on gfx::core and the profiler only.
 option(GFX_BUILD_ASSETS "Build the asset libraries (asset manager: typed requests, residency, streaming)" ON)

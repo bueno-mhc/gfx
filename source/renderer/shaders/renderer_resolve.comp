@@ -1,0 +1,194 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The material resolve: each pixel's instance and triangle from the visibility buffer; the triangle's corners projected again;
+// perspective-correct barycentrics and their screen derivatives rebuilt analytically; the normal, the depth and the material;
+// then the thin G-buffer (normal + roughness, base color + metallic) and the color: the scene lit by the preview light or the
+// view's debug view.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D gfx_storage_images_rgba8[];
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint instances;
+    uint meshes;
+    uint materials;
+    uint vertices;
+    uint indices;
+    uint visibility;     // sampled (unsigned)
+    uint color;          // storage rgba16f
+    uint normal;         // storage rgba16f
+    uint base_color;     // storage rgba8
+    uint previous_bits;  // last frame's visibility bits (CULLING_PHASE)
+    uint depth_pyramid;  // sampled, every level (HIERARCHICAL_DEPTH)
+    uint has_depth_pyramid;
+} push;
+
+float view_float(uint word)
+{
+    return load_float(push.constants, push.view_word + word);
+}
+
+uint view_uint(uint word)
+{
+    return load_word(push.constants, push.view_word + word);
+}
+
+// Barycentrics of the point at normalized device coordinates `point` in the triangle of clip-space corners p0, p1, p2,
+// perspective-correct, and their change one pixel along the screen's x and y (pixel_step: a pixel in normalized device units).
+struct Barycentrics
+{
+    vec3 lambda;
+    vec3 ddx;
+    vec3 ddy;
+};
+
+Barycentrics barycentrics(vec4 p0, vec4 p1, vec4 p2, vec2 point, vec2 pixel_step)
+{
+    const vec3 inverse_w = 1.0 / vec3(p0.w, p1.w, p2.w);
+    const vec2 n0 = p0.xy * inverse_w.x;
+    const vec2 n1 = p1.xy * inverse_w.y;
+    const vec2 n2 = p2.xy * inverse_w.z;
+    const float inverse_determinant = 1.0 / determinant(mat2(n2 - n1, n0 - n1));
+    const vec3 ddx = vec3(n1.y - n2.y, n2.y - n0.y, n0.y - n1.y) * inverse_determinant * inverse_w;
+    const vec3 ddy = vec3(n2.x - n1.x, n0.x - n2.x, n1.x - n0.x) * inverse_determinant * inverse_w;
+    const float ddx_sum = ddx.x + ddx.y + ddx.z;
+    const float ddy_sum = ddy.x + ddy.y + ddy.z;
+    const vec2 delta = point - n0;
+    const float interpolated_inverse_w = inverse_w.x + delta.x * ddx_sum + delta.y * ddy_sum;
+    const float interpolated_w = 1.0 / interpolated_inverse_w;
+    Barycentrics result;
+    result.lambda.x = interpolated_w * (inverse_w.x + delta.x * ddx.x + delta.y * ddy.x);
+    result.lambda.y = interpolated_w * (delta.x * ddx.y + delta.y * ddy.y);
+    result.lambda.z = interpolated_w * (delta.x * ddx.z + delta.y * ddy.z);
+    // The barycentrics one pixel to the right and one pixel down, minus these: the screen derivatives texture sampling needs.
+    const float next_x_w = 1.0 / (interpolated_inverse_w + pixel_step.x * ddx_sum);
+    const float next_y_w = 1.0 / (interpolated_inverse_w + pixel_step.y * ddy_sum);
+    const vec3 at_x = next_x_w * (vec3(inverse_w.x, 0.0, 0.0) + (delta.x + pixel_step.x) * ddx + delta.y * ddy);
+    const vec3 at_y = next_y_w * (vec3(inverse_w.x, 0.0, 0.0) + delta.x * ddx + (delta.y + pixel_step.y) * ddy);
+    result.ddx = at_x - result.lambda;
+    result.ddy = at_y - result.lambda;
+    return result;
+}
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    const uint width = view_uint(VIEW_WIDTH);
+    const uint height = view_uint(VIEW_HEIGHT);
+    if (pixel.x >= width || pixel.y >= height)
+    {
+        return;
+    }
+    const uint debug_view = view_uint(VIEW_DEBUG_VIEW);
+    const uvec2 visibility = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).xy;
+    if (visibility.x == 0u)
+    {
+        vec3 background = load_vector3(push.constants, push.view_word + VIEW_BACKGROUND);
+        if (debug_view != DEBUG_VIEW_SHADED)
+        {
+            background = vec3(0.0);
+        }
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.color)], ivec2(pixel), vec4(background, 1.0));
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.normal)], ivec2(pixel), vec4(0.0));
+        imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.base_color)], ivec2(pixel), vec4(0.0));
+        return;
+    }
+    const uint instance_slot = visibility.x - 1u;
+    const uint triangle = visibility.y;
+    const Instance instance = load_instance(push.instances, instance_slot);
+    const Mesh mesh = load_mesh(push.meshes, instance.mesh);
+    const Material material = load_material(push.materials, instance.material);
+
+    // The triangle's corners, projected as the visibility pass projected them.
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + VIEW_VIEW_PROJECTION);
+    uint corner_vertices[3];
+    vec4 clip[3];
+    vec3 world[3];
+    for (uint corner = 0u; corner < 3u; ++corner)
+    {
+        corner_vertices[corner] = load_word(push.indices, mesh.first_index + triangle * 3u + corner) + mesh.first_vertex;
+        world[corner] = apply_model(instance.model, load_position(push.vertices, corner_vertices[corner]));
+        clip[corner] = view_projection[0] * world[corner].x + view_projection[1] * world[corner].y + view_projection[2] * world[corner].z + view_projection[3];
+    }
+    const vec2 point = (vec2(pixel) + 0.5) / vec2(width, height) * 2.0 - 1.0;
+    const Barycentrics weights = barycentrics(clip[0], clip[1], clip[2], point, 2.0 / vec2(width, height));
+    const vec3 lambda = weights.lambda;
+
+    // Interpolated attributes.
+    const vec3 position = world[0] * lambda.x + world[1] * lambda.y + world[2] * lambda.z;
+    const vec3 local_normal = load_normal(push.vertices, corner_vertices[0]) * lambda.x + load_normal(push.vertices, corner_vertices[1]) * lambda.y +
+                              load_normal(push.vertices, corner_vertices[2]) * lambda.z;
+    vec3 normal = normalize(apply_model_to_normal(instance.model, local_normal));
+    const vec3 camera = load_vector3(push.constants, push.view_word + VIEW_CAMERA_POSITION);
+    const vec3 to_camera = camera - position;
+    if (dot(normal, to_camera) < 0.0)
+    {
+        normal = -normal; // seen from behind (two-sided meshes)
+    }
+
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.normal)], ivec2(pixel), vec4(normal, material.roughness));
+    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.base_color)], ivec2(pixel), vec4(clamp(material.base_color.rgb, 0.0, 1.0), material.metallic));
+
+    vec3 color;
+    if (debug_view == DEBUG_VIEW_SHADED)
+    {
+        const vec3 light = normalize(load_vector3(push.constants, push.view_word + VIEW_LIGHT_DIRECTION));
+        const float intensity = view_float(VIEW_LIGHT_INTENSITY);
+        const vec3 light_color = load_vector3(push.constants, push.view_word + VIEW_LIGHT_COLOR);
+        const float ambient = view_float(VIEW_AMBIENT);
+        const float diffuse = max(dot(normal, light), 0.0);
+        color = material.base_color.rgb * (ambient + intensity * diffuse * light_color) + material.emissive;
+    }
+    else if (debug_view == DEBUG_VIEW_BASE_COLOR)
+    {
+        color = material.base_color.rgb;
+    }
+    else if (debug_view == DEBUG_VIEW_NORMALS)
+    {
+        color = normal * 0.5 + 0.5;
+    }
+    else if (debug_view == DEBUG_VIEW_DEPTH)
+    {
+        // The distance on a logarithmic scale from 1 m (white) to 128 m (black), even steps after the output's sRGB encoding.
+        const float distance = length(to_camera);
+        const float nearness = 1.0 - clamp(log2(max(distance, 1.0)) / 7.0, 0.0, 1.0);
+        color = vec3(pow(nearness, 2.2));
+    }
+    else if (debug_view == DEBUG_VIEW_INSTANCES)
+    {
+        color = hash_color(instance_slot);
+    }
+    else if (debug_view == DEBUG_VIEW_TRIANGLES)
+    {
+        color = hash_color(instance_slot * 7919u + triangle);
+    }
+    else if (debug_view == DEBUG_VIEW_BARYCENTRICS)
+    {
+        color = lambda;
+    }
+    else if (debug_view == DEBUG_VIEW_CULLING_PHASE)
+    {
+        const bool history = (view_uint(VIEW_FLAGS) & GPU_VIEW_HISTORY_VALID) != 0u;
+        const bool first_phase = history && (load_word(push.previous_bits, instance_slot >> 5u) & (1u << (instance_slot & 31u))) != 0u;
+        color = first_phase ? vec3(0.15, 0.75, 0.2) : vec3(0.95, 0.5, 0.1);
+        color *= 0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0);
+    }
+    else
+    {
+        float farthest = 0.0;
+        if (push.has_depth_pyramid != 0u)
+        {
+            const uint level = RENDERER_DEBUG_DEPTH_LEVEL;
+            const uvec2 size = uvec2(max(width >> level, 1u), max(height >> level, 1u));
+            farthest = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth_pyramid)], ivec2(min(pixel >> level, size - 1u)), int(level)).r;
+        }
+        color = vec3(pow(clamp(farthest * 20.0, 0.0, 1.0), 0.5));
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.color)], ivec2(pixel), vec4(color, 1.0));
+}

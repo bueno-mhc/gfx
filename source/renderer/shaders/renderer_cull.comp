@@ -1,0 +1,200 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A view's culling (gfx.renderer:culling is the same operations on the CPU). One invocation per instance slot.
+//   mode 0, single pass: live instances in the frustum (or all, CULLING_NONE) get a draw of the first phase.
+//   mode 1, first phase: instances visible last frame and in the frustum get a draw of the first phase.
+//   mode 2, second phase: every live instance is tested (frustum, then the hierarchical depth the first phase left); visible ones
+//           set their bit of this frame, and those not drawn by the first phase get a draw of the second phase.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;      // view constants buffer
+    uint view_word;      // first word of the view's constants
+    uint instances;
+    uint meshes;
+    uint draws;          // this pass's draw records
+    uint counters;
+    uint previous_bits;  // last frame's visibility bits (GPU_VIEW_HISTORY_VALID)
+    uint current_bits;   // this frame's (mode 2)
+    uint depth;          // sampled index of the hierarchical depth, every level (mode 2)
+    uint mode;
+} push;
+
+float view_float(uint word)
+{
+    return load_float(push.constants, push.view_word + word);
+}
+
+uint view_uint(uint word)
+{
+    return load_word(push.constants, push.view_word + word);
+}
+
+bool sphere_in_frustum(vec3 center, float radius)
+{
+    float margin = 3.402823466e38;
+    for (uint plane = 0u; plane < 6u; ++plane)
+    {
+        const uint word = VIEW_PLANES + plane * 4u;
+        const float distance = view_float(word) * center.x + view_float(word + 1u) * center.y + view_float(word + 2u) * center.z + view_float(word + 3u);
+        margin = min(margin, distance + radius);
+    }
+    return margin >= 0.0;
+}
+
+uint level_size(uint size, uint level)
+{
+    return max(size >> level, 1u);
+}
+
+uint texel_of(float coordinate, uint size)
+{
+    const uint index = uint(clamp(coordinate, 0.0, 1.0) * float(size));
+    return min(index, size - 1u);
+}
+
+// Whether the box of mesh `mesh` placed by `model` is hidden behind the hierarchical depth.
+bool occluded(Model model, Mesh mesh)
+{
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + VIEW_VIEW_PROJECTION);
+    float minimum_u = 3.402823466e38;
+    float minimum_v = 3.402823466e38;
+    float maximum_u = -3.402823466e38;
+    float maximum_v = -3.402823466e38;
+    float nearest = 0.0;
+    for (uint corner = 0u; corner < 8u; ++corner)
+    {
+        const vec3 local = vec3((corner & 1u) != 0u ? mesh.box_maximum.x : mesh.box_minimum.x, (corner & 2u) != 0u ? mesh.box_maximum.y : mesh.box_minimum.y,
+                                (corner & 4u) != 0u ? mesh.box_maximum.z : mesh.box_minimum.z);
+        const vec3 world = apply_model(model, local);
+        const vec4 clip = view_projection[0] * world.x + view_projection[1] * world.y + view_projection[2] * world.z + view_projection[3];
+        if (clip.w <= RENDERER_NEAR_W)
+        {
+            return false;
+        }
+        const float u = clip.x / clip.w * 0.5 + 0.5;
+        const float v = clip.y / clip.w * 0.5 + 0.5;
+        const float depth = clip.z / clip.w;
+        minimum_u = min(minimum_u, u);
+        maximum_u = max(maximum_u, u);
+        minimum_v = min(minimum_v, v);
+        maximum_v = max(maximum_v, v);
+        nearest = max(nearest, depth);
+    }
+    if (maximum_u < 0.0 || minimum_u > 1.0 || maximum_v < 0.0 || minimum_v > 1.0)
+    {
+        return false;
+    }
+    const uint width = view_uint(VIEW_WIDTH);
+    const uint height = view_uint(VIEW_HEIGHT);
+    const uint levels = view_uint(VIEW_DEPTH_LEVELS);
+    const uint x0 = texel_of(minimum_u, width);
+    const uint x1 = texel_of(maximum_u, width);
+    const uint y0 = texel_of(minimum_v, height);
+    const uint y1 = texel_of(maximum_v, height);
+    for (uint level = 0u; level < levels; ++level)
+    {
+        const uint level_width = level_size(width, level);
+        const uint level_height = level_size(height, level);
+        const uvec2 low = uvec2(min(x0 >> level, level_width - 1u), min(y0 >> level, level_height - 1u));
+        const uvec2 high = uvec2(min(x1 >> level, level_width - 1u), min(y1 >> level, level_height - 1u));
+        if (high.x - low.x < RENDERER_OCCLUSION_TEXELS && high.y - low.y < RENDERER_OCCLUSION_TEXELS)
+        {
+            float farthest = 3.402823466e38;
+            for (uint y = low.y; y <= high.y; ++y)
+            {
+                for (uint x = low.x; x <= high.x; ++x)
+                {
+                    farthest = min(farthest, texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(x, y), int(level)).r);
+                }
+            }
+            return nearest < farthest;
+        }
+    }
+    return false;
+}
+
+void add_draw(uint counter, uint instance, Mesh mesh)
+{
+    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[counter], 1u);
+    const uint word = index * RENDERER_DRAW_WORDS;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word] = mesh.index_count;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 1u] = 1u;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 2u] = mesh.first_index;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 3u] = mesh.first_vertex;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 4u] = instance;
+}
+
+void count(uint counter)
+{
+    atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[counter], 1u);
+}
+
+bool was_visible(uint instance)
+{
+    return (view_uint(VIEW_FLAGS) & GPU_VIEW_HISTORY_VALID) != 0u && (load_word(push.previous_bits, instance >> 5u) & (1u << (instance & 31u))) != 0u;
+}
+
+void main()
+{
+    const uint instance = gl_GlobalInvocationID.x;
+    if (instance >= view_uint(VIEW_INSTANCE_SLOTS))
+    {
+        return;
+    }
+    const Instance record = load_instance(push.instances, instance);
+    if ((record.flags & GPU_INSTANCE_LIVE) == 0u)
+    {
+        return;
+    }
+    const Mesh mesh = load_mesh(push.meshes, record.mesh);
+    if (mesh.index_count == 0u)
+    {
+        return; // geometry not uploaded whole yet
+    }
+    const uint culling = view_uint(VIEW_CULLING);
+    const bool in_frustum = culling == CULLING_NONE || sphere_in_frustum(apply_model(record.model, mesh.center), mesh.radius * record.maximum_scale);
+
+    if (push.mode == 0u)
+    {
+        count(COUNTER_TESTED);
+        if (!in_frustum)
+        {
+            count(COUNTER_FRUSTUM_CULLED);
+            return;
+        }
+        count(COUNTER_VISIBLE);
+        add_draw(COUNTER_FIRST_PHASE_DRAWS, instance, mesh);
+        return;
+    }
+    if (push.mode == 1u)
+    {
+        if (in_frustum && was_visible(instance))
+        {
+            add_draw(COUNTER_FIRST_PHASE_DRAWS, instance, mesh);
+        }
+        return;
+    }
+
+    count(COUNTER_TESTED);
+    if (!in_frustum)
+    {
+        count(COUNTER_FRUSTUM_CULLED);
+        return;
+    }
+    const bool testable = ((record.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_NO_OCCLUSION_CULLING) == 0u;
+    if (testable && occluded(record.model, mesh))
+    {
+        count(COUNTER_OCCLUSION_CULLED);
+        return;
+    }
+    count(COUNTER_VISIBLE);
+    atomicOr(gfx_renderer_words[nonuniformEXT(push.current_bits)].words[instance >> 5u], 1u << (instance & 31u));
+    if (!was_visible(instance))
+    {
+        add_draw(COUNTER_SECOND_PHASE_DRAWS, instance, mesh);
+    }
+}

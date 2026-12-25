@@ -313,7 +313,9 @@ protected:
             {
                 data.source = uploaded.destination;
                 pass.read(data.source, ResourceState::COMPUTE_SHADER_STORAGE_READ);
-                data.destination = pass.write(pass.create_buffer({.size = std::uint64_t{WORDS} * 4, .debug_name = "derived"}),
+                data.destination = pass.write(pass.create_buffer({.size = std::uint64_t{WORDS} * 4,
+                                                                  // Longer than a string's inline buffer: declarations must not copy names.
+                                                                  .debug_name = "derived words, named longer than a string's inline buffer"}),
                                               ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             },
             [this, frame](const Words& data, PassContext& context, ComputeRecorder& recorder)
