@@ -34,8 +34,11 @@ use_of(MaterialTexture slot) noexcept -> TextureUse
     {
         case MaterialTexture::BASE_COLOR:
         case MaterialTexture::EMISSIVE:
+        case MaterialTexture::SPECULAR_COLOR:
+        case MaterialTexture::SHEEN_COLOR:
             return TextureUse::COLOR;
         case MaterialTexture::NORMAL:
+        case MaterialTexture::CLEARCOAT_NORMAL:
             return TextureUse::NORMAL;
         default:
             return TextureUse::DATA;
@@ -350,6 +353,8 @@ cook_scene(const ImportedScene& scene,
         material.alpha_cutoff = source.alpha_cutoff;
         material.alpha_mode = source.alpha_mode;
         material.flags = source.flags;
+        material.extensions = source.extensions;
+        material.factors = source.factors;
         std::vector<std::uint32_t> dependencies;
         for (std::size_t slot = 0; slot < MATERIAL_TEXTURE_SLOTS; ++slot)
         {
@@ -360,7 +365,9 @@ cook_scene(const ImportedScene& scene,
             }
             const std::uint32_t asset = textures.at({texture.image, use_of(static_cast<MaterialTexture>(slot))});
             const auto found = std::ranges::find(dependencies, asset);
-            material.textures[slot] = MaterialTextureSlot{.dependency = static_cast<std::uint32_t>(found - dependencies.begin()), .texcoord = texture.texcoord};
+            material.textures[slot] = MaterialTextureSlot{.dependency = static_cast<std::uint32_t>(found - dependencies.begin()),
+                                                          .texcoord = texture.texcoord,
+                                                          .transform = texture.transform};
             if (found == dependencies.end())
             {
                 dependencies.push_back(asset);

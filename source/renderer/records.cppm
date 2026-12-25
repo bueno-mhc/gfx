@@ -1,15 +1,18 @@
 /// @file records.cppm
-/// @brief The renderer's GPU records, as the shaders read them (shaders/include/gfx/renderer/scene.glsl declares the same
-///        words), the vertex packing, and positions in double precision for large worlds.
-///
-/// Every record is a whole number of 32-bit words, static_asserted against the word counts of gfx.renderer.enums, which a test
-/// compares with the #defines of the GLSL include.
-export module gfx.renderer:records;
+/// @brief The renderer's GPU records, each described once (records::*: GpuRecordLayout, whose GLSL gfx_renderer_shader_records
+///        writes at build time into gfx/renderer/records.glsl) and mirrored by a C++ structure static_asserted against the
+///        description, the vertex packing, and positions in double precision for large worlds.
+module;
+
+#include <stddef.h> // offsetof (macros are not exported by modules)
+
+export module gfx.renderer.records;
 
 import std;
+export import gfx.core.gpu_records;
 import gfx.core.math;
-import gfx.core.types;
-import gfx.renderer.enums;
+export import gfx.core.types;
+export import gfx.renderer.enums;
 
 export namespace gfx::renderer
 {
@@ -67,7 +70,9 @@ struct InstanceTransform
 struct GpuVertex
 {
     std::array<float, 3> position{}; ///< Position in the mesh's space.
-    std::uint32_t normal = 0;        ///< Unit normal, octahedral, two snorm16 (x low).
+    std::uint32_t normal = 0;        ///< Unit normal, octahedral, two snorm16 (x low): pack_octahedral_normal().
+    std::uint32_t tangent = 0;       ///< Unit tangent, octahedral, two snorm15 (x in bits 0–14, y in 15–29), bit 31 set when the
+                                     ///< bitangent is −cross(normal, tangent): pack_octahedral_tangent().
     std::uint32_t uv = 0;            ///< Texture coordinates, two halves (u low).
 };
 
@@ -86,15 +91,35 @@ struct GpuMesh
     std::uint32_t reserved1 = 0;             ///< Unused (0).
 };
 
-/// @brief A material's record (RENDERER_MATERIAL_WORDS words).
+/// @brief A material's texture slot (RENDERER_TEXTURE_SLOT_WORDS words): the image and sampler by their bindless indices, and the
+///        texture coordinates' transform (KHR_texture_transform as an affine map: u' = a u + b v + c, v' = d u + e v + f).
+struct GpuTextureSlot
+{
+    std::uint32_t image_index = NO_TEXTURE;                 ///< Bindless sampled-image index (NO_TEXTURE: the slot is empty).
+    std::uint32_t sampler_index = 0;                        ///< Bindless sampler index.
+    std::array<float, 3> transform_u{1.0F, 0.0F, 0.0F};     ///< a, b, c.
+    std::array<float, 3> transform_v{0.0F, 1.0F, 0.0F};     ///< d, e, f.
+};
+
+/// @brief A material's record (RENDERER_MATERIAL_WORDS words): the values the resolve and the visibility pass read, derived by the
+///        Scene from a MaterialDescription.
 struct GpuMaterial
 {
     std::array<float, 4> base_color{1.0F, 1.0F, 1.0F, 1.0F}; ///< Linear base color and opacity.
-    std::array<float, 3> emissive{};                          ///< Emitted radiance (linear).
+    std::array<float, 3> emissive{};                          ///< Emitted radiance (linear, the factor times the strength).
+    float alpha_cutoff = 0.5F;                                ///< MASK's threshold.
     float metallic = 0.0F;                                    ///< Metalness in [0, 1].
     float roughness = 0.5F;                                   ///< Perceptual roughness in [0, 1].
-    std::uint32_t flags = 0;                                  ///< Unused (0); R5's material flags.
-    std::array<std::uint32_t, 6> reserved{};                  ///< Unused (0).
+    float normal_scale = 1.0F;                                ///< Scales the normal map's X and Y.
+    float occlusion_strength = 1.0F;                          ///< Blends the occlusion map in.
+    std::array<float, 3> dielectric_f0{0.04F, 0.04F, 0.04F};  ///< Reflectance at normal incidence of the non-metallic part.
+    float dielectric_f90 = 1.0F;                              ///< Reflectance at grazing incidence of the non-metallic part.
+    std::uint32_t flags = 0;                                  ///< ShadingModel (bits 0–7), AlphaMode (8–15), double-sided (bit 16).
+    float ior = 1.5F;                                         ///< Index of refraction (dielectric_f0 is derived from it).
+    float specular_factor = 1.0F;                             ///< KHR_materials_specular's factor (dielectric_f90).
+    std::uint32_t reserved0 = 0;                              ///< Unused (0).
+    std::array<GpuTextureSlot, MATERIAL_TEXTURE_SLOTS> textures{}; ///< By TextureSlot.
+    std::array<std::uint32_t, 4> reserved1{};                 ///< Unused (0).
 };
 
 /// @brief An instance's record (RENDERER_INSTANCE_WORDS words). The model matrices are relative to the frame's origin, three
@@ -105,51 +130,289 @@ struct GpuInstance
     std::array<float, 12> previous_model{}; ///< Last frame's model matrix, relative to this frame's origin.
     std::uint32_t mesh = 0;                 ///< The mesh's slot.
     std::uint32_t material = 0;             ///< The material's slot.
-    std::uint32_t flags = 0;                ///< GPU_INSTANCE_LIVE, InstanceFlag bits shifted by 8.
+    std::uint32_t flags = 0;                ///< GPU_INSTANCE_LIVE, InstanceFlag bits shifted by GPU_INSTANCE_FLAG_SHIFT.
     float maximum_scale = 1.0F;             ///< The largest scale factor (bounding sphere radius × it).
     std::array<std::uint32_t, 4> reserved{};///< Unused (0).
 };
 
-/// @brief A view's constants (RENDERER_VIEW_WORDS words), relative to the frame's origin.
+/// @brief A view's constants (RENDERER_VIEW_WORDS words), relative to the frame's origin. Matrices are column-major.
 struct GpuView
 {
-    std::array<float, 16> view_projection{};          ///< Column-major view-projection (reversed depth, [0, 1], +Y down).
+    std::array<float, 16> view_projection{};          ///< View-projection (reversed depth, [0, 1], +Y down).
     std::array<float, 16> previous_view_projection{}; ///< Last frame's, relative to this frame's origin.
+    std::array<float, 16> inverse_view_projection{};  ///< The inverse of view_projection (clusters, positions from depth).
     std::array<float, 24> planes{};                   ///< The six frustum planes (inward normal xyz, w): inside when dot(n, p) + w ≥ 0.
     std::array<float, 3> camera_position{};           ///< The camera's position.
     float near_plane = 0.0F;                          ///< Distance of the near plane.
+    std::array<float, 3> camera_forward{};            ///< The unit direction the camera looks along.
+    float cluster_scale = 0.0F;                       ///< Slices per unit of log(distance): slice = log(depth / cluster_near) × it.
     std::uint32_t width = 0;                          ///< Width of the view's images.
     std::uint32_t height = 0;                         ///< Height of the view's images.
     std::uint32_t hierarchical_depth_levels = 0;      ///< Levels of the hierarchical depth.
     std::uint32_t debug_view = 0;                     ///< DebugView.
-    std::array<float, 3> light_direction{};           ///< Unit direction toward the preview light.
-    float light_intensity = 0.0F;                     ///< Its intensity.
-    std::array<float, 3> light_color{};               ///< Its color (linear).
-    float ambient = 0.0F;                             ///< Uniform ambient light.
-    std::array<float, 3> background{};                ///< Color where nothing is drawn (linear).
+    std::array<float, 3> ambient{};                   ///< Uniform ambient radiance (linear; until R6's sky).
     float exposure = 1.0F;                            ///< Exposure applied before tonemapping.
+    std::array<float, 3> background{};                ///< Radiance where nothing is drawn (linear).
     std::uint32_t frame = 0;                          ///< The frame (low 32 bits).
     std::uint32_t flags = 0;                          ///< GPU_VIEW_* bits.
     std::uint32_t culling = 0;                        ///< CullingMode.
     std::uint32_t instance_slots = 0;                 ///< Instance slots in use (the culling's invocations).
-    std::array<std::uint32_t, 16> reserved{};         ///< Unused (0).
+    std::uint32_t light_slots = 0;                    ///< Light slots in use (the light culling's range).
+    float cluster_near = 0.0F;                        ///< View depth where the first cluster slice starts (the near plane).
+    float cluster_far = 0.0F;                         ///< View depth where the last cluster slice ends.
+    std::uint32_t tile_columns = 0;                   ///< Classification tiles across (RENDERER_IMAGE_WORKGROUP pixels each).
+    std::uint32_t tile_rows = 0;                      ///< Classification tiles down.
+    std::array<std::uint32_t, 28> reserved{};         ///< Unused (0).
 };
 
-/// @brief GpuInstance::flags: the slot holds a live, drawable instance.
-inline constexpr std::uint32_t GPU_INSTANCE_LIVE = 1U;
-
-/// @brief GpuInstance::flags: where InstanceFlag bits start.
-inline constexpr std::uint32_t GPU_INSTANCE_FLAG_SHIFT = 8U;
-
-/// @brief GpuView::flags: last frame's visibility bits are valid (the first phase draws them).
-inline constexpr std::uint32_t GPU_VIEW_HISTORY_VALID = 1U;
+/// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
+struct GpuLight
+{
+    std::array<float, 3> position{};          ///< Its center (directional lights: unused).
+    float range = 0.0F;                       ///< Distance at which its falloff reaches 0 (directional lights: unused).
+    std::array<float, 3> direction{0.0F, -1.0F, 0.0F}; ///< Unit direction its light travels (spot axis, area lights' facing).
+    std::uint32_t kind = 0;                   ///< LightKind (bits 0–7).
+    std::array<float, 3> intensity{};         ///< Color × intensity: lux (directional), candela (point, spot), nits (area).
+    float radius = 0.0F;                      ///< Sphere or tube radius, disk radius; directional: angular radius (radians).
+    float spot_scale = 0.0F;                  ///< Spot falloff: clamp(cos × scale + offset)².
+    float spot_offset = 1.0F;                 ///< Spot falloff's offset (point lights: scale 0, offset 1).
+    std::uint32_t ies_profile = NO_IES_PROFILE; ///< Slot of its photometric profile.
+    std::uint32_t reserved0 = 0;              ///< Unused (0).
+    std::array<float, 3> axis{1.0F, 0.0F, 0.0F}; ///< Unit tangent: tube length, rectangle width, IES horizontal angle 0°.
+    float half_length = 0.0F;                 ///< Tube half length, rectangle half width.
+    float half_height = 0.0F;                 ///< Rectangle half height.
+    std::array<std::uint32_t, 3> reserved1{}; ///< Unused (0).
+};
 
 static_assert(sizeof(GpuVertex) == RENDERER_VERTEX_WORDS * 4);
 static_assert(sizeof(GpuMesh) == RENDERER_MESH_WORDS * 4);
+static_assert(sizeof(GpuTextureSlot) == RENDERER_TEXTURE_SLOT_WORDS * 4);
 static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
 static_assert(sizeof(GpuInstance) == RENDERER_INSTANCE_WORDS * 4);
 static_assert(sizeof(GpuView) == RENDERER_VIEW_WORDS * 4);
-static_assert(std::is_trivially_copyable_v<GpuInstance> && std::is_trivially_copyable_v<GpuView>);
+static_assert(sizeof(GpuLight) == RENDERER_LIGHT_WORDS * 4);
+static_assert(offsetof(GpuMaterial, textures) == RENDERER_MATERIAL_TEXTURES_WORD * 4);
+static_assert(std::is_trivially_copyable_v<GpuInstance> && std::is_trivially_copyable_v<GpuView> && std::is_trivially_copyable_v<GpuMaterial> &&
+              std::is_trivially_copyable_v<GpuLight>);
+
+// ===================================================================================================== layouts
+
+/// @brief The renderer's records as shaders read them (gfx_renderer_shader_records writes their GLSL, gfx/renderer/records.glsl).
+namespace records
+{
+
+inline constexpr std::array VERTEX_FIELDS{
+    GpuRecordField{.name = "position", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "position in the mesh's space"},
+    GpuRecordField{.name = "normal", .offset = 12, .description = "octahedral unit normal, two snorm16"},
+    GpuRecordField{.name = "tangent", .offset = 16, .description = "octahedral unit tangent, two snorm15, bit 31 the bitangent's sign"},
+    GpuRecordField{.name = "uv", .offset = 20, .description = "texture coordinates, two halves"},
+};
+
+inline constexpr std::array MESH_FIELDS{
+    GpuRecordField{.name = "first_index", .offset = 0, .description = "first index in the index pool"},
+    GpuRecordField{.name = "index_count", .offset = 4, .description = "indices (0: not drawn yet)"},
+    GpuRecordField{.name = "first_vertex", .offset = 8, .description = "added to every index"},
+    GpuRecordField{.name = "vertex_count", .offset = 12, .description = "vertices"},
+    GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "bounding sphere's center"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 28, .description = "bounding sphere's radius"},
+    GpuRecordField{.name = "box_minimum", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "bounding box's smallest corner"},
+    GpuRecordField{.name = "box_maximum", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "bounding box's largest corner"},
+};
+
+inline constexpr std::array TEXTURE_SLOT_FIELDS{
+    GpuRecordField{.name = "image_index", .offset = 0, .description = "bindless sampled-image index (NO_TEXTURE: empty)"},
+    GpuRecordField{.name = "sampler_index", .offset = 4, .description = "bindless sampler index"},
+    GpuRecordField{.name = "transform_u", .type = GpuFieldType::FLOAT_3, .offset = 8, .description = "u' = dot(transform_u, (u, v, 1))"},
+    GpuRecordField{.name = "transform_v", .type = GpuFieldType::FLOAT_3, .offset = 20, .description = "v' = dot(transform_v, (u, v, 1))"},
+};
+
+inline constexpr std::array MATERIAL_FIELDS{
+    GpuRecordField{.name = "base_color", .type = GpuFieldType::FLOAT_4, .offset = 0, .description = "linear base color and opacity"},
+    GpuRecordField{.name = "emissive", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "emitted radiance"},
+    GpuRecordField{.name = "alpha_cutoff", .type = GpuFieldType::FLOAT, .offset = 28, .description = "MASK's threshold"},
+    GpuRecordField{.name = "metallic", .type = GpuFieldType::FLOAT, .offset = 32, .description = "metalness"},
+    GpuRecordField{.name = "roughness", .type = GpuFieldType::FLOAT, .offset = 36, .description = "perceptual roughness"},
+    GpuRecordField{.name = "normal_scale", .type = GpuFieldType::FLOAT, .offset = 40, .description = "normal map X and Y scale"},
+    GpuRecordField{.name = "occlusion_strength", .type = GpuFieldType::FLOAT, .offset = 44, .description = "occlusion map blend"},
+    GpuRecordField{.name = "dielectric_f0", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "non-metallic F0"},
+    GpuRecordField{.name = "dielectric_f90", .type = GpuFieldType::FLOAT, .offset = 60, .description = "non-metallic F90"},
+    GpuRecordField{.name = "shading_model", .offset = 64, .shift = 0, .bits = 8, .description = "ShadingModel"},
+    GpuRecordField{.name = "alpha_mode", .offset = 64, .shift = 8, .bits = 8, .description = "AlphaMode"},
+    GpuRecordField{.name = "double_sided", .offset = 64, .shift = 16, .bits = 1, .description = "drawn from both sides"},
+    GpuRecordField{.name = "ior", .type = GpuFieldType::FLOAT, .offset = 68, .description = "index of refraction"},
+    GpuRecordField{.name = "specular_factor", .type = GpuFieldType::FLOAT, .offset = 72, .description = "KHR_materials_specular factor"},
+};
+
+inline constexpr std::array INSTANCE_FIELDS{
+    GpuRecordField{.name = "model_0", .type = GpuFieldType::FLOAT_4, .offset = 0, .description = "model matrix row 0"},
+    GpuRecordField{.name = "model_1", .type = GpuFieldType::FLOAT_4, .offset = 16, .description = "model matrix row 1"},
+    GpuRecordField{.name = "model_2", .type = GpuFieldType::FLOAT_4, .offset = 32, .description = "model matrix row 2"},
+    GpuRecordField{.name = "previous_model_0", .type = GpuFieldType::FLOAT_4, .offset = 48, .description = "last frame's row 0"},
+    GpuRecordField{.name = "previous_model_1", .type = GpuFieldType::FLOAT_4, .offset = 64, .description = "last frame's row 1"},
+    GpuRecordField{.name = "previous_model_2", .type = GpuFieldType::FLOAT_4, .offset = 80, .description = "last frame's row 2"},
+    GpuRecordField{.name = "mesh", .offset = 96, .description = "mesh slot"},
+    GpuRecordField{.name = "material", .offset = 100, .description = "material slot"},
+    GpuRecordField{.name = "flags", .offset = 104, .description = "GPU_INSTANCE_LIVE, InstanceFlag << GPU_INSTANCE_FLAG_SHIFT"},
+    GpuRecordField{.name = "maximum_scale", .type = GpuFieldType::FLOAT, .offset = 108, .description = "largest scale factor"},
+};
+
+inline constexpr std::array VIEW_FIELDS{
+    GpuRecordField{.name = "view_projection_0", .type = GpuFieldType::FLOAT_4, .offset = 0, .description = "view-projection column 0"},
+    GpuRecordField{.name = "view_projection_1", .type = GpuFieldType::FLOAT_4, .offset = 16, .description = "column 1"},
+    GpuRecordField{.name = "view_projection_2", .type = GpuFieldType::FLOAT_4, .offset = 32, .description = "column 2"},
+    GpuRecordField{.name = "view_projection_3", .type = GpuFieldType::FLOAT_4, .offset = 48, .description = "column 3"},
+    GpuRecordField{.name = "previous_view_projection_0", .type = GpuFieldType::FLOAT_4, .offset = 64, .description = "last frame's column 0"},
+    GpuRecordField{.name = "previous_view_projection_1", .type = GpuFieldType::FLOAT_4, .offset = 80, .description = "column 1"},
+    GpuRecordField{.name = "previous_view_projection_2", .type = GpuFieldType::FLOAT_4, .offset = 96, .description = "column 2"},
+    GpuRecordField{.name = "previous_view_projection_3", .type = GpuFieldType::FLOAT_4, .offset = 112, .description = "column 3"},
+    GpuRecordField{.name = "inverse_view_projection_0", .type = GpuFieldType::FLOAT_4, .offset = 128, .description = "inverse column 0"},
+    GpuRecordField{.name = "inverse_view_projection_1", .type = GpuFieldType::FLOAT_4, .offset = 144, .description = "column 1"},
+    GpuRecordField{.name = "inverse_view_projection_2", .type = GpuFieldType::FLOAT_4, .offset = 160, .description = "column 2"},
+    GpuRecordField{.name = "inverse_view_projection_3", .type = GpuFieldType::FLOAT_4, .offset = 176, .description = "column 3"},
+    GpuRecordField{.name = "plane_0", .type = GpuFieldType::FLOAT_4, .offset = 192, .description = "frustum plane 0 (inward normal, w)"},
+    GpuRecordField{.name = "plane_1", .type = GpuFieldType::FLOAT_4, .offset = 208, .description = "frustum plane 1"},
+    GpuRecordField{.name = "plane_2", .type = GpuFieldType::FLOAT_4, .offset = 224, .description = "frustum plane 2"},
+    GpuRecordField{.name = "plane_3", .type = GpuFieldType::FLOAT_4, .offset = 240, .description = "frustum plane 3"},
+    GpuRecordField{.name = "plane_4", .type = GpuFieldType::FLOAT_4, .offset = 256, .description = "frustum plane 4"},
+    GpuRecordField{.name = "plane_5", .type = GpuFieldType::FLOAT_4, .offset = 272, .description = "frustum plane 5"},
+    GpuRecordField{.name = "camera_position", .type = GpuFieldType::FLOAT_3, .offset = 288, .description = "camera position"},
+    GpuRecordField{.name = "near_plane", .type = GpuFieldType::FLOAT, .offset = 300, .description = "near plane distance"},
+    GpuRecordField{.name = "camera_forward", .type = GpuFieldType::FLOAT_3, .offset = 304, .description = "unit viewing direction"},
+    GpuRecordField{.name = "cluster_scale", .type = GpuFieldType::FLOAT, .offset = 316, .description = "slices per unit of log(depth)"},
+    GpuRecordField{.name = "width", .offset = 320, .description = "image width"},
+    GpuRecordField{.name = "height", .offset = 324, .description = "image height"},
+    GpuRecordField{.name = "hierarchical_depth_levels", .offset = 328, .description = "levels of the hierarchical depth"},
+    GpuRecordField{.name = "debug_view", .offset = 332, .description = "DebugView"},
+    GpuRecordField{.name = "ambient", .type = GpuFieldType::FLOAT_3, .offset = 336, .description = "uniform ambient radiance"},
+    GpuRecordField{.name = "exposure", .type = GpuFieldType::FLOAT, .offset = 348, .description = "exposure"},
+    GpuRecordField{.name = "background", .type = GpuFieldType::FLOAT_3, .offset = 352, .description = "background radiance"},
+    GpuRecordField{.name = "frame", .offset = 364, .description = "frame, low 32 bits"},
+    GpuRecordField{.name = "flags", .offset = 368, .description = "GPU_VIEW_* bits"},
+    GpuRecordField{.name = "culling", .offset = 372, .description = "CullingMode"},
+    GpuRecordField{.name = "instance_slots", .offset = 376, .description = "instance slots in use"},
+    GpuRecordField{.name = "light_slots", .offset = 380, .description = "light slots in use"},
+    GpuRecordField{.name = "cluster_near", .type = GpuFieldType::FLOAT, .offset = 384, .description = "first slice's near depth"},
+    GpuRecordField{.name = "cluster_far", .type = GpuFieldType::FLOAT, .offset = 388, .description = "last slice's far depth"},
+    GpuRecordField{.name = "tile_columns", .offset = 392, .description = "classification tiles across"},
+    GpuRecordField{.name = "tile_rows", .offset = 396, .description = "classification tiles down"},
+};
+
+inline constexpr std::array LIGHT_FIELDS{
+    GpuRecordField{.name = "position", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "center"},
+    GpuRecordField{.name = "range", .type = GpuFieldType::FLOAT, .offset = 12, .description = "falloff's end"},
+    GpuRecordField{.name = "direction", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "direction its light travels"},
+    GpuRecordField{.name = "kind", .offset = 28, .shift = 0, .bits = 8, .description = "LightKind"},
+    GpuRecordField{.name = "intensity", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "color × intensity (lux, candela or nits)"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 44, .description = "radius (directional: angular radius)"},
+    GpuRecordField{.name = "spot_scale", .type = GpuFieldType::FLOAT, .offset = 48, .description = "spot falloff scale"},
+    GpuRecordField{.name = "spot_offset", .type = GpuFieldType::FLOAT, .offset = 52, .description = "spot falloff offset"},
+    GpuRecordField{.name = "ies_profile", .offset = 56, .description = "photometric profile slot (NO_IES_PROFILE: none)"},
+    GpuRecordField{.name = "axis", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "tube length, rectangle width, IES 0°"},
+    GpuRecordField{.name = "half_length", .type = GpuFieldType::FLOAT, .offset = 76, .description = "tube half length, rectangle half width"},
+    GpuRecordField{.name = "half_height", .type = GpuFieldType::FLOAT, .offset = 80, .description = "rectangle half height"},
+};
+
+inline constexpr GpuRecordLayout VERTEX{.name = "renderer_vertex", .bytes = sizeof(GpuVertex), .fields = VERTEX_FIELDS, .description = "A vertex of the geometry pool"};
+inline constexpr GpuRecordLayout MESH{.name = "renderer_mesh", .bytes = sizeof(GpuMesh), .fields = MESH_FIELDS, .description = "A mesh's record"};
+inline constexpr GpuRecordLayout TEXTURE_SLOT{.name = "renderer_texture_slot", .bytes = sizeof(GpuTextureSlot), .fields = TEXTURE_SLOT_FIELDS,
+                                              .description = "A material's texture slot"};
+inline constexpr GpuRecordLayout MATERIAL{.name = "renderer_material", .bytes = sizeof(GpuMaterial), .fields = MATERIAL_FIELDS,
+                                          .description = "A material's record (texture slots from GFX_RENDERER_MATERIAL_TEXTURES_WORD)"};
+inline constexpr GpuRecordLayout INSTANCE{.name = "renderer_instance", .bytes = sizeof(GpuInstance), .fields = INSTANCE_FIELDS, .description = "An instance's record"};
+inline constexpr GpuRecordLayout VIEW{.name = "renderer_view", .bytes = sizeof(GpuView), .fields = VIEW_FIELDS, .description = "A view's constants"};
+inline constexpr GpuRecordLayout LIGHT{.name = "renderer_light", .bytes = sizeof(GpuLight), .fields = LIGHT_FIELDS, .description = "A light's record"};
+
+/// @brief Every record, in the order the GLSL declares them.
+inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT};
+
+/// @brief A field's name and the byte offset of the C++ member it mirrors.
+struct MemberOffset
+{
+    std::string_view name{};
+    std::size_t offset = 0;
+};
+
+/// @brief Whether @p layout is consistent and each named field sits at its member's offset.
+template<std::size_t COUNT>
+[[nodiscard]] consteval auto
+mirrors(const GpuRecordLayout& layout,
+        const std::array<MemberOffset, COUNT>& members) -> bool
+{
+    if (!layout.valid() || layout.fields.size() != COUNT)
+    {
+        return false;
+    }
+    for (const MemberOffset& member : members)
+    {
+        if (layout.field(member.name).byte_offset() != member.offset)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Each layout against its C++ structure: a field moved on one side and not the other does not compile.
+static_assert(mirrors(VERTEX, std::array{MemberOffset{"position", offsetof(GpuVertex, position)}, MemberOffset{"normal", offsetof(GpuVertex, normal)},
+                                         MemberOffset{"tangent", offsetof(GpuVertex, tangent)}, MemberOffset{"uv", offsetof(GpuVertex, uv)}}));
+static_assert(mirrors(MESH, std::array{MemberOffset{"first_index", offsetof(GpuMesh, first_index)}, MemberOffset{"index_count", offsetof(GpuMesh, index_count)},
+                                       MemberOffset{"first_vertex", offsetof(GpuMesh, first_vertex)}, MemberOffset{"vertex_count", offsetof(GpuMesh, vertex_count)},
+                                       MemberOffset{"center", offsetof(GpuMesh, center)}, MemberOffset{"radius", offsetof(GpuMesh, radius)},
+                                       MemberOffset{"box_minimum", offsetof(GpuMesh, box_minimum)}, MemberOffset{"box_maximum", offsetof(GpuMesh, box_maximum)}}));
+static_assert(mirrors(TEXTURE_SLOT, std::array{MemberOffset{"image_index", offsetof(GpuTextureSlot, image_index)},
+                                               MemberOffset{"sampler_index", offsetof(GpuTextureSlot, sampler_index)},
+                                               MemberOffset{"transform_u", offsetof(GpuTextureSlot, transform_u)},
+                                               MemberOffset{"transform_v", offsetof(GpuTextureSlot, transform_v)}}));
+static_assert(mirrors(MATERIAL, std::array{MemberOffset{"base_color", offsetof(GpuMaterial, base_color)}, MemberOffset{"emissive", offsetof(GpuMaterial, emissive)},
+                                           MemberOffset{"alpha_cutoff", offsetof(GpuMaterial, alpha_cutoff)}, MemberOffset{"metallic", offsetof(GpuMaterial, metallic)},
+                                           MemberOffset{"roughness", offsetof(GpuMaterial, roughness)}, MemberOffset{"normal_scale", offsetof(GpuMaterial, normal_scale)},
+                                           MemberOffset{"occlusion_strength", offsetof(GpuMaterial, occlusion_strength)},
+                                           MemberOffset{"dielectric_f0", offsetof(GpuMaterial, dielectric_f0)},
+                                           MemberOffset{"dielectric_f90", offsetof(GpuMaterial, dielectric_f90)},
+                                           MemberOffset{"shading_model", offsetof(GpuMaterial, flags)}, MemberOffset{"alpha_mode", offsetof(GpuMaterial, flags) + 1},
+                                           MemberOffset{"double_sided", offsetof(GpuMaterial, flags) + 2}, MemberOffset{"ior", offsetof(GpuMaterial, ior)},
+                                           MemberOffset{"specular_factor", offsetof(GpuMaterial, specular_factor)}}));
+static_assert(mirrors(INSTANCE, std::array{MemberOffset{"model_0", offsetof(GpuInstance, model)}, MemberOffset{"model_1", offsetof(GpuInstance, model) + 16},
+                                           MemberOffset{"model_2", offsetof(GpuInstance, model) + 32},
+                                           MemberOffset{"previous_model_0", offsetof(GpuInstance, previous_model)},
+                                           MemberOffset{"previous_model_1", offsetof(GpuInstance, previous_model) + 16},
+                                           MemberOffset{"previous_model_2", offsetof(GpuInstance, previous_model) + 32}, MemberOffset{"mesh", offsetof(GpuInstance, mesh)},
+                                           MemberOffset{"material", offsetof(GpuInstance, material)}, MemberOffset{"flags", offsetof(GpuInstance, flags)},
+                                           MemberOffset{"maximum_scale", offsetof(GpuInstance, maximum_scale)}}));
+static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offsetof(GpuView, view_projection)},
+                                       MemberOffset{"view_projection_1", offsetof(GpuView, view_projection) + 16},
+                                       MemberOffset{"view_projection_2", offsetof(GpuView, view_projection) + 32},
+                                       MemberOffset{"view_projection_3", offsetof(GpuView, view_projection) + 48},
+                                       MemberOffset{"previous_view_projection_0", offsetof(GpuView, previous_view_projection)},
+                                       MemberOffset{"previous_view_projection_1", offsetof(GpuView, previous_view_projection) + 16},
+                                       MemberOffset{"previous_view_projection_2", offsetof(GpuView, previous_view_projection) + 32},
+                                       MemberOffset{"previous_view_projection_3", offsetof(GpuView, previous_view_projection) + 48},
+                                       MemberOffset{"inverse_view_projection_0", offsetof(GpuView, inverse_view_projection)},
+                                       MemberOffset{"inverse_view_projection_1", offsetof(GpuView, inverse_view_projection) + 16},
+                                       MemberOffset{"inverse_view_projection_2", offsetof(GpuView, inverse_view_projection) + 32},
+                                       MemberOffset{"inverse_view_projection_3", offsetof(GpuView, inverse_view_projection) + 48},
+                                       MemberOffset{"plane_0", offsetof(GpuView, planes)}, MemberOffset{"plane_1", offsetof(GpuView, planes) + 16},
+                                       MemberOffset{"plane_2", offsetof(GpuView, planes) + 32}, MemberOffset{"plane_3", offsetof(GpuView, planes) + 48},
+                                       MemberOffset{"plane_4", offsetof(GpuView, planes) + 64}, MemberOffset{"plane_5", offsetof(GpuView, planes) + 80},
+                                       MemberOffset{"camera_position", offsetof(GpuView, camera_position)}, MemberOffset{"near_plane", offsetof(GpuView, near_plane)},
+                                       MemberOffset{"camera_forward", offsetof(GpuView, camera_forward)}, MemberOffset{"cluster_scale", offsetof(GpuView, cluster_scale)},
+                                       MemberOffset{"width", offsetof(GpuView, width)}, MemberOffset{"height", offsetof(GpuView, height)},
+                                       MemberOffset{"hierarchical_depth_levels", offsetof(GpuView, hierarchical_depth_levels)},
+                                       MemberOffset{"debug_view", offsetof(GpuView, debug_view)}, MemberOffset{"ambient", offsetof(GpuView, ambient)},
+                                       MemberOffset{"exposure", offsetof(GpuView, exposure)}, MemberOffset{"background", offsetof(GpuView, background)},
+                                       MemberOffset{"frame", offsetof(GpuView, frame)}, MemberOffset{"flags", offsetof(GpuView, flags)},
+                                       MemberOffset{"culling", offsetof(GpuView, culling)}, MemberOffset{"instance_slots", offsetof(GpuView, instance_slots)},
+                                       MemberOffset{"light_slots", offsetof(GpuView, light_slots)}, MemberOffset{"cluster_near", offsetof(GpuView, cluster_near)},
+                                       MemberOffset{"cluster_far", offsetof(GpuView, cluster_far)}, MemberOffset{"tile_columns", offsetof(GpuView, tile_columns)},
+                                       MemberOffset{"tile_rows", offsetof(GpuView, tile_rows)}}));
+static_assert(mirrors(LIGHT, std::array{MemberOffset{"position", offsetof(GpuLight, position)}, MemberOffset{"range", offsetof(GpuLight, range)},
+                                        MemberOffset{"direction", offsetof(GpuLight, direction)}, MemberOffset{"kind", offsetof(GpuLight, kind)},
+                                        MemberOffset{"intensity", offsetof(GpuLight, intensity)}, MemberOffset{"radius", offsetof(GpuLight, radius)},
+                                        MemberOffset{"spot_scale", offsetof(GpuLight, spot_scale)}, MemberOffset{"spot_offset", offsetof(GpuLight, spot_offset)},
+                                        MemberOffset{"ies_profile", offsetof(GpuLight, ies_profile)}, MemberOffset{"axis", offsetof(GpuLight, axis)},
+                                        MemberOffset{"half_length", offsetof(GpuLight, half_length)}, MemberOffset{"half_height", offsetof(GpuLight, half_height)}}));
+
+} // namespace records
 
 // ===================================================================================================== packing
 
@@ -197,6 +460,64 @@ unpack_octahedral_normal(std::uint32_t packed) noexcept -> Vector3
         y = unfolded_y;
     }
     return normalized(Vector3{.x = x, .y = y, .z = z});
+}
+
+/// @brief The octahedral coordinates of @p direction (unit length), each in [−1, 1]: the lower hemisphere folded over the diagonals.
+[[nodiscard]] constexpr auto
+octahedral_coordinates(Vector3 direction) noexcept -> Vector2
+{
+    const float sum = (direction.x < 0 ? -direction.x : direction.x) + (direction.y < 0 ? -direction.y : direction.y) +
+                      (direction.z < 0 ? -direction.z : direction.z);
+    float x = sum > 0 ? direction.x / sum : 0.0F;
+    float y = sum > 0 ? direction.y / sum : 0.0F;
+    if (direction.z < 0)
+    {
+        const float folded_x = (1.0F - (y < 0 ? -y : y)) * (x >= 0 ? 1.0F : -1.0F);
+        const float folded_y = (1.0F - (x < 0 ? -x : x)) * (y >= 0 ? 1.0F : -1.0F);
+        x = folded_x;
+        y = folded_y;
+    }
+    return {.x = x, .y = y};
+}
+
+/// @brief @p tangent (unit length) and the bitangent's sign (+1: bitangent = cross(normal, tangent), −1: its opposite) as
+///        GpuVertex::tangent: octahedral, two snorm15 (x in bits 0–14, y in bits 15–29), bit 31 set for −1.
+[[nodiscard]] constexpr auto
+pack_octahedral_tangent(Vector3 tangent,
+                        float sign) noexcept -> std::uint32_t
+{
+    const Vector2 coordinates = octahedral_coordinates(tangent);
+    const auto snorm15 = [](float value) -> std::uint32_t
+    {
+        const float clamped = value < -1.0F ? -1.0F : value > 1.0F ? 1.0F : value;
+        const float scaled = clamped * 16383.0F;
+        const auto rounded = static_cast<std::int32_t>(scaled >= 0 ? scaled + 0.5F : scaled - 0.5F);
+        return static_cast<std::uint32_t>(rounded) & 0x7FFFU;
+    };
+    return snorm15(coordinates.x) | (snorm15(coordinates.y) << 15U) | (sign < 0.0F ? 0x80000000U : 0U);
+}
+
+/// @brief The unit tangent and the bitangent's sign @p packed holds (pack_octahedral_tangent's inverse, up to the snorm15 rounding).
+[[nodiscard]] constexpr auto
+unpack_octahedral_tangent(std::uint32_t packed) noexcept -> std::pair<Vector3, float>
+{
+    const auto snorm15 = [](std::uint32_t bits) -> float
+    {
+        const std::int32_t value = (bits & 0x4000U) != 0 ? static_cast<std::int32_t>(bits) - 0x8000 : static_cast<std::int32_t>(bits);
+        const float scaled = static_cast<float>(value) / 16383.0F;
+        return scaled < -1.0F ? -1.0F : scaled;
+    };
+    float x = snorm15(packed & 0x7FFFU);
+    float y = snorm15((packed >> 15U) & 0x7FFFU);
+    const float z = 1.0F - (x < 0 ? -x : x) - (y < 0 ? -y : y);
+    if (z < 0)
+    {
+        const float unfolded_x = (1.0F - (y < 0 ? -y : y)) * (x >= 0 ? 1.0F : -1.0F);
+        const float unfolded_y = (1.0F - (x < 0 ? -x : x)) * (y >= 0 ? 1.0F : -1.0F);
+        x = unfolded_x;
+        y = unfolded_y;
+    }
+    return {normalized(Vector3{.x = x, .y = y, .z = z}), (packed & 0x80000000U) != 0 ? -1.0F : 1.0F};
 }
 
 /// @brief @p uv as two halves (u in the low half).

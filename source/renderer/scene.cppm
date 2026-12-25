@@ -19,8 +19,10 @@ import std;
 import gfx.core.math;
 import gfx.core.types;
 import gfx.renderer.enums;
+import gfx.interface;
 import gfx.renderer.handles;
-import :records;
+export import gfx.renderer.records;
+import :ies;
 
 export namespace gfx::renderer
 {
@@ -31,6 +33,8 @@ struct MeshVertex
     Vector3 position{};          ///< Position in the mesh's space.
     Vector3 normal{.y = 1.0F};   ///< Unit normal.
     Vector2 uv{};                ///< Texture coordinates.
+    Vector4 tangent{};           ///< Unit tangent along +u (xyz) and the bitangent's sign (w, ±1: bitangent = w × cross(normal, tangent),
+                                 ///< along +v); all zero on every vertex: generated from the positions and texture coordinates.
 };
 
 /// @brief Describes a mesh: triangles indexing vertices.
@@ -41,14 +45,65 @@ struct MeshDescription
     std::string_view debug_name = "mesh";      ///< Named in errors.
 };
 
-/// @brief Describes a material (R4: the values R5's physically based shading reads; the preview shading uses base color and
-///        emission).
+/// @brief A texture coordinates' transform (KHR_texture_transform): scaled, rotated counter-clockwise (as seen with v down), then
+///        offset — uv' = offset + rotation(rotation) × (scale × uv).
+struct TextureTransform
+{
+    Vector2 offset{};                         ///< Added last.
+    float rotation = 0.0F;                    ///< Radians.
+    Vector2 scale{.x = 1.0F, .y = 1.0F};      ///< Applied first.
+};
+
+/// @brief A material's texture: an image and a sampler by their bindless indices (the application owns both), and the transform
+///        of the texture coordinates. Base color and emissive images must have an sRGB format (the sampler decodes them), the
+///        others a linear one.
+struct MaterialTexture
+{
+    SampledImageIndex image{};        ///< The image's view (invalid: no texture).
+    SamplerIndex sampler{};           ///< The sampler.
+    TextureTransform transform{};     ///< The texture coordinates' transform.
+};
+
+/// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit and
+///        KHR_texture_transform; the other extensions arrive with R12's extended materials).
 struct MaterialDescription
 {
+    ShadingModel shading_model = ShadingModel::STANDARD;            ///< STANDARD or UNLIT.
     Vector4 base_color{.x = 1.0F, .y = 1.0F, .z = 1.0F, .w = 1.0F}; ///< Linear base color and opacity.
-    Vector3 emissive{};                                              ///< Emitted radiance (linear).
+    Vector3 emissive{};                                              ///< Emitted radiance factor (linear).
+    float emissive_strength = 1.0F;                                  ///< Multiplies emissive (KHR_materials_emissive_strength).
     float metallic = 0.0F;                                           ///< Metalness in [0, 1].
     float roughness = 0.5F;                                          ///< Perceptual roughness in [0, 1].
+    float normal_scale = 1.0F;                                       ///< Scales the normal map's X and Y.
+    float occlusion_strength = 1.0F;                                 ///< Blends the occlusion map in, in [0, 1].
+    AlphaMode alpha_mode = AlphaMode::SOLID;                         ///< SOLID or MASK (BLEND: R12).
+    float alpha_cutoff = 0.5F;                                       ///< MASK's threshold.
+    bool double_sided = false;                                       ///< Drawn from both sides (back faces lit with the normal flipped).
+    float ior = 1.5F;                                                ///< Index of refraction, at least 1 (KHR_materials_ior).
+    float specular_factor = 1.0F;                                    ///< KHR_materials_specular's factor, in [0, 1].
+    Vector3 specular_color{.x = 1.0F, .y = 1.0F, .z = 1.0F};         ///< KHR_materials_specular's color.
+    std::array<MaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{};  ///< By TextureSlot.
+};
+
+/// @brief Describes a light in physical units (render-design.md A26).
+struct LightDescription
+{
+    LightKind kind = LightKind::POINT;               ///< What it is.
+    WorldPoint position{};                           ///< Its center (directional lights: unused).
+    Vector3 direction{.y = -1.0F};                   ///< The direction its light travels: the spot's axis, area lights' facing side,
+                                                     ///< the photometric profile's nadir, the sun's rays (normalized by the scene).
+    Vector3 axis{.x = 1.0F};                         ///< Tube length, rectangle width, the profile's horizontal 0° (made perpendicular
+                                                     ///< to the direction for rectangles, disks and profiles).
+    Vector3 color{.x = 1.0F, .y = 1.0F, .z = 1.0F};  ///< Linear color (multiplies the intensity).
+    float intensity = 1.0F;                          ///< Lux (directional), candela (point, spot: lumens / 4π), nits (area lights).
+    float range = 0.0F;                              ///< Distance at which its light reaches 0 (0: where its peak falls to RENDERER_LIGHT_CUTOFF lux).
+    float radius = 0.0F;                             ///< Sphere radius (point, spot), tube or disk radius; directional: angular radius (radians).
+    float inner_cone_angle = 0.0F;                   ///< Spot: half-angle of full intensity (radians).
+    float outer_cone_angle = 0.785398F;              ///< Spot: half-angle where its light ends (radians, above the inner one, at most π/2).
+    float length = 0.0F;                             ///< Tube length.
+    float width = 0.0F;                              ///< Rectangle width (along the axis).
+    float height = 0.0F;                             ///< Rectangle height.
+    IesProfileHandle ies_profile{};                  ///< Point and spot lights: the profile shaping its intensity (its peak = intensity).
 };
 
 /// @brief Describes an instance: a mesh drawn with a material.
@@ -66,6 +121,8 @@ struct SceneDescription
     std::uint32_t maximum_instances = DEFAULT_MAXIMUM_INSTANCES; ///< Instances at once.
     std::uint32_t maximum_meshes = DEFAULT_MAXIMUM_MESHES;       ///< Meshes at once.
     std::uint32_t maximum_materials = DEFAULT_MAXIMUM_MATERIALS; ///< Materials at once.
+    std::uint32_t maximum_lights = DEFAULT_MAXIMUM_LIGHTS;       ///< Lights at once.
+    std::uint32_t maximum_ies_profiles = DEFAULT_MAXIMUM_IES_PROFILES; ///< Photometric profiles at once.
     std::uint32_t maximum_vertices = DEFAULT_MAXIMUM_VERTICES;   ///< Vertices of every mesh together.
     std::uint32_t maximum_indices = DEFAULT_MAXIMUM_INDICES;     ///< Indices of every mesh together.
 };
@@ -87,15 +144,18 @@ struct SceneStatistics
     std::uint32_t materials = 0;        ///< Live materials.
     std::uint32_t instances = 0;        ///< Live instances.
     std::uint32_t instance_slots = 0;   ///< Instance slots in use (the high-water mark the culling covers).
+    std::uint32_t lights = 0;           ///< Live lights.
+    std::uint32_t light_slots = 0;      ///< Light slots in use (the high-water mark the light culling covers).
+    std::uint32_t ies_profiles = 0;     ///< Live photometric profiles.
     std::uint32_t vertices = 0;         ///< Vertices of the live meshes.
     std::uint32_t indices = 0;          ///< Indices of the live meshes.
     std::uint32_t dirty_records = 0;    ///< Records waiting to be uploaded.
 };
 
-/// @brief A copy of a frame's geometry upload: elements of the vertex or index buffer from the staging buffer.
+/// @brief A copy of a frame's geometry upload: elements of the vertex or index pool, or profile tables, from the staging buffer.
 struct GeometryCopy
 {
-    bool indices = false;               ///< Into the index buffer (else the vertex buffer).
+    GeometryTarget target = GeometryTarget::VERTICES; ///< Where it goes.
     std::uint64_t staging_offset = 0;   ///< First byte in the staging buffer.
     std::uint64_t destination_offset = 0; ///< First byte in the destination buffer.
     std::uint64_t size = 0;             ///< Bytes.
@@ -110,10 +170,12 @@ struct RecordUploads
     std::uint32_t material_count = 0;   ///< Material entries.
     std::uint32_t instance_word = 0;    ///< First word of the instance table.
     std::uint32_t instance_count = 0;   ///< Instance entries.
+    std::uint32_t light_word = 0;       ///< First word of the light table.
+    std::uint32_t light_count = 0;      ///< Light entries.
     std::uint64_t bytes = 0;            ///< Bytes written.
 };
 
-/// @brief Meshes, materials and instances (see the module's documentation).
+/// @brief Meshes, materials, instances, lights and photometric profiles (see the module's documentation).
 class Scene : private HandleIssuer
 {
 public:
@@ -169,6 +231,35 @@ public:
     /// @brief Removes an instance.
     void remove_instance(InstanceHandle instance);
 
+    /// @brief Adds a photometric profile (its table is uploaded over the next frames; lights using it meanwhile shine without it).
+    /// @throws InvalidUsageError when the profile table is full or the profile is empty.
+    auto add_ies_profile(const IesProfile& profile) -> IesProfileHandle;
+
+    /// @brief Removes a photometric profile. @throws InvalidUsageError while lights use it.
+    void remove_ies_profile(IesProfileHandle profile);
+
+    /// @brief Adds a light. @throws InvalidUsageError for values out of their range (see LightDescription) or a full light table.
+    auto add_light(const LightDescription& description) -> LightHandle;
+
+    /// @brief Changes a light (from the next frame).
+    void update_light(LightHandle light,
+                      const LightDescription& description);
+
+    /// @brief Removes a light.
+    void remove_light(LightHandle light);
+
+    /// @brief A light's description.
+    [[nodiscard]] auto light(LightHandle light) const -> const LightDescription&;
+
+    /// @brief Whether @p light names a live light.
+    [[nodiscard]] auto contains(LightHandle light) const noexcept -> bool;
+
+    /// @brief The slot of @p light in the GPU's light records (the clusters list it).
+    [[nodiscard]] auto slot(LightHandle light) const -> std::uint32_t;
+
+    /// @brief The slot of @p profile in the GPU's profile tables.
+    [[nodiscard]] auto slot(IesProfileHandle profile) const -> std::uint32_t;
+
     /// @brief Whether @p instance names a live instance.
     [[nodiscard]] auto contains(InstanceHandle instance) const noexcept -> bool;
 
@@ -201,16 +292,19 @@ public:
     /// @brief Instance slots in use: the culling covers slots [0, instance_slots()).
     [[nodiscard]] auto instance_slots() const noexcept -> std::uint32_t;
 
-    /// @brief Marks every live instance to be uploaded again (the frame's origin moved).
-    void mark_instances_dirty() noexcept;
+    /// @brief Light slots in use: the light culling covers slots [0, light_slots()).
+    [[nodiscard]] auto light_slots() const noexcept -> std::uint32_t;
+
+    /// @brief Marks every live instance and light to be uploaded again (the frame's origin moved).
+    void mark_placed_dirty() noexcept;
 
     /// @brief Plans this frame's geometry upload: copies of up to @p staging.size() bytes, written into @p staging, appended to
     ///        @p copies. A mesh whose geometry is planned whole gets its record uploaded (drawn) in the same frame.
     void plan_geometry(std::span<std::byte> staging,
                        std::vector<GeometryCopy>& copies);
 
-    /// @brief Writes this frame's record uploads into @p destination (mesh, material, then instance tables, up to its size;
-    ///        what does not fit stays for the next frame), instances relative to @p origin. Allocates nothing.
+    /// @brief Writes this frame's record uploads into @p destination (mesh, material, instance, then light tables, up to its
+    ///        size; what does not fit stays for the next frame), instances and lights relative to @p origin. Allocates nothing.
     auto write_records(std::span<std::byte> destination,
                        const WorldPoint& origin) -> RecordUploads;
 
@@ -220,6 +314,20 @@ public:
 
     /// @brief The GPU record of @p mesh.
     [[nodiscard]] auto mesh_record(MeshHandle mesh) const -> GpuMesh;
+
+    /// @brief The GPU record of @p material.
+    [[nodiscard]] auto material_record(MaterialHandle material) const -> GpuMaterial;
+
+    /// @brief The GPU record of @p light relative to @p origin as this frame uploads it.
+    [[nodiscard]] auto light_record(LightHandle light,
+                                    const WorldPoint& origin) const -> GpuLight;
+
+    /// @brief The vertices of @p mesh as uploaded (tangents generated if they were), while its geometry waits for its upload;
+    ///        empty once uploaded.
+    [[nodiscard]] auto pending_vertices(MeshHandle mesh) const -> std::span<const GpuVertex>;
+
+    /// @brief The table of @p profile as uploaded (IesProfile::resampled()).
+    [[nodiscard]] auto ies_table(IesProfileHandle profile) const -> std::span<const float>;
 
 private:
     struct State;

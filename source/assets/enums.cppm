@@ -398,14 +398,44 @@ enum class MaterialAlphaMode : std::uint8_t
     BLEND = 2, ///< Alpha blended.
 };
 
-/// @brief A material's texture slots (metallic-roughness PBR, as glTF). The values are stored in cooked materials.
+/// @brief A material's texture slots (metallic-roughness PBR and glTF's KHR_materials_* extensions). The values are stored in
+///        cooked materials (version 1 holds the first five).
 enum class MaterialTexture : std::uint8_t
 {
-    BASE_COLOR = 0,         ///< sRGB color and alpha.
-    METALLIC_ROUGHNESS = 1, ///< Roughness in green, metallic in blue (linear).
-    NORMAL = 2,             ///< Tangent-space normals (linear).
-    OCCLUSION = 3,          ///< Ambient occlusion in red (linear).
-    EMISSIVE = 4,           ///< sRGB emitted color.
+    BASE_COLOR = 0,             ///< sRGB color and alpha.
+    METALLIC_ROUGHNESS = 1,     ///< Roughness in green, metallic in blue (linear).
+    NORMAL = 2,                 ///< Tangent-space normals (linear).
+    OCCLUSION = 3,              ///< Ambient occlusion in red (linear).
+    EMISSIVE = 4,               ///< sRGB emitted color.
+    SPECULAR = 5,               ///< KHR_materials_specular: the factor in alpha (linear).
+    SPECULAR_COLOR = 6,         ///< KHR_materials_specular: sRGB color.
+    CLEARCOAT = 7,              ///< KHR_materials_clearcoat: the factor in red (linear).
+    CLEARCOAT_ROUGHNESS = 8,    ///< KHR_materials_clearcoat: roughness in green (linear).
+    CLEARCOAT_NORMAL = 9,       ///< KHR_materials_clearcoat: the coat's tangent-space normals.
+    SHEEN_COLOR = 10,           ///< KHR_materials_sheen: sRGB color.
+    SHEEN_ROUGHNESS = 11,       ///< KHR_materials_sheen: roughness in alpha (linear).
+    TRANSMISSION = 12,          ///< KHR_materials_transmission: the factor in red (linear).
+    THICKNESS = 13,             ///< KHR_materials_volume: thickness in green (linear).
+    ANISOTROPY = 14,            ///< KHR_materials_anisotropy: direction in red and green, strength in blue (linear).
+    IRIDESCENCE = 15,           ///< KHR_materials_iridescence: the factor in red (linear).
+    IRIDESCENCE_THICKNESS = 16, ///< KHR_materials_iridescence: the film's thickness in green (linear).
+};
+
+/// @brief The glTF material extensions a material uses (its other values are the extensions' defaults). Bitmask; stored in
+///        cooked materials.
+enum class MaterialExtension : std::uint32_t
+{
+    NONE = 0,                    ///< None.
+    IOR = 1U << 0,               ///< KHR_materials_ior.
+    SPECULAR = 1U << 1,          ///< KHR_materials_specular.
+    CLEARCOAT = 1U << 2,         ///< KHR_materials_clearcoat.
+    SHEEN = 1U << 3,             ///< KHR_materials_sheen.
+    TRANSMISSION = 1U << 4,      ///< KHR_materials_transmission.
+    VOLUME = 1U << 5,            ///< KHR_materials_volume.
+    ANISOTROPY = 1U << 6,        ///< KHR_materials_anisotropy.
+    IRIDESCENCE = 1U << 7,       ///< KHR_materials_iridescence.
+    DISPERSION = 1U << 8,        ///< KHR_materials_dispersion.
+    TEXTURE_TRANSFORM = 1U << 9, ///< KHR_texture_transform on one of its textures at least.
 };
 
 /// @brief What a material's flags say. Bitmask; stored in cooked materials.
@@ -585,13 +615,8 @@ enum class WorldCellState : std::uint8_t
     DEACTIVATING, ///< No source wants it within its unload radius: its activators deactivate it, a slice at a time.
 };
 
-/// @brief How shaders read a field of a GPU-visible record (GpuRecordField).
-enum class GpuFieldType : std::uint8_t
-{
-    UINT,    ///< A 32-bit unsigned integer, or some of its bits.
-    FLOAT,   ///< A 32-bit float.
-    FLOAT_3, ///< Three 32-bit floats (a vec3).
-};
+/// @brief How shaders read a field of a GPU-visible record (GpuRecordField): core's (gfx.core.gpu_records).
+using gfx::GpuFieldType;
 
 // =================================================================================================
 // Constants
@@ -784,11 +809,17 @@ inline constexpr std::uint32_t MESH_HEADER_BYTES = 64;
 /// @brief Bytes of a cooked mesh's submesh record.
 inline constexpr std::uint32_t MESH_SUBMESH_BYTES = 16;
 
-/// @brief Bytes of a cooked material (docs/asset-formats.md "Cooked materials").
-inline constexpr std::uint32_t MATERIAL_BYTES = 128;
+/// @brief Bytes of a cooked material of the current version, 2 (docs/asset-formats.md "Cooked materials").
+inline constexpr std::uint32_t MATERIAL_BYTES = 768;
+
+/// @brief Bytes of a cooked material of version 1 (still read).
+inline constexpr std::uint32_t MATERIAL_VERSION_1_BYTES = 128;
 
 /// @brief Texture slots of a material (MaterialTexture's enumerators).
-inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 5;
+inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 17;
+
+/// @brief Texture slots a cooked material of version 1 holds (the metallic-roughness model's).
+inline constexpr std::uint32_t MATERIAL_VERSION_1_TEXTURE_SLOTS = 5;
 
 /// @brief A material texture slot with no texture.
 inline constexpr std::uint32_t NO_MATERIAL_TEXTURE = 0xFFFFFFFFU;
@@ -1728,6 +1759,18 @@ struct EnumerationTraits<assets::MaterialTexture>
         EnumeratorName{assets::MaterialTexture::NORMAL, "NORMAL"},
         EnumeratorName{assets::MaterialTexture::OCCLUSION, "OCCLUSION"},
         EnumeratorName{assets::MaterialTexture::EMISSIVE, "EMISSIVE"},
+        EnumeratorName{assets::MaterialTexture::SPECULAR, "SPECULAR"},
+        EnumeratorName{assets::MaterialTexture::SPECULAR_COLOR, "SPECULAR_COLOR"},
+        EnumeratorName{assets::MaterialTexture::CLEARCOAT, "CLEARCOAT"},
+        EnumeratorName{assets::MaterialTexture::CLEARCOAT_ROUGHNESS, "CLEARCOAT_ROUGHNESS"},
+        EnumeratorName{assets::MaterialTexture::CLEARCOAT_NORMAL, "CLEARCOAT_NORMAL"},
+        EnumeratorName{assets::MaterialTexture::SHEEN_COLOR, "SHEEN_COLOR"},
+        EnumeratorName{assets::MaterialTexture::SHEEN_ROUGHNESS, "SHEEN_ROUGHNESS"},
+        EnumeratorName{assets::MaterialTexture::TRANSMISSION, "TRANSMISSION"},
+        EnumeratorName{assets::MaterialTexture::THICKNESS, "THICKNESS"},
+        EnumeratorName{assets::MaterialTexture::ANISOTROPY, "ANISOTROPY"},
+        EnumeratorName{assets::MaterialTexture::IRIDESCENCE, "IRIDESCENCE"},
+        EnumeratorName{assets::MaterialTexture::IRIDESCENCE_THICKNESS, "IRIDESCENCE_THICKNESS"},
     };
 };
 
@@ -1738,6 +1781,24 @@ struct EnumerationTraits<assets::MaterialFlag>
     static constexpr std::array NAMES{
         EnumeratorName{assets::MaterialFlag::DOUBLE_SIDED, "DOUBLE_SIDED"},
         EnumeratorName{assets::MaterialFlag::UNLIT, "UNLIT"},
+    };
+};
+
+template<>
+struct EnumerationTraits<assets::MaterialExtension>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{assets::MaterialExtension::IOR, "IOR"},
+        EnumeratorName{assets::MaterialExtension::SPECULAR, "SPECULAR"},
+        EnumeratorName{assets::MaterialExtension::CLEARCOAT, "CLEARCOAT"},
+        EnumeratorName{assets::MaterialExtension::SHEEN, "SHEEN"},
+        EnumeratorName{assets::MaterialExtension::TRANSMISSION, "TRANSMISSION"},
+        EnumeratorName{assets::MaterialExtension::VOLUME, "VOLUME"},
+        EnumeratorName{assets::MaterialExtension::ANISOTROPY, "ANISOTROPY"},
+        EnumeratorName{assets::MaterialExtension::IRIDESCENCE, "IRIDESCENCE"},
+        EnumeratorName{assets::MaterialExtension::DISPERSION, "DISPERSION"},
+        EnumeratorName{assets::MaterialExtension::TEXTURE_TRANSFORM, "TEXTURE_TRANSFORM"},
     };
 };
 
@@ -1955,17 +2016,6 @@ struct EnumerationTraits<assets::GeometryChildKind>
     };
 };
 
-template<>
-struct EnumerationTraits<assets::GpuFieldType>
-{
-    static constexpr bool IS_BITMASK = false;
-    static constexpr std::array NAMES{
-        EnumeratorName{assets::GpuFieldType::UINT, "UINT"},
-        EnumeratorName{assets::GpuFieldType::FLOAT, "FLOAT"},
-        EnumeratorName{assets::GpuFieldType::FLOAT_3, "FLOAT_3"},
-    };
-};
-
 } // namespace gfx
 
 namespace gfx::enumeration_verification
@@ -2006,6 +2056,8 @@ static_assert(verify<assets::MeshAttribute>(), "EnumerationTraits<assets::MeshAt
 static_assert(verify<assets::MaterialAlphaMode>(), "EnumerationTraits<assets::MaterialAlphaMode>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MaterialTexture>(), "EnumerationTraits<assets::MaterialTexture>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MaterialFlag>(), "EnumerationTraits<assets::MaterialFlag>::NAMES is out of sync with the enumeration");
+static_assert(verify<assets::MaterialExtension>(), "EnumerationTraits<assets::MaterialExtension>::NAMES is out of sync with the enumeration");
+static_assert(ENUMERATOR_COUNT<assets::MaterialTexture> == assets::MATERIAL_TEXTURE_SLOTS);
 static_assert(verify<assets::TextureContent>(), "EnumerationTraits<assets::TextureContent>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::TextureEncoding>(), "EnumerationTraits<assets::TextureEncoding>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::MipmapFilter>(), "EnumerationTraits<assets::MipmapFilter>::NAMES is out of sync with the enumeration");
@@ -2024,5 +2076,4 @@ static_assert(verify<assets::WorldCellAssetFlag>(), "EnumerationTraits<assets::W
 static_assert(verify<assets::WorldCellState>(), "EnumerationTraits<assets::WorldCellState>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometrySection>(), "EnumerationTraits<assets::GeometrySection>::NAMES is out of sync with the enumeration");
 static_assert(verify<assets::GeometryChildKind>(), "EnumerationTraits<assets::GeometryChildKind>::NAMES is out of sync with the enumeration");
-static_assert(verify<assets::GpuFieldType>(), "EnumerationTraits<assets::GpuFieldType>::NAMES is out of sync with the enumeration");
 } // namespace gfx::enumeration_verification

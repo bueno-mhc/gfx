@@ -15,7 +15,7 @@ export module gfx.renderer:culling;
 import std;
 import gfx.core.math;
 import gfx.renderer.enums;
-import :records;
+export import gfx.renderer.records;
 
 export namespace gfx::renderer
 {

@@ -1,6 +1,6 @@
-// The renderer's GPU scene as the shaders read it: gfx's bindless table (set 0, binding = BindlessResourceKind), the records of
-// gfx.renderer:records word for word, and the decoding of the vertex pool. The #defines are compared with the C++ constants by a
-// test (RendererShaderTest.TheIncludeDefinesTheLibrarysConstants).
+// The renderer's GPU scene as the shaders read it: gfx's bindless table (set 0, binding = BindlessResourceKind), the records and
+// constants of gfx.renderer.records and gfx.renderer.enums (gfx/renderer/records.glsl, written at build time from their C++
+// descriptions), and the decoding of the vertex pool.
 //
 // Define GFX_RENDERER_READ_ONLY before including it in vertex and fragment shaders (they write no buffer).
 #ifndef GFX_RENDERER_SCENE_GLSL
@@ -9,50 +9,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-#define RENDERER_VERTEX_WORDS 5u
-#define RENDERER_MESH_WORDS 16u
-#define RENDERER_MATERIAL_WORDS 16u
-#define RENDERER_INSTANCE_WORDS 32u
-#define RENDERER_VIEW_WORDS 96u
-#define RENDERER_DRAW_WORDS 5u
-#define RENDERER_COUNTER_WORDS 8u
-#define RENDERER_CULLING_WORKGROUP 64u
-#define RENDERER_IMAGE_WORKGROUP 8u
-#define RENDERER_OCCLUSION_TEXELS 2u
-#define RENDERER_DEBUG_DEPTH_LEVEL 3u
-#define RENDERER_NEAR_W 1.0e-5
-
-#define GPU_INSTANCE_LIVE 1u
-#define GPU_INSTANCE_FLAG_SHIFT 8u
-#define GPU_VIEW_HISTORY_VALID 1u
-#define INSTANCE_FLAG_NO_OCCLUSION_CULLING 2u
-
-// RendererCounter
-#define COUNTER_FIRST_PHASE_DRAWS 0u
-#define COUNTER_SECOND_PHASE_DRAWS 1u
-#define COUNTER_TESTED 2u
-#define COUNTER_FRUSTUM_CULLED 3u
-#define COUNTER_OCCLUSION_CULLED 4u
-#define COUNTER_VISIBLE 5u
-
-// DebugView
-#define DEBUG_VIEW_SHADED 0u
-#define DEBUG_VIEW_BASE_COLOR 1u
-#define DEBUG_VIEW_NORMALS 2u
-#define DEBUG_VIEW_DEPTH 3u
-#define DEBUG_VIEW_INSTANCES 4u
-#define DEBUG_VIEW_TRIANGLES 5u
-#define DEBUG_VIEW_BARYCENTRICS 6u
-#define DEBUG_VIEW_CULLING_PHASE 7u
-#define DEBUG_VIEW_HIERARCHICAL_DEPTH 8u
-
-// CullingMode
-#define CULLING_NONE 0u
-#define CULLING_FRUSTUM 1u
-#define CULLING_FRUSTUM_AND_OCCLUSION 2u
-
 layout(set = 0, binding = 0) uniform texture2D gfx_sampled_images[];
 layout(set = 0, binding = 0) uniform utexture2D gfx_sampled_uimages[];
+layout(set = 0, binding = 2) uniform sampler gfx_samplers[];
 
 #ifdef GFX_RENDERER_READ_ONLY
 #define GFX_RENDERER_ACCESS readonly
@@ -69,6 +28,9 @@ layout(set = 0, binding = 3) GFX_RENDERER_ACCESS buffer GfxRendererFloats
     float values[];
 } gfx_renderer_floats[];
 
+#define GFX_RENDERER_WORD(source, word) gfx_renderer_words[nonuniformEXT(source)].words[word]
+#include "gfx/renderer/records.glsl"
+
 uint load_word(uint buffer_index, uint word)
 {
     return gfx_renderer_words[nonuniformEXT(buffer_index)].words[word];
@@ -77,6 +39,11 @@ uint load_word(uint buffer_index, uint word)
 float load_float(uint buffer_index, uint word)
 {
     return gfx_renderer_floats[nonuniformEXT(buffer_index)].values[word];
+}
+
+vec2 load_vector2(uint buffer_index, uint word)
+{
+    return vec2(load_float(buffer_index, word), load_float(buffer_index, word + 1u));
 }
 
 vec3 load_vector3(uint buffer_index, uint word)
@@ -97,50 +64,44 @@ mat4 load_matrix(uint buffer_index, uint word)
 
 // ------------------------------------------------------------------------------------------------------------ records
 
-struct Mesh
+GfxRendererMesh load_mesh(uint buffer_index, uint mesh)
 {
-    uint first_index;
-    uint index_count;
-    uint first_vertex;
-    uint vertex_count;
-    vec3 center;
-    float radius;
-    vec3 box_minimum;
-    vec3 box_maximum;
-};
-
-Mesh load_mesh(uint buffer_index, uint mesh)
-{
-    const uint word = mesh * RENDERER_MESH_WORDS;
-    Mesh record;
-    record.first_index = load_word(buffer_index, word);
-    record.index_count = load_word(buffer_index, word + 1u);
-    record.first_vertex = load_word(buffer_index, word + 2u);
-    record.vertex_count = load_word(buffer_index, word + 3u);
-    record.center = load_vector3(buffer_index, word + 4u);
-    record.radius = load_float(buffer_index, word + 7u);
-    record.box_minimum = load_vector3(buffer_index, word + 8u);
-    record.box_maximum = load_vector3(buffer_index, word + 12u);
-    return record;
+    return gfx_load_renderer_mesh(buffer_index, mesh * GFX_RENDERER_MESH_WORDS);
 }
 
-struct Material
+GfxRendererMaterial load_material(uint buffer_index, uint material)
 {
-    vec4 base_color;
-    vec3 emissive;
-    float metallic;
-    float roughness;
-};
+    return gfx_load_renderer_material(buffer_index, material * GFX_RENDERER_MATERIAL_WORDS);
+}
 
-Material load_material(uint buffer_index, uint material)
+// Texture slot `slot` (TEXTURE_SLOT_*) of material `material`.
+GfxRendererTextureSlot load_texture_slot(uint buffer_index, uint material, uint slot)
 {
-    const uint word = material * RENDERER_MATERIAL_WORDS;
-    Material record;
-    record.base_color = load_vector4(buffer_index, word);
-    record.emissive = load_vector3(buffer_index, word + 4u);
-    record.metallic = load_float(buffer_index, word + 7u);
-    record.roughness = load_float(buffer_index, word + 8u);
-    return record;
+    return gfx_load_renderer_texture_slot(buffer_index, material * GFX_RENDERER_MATERIAL_WORDS + RENDERER_MATERIAL_TEXTURES_WORD +
+                                                            slot * GFX_RENDERER_TEXTURE_SLOT_WORDS);
+}
+
+// The slot's texture coordinates: the transform applied to `uv`.
+vec2 slot_uv(GfxRendererTextureSlot slot, vec2 uv)
+{
+    return vec2(dot(slot.transform_u, vec3(uv, 1.0)), dot(slot.transform_v, vec3(uv, 1.0)));
+}
+
+// The slot's transform applied to a derivative of the texture coordinates (no translation).
+vec2 slot_uv_derivative(GfxRendererTextureSlot slot, vec2 derivative)
+{
+    return vec2(dot(slot.transform_u.xy, derivative), dot(slot.transform_v.xy, derivative));
+}
+
+// The slot's texel at `uv` with the screen derivatives `ddx`, `ddy` (white when the slot is empty).
+vec4 sample_slot(GfxRendererTextureSlot slot, vec2 uv, vec2 ddx, vec2 ddy)
+{
+    if (slot.image_index == NO_TEXTURE)
+    {
+        return vec4(1.0);
+    }
+    return textureGrad(sampler2D(gfx_sampled_images[nonuniformEXT(slot.image_index)], gfx_samplers[nonuniformEXT(slot.sampler_index)]), slot_uv(slot, uv),
+                       slot_uv_derivative(slot, ddx), slot_uv_derivative(slot, ddy));
 }
 
 // An instance's model matrix: three rows of four (rotation × scale, translation last).
@@ -158,6 +119,12 @@ vec3 apply_model(Model model, vec3 point)
                 model.row2.x * point.x + model.row2.y * point.y + model.row2.z * point.z + model.row2.w);
 }
 
+// A direction transformed by the model's linear part (tangents).
+vec3 apply_model_to_vector(Model model, vec3 vector)
+{
+    return vec3(dot(model.row0.xyz, vector), dot(model.row1.xyz, vector), dot(model.row2.xyz, vector));
+}
+
 // Normals transformed by the cofactor matrix of the model's linear part (its inverse transpose times its determinant).
 vec3 apply_model_to_normal(Model model, vec3 normal)
 {
@@ -169,69 +136,50 @@ vec3 apply_model_to_normal(Model model, vec3 normal)
     return cofactor * normal;
 }
 
-struct Instance
+// The determinant's sign of the model's linear part (mirrored instances flip their bitangents).
+float model_handedness(Model model)
 {
-    Model model;
-    Model previous_model;
-    uint mesh;
-    uint material;
-    uint flags;
-    float maximum_scale;
-};
+    return dot(cross(model.row0.xyz, model.row1.xyz), model.row2.xyz) < 0.0 ? -1.0 : 1.0;
+}
 
-Model load_model(uint buffer_index, uint word)
+Model instance_model(GfxRendererInstance instance)
 {
     Model model;
-    model.row0 = load_vector4(buffer_index, word);
-    model.row1 = load_vector4(buffer_index, word + 4u);
-    model.row2 = load_vector4(buffer_index, word + 8u);
+    model.row0 = instance.model_0;
+    model.row1 = instance.model_1;
+    model.row2 = instance.model_2;
     return model;
 }
 
-Instance load_instance(uint buffer_index, uint instance)
+Model load_model(uint buffer_index, uint instance)
 {
-    const uint word = instance * RENDERER_INSTANCE_WORDS;
-    Instance record;
-    record.model = load_model(buffer_index, word);
-    record.previous_model = load_model(buffer_index, word + 12u);
-    record.mesh = load_word(buffer_index, word + 24u);
-    record.material = load_word(buffer_index, word + 25u);
-    record.flags = load_word(buffer_index, word + 26u);
-    record.maximum_scale = load_float(buffer_index, word + 27u);
-    return record;
+    const uint word = instance * GFX_RENDERER_INSTANCE_WORDS;
+    Model model;
+    model.row0 = load_vector4(buffer_index, word + GFX_RENDERER_INSTANCE_MODEL_0_WORD);
+    model.row1 = load_vector4(buffer_index, word + GFX_RENDERER_INSTANCE_MODEL_1_WORD);
+    model.row2 = load_vector4(buffer_index, word + GFX_RENDERER_INSTANCE_MODEL_2_WORD);
+    return model;
 }
 
-// A view's constants (GpuView): word offsets.
-#define VIEW_VIEW_PROJECTION 0u
-#define VIEW_PREVIOUS_VIEW_PROJECTION 16u
-#define VIEW_PLANES 32u
-#define VIEW_CAMERA_POSITION 56u
-#define VIEW_NEAR_PLANE 59u
-#define VIEW_WIDTH 60u
-#define VIEW_HEIGHT 61u
-#define VIEW_DEPTH_LEVELS 62u
-#define VIEW_DEBUG_VIEW 63u
-#define VIEW_LIGHT_DIRECTION 64u
-#define VIEW_LIGHT_INTENSITY 67u
-#define VIEW_LIGHT_COLOR 68u
-#define VIEW_AMBIENT 71u
-#define VIEW_BACKGROUND 72u
-#define VIEW_EXPOSURE 75u
-#define VIEW_FRAME 76u
-#define VIEW_FLAGS 77u
-#define VIEW_CULLING 78u
-#define VIEW_INSTANCE_SLOTS 79u
+GfxRendererInstance load_instance(uint buffer_index, uint instance)
+{
+    return gfx_load_renderer_instance(buffer_index, instance * GFX_RENDERER_INSTANCE_WORDS);
+}
+
+GfxRendererLight load_light(uint buffer_index, uint light)
+{
+    return gfx_load_renderer_light(buffer_index, light * GFX_RENDERER_LIGHT_WORDS);
+}
 
 // ------------------------------------------------------------------------------------------------------------ vertices
 
 vec3 load_position(uint vertices, uint vertex)
 {
-    return load_vector3(vertices, vertex * RENDERER_VERTEX_WORDS);
+    return load_vector3(vertices, vertex * GFX_RENDERER_VERTEX_WORDS + GFX_RENDERER_VERTEX_POSITION_WORD);
 }
 
-vec3 decode_octahedral(uint packed)
+vec3 unfold_octahedral(vec2 value)
 {
-    vec2 value = max(unpackSnorm2x16(packed), vec2(-1.0));
     const float z = 1.0 - abs(value.x) - abs(value.y);
     if (z < 0.0)
     {
@@ -240,15 +188,34 @@ vec3 decode_octahedral(uint packed)
     return normalize(vec3(value, z));
 }
 
+vec3 decode_octahedral(uint packed)
+{
+    return unfold_octahedral(max(unpackSnorm2x16(packed), vec2(-1.0)));
+}
+
+// GpuVertex::tangent: the unit tangent in xyz, the bitangent's sign in w.
+vec4 decode_octahedral_tangent(uint packed)
+{
+    const vec2 value = max(vec2(float(bitfieldExtract(int(packed), 0, 15)), float(bitfieldExtract(int(packed), 15, 15))) / 16383.0, vec2(-1.0));
+    return vec4(unfold_octahedral(value), (packed & 0x80000000u) != 0u ? -1.0 : 1.0);
+}
+
 vec3 load_normal(uint vertices, uint vertex)
 {
-    return decode_octahedral(load_word(vertices, vertex * RENDERER_VERTEX_WORDS + 3u));
+    return decode_octahedral(load_word(vertices, vertex * GFX_RENDERER_VERTEX_WORDS + GFX_RENDERER_VERTEX_NORMAL_WORD));
+}
+
+vec4 load_tangent(uint vertices, uint vertex)
+{
+    return decode_octahedral_tangent(load_word(vertices, vertex * GFX_RENDERER_VERTEX_WORDS + GFX_RENDERER_VERTEX_TANGENT_WORD));
 }
 
 vec2 load_uv(uint vertices, uint vertex)
 {
-    return unpackHalf2x16(load_word(vertices, vertex * RENDERER_VERTEX_WORDS + 4u));
+    return unpackHalf2x16(load_word(vertices, vertex * GFX_RENDERER_VERTEX_WORDS + GFX_RENDERER_VERTEX_UV_WORD));
 }
+
+// ------------------------------------------------------------------------------------------------------------ helpers
 
 // A 32-bit integer hash (lowbias32): the same bits on every GPU.
 uint hash_uint(uint value)
@@ -266,6 +233,13 @@ vec3 hash_color(uint value)
 {
     const uint hashed = hash_uint(value);
     return vec3(float(hashed & 255u), float((hashed >> 8u) & 255u), float((hashed >> 16u) & 255u)) / 255.0 * 0.75 + 0.2;
+}
+
+// The shading model of material `material` of the materials buffer.
+uint material_shading_model(uint materials, uint material)
+{
+    const uint flags = load_word(materials, material * GFX_RENDERER_MATERIAL_WORDS + GFX_RENDERER_MATERIAL_SHADING_MODEL_WORD);
+    return bitfieldExtract(flags, GFX_RENDERER_MATERIAL_SHADING_MODEL_SHIFT, GFX_RENDERER_MATERIAL_SHADING_MODEL_BITS);
 }
 
 #endif

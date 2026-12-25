@@ -147,7 +147,7 @@ TEST(SceneTest, GeometryIsPlannedWithinTheBudgetAndDrawnWhenWhole)
     EXPECT_EQ(pending.vertex_count, 24U);
     EXPECT_FLOAT_EQ(pending.radius, std::sqrt(0.75F));
 
-    // 24 vertices of 20 bytes and 36 indices of 4: 624 bytes, in budgets of 200 bytes (whole elements only).
+    // 24 vertices of 24 bytes and 36 indices of 4: 720 bytes, in budgets of 200 bytes (whole elements only).
     std::vector<std::byte> staging(200);
     std::vector<std::byte> uploaded_vertices(24 * sizeof(GpuVertex));
     std::vector<std::byte> uploaded_indices(36 * 4);
@@ -159,8 +159,10 @@ TEST(SceneTest, GeometryIsPlannedWithinTheBudgetAndDrawnWhenWhole)
         for (const GeometryCopy& copy : copies)
         {
             EXPECT_LE(copy.staging_offset + copy.size, staging.size());
-            std::vector<std::byte>& destination = copy.indices ? uploaded_indices : uploaded_vertices;
-            const std::uint64_t base = copy.indices ? std::uint64_t{pending.first_index} * 4 : std::uint64_t{pending.first_vertex} * sizeof(GpuVertex);
+            ASSERT_NE(copy.target, GeometryTarget::IES_TABLES);
+            const bool indices_copy = copy.target == GeometryTarget::INDICES;
+            std::vector<std::byte>& destination = indices_copy ? uploaded_indices : uploaded_vertices;
+            const std::uint64_t base = indices_copy ? std::uint64_t{pending.first_index} * 4 : std::uint64_t{pending.first_vertex} * sizeof(GpuVertex);
             std::memcpy(destination.data() + (copy.destination_offset - base), staging.data() + copy.staging_offset, copy.size);
         }
         ++frames;

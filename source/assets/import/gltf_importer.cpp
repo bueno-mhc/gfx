@@ -28,7 +28,7 @@ constexpr std::array<MagicBytes, 1> MAGICS{
 constexpr ImporterInformation INFORMATION{
     .identifier = "scene.cgltf",
     .kind = ImportKind::SCENE,
-    .version = Version{.major = 1, .minor = 0, .patch = 0},
+    .version = Version{.major = 1, .minor = 1, .patch = 0}, // 1.1: material extensions and texture transforms
     .library = "cgltf",
     .library_version = "1.15",
     .license = "MIT",
@@ -298,9 +298,24 @@ private:
             {
                 return {};
             }
-            return ImportedMaterialTexture{.image = static_cast<std::uint32_t>(cgltf_image_index(m_data, view.texture->image)),
-                                           .texcoord = static_cast<std::uint32_t>(std::clamp(view.texcoord, 0, 1))};
+            ImportedMaterialTexture texture{.image = static_cast<std::uint32_t>(cgltf_image_index(m_data, view.texture->image)),
+                                            .texcoord = static_cast<std::uint32_t>(std::clamp(view.texcoord, 0, 1))};
+            if (view.has_transform)
+            {
+                // KHR_texture_transform: its own texture coordinates replace the view's.
+                const cgltf_texture_transform& transform = view.transform;
+                texture.transform = {.offset = {transform.offset[0], transform.offset[1]},
+                                     .rotation = transform.rotation,
+                                     .scale = {transform.scale[0], transform.scale[1]}};
+                if (transform.has_texcoord)
+                {
+                    texture.texcoord = static_cast<std::uint32_t>(std::clamp(transform.texcoord, 0, 1));
+                }
+                imported.extensions |= MaterialExtension::TEXTURE_TRANSFORM;
+            }
+            return texture;
         };
+        const auto set = [&](MaterialTexture slot, const cgltf_texture_view& view) { imported.textures[std::to_underlying(slot)] = use(view); };
         if (material.has_pbr_metallic_roughness)
         {
             const cgltf_pbr_metallic_roughness& pbr = material.pbr_metallic_roughness;
@@ -322,6 +337,76 @@ private:
                                                                               : MaterialAlphaMode::SOLID;
         imported.alpha_cutoff = material.alpha_cutoff;
         imported.flags = (material.double_sided ? MaterialFlag::DOUBLE_SIDED : MaterialFlag::NONE) | (material.unlit ? MaterialFlag::UNLIT : MaterialFlag::NONE);
+        // The KHR_materials_* extensions cgltf parses (the specular-glossiness model and diffuse transmission are not read).
+        MaterialExtensionFactors& factors = imported.factors;
+        if (material.has_ior)
+        {
+            imported.extensions |= MaterialExtension::IOR;
+            factors.ior = material.ior.ior;
+        }
+        if (material.has_specular)
+        {
+            imported.extensions |= MaterialExtension::SPECULAR;
+            factors.specular = material.specular.specular_factor;
+            std::ranges::copy(material.specular.specular_color_factor, factors.specular_color.begin());
+            set(MaterialTexture::SPECULAR, material.specular.specular_texture);
+            set(MaterialTexture::SPECULAR_COLOR, material.specular.specular_color_texture);
+        }
+        if (material.has_clearcoat)
+        {
+            imported.extensions |= MaterialExtension::CLEARCOAT;
+            factors.clearcoat = material.clearcoat.clearcoat_factor;
+            factors.clearcoat_roughness = material.clearcoat.clearcoat_roughness_factor;
+            set(MaterialTexture::CLEARCOAT, material.clearcoat.clearcoat_texture);
+            set(MaterialTexture::CLEARCOAT_ROUGHNESS, material.clearcoat.clearcoat_roughness_texture);
+            set(MaterialTexture::CLEARCOAT_NORMAL, material.clearcoat.clearcoat_normal_texture);
+        }
+        if (material.has_sheen)
+        {
+            imported.extensions |= MaterialExtension::SHEEN;
+            std::ranges::copy(material.sheen.sheen_color_factor, factors.sheen_color.begin());
+            factors.sheen_roughness = material.sheen.sheen_roughness_factor;
+            set(MaterialTexture::SHEEN_COLOR, material.sheen.sheen_color_texture);
+            set(MaterialTexture::SHEEN_ROUGHNESS, material.sheen.sheen_roughness_texture);
+        }
+        if (material.has_transmission)
+        {
+            imported.extensions |= MaterialExtension::TRANSMISSION;
+            factors.transmission = material.transmission.transmission_factor;
+            set(MaterialTexture::TRANSMISSION, material.transmission.transmission_texture);
+        }
+        if (material.has_volume)
+        {
+            imported.extensions |= MaterialExtension::VOLUME;
+            factors.thickness = material.volume.thickness_factor;
+            // glTF's default (no attenuation) is +infinity, cgltf's FLT_MAX: stored as 0.
+            const float distance = material.volume.attenuation_distance;
+            factors.attenuation_distance = std::isfinite(distance) && distance < std::numeric_limits<float>::max() ? distance : 0.0F;
+            std::ranges::copy(material.volume.attenuation_color, factors.attenuation_color.begin());
+            set(MaterialTexture::THICKNESS, material.volume.thickness_texture);
+        }
+        if (material.has_anisotropy)
+        {
+            imported.extensions |= MaterialExtension::ANISOTROPY;
+            factors.anisotropy = material.anisotropy.anisotropy_strength;
+            factors.anisotropy_rotation = material.anisotropy.anisotropy_rotation;
+            set(MaterialTexture::ANISOTROPY, material.anisotropy.anisotropy_texture);
+        }
+        if (material.has_iridescence)
+        {
+            imported.extensions |= MaterialExtension::IRIDESCENCE;
+            factors.iridescence = material.iridescence.iridescence_factor;
+            factors.iridescence_ior = material.iridescence.iridescence_ior;
+            factors.iridescence_thickness_minimum = material.iridescence.iridescence_thickness_min;
+            factors.iridescence_thickness_maximum = material.iridescence.iridescence_thickness_max;
+            set(MaterialTexture::IRIDESCENCE, material.iridescence.iridescence_texture);
+            set(MaterialTexture::IRIDESCENCE_THICKNESS, material.iridescence.iridescence_thickness_texture);
+        }
+        if (material.has_dispersion)
+        {
+            imported.extensions |= MaterialExtension::DISPERSION;
+            factors.dispersion = material.dispersion.dispersion;
+        }
         return imported;
     }
 

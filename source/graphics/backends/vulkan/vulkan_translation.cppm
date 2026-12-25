@@ -334,7 +334,10 @@ to_vulkan(ImageCreationOption options) noexcept -> VkImageCreateFlags
     constexpr std::array<BitTranslation<ImageCreationOption, VkImageCreateFlags>, 4> TABLE{{
         {ImageCreationOption::CUBE_COMPATIBLE, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT},
         {ImageCreationOption::MUTABLE_FORMAT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT},
-        {ImageCreationOption::ALIASED, VK_IMAGE_CREATE_ALIAS_BIT},
+        // Placed resources reusing memory at other times need no flag. VK_IMAGE_CREATE_ALIAS_BIT says the opposite: images with it,
+        // identical parameters and the same memory are one image (shared contents and layout), so a render graph's transients
+        // reusing each other's memory would see each other's layouts (validation reported it once two such transients met).
+        {ImageCreationOption::ALIASED, 0},
         {ImageCreationOption::SPARSE_RESIDENCY, VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT},
     }};
     return translate_bits(options, TABLE);

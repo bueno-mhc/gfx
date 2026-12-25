@@ -1,5 +1,7 @@
 /// @file views.cpp
-/// @brief The Renderer: pipelines and the GPU scene's buffers, views, and the passes a frame declares on the render graph.
+/// @brief The Renderer: pipelines and the GPU scene's buffers, views, and the passes a frame declares on the render graph: uploads,
+///        culling into four draw lists, the visibility buffer, the lights' clusters, the resolve into the G-buffer classifying tiles,
+///        one shading dispatch per shading model, the output, the counters.
 module gfx.renderer;
 
 import std;
@@ -38,6 +40,7 @@ struct PreparePush
     std::uint32_t counters{0};
     std::uint32_t bits{0};
     std::uint32_t bit_words{0};
+    std::uint32_t tiles{0};
 };
 
 struct CullPush
@@ -52,6 +55,43 @@ struct CullPush
     std::uint32_t current_bits{0};
     std::uint32_t depth{0};
     std::uint32_t mode{0};
+    std::uint32_t materials{0};
+    std::uint32_t list_capacity{0};
+};
+
+struct LightsPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t lights{0};
+    std::uint32_t clusters{0};
+    std::uint32_t counters{0};
+};
+
+struct DfgPush
+{
+    std::uint32_t table{0};
+};
+
+struct ShadePush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t materials{0};
+    std::uint32_t lights{0};
+    std::uint32_t ies_tables{0};
+    std::uint32_t clusters{0};
+    std::uint32_t tiles{0};
+    std::uint32_t visibility{0};
+    std::uint32_t depth{0};
+    std::uint32_t normal{0};
+    std::uint32_t base_color{0};
+    std::uint32_t emissive{0};
+    std::uint32_t specular{0};
+    std::uint32_t dfg{0};
+    std::uint32_t color{0};
+    std::uint32_t tile_count{0};
 };
 
 struct DepthPyramidPush
@@ -71,6 +111,7 @@ struct VisibilityPush
     std::uint32_t view_word{0};
     std::uint32_t instances{0};
     std::uint32_t vertices{0};
+    std::uint32_t materials{0};
 };
 
 struct ResolvePush
@@ -89,6 +130,11 @@ struct ResolvePush
     std::uint32_t previous_bits{0};
     std::uint32_t depth_pyramid{0};
     std::uint32_t has_depth_pyramid{0};
+    std::uint32_t emissive{0};
+    std::uint32_t specular{0};
+    std::uint32_t tiles{0};
+    std::uint32_t counters{0};
+    std::uint32_t tile_count{0};
 };
 
 struct OutputPush
@@ -106,6 +152,20 @@ constexpr std::uint32_t CULL_FIRST_PHASE = 1;
 constexpr std::uint32_t CULL_SECOND_PHASE = 2;
 constexpr std::uint64_t DRAW_BYTES = std::uint64_t{RENDERER_DRAW_WORDS} * 4;
 constexpr std::uint64_t COUNTER_BYTES = std::uint64_t{RENDERER_COUNTER_WORDS} * 4;
+constexpr std::uint32_t CLUSTER_COUNT = RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES;
+constexpr std::uint64_t CLUSTER_BYTES = std::uint64_t{CLUSTER_COUNT + 1} * RENDERER_CLUSTER_WORDS * 4;
+constexpr std::uint64_t IES_TABLE_BYTES = std::uint64_t{IES_TABLE_VALUES} * 4;
+
+// The classification's tile counters follow the shading models' order.
+static_assert(std::to_underlying(RendererCounter::UNLIT_TILES) - std::to_underlying(RendererCounter::BACKGROUND_TILES) == std::to_underlying(ShadingModel::UNLIT));
+static_assert(std::to_underlying(RendererCounter::STANDARD_TILES) - std::to_underlying(RendererCounter::BACKGROUND_TILES) == std::to_underlying(ShadingModel::STANDARD));
+static_assert(RENDERER_SHADING_MODELS == ENUMERATOR_COUNT<ShadingModel> && RENDERER_SHADING_MODELS * 3 <= RENDERER_TILE_HEADER_WORDS);
+static_assert(RENDERER_CLUSTER_WORDS == RENDERER_CLUSTER_LIGHTS + 1 && IES_TABLE_VALUES == IES_TABLE_VERTICAL * IES_TABLE_HORIZONTAL);
+static_assert(RENDERER_LIST_COUNTERS >= ENUMERATOR_COUNT<RendererCounter> && RENDERER_LIST_COUNTERS + 2 * RENDERER_DRAW_LISTS <= RENDERER_COUNTER_WORDS);
+
+/// The visibility pipelines' order: the draw list index (masked × 2 + double-sided).
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> LIST_NAMES{"renderer: visibility (solid)", "renderer: visibility (solid, double-sided)",
+                                                                        "renderer: visibility (masked)", "renderer: visibility (masked, double-sided)"};
 
 /// Workgroups of @p size covering @p count.
 [[nodiscard]] constexpr auto
@@ -124,6 +184,9 @@ struct FrameInputs
     GraphBuffer meshes{};
     GraphBuffer materials{};
     GraphBuffer instances{};
+    GraphBuffer lights{};
+    GraphBuffer ies_tables{};
+    GraphTexture dfg{};
 };
 
 /// The names of a view's passes and images (kept: the graph copies names, but the strings are made once per view).
@@ -135,7 +198,9 @@ enum class ViewName : std::uint8_t
     DEPTH_PYRAMID_0,
     CULL_SECOND,
     VISIBILITY_SECOND,
+    LIGHTS,
     RESOLVE,
+    SHADE,
     OUTPUT,
     COUNTERS,
     HISTORY,
@@ -175,22 +240,31 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> depth_pyramid{};
     std::unique_ptr<ComputePipeline> resolve{};
     std::unique_ptr<ComputePipeline> output{};
-    std::unique_ptr<GraphicsPipeline> visibility{};
+    std::unique_ptr<ComputePipeline> lights_cull{};
+    std::unique_ptr<ComputePipeline> dfg{};
+    std::array<std::unique_ptr<ComputePipeline>, RENDERER_SHADING_MODELS> shade{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     std::unique_ptr<Buffer> vertices{};
     std::unique_ptr<Buffer> indices{};
     std::unique_ptr<Buffer> meshes{};
     std::unique_ptr<Buffer> materials{};
     std::unique_ptr<Buffer> instances{};
+    std::unique_ptr<Buffer> lights{};
+    std::unique_ptr<Buffer> ies_tables{};
+    std::unique_ptr<Image> dfg_table{};
+    bool dfg_ready{false};
     std::vector<ViewSlot> views{};
     std::vector<std::byte> record_staging{};
     std::vector<std::byte> geometry_staging{};
     std::vector<GeometryCopy> copies{};
     std::vector<BufferCopyRegion> vertex_regions{};
     std::vector<BufferCopyRegion> index_regions{};
+    std::vector<BufferCopyRegion> ies_regions{};
     std::vector<GpuView> view_constants{};
     RecordUploads uploads{};
     std::uint64_t geometry_bytes{0};
     std::uint32_t instance_slots{0};
+    std::uint32_t light_slots{0};
     WorldPoint origin{};
     bool origin_set{false};
     bool buffers_cleared{false};
@@ -238,7 +312,7 @@ struct Renderer::State : private HandleIssuer
         slot.name.assign(slot.description.debug_name);
         static constexpr std::array<std::string_view, std::to_underlying(ViewName::COUNT)> SUFFIXES{
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
-            "resolve", "output", "counters", "visibility bits"};
+            "light clusters", "resolve", "shade", "output", "counters", "visibility bits"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -301,6 +375,7 @@ struct Renderer::State : private HandleIssuer
         GpuView constants{};
         constants.view_projection = matrix_array(view_projection);
         constants.previous_view_projection = matrix_array(camera::view_projection_matrix(previous));
+        constants.inverse_view_projection = matrix_array(inverse(view_projection));
         for (std::size_t plane = 0; plane < 6; ++plane)
         {
             constants.planes[plane * 4 + 0] = frustum.planes[plane].normal.x;
@@ -309,21 +384,30 @@ struct Renderer::State : private HandleIssuer
             constants.planes[plane * 4 + 3] = -frustum.planes[plane].distance;
         }
         constants.camera_position = {current.position.x, current.position.y, current.position.z};
-        constants.near_plane = std::visit([](const auto& projection) { return projection.near_plane; }, view.camera.projection);
+        const float near_plane = std::visit([](const auto& projection) { return projection.near_plane; }, view.camera.projection);
+        constants.near_plane = near_plane;
+        const Vector3 forward = normalized(gfx::rotate(view.camera.orientation, Vector3{.z = -1.0F}));
+        constants.camera_forward = {forward.x, forward.y, forward.z};
+        // Cluster slices: logarithmic in view depth from the near plane (at least 1 cm) to RENDERER_CLUSTER_FAR.
+        const auto cluster_near = static_cast<float>(std::max(static_cast<double>(near_plane), 0.01));
+        const auto cluster_far = static_cast<float>(std::max(RENDERER_CLUSTER_FAR, static_cast<double>(cluster_near) * 2.0));
+        constants.cluster_near = cluster_near;
+        constants.cluster_far = cluster_far;
+        constants.cluster_scale = static_cast<float>(RENDERER_CLUSTER_SLICES / std::log(static_cast<double>(cluster_far) / cluster_near));
         constants.width = view.extent.width;
         constants.height = view.extent.height;
         constants.hierarchical_depth_levels = hierarchical_depth_levels(view.extent.width, view.extent.height);
         constants.debug_view = std::to_underlying(view.debug_view);
-        const Vector3 light = normalized(view.light.direction);
-        constants.light_direction = {light.x, light.y, light.z};
-        constants.light_intensity = view.light.intensity;
-        constants.light_color = {view.light.color.x, view.light.color.y, view.light.color.z};
-        constants.ambient = view.light.ambient;
+        constants.ambient = {view.ambient.x, view.ambient.y, view.ambient.z};
         constants.background = {view.background.x, view.background.y, view.background.z};
         constants.exposure = view.exposure;
         constants.frame = static_cast<std::uint32_t>(frame);
+        constants.flags = std::holds_alternative<camera::OrthographicProjection>(view.camera.projection) ? GPU_VIEW_ORTHOGRAPHIC : 0U;
         constants.culling = std::to_underlying(view.culling);
         constants.instance_slots = instance_slots;
+        constants.light_slots = light_slots;
+        constants.tile_columns = (view.extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
+        constants.tile_rows = (view.extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
         slot.constants = constants;
     }
 
@@ -344,6 +428,31 @@ struct Renderer::State : private HandleIssuer
         inputs.meshes = import(*meshes);
         inputs.materials = import(*materials);
         inputs.instances = import(*instances);
+        inputs.lights = import(*lights);
+        inputs.ies_tables = import(*ies_tables);
+
+        // The DFG table: computed by the first frame, sampled ever after.
+        ImportedTexture table = ImportedTexture::of(*dfg_table);
+        table.initial_state = dfg_ready ? ResourceState::SHADER_SAMPLED_READ : ResourceState::UNDEFINED;
+        table.final_state = ResourceState::SHADER_SAMPLED_READ;
+        inputs.dfg = graph.import_texture(table);
+        if (!dfg_ready)
+        {
+            struct Table
+            {
+                GraphTexture table{};
+            };
+            const Table& computed = graph.add_compute_pass<Table>(
+                "renderer: DFG table", [&](PassBuilder& pass, Table& data) { data.table = pass.write(inputs.dfg, ResourceState::COMPUTE_SHADER_STORAGE_WRITE); },
+                [this](const Table& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(dfg->handle());
+                    recorder.push_constants(DfgPush{.table = context.storage_index(data.table).value()});
+                    recorder.dispatch(groups(RENDERER_DFG_SIZE, RENDERER_IMAGE_WORKGROUP), groups(RENDERER_DFG_SIZE, RENDERER_IMAGE_WORKGROUP));
+                });
+            inputs.dfg = computed.table;
+            dfg_ready = true;
+        }
 
         // The host pass: this frame's view constants, record uploads and geometry staging, copied from what declare() prepared.
         struct FrameData
@@ -395,6 +504,7 @@ struct Renderer::State : private HandleIssuer
                 GraphBuffer meshes{};
                 GraphBuffer materials{};
                 GraphBuffer instances{};
+                GraphBuffer lights{};
             };
             const Clear& cleared = graph.add_transfer_pass<Clear>(
                 "renderer: clear scene records",
@@ -403,10 +513,11 @@ struct Renderer::State : private HandleIssuer
                     data.meshes = pass.write(inputs.meshes, ResourceState::TRANSFER_DESTINATION);
                     data.materials = pass.write(inputs.materials, ResourceState::TRANSFER_DESTINATION);
                     data.instances = pass.write(inputs.instances, ResourceState::TRANSFER_DESTINATION);
+                    data.lights = pass.write(inputs.lights, ResourceState::TRANSFER_DESTINATION);
                 },
                 [](const Clear& data, PassContext& context, TransferRecorder& recorder)
                 {
-                    for (const GraphBuffer buffer : {data.meshes, data.materials, data.instances})
+                    for (const GraphBuffer buffer : {data.meshes, data.materials, data.instances, data.lights})
                     {
                         recorder.fill_buffer(context.buffer(buffer), 0, WHOLE_SIZE, 0);
                     }
@@ -414,6 +525,7 @@ struct Renderer::State : private HandleIssuer
             inputs.meshes = cleared.meshes;
             inputs.materials = cleared.materials;
             inputs.instances = cleared.instances;
+            inputs.lights = cleared.lights;
             buffers_cleared = true;
         }
 
@@ -425,6 +537,7 @@ struct Renderer::State : private HandleIssuer
                 GraphBuffer staging{};
                 GraphBuffer vertices{};
                 GraphBuffer indices{};
+                GraphBuffer ies_tables{};
             };
             const Copy& copied = graph.add_transfer_pass<Copy>(
                 "renderer: geometry upload",
@@ -434,6 +547,7 @@ struct Renderer::State : private HandleIssuer
                     pass.read(data.staging, ResourceState::TRANSFER_SOURCE);
                     data.vertices = vertex_regions.empty() ? inputs.vertices : pass.write(inputs.vertices, ResourceState::TRANSFER_DESTINATION);
                     data.indices = index_regions.empty() ? inputs.indices : pass.write(inputs.indices, ResourceState::TRANSFER_DESTINATION);
+                    data.ies_tables = ies_regions.empty() ? inputs.ies_tables : pass.write(inputs.ies_tables, ResourceState::TRANSFER_DESTINATION);
                 },
                 [this](const Copy& data, PassContext& context, TransferRecorder& recorder)
                 {
@@ -445,9 +559,14 @@ struct Renderer::State : private HandleIssuer
                     {
                         recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.indices), index_regions);
                     }
+                    if (!ies_regions.empty())
+                    {
+                        recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.ies_tables), ies_regions);
+                    }
                 });
             inputs.vertices = copied.vertices;
             inputs.indices = copied.indices;
+            inputs.ies_tables = copied.ies_tables;
         }
 
         // Records: scattered from the upload table into the GPU scene (always declared: a steady topology).
@@ -457,6 +576,7 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer meshes{};
             GraphBuffer materials{};
             GraphBuffer instances{};
+            GraphBuffer lights{};
         };
         const Scatter& scattered = graph.add_compute_pass<Scatter>(
             "renderer: scene records",
@@ -467,6 +587,7 @@ struct Renderer::State : private HandleIssuer
                 data.meshes = pass.read_write(inputs.meshes, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
                 data.materials = pass.read_write(inputs.materials, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
                 data.instances = pass.read_write(inputs.instances, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.lights = pass.read_write(inputs.lights, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Scatter& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -488,10 +609,12 @@ struct Renderer::State : private HandleIssuer
                 dispatch(data.meshes, uploads.mesh_word, uploads.mesh_count, RENDERER_MESH_WORDS);
                 dispatch(data.materials, uploads.material_word, uploads.material_count, RENDERER_MATERIAL_WORDS);
                 dispatch(data.instances, uploads.instance_word, uploads.instance_count, RENDERER_INSTANCE_WORDS);
+                dispatch(data.lights, uploads.light_word, uploads.light_count, RENDERER_LIGHT_WORDS);
             });
         inputs.meshes = scattered.meshes;
         inputs.materials = scattered.materials;
         inputs.instances = scattered.instances;
+        inputs.lights = scattered.lights;
         return inputs;
     }
 
@@ -535,6 +658,7 @@ struct Renderer::State : private HandleIssuer
                 pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 pass.read(inputs.instances, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 pass.read(inputs.meshes, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.materials, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 if (previous_bits.is_valid())
                 {
                     data.previous_bits = previous_bits;
@@ -550,7 +674,7 @@ struct Renderer::State : private HandleIssuer
                     pass.read(pyramid, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                 }
                 data.counters = pass.read_write(counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
-                data.draws = pass.write(pass.create_buffer({.size = std::uint64_t{description.scene.maximum_instances} * DRAW_BYTES,
+                data.draws = pass.write(pass.create_buffer({.size = std::uint64_t{RENDERER_DRAW_LISTS} * description.scene.maximum_instances * DRAW_BYTES,
                                                             .debug_name = "renderer: draws"}),
                                         ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             },
@@ -570,7 +694,9 @@ struct Renderer::State : private HandleIssuer
                                                  .previous_bits = data.previous_bits.is_valid() ? context.storage_index(data.previous_bits).value() : 0U,
                                                  .current_bits = data.current_bits.is_valid() ? context.storage_index(data.current_bits).value() : 0U,
                                                  .depth = data.pyramid.is_valid() ? context.sampled_index(data.pyramid, TextureRange::all()).value() : 0U,
-                                                 .mode = data.mode});
+                                                 .mode = data.mode,
+                                                 .materials = context.storage_index(data.inputs.materials).value(),
+                                                 .list_capacity = description.scene.maximum_instances});
                 recorder.dispatch(groups(instance_slots, RENDERER_CULLING_WORKGROUP));
             });
         return {.draws = made.draws, .counters = made.counters, .bits = made.current_bits};
@@ -588,7 +714,7 @@ struct Renderer::State : private HandleIssuer
                          const FrameInputs& inputs,
                          GraphBuffer draws,
                          GraphBuffer counters,
-                         RendererCounter counter,
+                         std::uint32_t first_counter,
                          std::optional<VisibilityTargets> keep) -> VisibilityTargets
     {
         struct Visibility
@@ -609,7 +735,7 @@ struct Renderer::State : private HandleIssuer
             [&](PassBuilder& pass, Visibility& data)
             {
                 data.inputs = inputs;
-                data.counter = std::to_underlying(counter);
+                data.counter = first_counter;
                 data.view_word = view_word;
                 data.draws = draws;
                 data.counters = counters;
@@ -618,6 +744,7 @@ struct Renderer::State : private HandleIssuer
                 pass.read(inputs.constants, ResourceState::VERTEX_SHADER_STORAGE_READ);
                 pass.read(inputs.instances, ResourceState::VERTEX_SHADER_STORAGE_READ);
                 pass.read(inputs.vertices, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(inputs.materials, ResourceState::SHADER_STORAGE_READ);
                 pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
                 if (keep)
                 {
@@ -639,14 +766,22 @@ struct Renderer::State : private HandleIssuer
                 {
                     return;
                 }
-                commands.bind_pipeline(visibility->handle());
                 commands.bind_index_buffer(context.buffer(data.inputs.indices), 0, IndexType::UNSIGNED_INTEGER_32);
-                commands.push_constants(VisibilityPush{.constants = context.storage_index(data.inputs.constants).value(),
-                                                       .view_word = data.view_word,
-                                                       .instances = context.storage_index(data.inputs.instances).value(),
-                                                       .vertices = context.storage_index(data.inputs.vertices).value()});
-                commands.draw_indexed_indirect_count({.buffer = context.buffer(data.draws), .offset = 0, .draw_count = instance_slots, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
-                                                     {.buffer = context.buffer(data.counters), .offset = std::uint64_t{data.counter} * 4, .maximum_draw_count = instance_slots});
+                const VisibilityPush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                          .view_word = data.view_word,
+                                          .instances = context.storage_index(data.inputs.instances).value(),
+                                          .vertices = context.storage_index(data.inputs.vertices).value(),
+                                          .materials = context.storage_index(data.inputs.materials).value()};
+                // One draw per list (each its pipeline: culled or not, alpha-tested or not), its count from the culling.
+                const std::uint64_t list_bytes = std::uint64_t{description.scene.maximum_instances} * DRAW_BYTES;
+                for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+                {
+                    commands.bind_pipeline(visibility[list]->handle());
+                    commands.push_constants(push);
+                    commands.draw_indexed_indirect_count(
+                        {.buffer = context.buffer(data.draws), .offset = list * list_bytes, .draw_count = instance_slots, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
+                        {.buffer = context.buffer(data.counters), .offset = std::uint64_t{data.counter + list} * 4, .maximum_draw_count = instance_slots});
+                }
             });
         return made.targets;
     }
@@ -725,18 +860,23 @@ struct Renderer::State : private HandleIssuer
         view_constants[view_index] = slot.constants;
         const GraphBuffer previous_bits = history.previous_valid ? history.previous : GraphBuffer{};
 
-        // Prepare: counters (and this frame's bits) cleared.
+        // Prepare: counters, the tiles' dispatches (and this frame's bits) cleared.
         struct Prepare
         {
             GraphBuffer counters{};
             GraphBuffer bits{};
+            GraphBuffer tiles{};
         };
         const std::uint32_t bit_word_count = occlusion ? bit_words() : 0U;
+        const std::uint32_t tile_count = slot.constants.tile_columns * slot.constants.tile_rows;
+        const std::uint64_t tile_bytes = (std::uint64_t{RENDERER_TILE_HEADER_WORDS} + std::uint64_t{RENDERER_SHADING_MODELS} * tile_count) * 4;
         const Prepare& prepared = graph.add_compute_pass<Prepare>(
             slot.names[std::to_underlying(ViewName::PREPARE)],
             [&](PassBuilder& pass, Prepare& data)
             {
                 data.counters = pass.write(pass.create_buffer({.size = COUNTER_BYTES, .debug_name = "renderer: counters"}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                data.tiles = pass.write(pass.create_buffer({.size = tile_bytes, .debug_name = "renderer: tiles"}),
+                                        ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 if (occlusion)
                 {
                     data.bits = pass.write(history.current, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
@@ -747,13 +887,47 @@ struct Renderer::State : private HandleIssuer
                 recorder.bind_pipeline(prepare->handle());
                 recorder.push_constants(PreparePush{.counters = context.storage_index(data.counters).value(),
                                                     .bits = data.bits.is_valid() ? context.storage_index(data.bits).value() : 0U,
-                                                    .bit_words = bit_word_count});
-                recorder.dispatch(groups(std::max(RENDERER_COUNTER_WORDS, bit_word_count), RENDERER_CULLING_WORKGROUP));
+                                                    .bit_words = bit_word_count,
+                                                    .tiles = context.storage_index(data.tiles).value()});
+                recorder.dispatch(groups(std::max({RENDERER_COUNTER_WORDS, bit_word_count, RENDERER_TILE_HEADER_WORDS}), RENDERER_CULLING_WORKGROUP));
+            });
+
+        // The lights' clusters: each froxel lists the lights reaching it, the last list the directional lights.
+        struct Lights
+        {
+            GraphBuffer constants{};
+            GraphBuffer lights{};
+            GraphBuffer clusters{};
+            GraphBuffer counters{};
+            std::uint32_t view_word{0};
+        };
+        const auto view_word = static_cast<std::uint32_t>(view_index * RENDERER_VIEW_WORDS);
+        const Lights& lit = graph.add_compute_pass<Lights>(
+            slot.names[std::to_underlying(ViewName::LIGHTS)],
+            [&](PassBuilder& pass, Lights& data)
+            {
+                data.view_word = view_word;
+                data.constants = inputs.constants;
+                data.lights = inputs.lights;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.lights, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.counters = pass.read_write(prepared.counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.clusters = pass.write(pass.create_buffer({.size = CLUSTER_BYTES, .debug_name = "renderer: clusters"}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this](const Lights& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(lights_cull->handle());
+                recorder.push_constants(LightsPush{.constants = context.storage_index(data.constants).value(),
+                                                   .view_word = data.view_word,
+                                                   .lights = context.storage_index(data.lights).value(),
+                                                   .clusters = context.storage_index(data.clusters).value(),
+                                                   .counters = context.storage_index(data.counters).value()});
+                recorder.dispatch(CLUSTER_COUNT + 1);
             });
 
         // First phase (or the single pass), its draws.
-        const CullResult first = cull_pass(graph, slot, inputs, occlusion ? CULL_FIRST_PHASE : CULL_SINGLE, prepared.counters, previous_bits, {}, {});
-        VisibilityTargets targets = visibility_pass(graph, slot, inputs, first.draws, first.counters, RendererCounter::FIRST_PHASE_DRAWS, std::nullopt);
+        const CullResult first = cull_pass(graph, slot, inputs, occlusion ? CULL_FIRST_PHASE : CULL_SINGLE, lit.counters, previous_bits, {}, {});
+        VisibilityTargets targets = visibility_pass(graph, slot, inputs, first.draws, first.counters, RENDERER_LIST_COUNTERS, std::nullopt);
         GraphBuffer counters = first.counters;
         GraphBuffer current_bits{};
         GraphTexture pyramid{};
@@ -762,33 +936,39 @@ struct Renderer::State : private HandleIssuer
             // The hierarchical depth of what the first phase drew; the second phase tests every instance against it.
             pyramid = depth_pyramid_passes(graph, slot, targets.depth);
             const CullResult second = cull_pass(graph, slot, inputs, CULL_SECOND_PHASE, counters, previous_bits, prepared.bits, pyramid);
-            targets = visibility_pass(graph, slot, inputs, second.draws, second.counters, RendererCounter::SECOND_PHASE_DRAWS, targets);
+            targets = visibility_pass(graph, slot, inputs, second.draws, second.counters, RENDERER_LIST_COUNTERS + RENDERER_DRAW_LISTS, targets);
             counters = second.counters;
             current_bits = second.bits;
         }
 
-        // Resolve: the thin G-buffer and the color (or debug view).
+        // Resolve: the G-buffer, the tiles of each shading model, and the debug views made of the G-buffer.
         struct Resolve
         {
             FrameInputs inputs{};
             GraphTexture visibility{};
             GraphTexture pyramid{};
             GraphBuffer previous_bits{};
+            GraphBuffer tiles{};
+            GraphBuffer counters{};
             GraphTexture color{};
             GraphTexture normal{};
             GraphTexture base_color{};
+            GraphTexture emissive{};
+            GraphTexture specular{};
             std::uint32_t view_word{0};
             std::uint32_t width{0};
             std::uint32_t height{0};
+            std::uint32_t tile_count{0};
         };
         const Resolve& resolved = graph.add_compute_pass<Resolve>(
             slot.names[std::to_underlying(ViewName::RESOLVE)],
             [&](PassBuilder& pass, Resolve& data)
             {
                 data.inputs = inputs;
-                data.view_word = static_cast<std::uint32_t>(view_index * RENDERER_VIEW_WORDS);
+                data.view_word = view_word;
                 data.width = extent.width;
                 data.height = extent.height;
+                data.tile_count = tile_count;
                 data.visibility = targets.visibility;
                 pass.read(targets.visibility, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.meshes, inputs.materials, inputs.vertices, inputs.indices})
@@ -805,12 +985,15 @@ struct Renderer::State : private HandleIssuer
                     data.pyramid = pyramid;
                     pass.read(pyramid, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                 }
-                data.color = pass.write(pass.create_texture({.format = RENDERER_COLOR_FORMAT, .size = size, .debug_name = "renderer: color"}),
-                                        ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
-                data.normal = pass.write(pass.create_texture({.format = RENDERER_NORMAL_FORMAT, .size = size, .debug_name = "renderer: normal"}),
-                                         ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
-                data.base_color = pass.write(pass.create_texture({.format = RENDERER_BASE_COLOR_FORMAT, .size = size, .debug_name = "renderer: base color"}),
-                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                data.tiles = pass.read_write(prepared.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.counters = pass.read_write(counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                const auto target = [&](Format format, std::string_view name)
+                { return pass.write(pass.create_texture({.format = format, .size = size, .debug_name = name}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE); };
+                data.color = target(RENDERER_COLOR_FORMAT, "renderer: color");
+                data.normal = target(RENDERER_NORMAL_FORMAT, "renderer: normal");
+                data.base_color = target(RENDERER_BASE_COLOR_FORMAT, "renderer: base color");
+                data.emissive = target(RENDERER_EMISSIVE_FORMAT, "renderer: emissive");
+                data.specular = target(RENDERER_SPECULAR_FORMAT, "renderer: specular");
             },
             [this](const Resolve& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -828,8 +1011,85 @@ struct Renderer::State : private HandleIssuer
                                                     .base_color = context.storage_index(data.base_color).value(),
                                                     .previous_bits = data.previous_bits.is_valid() ? context.storage_index(data.previous_bits).value() : 0U,
                                                     .depth_pyramid = data.pyramid.is_valid() ? context.sampled_index(data.pyramid, TextureRange::all()).value() : 0U,
-                                                    .has_depth_pyramid = data.pyramid.is_valid() ? 1U : 0U});
+                                                    .has_depth_pyramid = data.pyramid.is_valid() ? 1U : 0U,
+                                                    .emissive = context.storage_index(data.emissive).value(),
+                                                    .specular = context.storage_index(data.specular).value(),
+                                                    .tiles = context.storage_index(data.tiles).value(),
+                                                    .counters = context.storage_index(data.counters).value(),
+                                                    .tile_count = data.tile_count});
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
+            });
+
+        // Shade: one indirect dispatch per shading model over its tiles (background, unlit, metallic-roughness).
+        struct Shade
+        {
+            FrameInputs inputs{};
+            GraphBuffer clusters{};
+            GraphBuffer tiles{};
+            GraphTexture visibility{};
+            GraphTexture depth{};
+            GraphTexture normal{};
+            GraphTexture base_color{};
+            GraphTexture emissive{};
+            GraphTexture specular{};
+            GraphTexture color{};
+            std::uint32_t view_word{0};
+            std::uint32_t tile_count{0};
+        };
+        const Shade& shaded = graph.add_compute_pass<Shade>(
+            slot.names[std::to_underlying(ViewName::SHADE)],
+            [&](PassBuilder& pass, Shade& data)
+            {
+                data.inputs = inputs;
+                data.view_word = view_word;
+                data.tile_count = tile_count;
+                for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.materials, inputs.lights, inputs.ies_tables})
+                {
+                    pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                data.clusters = lit.clusters;
+                pass.read(lit.clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.tiles = resolved.tiles;
+                pass.read(resolved.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(resolved.tiles, ResourceState::INDIRECT_ARGUMENT);
+                data.visibility = targets.visibility;
+                data.depth = targets.depth;
+                data.normal = resolved.normal;
+                data.base_color = resolved.base_color;
+                data.emissive = resolved.emissive;
+                data.specular = resolved.specular;
+                for (const GraphTexture texture : {targets.visibility, targets.depth, resolved.normal, resolved.base_color, resolved.emissive, resolved.specular})
+                {
+                    pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
+                pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                data.color = pass.read_write(resolved.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            },
+            [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                const ShadePush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                     .view_word = data.view_word,
+                                     .instances = context.storage_index(data.inputs.instances).value(),
+                                     .materials = context.storage_index(data.inputs.materials).value(),
+                                     .lights = context.storage_index(data.inputs.lights).value(),
+                                     .ies_tables = context.storage_index(data.inputs.ies_tables).value(),
+                                     .clusters = context.storage_index(data.clusters).value(),
+                                     .tiles = context.storage_index(data.tiles).value(),
+                                     .visibility = context.sampled_index(data.visibility).value(),
+                                     .depth = context.sampled_index(data.depth).value(),
+                                     .normal = context.sampled_index(data.normal).value(),
+                                     .base_color = context.sampled_index(data.base_color).value(),
+                                     .emissive = context.sampled_index(data.emissive).value(),
+                                     .specular = context.sampled_index(data.specular).value(),
+                                     .dfg = context.sampled_index(data.inputs.dfg).value(),
+                                     .color = context.storage_index(data.color).value(),
+                                     .tile_count = data.tile_count};
+                for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
+                {
+                    recorder.bind_pipeline(shade[model]->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch_indirect(context.buffer(data.tiles), std::uint64_t{model} * 3 * 4);
+                }
             });
 
         // Output: exposure, tonemapping and sRGB encoding.
@@ -843,8 +1103,8 @@ struct Renderer::State : private HandleIssuer
             slot.names[std::to_underlying(ViewName::OUTPUT)],
             [&](PassBuilder& pass, Output& data)
             {
-                data.color = resolved.color;
-                pass.read(resolved.color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                data.color = shaded.color;
+                pass.read(shaded.color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 data.output = pass.write(pass.create_texture({.format = RENDERER_OUTPUT_FORMAT, .size = size, .debug_name = "renderer: output"}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 data.push = {.width = extent.width,
@@ -878,8 +1138,8 @@ struct Renderer::State : private HandleIssuer
             slot.names[std::to_underlying(ViewName::COUNTERS)],
             [&](PassBuilder& pass, CopyCounters& data)
             {
-                data.counters = counters;
-                pass.read(counters, ResourceState::TRANSFER_SOURCE);
+                data.counters = resolved.counters;
+                pass.read(resolved.counters, ResourceState::TRANSFER_SOURCE);
                 data.readback = pass.write(readback_buffer, ResourceState::TRANSFER_DESTINATION);
             },
             [](const CopyCounters& data, PassContext& context, TransferRecorder& recorder)
@@ -890,13 +1150,18 @@ struct Renderer::State : private HandleIssuer
         slot.readback_frames[readback_index] = graph.frame();
 
         slot.outputs = ViewOutputs{.output = outputted.output,
-                                   .color = resolved.color,
+                                   .color = shaded.color,
                                    .visibility = targets.visibility,
                                    .depth = targets.depth,
                                    .hierarchical_depth = pyramid,
                                    .normal = resolved.normal,
                                    .base_color = resolved.base_color,
-                                   .counters = counters,
+                                   .emissive = resolved.emissive,
+                                   .specular = resolved.specular,
+                                   .tiles = resolved.tiles,
+                                   .clusters = lit.clusters,
+                                   .dfg = inputs.dfg,
+                                   .counters = resolved.counters,
                                    .visibility_bits = current_bits};
         slot.declared = true;
 
@@ -957,15 +1222,35 @@ Renderer::Renderer(Device& device,
     state.depth_pyramid = compute(shaders::renderer_depth_pyramid_comp, "renderer: depth pyramid");
     state.resolve = compute(shaders::renderer_resolve_comp, "renderer: resolve");
     state.output = compute(shaders::renderer_output_comp, "renderer: output");
+    state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
+    state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
+    // The shading pipelines: one per shading model, the model a specialization constant (no divergent branch on it).
+    const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
+    static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
+                                                                                       "renderer: shade (standard)"};
+    for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
+    {
+        const std::array constants{specialization_constant(0, model)};
+        state.shade[model] = device.create_compute_pipeline({.shader = shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
+    }
+    // The visibility pipelines, one per draw list: back faces culled or not, alpha tested or not.
     static constexpr std::array VISIBILITY_FORMATS{RENDERER_VISIBILITY_FORMAT};
-    state.visibility = device.create_graphics_pipeline(
-        {.vertex_shader = module(shaders::renderer_visibility_vert),
-         .fragment_shader = module(shaders::renderer_visibility_frag),
-         .color_formats = VISIBILITY_FORMATS,
-         .depth_format = RENDERER_DEPTH_FORMAT,
-         .state = {.rasterization = {.cull_mode = CullMode::BACK},
-                   .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
-                   .debug_name = "renderer: visibility"}});
+    const ShaderModuleHandle visibility_vertex = module(shaders::renderer_visibility_vert);
+    const ShaderModuleHandle visibility_solid = module(shaders::renderer_visibility_frag);
+    const ShaderModuleHandle visibility_masked = module(shaders::renderer_visibility_masked_frag);
+    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+    {
+        const bool masked = list >= 2;
+        const bool double_sided = (list & 1U) != 0;
+        state.visibility[list] = device.create_graphics_pipeline(
+            {.vertex_shader = visibility_vertex,
+             .fragment_shader = masked ? visibility_masked : visibility_solid,
+             .color_formats = VISIBILITY_FORMATS,
+             .depth_format = RENDERER_DEPTH_FORMAT,
+             .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK},
+                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                       .debug_name = LIST_NAMES[list]}});
+    }
 
     // The GPU scene's buffers.
     const SceneDescription& scene = description.scene;
@@ -979,6 +1264,12 @@ Renderer::Renderer(Device& device,
     state.meshes = buffer(std::uint64_t{scene.maximum_meshes} * sizeof(GpuMesh), RECORDS, "renderer: mesh records");
     state.materials = buffer(std::uint64_t{scene.maximum_materials} * sizeof(GpuMaterial), RECORDS, "renderer: material records");
     state.instances = buffer(std::uint64_t{scene.maximum_instances} * sizeof(GpuInstance), RECORDS, "renderer: instance records");
+    state.lights = buffer(std::uint64_t{scene.maximum_lights} * sizeof(GpuLight), RECORDS, "renderer: light records");
+    state.ies_tables = buffer(std::uint64_t{scene.maximum_ies_profiles} * IES_TABLE_BYTES, RECORDS, "renderer: photometric tables");
+    state.dfg_table = device.create_image({.format = RENDERER_DFG_FORMAT,
+                                           .extent = {.width = RENDERER_DFG_SIZE, .height = RENDERER_DFG_SIZE, .depth = 1},
+                                           .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE,
+                                           .debug_name = "renderer: DFG table"});
 
     // CPU staging, reserved once (steady frames allocate nothing).
     state.views.resize(description.maximum_views);
@@ -988,6 +1279,7 @@ Renderer::Renderer(Device& device,
     state.copies.reserve(256);
     state.vertex_regions.reserve(256);
     state.index_regions.reserve(256);
+    state.ies_regions.reserve(scene.maximum_ies_profiles);
 }
 
 Renderer::~Renderer() = default;
@@ -1085,7 +1377,7 @@ Renderer::declare(RenderGraph& graph)
         {
             if (state.origin_set)
             {
-                state.scene.mark_instances_dirty();
+                state.scene.mark_placed_dirty();
                 ++state.statistics.origin_moves;
             }
             state.origin = origin;
@@ -1097,16 +1389,20 @@ Renderer::declare(RenderGraph& graph)
     state.copies.clear();
     state.vertex_regions.clear();
     state.index_regions.clear();
+    state.ies_regions.clear();
     state.scene.plan_geometry(state.geometry_staging, state.copies);
     state.geometry_bytes = 0;
     for (const GeometryCopy& copy : state.copies)
     {
-        (copy.indices ? state.index_regions : state.vertex_regions)
-            .push_back({.source_offset = copy.staging_offset, .destination_offset = copy.destination_offset, .size = copy.size});
+        std::vector<BufferCopyRegion>& regions = copy.target == GeometryTarget::INDICES   ? state.index_regions
+                                                 : copy.target == GeometryTarget::VERTICES ? state.vertex_regions
+                                                                                           : state.ies_regions;
+        regions.push_back({.source_offset = copy.staging_offset, .destination_offset = copy.destination_offset, .size = copy.size});
         state.geometry_bytes = std::max(state.geometry_bytes, copy.staging_offset + copy.size);
     }
     state.uploads = state.scene.write_records(state.record_staging, state.origin);
     state.instance_slots = state.scene.instance_slots();
+    state.light_slots = state.scene.light_slots();
 
     // The frame's passes, then each view's.
     std::ranges::fill(state.view_constants, GpuView{});
@@ -1127,6 +1423,7 @@ Renderer::declare(RenderGraph& graph)
     state.statistics.mesh_records = state.uploads.mesh_count;
     state.statistics.material_records = state.uploads.material_count;
     state.statistics.instance_records = state.uploads.instance_count;
+    state.statistics.light_records = state.uploads.light_count;
     state.statistics.geometry_bytes = state.geometry_bytes;
     state.statistics.views = declared_views;
 }
@@ -1157,12 +1454,24 @@ Renderer::counters(ViewHandle view,
     readback.invalidate_mapped_range();
     std::array<std::uint32_t, RENDERER_COUNTER_WORDS> words{};
     std::memcpy(words.data(), readback.mapped_memory().data(), sizeof(words));
-    return ViewCounters{.first_phase_draws = words[std::to_underlying(RendererCounter::FIRST_PHASE_DRAWS)],
-                        .second_phase_draws = words[std::to_underlying(RendererCounter::SECOND_PHASE_DRAWS)],
-                        .tested = words[std::to_underlying(RendererCounter::TESTED)],
-                        .frustum_culled = words[std::to_underlying(RendererCounter::FRUSTUM_CULLED)],
-                        .occlusion_culled = words[std::to_underlying(RendererCounter::OCCLUSION_CULLED)],
-                        .visible = words[std::to_underlying(RendererCounter::VISIBLE)]};
+    ViewCounters counters{.first_phase_draws = words[std::to_underlying(RendererCounter::FIRST_PHASE_DRAWS)],
+                          .second_phase_draws = words[std::to_underlying(RendererCounter::SECOND_PHASE_DRAWS)],
+                          .tested = words[std::to_underlying(RendererCounter::TESTED)],
+                          .frustum_culled = words[std::to_underlying(RendererCounter::FRUSTUM_CULLED)],
+                          .occlusion_culled = words[std::to_underlying(RendererCounter::OCCLUSION_CULLED)],
+                          .visible = words[std::to_underlying(RendererCounter::VISIBLE)],
+                          .cluster_lights = words[std::to_underlying(RendererCounter::CLUSTER_LIGHTS)],
+                          .cluster_overflows = words[std::to_underlying(RendererCounter::CLUSTER_OVERFLOWS)]};
+    for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
+    {
+        counters.tiles[model] = words[std::to_underlying(RendererCounter::BACKGROUND_TILES) + model];
+    }
+    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+    {
+        counters.first_phase_lists[list] = words[RENDERER_LIST_COUNTERS + list];
+        counters.second_phase_lists[list] = words[RENDERER_LIST_COUNTERS + RENDERER_DRAW_LISTS + list];
+    }
+    return counters;
 }
 
 auto
@@ -1187,6 +1496,30 @@ auto
 Renderer::device() const noexcept -> Device&
 {
     return m_state->device;
+}
+
+auto
+Renderer::dfg_table() const noexcept -> const Image&
+{
+    return *m_state->dfg_table;
+}
+
+auto
+Renderer::dfg_table_ready() const noexcept -> bool
+{
+    return m_state->dfg_ready;
+}
+
+auto
+Renderer::ies_tables() const noexcept -> const Buffer&
+{
+    return *m_state->ies_tables;
+}
+
+auto
+Renderer::light_records() const noexcept -> const Buffer&
+{
+    return *m_state->lights;
 }
 
 } // namespace gfx::renderer

@@ -1,0 +1,166 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The shading of one shading model (a specialization constant: one pipeline per model, no divergent branch on it), dispatched
+// indirectly over the tiles the resolve classified as using it: each workgroup one tile, each invocation one of its pixels, those of
+// other models left alone. STANDARD: the ambient term (uniform radiance × the surface's directional albedo from the DFG table, times
+// occlusion), every light of the pixel's cluster and every directional light, and the emission. UNLIT: the base color and the
+// emission. BACKGROUND: the view's background. The SHADING_MODEL and LIGHT_COUNT debug views are written here too.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint SHADING_MODEL = 0u;
+
+layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint instances;
+    uint materials;
+    uint lights;
+    uint ies_tables;
+    uint clusters;
+    uint tiles;
+    uint visibility;  // sampled (unsigned)
+    uint depth;       // sampled
+    uint normal;      // sampled
+    uint base_color;  // sampled
+    uint emissive;    // sampled
+    uint specular;    // sampled
+    uint dfg;         // sampled
+    uint color;       // storage rgba16f
+    uint tile_count;
+} push;
+
+#define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
+
+uint view_uint(uint word)
+{
+    return load_word(push.constants, push.view_word + word);
+}
+
+vec3 view_vector3(uint word)
+{
+    return load_vector3(push.constants, push.view_word + word);
+}
+
+// The shading model of pixel `pixel`: background where the visibility buffer holds nothing, else its material's.
+uint pixel_model(uvec2 pixel)
+{
+    const uint instance = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).x;
+    if (instance == 0u)
+    {
+        return SHADING_MODEL_BACKGROUND;
+    }
+    const uint material = load_word(push.instances, (instance - 1u) * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MATERIAL_WORD);
+    return material_shading_model(push.materials, material);
+}
+
+// The pixel's point, from its depth and the inverse view-projection (relative to the frame's origin).
+vec3 pixel_position(uvec2 pixel, uvec2 size)
+{
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(pixel), 0).r;
+    const vec2 device = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    const vec4 point = inverse_view_projection * vec4(device, depth, 1.0);
+    return point.xyz / point.w;
+}
+
+// The word where the cluster list of the pixel at `position` starts.
+uint pixel_cluster(uvec2 pixel, uvec2 size, vec3 position)
+{
+    const vec3 camera = view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+    const vec3 forward = view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD);
+    const float cluster_near = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_CLUSTER_NEAR_WORD);
+    const float cluster_scale = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_CLUSTER_SCALE_WORD);
+    return cluster_index(pixel, size, view_depth(position - camera, forward), cluster_near, cluster_scale) * RENDERER_CLUSTER_WORDS;
+}
+
+// The radiance a metallic-roughness surface reflects and emits toward the camera.
+vec3 shade_standard(uvec2 pixel, uvec2 size)
+{
+    const vec4 normal_roughness = texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0);
+    const vec4 base_metallic = texelFetch(gfx_sampled_images[nonuniformEXT(push.base_color)], ivec2(pixel), 0);
+    const vec4 emissive_occlusion = texelFetch(gfx_sampled_images[nonuniformEXT(push.emissive)], ivec2(pixel), 0);
+    const vec4 specular = texelFetch(gfx_sampled_images[nonuniformEXT(push.specular)], ivec2(pixel), 0);
+    const vec3 position = pixel_position(pixel, size);
+    const vec3 normal = normalize(normal_roughness.xyz);
+    const bool orthographic = (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_ORTHOGRAPHIC) != 0u;
+    const vec3 view = orthographic ? -view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD)
+                                   : normalize(view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD) - position);
+
+    Surface surface;
+    surface.base_color = base_metallic.rgb;
+    surface.metallic = base_metallic.a;
+    surface.roughness = normal_roughness.w;
+    surface.dielectric_f0 = specular.rgb;
+    surface.dielectric_f90 = specular.a;
+    const float n_dot_v = max(dot(normal, view), RENDERER_MINIMUM_COSINE);
+    const Lobes lobes = surface_lobes(surface, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v);
+
+    // Ambient (uniform radiance from every direction: the directional albedo), occluded.
+    vec3 radiance = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (lobes.diffuse_color + lobes.specular_albedo) * emissive_occlusion.a;
+
+    // Directional lights, then the cluster's lights, in slot order.
+    const uint directional = CLUSTER_COUNT * RENDERER_CLUSTER_WORDS;
+    const uint cluster = pixel_cluster(pixel, size, position);
+    for (uint list_index = 0u; list_index < 2u; ++list_index)
+    {
+        const uint list = list_index == 0u ? directional : cluster;
+        const uint count = load_word(push.clusters, list);
+        for (uint entry = 0u; entry < count; ++entry)
+        {
+            const GfxRendererLight light = load_light(push.lights, load_word(push.clusters, list + 1u + entry));
+            radiance += light_radiance(light, position, normal, view, lobes, push.ies_tables);
+        }
+    }
+    return radiance + emissive_occlusion.rgb;
+}
+
+void main()
+{
+    const uint tile = load_word(push.tiles, RENDERER_TILE_HEADER_WORDS + SHADING_MODEL * push.tile_count + gl_WorkGroupID.x);
+    const uvec2 pixel = uvec2(tile & 0xFFFFu, tile >> 16u) * RENDERER_IMAGE_WORKGROUP + gl_LocalInvocationID.xy;
+    const uvec2 size = uvec2(view_uint(GFX_RENDERER_VIEW_WIDTH_WORD), view_uint(GFX_RENDERER_VIEW_HEIGHT_WORD));
+    if (pixel.x >= size.x || pixel.y >= size.y || pixel_model(pixel) != SHADING_MODEL)
+    {
+        return;
+    }
+    const uint debug_view = view_uint(GFX_RENDERER_VIEW_DEBUG_VIEW_WORD);
+    vec3 color;
+    if (debug_view == DEBUG_VIEW_SHADING_MODEL)
+    {
+        color = SHADING_MODEL == SHADING_MODEL_BACKGROUND ? vec3(0.05) : SHADING_MODEL == SHADING_MODEL_UNLIT ? vec3(0.9, 0.75, 0.2) : vec3(0.2, 0.5, 0.9);
+    }
+    else if (debug_view == DEBUG_VIEW_LIGHT_COUNT)
+    {
+        color = vec3(0.0);
+        if (SHADING_MODEL != SHADING_MODEL_BACKGROUND)
+        {
+            // Black: none; blue to red: more; pure red: the cluster's limit.
+            const uint count = load_word(push.clusters, pixel_cluster(pixel, size, pixel_position(pixel, size)));
+            const float share = float(count) / float(RENDERER_CLUSTER_LIGHTS);
+            color = count == 0u ? vec3(0.0) : mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.1, 0.05), sqrt(share));
+        }
+    }
+    else if (debug_view != DEBUG_VIEW_SHADED)
+    {
+        return; // the resolve wrote this debug view
+    }
+    else if (SHADING_MODEL == SHADING_MODEL_BACKGROUND)
+    {
+        color = view_vector3(GFX_RENDERER_VIEW_BACKGROUND_WORD);
+    }
+    else if (SHADING_MODEL == SHADING_MODEL_UNLIT)
+    {
+        color = texelFetch(gfx_sampled_images[nonuniformEXT(push.base_color)], ivec2(pixel), 0).rgb +
+                texelFetch(gfx_sampled_images[nonuniformEXT(push.emissive)], ivec2(pixel), 0).rgb;
+    }
+    else
+    {
+        color = shade_standard(pixel, size);
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.color)], ivec2(pixel), vec4(color, 1.0));
+}

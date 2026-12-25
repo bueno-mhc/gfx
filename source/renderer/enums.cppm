@@ -1,7 +1,8 @@
 /// @file enums.cppm
 /// @brief Every enumeration and constant of the renderer (docs/render-design.md). No other file of the library defines either;
 ///        the enumeration machinery (traits, verification, bitmask operators, spelling and parsing) comes from gfx.core.enums,
-///        which this module re-exports.
+///        which this module re-exports. Generated GLSL (gfx/renderer/records.glsl, gfx_renderer_shader_records) defines the
+///        constants and enumerators shaders use from these declarations.
 ///
 /// Conventions: enumerators and constants use SCREAMING_SNAKE_CASE and full words; names that platform headers define as macros
 /// are avoided, which a CTest test checks.
@@ -34,24 +35,31 @@ using gfx::to_string;
 /// @brief A part of the renderer, named by its errors ("[gfx::renderer::SCENE] ...").
 enum class RendererSubsystem : std::uint8_t
 {
-    SCENE,   ///< Meshes, materials and instances: what is drawn.
-    VIEWS,   ///< Cameras and what each view renders.
-    FRAME,   ///< The passes a frame declares on the render graph.
-    DEVICE,  ///< What the renderer needs of the device.
+    SCENE,  ///< Meshes, materials, instances and lights: what is drawn.
+    VIEWS,  ///< Cameras and what each view renders.
+    FRAME,  ///< The passes a frame declares on the render graph.
+    DEVICE, ///< What the renderer needs of the device.
+    LIGHTS, ///< Lights and their photometric profiles.
 };
 
-/// @brief What a view's resolve pass writes into its color: the shaded scene or one of the debug views.
+/// @brief What a view writes into its color: the shaded scene or one of the debug views.
 enum class DebugView : std::uint8_t
 {
-    SHADED,              ///< The scene lit by the view's preview light (the physically based shading arrives in R5).
-    BASE_COLOR,          ///< The materials' base color, unlit.
-    NORMALS,             ///< World-space normals, mapped from [-1, 1] to [0, 1].
-    DEPTH,               ///< Distance from the camera, on a logarithmic scale (near white, far black).
-    INSTANCES,           ///< A color per instance.
-    TRIANGLES,           ///< A color per triangle of each instance.
-    BARYCENTRICS,        ///< The barycentric coordinates the resolve rebuilt, as red, green and blue.
-    CULLING_PHASE,       ///< Instances drawn by the first culling phase in green, by the second in orange.
-    HIERARCHICAL_DEPTH,  ///< The hierarchical depth the second phase tested against, level 3 (dark: far).
+    SHADED,             ///< The scene lit by its lights (physically based shading).
+    BASE_COLOR,         ///< The materials' base color, unlit.
+    NORMALS,            ///< World-space shading normals (normal maps applied), mapped from [-1, 1] to [0, 1].
+    DEPTH,              ///< Distance from the camera, on a logarithmic scale (near white, far black).
+    INSTANCES,          ///< A color per instance.
+    TRIANGLES,          ///< A color per triangle of each instance.
+    BARYCENTRICS,       ///< The barycentric coordinates the resolve rebuilt, as red, green and blue.
+    CULLING_PHASE,      ///< Instances drawn by the first culling phase in green, by the second in orange.
+    HIERARCHICAL_DEPTH, ///< The hierarchical depth the second phase tested against, level 3 (dark: far).
+    ROUGHNESS,          ///< Perceptual roughness after specular anti-aliasing, gray.
+    METALLIC,           ///< Metalness, gray.
+    EMISSIVE,           ///< Emitted radiance, before exposure.
+    OCCLUSION,          ///< The materials' ambient occlusion, gray.
+    SHADING_MODEL,      ///< A color per shading model, as the classification sorted the tiles.
+    LIGHT_COUNT,        ///< The lights of each pixel's cluster: black none, blue to red more (red: the cluster's limit).
 };
 
 /// @brief How a view culls instances before drawing them.
@@ -70,103 +78,6 @@ enum class InstanceFlag : std::uint32_t
     NO_OCCLUSION_CULLING = 1U << 1, ///< Never culled by occlusion (frustum culling still applies).
 };
 
-// =================================================================================================
-// Constants
-// =================================================================================================
-
-/// @brief Instances a renderer holds by default (RendererDescription::maximum_instances).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_INSTANCES = 1U << 16U;
-
-/// @brief Meshes a renderer holds by default (RendererDescription::maximum_meshes).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_MESHES = 1U << 12U;
-
-/// @brief Materials a renderer holds by default (RendererDescription::maximum_materials).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_MATERIALS = 1U << 12U;
-
-/// @brief Views a renderer holds by default (RendererDescription::maximum_views).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_VIEWS = 8;
-
-/// @brief Vertices of the geometry pool by default (RendererDescription::maximum_vertices).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_VERTICES = 1U << 20U;
-
-/// @brief Indices of the geometry pool by default (RendererDescription::maximum_indices).
-inline constexpr std::uint32_t DEFAULT_MAXIMUM_INDICES = 1U << 22U;
-
-/// @brief Bytes of scene records (instances, materials, meshes) a frame uploads at most by default; what does not fit waits for
-///        the next frame (RendererDescription::record_upload_bytes).
-inline constexpr std::uint64_t DEFAULT_RECORD_UPLOAD_BYTES = 4U * 1024U * 1024U;
-
-/// @brief Bytes of mesh geometry a frame uploads at most by default; larger meshes take several frames and are drawn once
-///        whole (RendererDescription::geometry_upload_bytes).
-inline constexpr std::uint64_t DEFAULT_GEOMETRY_UPLOAD_BYTES = 16U * 1024U * 1024U;
-
-/// @brief Frames the CPU records ahead of the GPU by default (the render graph's frames in flight).
-inline constexpr std::uint32_t DEFAULT_RENDERER_FRAMES_IN_FLIGHT = 2;
-
-/// @brief The grid the frame's origin snaps to, in meters: instances and cameras are uploaded relative to it (large worlds), and
-///        moving it re-uploads every instance.
-inline constexpr double RENDERER_ORIGIN_GRID = 1024.0;
-
-/// @brief 32-bit words of a vertex in the geometry pool: position (3 floats), octahedral normal (2 × snorm16), UV (2 × half).
-inline constexpr std::uint32_t RENDERER_VERTEX_WORDS = 5;
-
-/// @brief 32-bit words of a mesh record (gfx.renderer:records, shaders/include/gfx/renderer/scene.glsl).
-inline constexpr std::uint32_t RENDERER_MESH_WORDS = 16;
-
-/// @brief 32-bit words of a material record.
-inline constexpr std::uint32_t RENDERER_MATERIAL_WORDS = 16;
-
-/// @brief 32-bit words of an instance record.
-inline constexpr std::uint32_t RENDERER_INSTANCE_WORDS = 32;
-
-/// @brief 32-bit words of a view's constants.
-inline constexpr std::uint32_t RENDERER_VIEW_WORDS = 96;
-
-/// @brief 32-bit words of an indirect indexed draw record (index count, instance count, first index, vertex offset, first instance).
-inline constexpr std::uint32_t RENDERER_DRAW_WORDS = 5;
-
-/// @brief Words of a view's counters: draws of each phase, then the statistics (RendererCounter order).
-inline constexpr std::uint32_t RENDERER_COUNTER_WORDS = 8;
-
-/// @brief Invocations of a workgroup of the culling and scatter passes.
-inline constexpr std::uint32_t RENDERER_CULLING_WORKGROUP = 64;
-
-/// @brief Side of the square workgroups of the image passes (hierarchical depth, resolve, output).
-inline constexpr std::uint32_t RENDERER_IMAGE_WORKGROUP = 8;
-
-/// @brief Most texels per axis the occlusion test reads at the level it chooses (it reads at most this squared).
-inline constexpr std::uint32_t RENDERER_OCCLUSION_TEXELS = 2;
-
-/// @brief Most levels of a view's hierarchical depth (a 32768-texel side needs 16).
-inline constexpr std::uint32_t MAXIMUM_HIERARCHICAL_DEPTH_LEVELS = 16;
-
-/// @brief A clip-space w at or below which a box corner counts as at or behind the camera (the box is then never occluded).
-inline constexpr float RENDERER_NEAR_W = 1.0e-5F;
-
-/// @brief The level of the hierarchical depth the HIERARCHICAL_DEPTH debug view shows.
-inline constexpr std::uint32_t RENDERER_DEBUG_DEPTH_LEVEL = 3;
-
-/// @brief The format of the visibility buffer: the instance plus one (0: nothing drawn) and the triangle of each pixel.
-inline constexpr Format RENDERER_VISIBILITY_FORMAT = Format::R32G32_UINT;
-
-/// @brief The format of the depth buffer (reversed: 1 near, 0 far).
-inline constexpr Format RENDERER_DEPTH_FORMAT = Format::D32_SFLOAT;
-
-/// @brief The format of the hierarchical depth (the farthest depth of the texels each texel covers).
-inline constexpr Format RENDERER_HIERARCHICAL_DEPTH_FORMAT = Format::R32_SFLOAT;
-
-/// @brief The format of the shaded color (linear, scene-referred).
-inline constexpr Format RENDERER_COLOR_FORMAT = Format::R16G16B16A16_SFLOAT;
-
-/// @brief The format of the thin G-buffer's normal and roughness (world normal xyz, roughness w).
-inline constexpr Format RENDERER_NORMAL_FORMAT = Format::R16G16B16A16_SFLOAT;
-
-/// @brief The format of the thin G-buffer's base color and metallic (base color rgb, metallic a).
-inline constexpr Format RENDERER_BASE_COLOR_FORMAT = Format::R8G8B8A8_UNORM;
-
-/// @brief The format of a view's output: display-referred color, sRGB-encoded values in a UNORM image (stores allowed).
-inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
-
 /// @brief The index of a view's counter (RendererCounter order) in its counters.
 enum class RendererCounter : std::uint8_t
 {
@@ -176,7 +87,268 @@ enum class RendererCounter : std::uint8_t
     FRUSTUM_CULLED,     ///< Instances outside the view volume.
     OCCLUSION_CULLED,   ///< Instances in the view volume hidden behind what the first phase drew.
     VISIBLE,            ///< Instances visible at the end of the frame (the next frame's first phase).
+    BACKGROUND_TILES,   ///< Classification tiles holding background pixels (ShadingModel order from here: BACKGROUND_TILES + model).
+    UNLIT_TILES,        ///< Classification tiles holding unlit pixels.
+    STANDARD_TILES,     ///< Classification tiles holding metallic-roughness pixels.
+    CLUSTER_LIGHTS,     ///< Light references the clusters list (the directional lights' list included).
+    CLUSTER_OVERFLOWS,  ///< Clusters that dropped lights past RENDERER_CLUSTER_LIGHTS.
 };
+
+/// @brief How a material reflects light; the classification sorts tiles by it and shades each model with its own dispatch.
+enum class ShadingModel : std::uint8_t
+{
+    BACKGROUND, ///< No surface: the view's background (pixels no instance covers; not a material's model).
+    UNLIT,      ///< The base color and emission as they are (KHR_materials_unlit).
+    STANDARD,   ///< Metallic-roughness: GGX specular with multiple-scattering compensation and energy-preserving diffuse.
+};
+
+/// @brief How a material's opacity is used (glTF's alpha modes).
+enum class AlphaMode : std::uint8_t
+{
+    SOLID, ///< Opacity ignored (glTF's OPAQUE: a windows.h macro).
+    MASK,  ///< Opacity tested against the material's cutoff: below it, no surface (the visibility pass discards it).
+    BLEND, ///< Blended (transparency: R12; refused until then).
+};
+
+/// @brief A material's texture slots (glTF's metallic-roughness maps).
+enum class TextureSlot : std::uint8_t
+{
+    BASE_COLOR,         ///< Base color (sRGB) and opacity: multiplies the factor.
+    METALLIC_ROUGHNESS, ///< Roughness in green, metalness in blue (linear): multiply the factors.
+    NORMAL,             ///< Tangent-space normal (linear, [0, 1] encoding), X and Y scaled by the normal scale.
+    OCCLUSION,          ///< Ambient occlusion in red (linear), blended by the occlusion strength.
+    EMISSIVE,           ///< Emitted color (sRGB): multiplies the emissive factor.
+};
+
+/// @brief Where a frame's geometry copy goes (GeometryCopy).
+enum class GeometryTarget : std::uint8_t
+{
+    VERTICES,   ///< The vertex pool.
+    INDICES,    ///< The index pool.
+    IES_TABLES, ///< The photometric profiles' tables.
+};
+
+/// @brief What a light is, in physical units (render-design.md A26).
+enum class LightKind : std::uint8_t
+{
+    DIRECTIONAL, ///< Parallel light (the sun): illuminance in lux; an angular radius widens highlights.
+    POINT,       ///< From a point or a sphere (radius): intensity in candela (lumens / 4π).
+    SPOT,        ///< A point or sphere light limited to a cone: intensity in candela.
+    TUBE,        ///< A segment with a radius (a capsule): luminance in nits over its surface.
+    RECTANGLE,   ///< A one-sided rectangle: luminance in nits.
+    DISK,        ///< A one-sided disk: luminance in nits.
+};
+
+// =================================================================================================
+// Constants
+// =================================================================================================
+
+/// @brief Instances a renderer holds by default (SceneDescription::maximum_instances).
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_INSTANCES = 1U << 16U;
+
+/// @brief Meshes a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_MESHES = 1U << 12U;
+
+/// @brief Materials a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_MATERIALS = 1U << 12U;
+
+/// @brief Lights a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_LIGHTS = 1U << 12U;
+
+/// @brief Photometric profiles a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_IES_PROFILES = 64;
+
+/// @brief Values of a photometric profile's table (IES_TABLE_VERTICAL × IES_TABLE_HORIZONTAL).
+inline constexpr std::uint32_t IES_TABLE_VALUES = 2048;
+
+/// @brief Views a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_VIEWS = 8;
+
+/// @brief Vertices of every mesh together, by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_VERTICES = 1U << 20U;
+
+/// @brief Indices of every mesh together, by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_INDICES = 1U << 22U;
+
+/// @brief Record bytes a frame uploads at most, by default (what does not fit waits for the next frame).
+inline constexpr std::uint64_t DEFAULT_RECORD_UPLOAD_BYTES = 4U * 1024U * 1024U;
+
+/// @brief Geometry bytes a frame uploads at most, by default.
+inline constexpr std::uint64_t DEFAULT_GEOMETRY_UPLOAD_BYTES = 16U * 1024U * 1024U;
+
+/// @brief The render graph's frames in flight, by default.
+inline constexpr std::uint32_t DEFAULT_RENDERER_FRAMES_IN_FLIGHT = 2;
+
+/// @brief Spacing in meters of the grid the frame's origin snaps to (the first view's camera, rounded).
+inline constexpr double RENDERER_ORIGIN_GRID = 1024.0;
+
+/// @brief Words of a vertex (GpuVertex).
+inline constexpr std::uint32_t RENDERER_VERTEX_WORDS = 6;
+
+/// @brief Words of a mesh's record (GpuMesh).
+inline constexpr std::uint32_t RENDERER_MESH_WORDS = 16;
+
+/// @brief Words of a material's record (GpuMaterial).
+inline constexpr std::uint32_t RENDERER_MATERIAL_WORDS = 64;
+
+/// @brief Words of a material's texture slot (GpuTextureSlot).
+inline constexpr std::uint32_t RENDERER_TEXTURE_SLOT_WORDS = 8;
+
+/// @brief Word of a material's record where its texture slots start (TextureSlot order).
+inline constexpr std::uint32_t RENDERER_MATERIAL_TEXTURES_WORD = 20;
+
+/// @brief Words of an instance's record (GpuInstance).
+inline constexpr std::uint32_t RENDERER_INSTANCE_WORDS = 32;
+
+/// @brief Words of a view's constants (GpuView).
+inline constexpr std::uint32_t RENDERER_VIEW_WORDS = 128;
+
+/// @brief Words of a light's record (GpuLight).
+inline constexpr std::uint32_t RENDERER_LIGHT_WORDS = 24;
+
+/// @brief Words of an indirect draw record (VkDrawIndexedIndirectCommand).
+inline constexpr std::uint32_t RENDERER_DRAW_WORDS = 5;
+
+/// @brief Draw lists of a culling phase: solid, solid double-sided, masked, masked double-sided (each its pipeline).
+inline constexpr std::uint32_t RENDERER_DRAW_LISTS = 4;
+
+/// @brief Words of a view's counters: RendererCounter, then the draw lists' counts from RENDERER_LIST_COUNTERS.
+inline constexpr std::uint32_t RENDERER_COUNTER_WORDS = 24;
+
+/// @brief First counter word of the draw lists' counts: the first phase's RENDERER_DRAW_LISTS, then the second phase's.
+inline constexpr std::uint32_t RENDERER_LIST_COUNTERS = 16;
+
+/// @brief Invocations of a culling workgroup (an instance each).
+inline constexpr std::uint32_t RENDERER_CULLING_WORKGROUP = 64;
+
+/// @brief Width and height of the workgroups of per-pixel passes, and of the classification's tiles.
+inline constexpr std::uint32_t RENDERER_IMAGE_WORKGROUP = 8;
+
+/// @brief Texels across of the region of the hierarchical depth a box is tested against.
+inline constexpr std::uint32_t RENDERER_OCCLUSION_TEXELS = 2;
+
+/// @brief Levels of a hierarchical depth at most (views up to 32768 pixels across).
+inline constexpr std::uint32_t MAXIMUM_HIERARCHICAL_DEPTH_LEVELS = 16;
+
+/// @brief Clip-space w below which a box corner counts as behind the camera (the box is then never occluded).
+inline constexpr float RENDERER_NEAR_W = 1.0e-5F;
+
+/// @brief The level of the hierarchical depth the HIERARCHICAL_DEPTH view shows.
+inline constexpr std::uint32_t RENDERER_DEBUG_DEPTH_LEVEL = 3;
+
+/// @brief Entries along each axis (view cosine, roughness) of the DFG table.
+inline constexpr std::uint32_t RENDERER_DFG_SIZE = 32;
+
+/// @brief Importance samples of each entry of the DFG table (the GPU and the CPU reference alike).
+inline constexpr std::uint32_t RENDERER_DFG_SAMPLES = 1024;
+
+/// @brief Smallest perceptual roughness the lobes use (point lights' highlights stay finite in half floats).
+inline constexpr double RENDERER_MINIMUM_ROUGHNESS = 0.045;
+
+/// @brief Smallest view cosine the shading uses (grazing views).
+inline constexpr double RENDERER_MINIMUM_COSINE = 1.0e-4;
+
+/// @brief Smallest distance in meters a punctual light's falloff uses.
+inline constexpr double RENDERER_MINIMUM_LIGHT_DISTANCE = 0.01;
+
+/// @brief Screen-space variance of the specular anti-aliasing kernel (Tokuyoshi–Kaplanyan).
+inline constexpr double RENDERER_SPECULAR_ANTIALIASING_VARIANCE = 0.15;
+
+/// @brief Largest roughness² the specular anti-aliasing adds.
+inline constexpr double RENDERER_SPECULAR_ANTIALIASING_THRESHOLD = 0.2;
+
+/// @brief Clusters of a view across (light lists).
+inline constexpr std::uint32_t RENDERER_CLUSTER_COLUMNS = 16;
+
+/// @brief Clusters of a view down.
+inline constexpr std::uint32_t RENDERER_CLUSTER_ROWS = 9;
+
+/// @brief Clusters of a view in depth, spaced logarithmically from the near plane to RENDERER_CLUSTER_FAR.
+inline constexpr std::uint32_t RENDERER_CLUSTER_SLICES = 24;
+
+/// @brief Distance in meters of the last cluster slice's far side (farther pixels use the last slice).
+inline constexpr double RENDERER_CLUSTER_FAR = 1000.0;
+
+/// @brief Lights a cluster lists at most (more are dropped and counted, CLUSTER_OVERFLOWS; the LIGHT_COUNT view shows where).
+inline constexpr std::uint32_t RENDERER_CLUSTER_LIGHTS = 128;
+
+/// @brief Words of a cluster's list: its count, then RENDERER_CLUSTER_LIGHTS light slots in increasing order.
+inline constexpr std::uint32_t RENDERER_CLUSTER_WORDS = 129;
+
+/// @brief Illuminance in lux at which a light without a range stops (its range: where its peak falls to this).
+inline constexpr double RENDERER_LIGHT_CUTOFF = 0.05;
+
+/// @brief Invocations of the light culling's workgroups.
+inline constexpr std::uint32_t RENDERER_LIGHT_WORKGROUP = 64;
+
+/// @brief Vertical angles (0° to 180°) of a photometric profile's table as the shaders sample it.
+inline constexpr std::uint32_t IES_TABLE_VERTICAL = 64;
+
+/// @brief Horizontal angles (0° to 360°) of a photometric profile's table.
+inline constexpr std::uint32_t IES_TABLE_HORIZONTAL = 32;
+
+/// @brief Angles an IES file lists at most along each axis (more: refused).
+inline constexpr std::uint32_t MAXIMUM_IES_ANGLES = 1024;
+
+/// @brief Keyword lines of an IES file kept (the rest are skipped).
+inline constexpr std::uint32_t MAXIMUM_IES_KEYWORDS = 64;
+
+/// @brief Texture slots of a material (TextureSlot).
+inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 5;
+
+/// @brief A texture slot holding no texture (GpuMaterial).
+inline constexpr std::uint32_t NO_TEXTURE = 0xFFFFFFFFU;
+
+/// @brief A light without a photometric profile (GpuLight).
+inline constexpr std::uint32_t NO_IES_PROFILE = 0xFFFFFFFFU;
+
+/// @brief GpuInstance::flags: the slot holds a live, drawable instance.
+inline constexpr std::uint32_t GPU_INSTANCE_LIVE = 1U;
+
+/// @brief GpuInstance::flags: where InstanceFlag bits start.
+inline constexpr std::uint32_t GPU_INSTANCE_FLAG_SHIFT = 8U;
+
+/// @brief GpuView::flags: last frame's visibility bits are valid (the first phase draws them).
+inline constexpr std::uint32_t GPU_VIEW_HISTORY_VALID = 1U;
+
+/// @brief GpuView::flags: the projection is orthographic (rays parallel to camera_forward).
+inline constexpr std::uint32_t GPU_VIEW_ORTHOGRAPHIC = 2U;
+
+/// @brief Shading models the classification sorts tiles into (ShadingModel, BACKGROUND included).
+inline constexpr std::uint32_t RENDERER_SHADING_MODELS = 3;
+
+/// @brief Words before a view's tile lists: an indirect dispatch (x, y, z) per shading model.
+inline constexpr std::uint32_t RENDERER_TILE_HEADER_WORDS = 16;
+
+/// @brief The visibility buffer: instance + 1 and triangle per pixel.
+inline constexpr Format RENDERER_VISIBILITY_FORMAT = Format::R32G32_UINT;
+
+/// @brief Depth (reversed: 1 near, 0 far).
+inline constexpr Format RENDERER_DEPTH_FORMAT = Format::D32_SFLOAT;
+
+/// @brief The hierarchical depth (each texel the farthest depth below it).
+inline constexpr Format RENDERER_HIERARCHICAL_DEPTH_FORMAT = Format::R32_SFLOAT;
+
+/// @brief Linear color (scene-referred radiance, or a debug view).
+inline constexpr Format RENDERER_COLOR_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The thin G-buffer's world shading normal and perceptual roughness.
+inline constexpr Format RENDERER_NORMAL_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The thin G-buffer's base color and metalness.
+inline constexpr Format RENDERER_BASE_COLOR_FORMAT = Format::R8G8B8A8_UNORM;
+
+/// @brief The thin G-buffer's emitted radiance and ambient occlusion.
+inline constexpr Format RENDERER_EMISSIVE_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The thin G-buffer's dielectric F0 (color) and F90.
+inline constexpr Format RENDERER_SPECULAR_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The DFG table (red: the specular albedo's F0 part, green: its F90 part).
+inline constexpr Format RENDERER_DFG_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The display-referred output (sRGB-encoded values).
+inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
 
 } // namespace gfx::renderer
 
@@ -193,6 +365,7 @@ struct EnumerationTraits<renderer::RendererSubsystem>
         EnumeratorName{renderer::RendererSubsystem::VIEWS, "VIEWS"},
         EnumeratorName{renderer::RendererSubsystem::FRAME, "FRAME"},
         EnumeratorName{renderer::RendererSubsystem::DEVICE, "DEVICE"},
+        EnumeratorName{renderer::RendererSubsystem::LIGHTS, "LIGHTS"},
     };
 };
 
@@ -210,6 +383,12 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::BARYCENTRICS, "BARYCENTRICS"},
         EnumeratorName{renderer::DebugView::CULLING_PHASE, "CULLING_PHASE"},
         EnumeratorName{renderer::DebugView::HIERARCHICAL_DEPTH, "HIERARCHICAL_DEPTH"},
+        EnumeratorName{renderer::DebugView::ROUGHNESS, "ROUGHNESS"},
+        EnumeratorName{renderer::DebugView::METALLIC, "METALLIC"},
+        EnumeratorName{renderer::DebugView::EMISSIVE, "EMISSIVE"},
+        EnumeratorName{renderer::DebugView::OCCLUSION, "OCCLUSION"},
+        EnumeratorName{renderer::DebugView::SHADING_MODEL, "SHADING_MODEL"},
+        EnumeratorName{renderer::DebugView::LIGHT_COUNT, "LIGHT_COUNT"},
     };
 };
 
@@ -245,6 +424,71 @@ struct EnumerationTraits<renderer::RendererCounter>
         EnumeratorName{renderer::RendererCounter::FRUSTUM_CULLED, "FRUSTUM_CULLED"},
         EnumeratorName{renderer::RendererCounter::OCCLUSION_CULLED, "OCCLUSION_CULLED"},
         EnumeratorName{renderer::RendererCounter::VISIBLE, "VISIBLE"},
+        EnumeratorName{renderer::RendererCounter::BACKGROUND_TILES, "BACKGROUND_TILES"},
+        EnumeratorName{renderer::RendererCounter::UNLIT_TILES, "UNLIT_TILES"},
+        EnumeratorName{renderer::RendererCounter::STANDARD_TILES, "STANDARD_TILES"},
+        EnumeratorName{renderer::RendererCounter::CLUSTER_LIGHTS, "CLUSTER_LIGHTS"},
+        EnumeratorName{renderer::RendererCounter::CLUSTER_OVERFLOWS, "CLUSTER_OVERFLOWS"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ShadingModel>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ShadingModel::BACKGROUND, "BACKGROUND"},
+        EnumeratorName{renderer::ShadingModel::UNLIT, "UNLIT"},
+        EnumeratorName{renderer::ShadingModel::STANDARD, "STANDARD"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::AlphaMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::AlphaMode::SOLID, "SOLID"},
+        EnumeratorName{renderer::AlphaMode::MASK, "MASK"},
+        EnumeratorName{renderer::AlphaMode::BLEND, "BLEND"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::TextureSlot>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::TextureSlot::BASE_COLOR, "BASE_COLOR"},
+        EnumeratorName{renderer::TextureSlot::METALLIC_ROUGHNESS, "METALLIC_ROUGHNESS"},
+        EnumeratorName{renderer::TextureSlot::NORMAL, "NORMAL"},
+        EnumeratorName{renderer::TextureSlot::OCCLUSION, "OCCLUSION"},
+        EnumeratorName{renderer::TextureSlot::EMISSIVE, "EMISSIVE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::GeometryTarget>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::GeometryTarget::VERTICES, "VERTICES"},
+        EnumeratorName{renderer::GeometryTarget::INDICES, "INDICES"},
+        EnumeratorName{renderer::GeometryTarget::IES_TABLES, "IES_TABLES"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::LightKind>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::LightKind::DIRECTIONAL, "DIRECTIONAL"},
+        EnumeratorName{renderer::LightKind::POINT, "POINT"},
+        EnumeratorName{renderer::LightKind::SPOT, "SPOT"},
+        EnumeratorName{renderer::LightKind::TUBE, "TUBE"},
+        EnumeratorName{renderer::LightKind::RECTANGLE, "RECTANGLE"},
+        EnumeratorName{renderer::LightKind::DISK, "DISK"},
     };
 };
 
@@ -258,5 +502,10 @@ static_assert(verify<renderer::DebugView>(), "EnumerationTraits<DebugView>::NAME
 static_assert(verify<renderer::CullingMode>(), "EnumerationTraits<CullingMode>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::InstanceFlag>(), "EnumerationTraits<InstanceFlag>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::RendererCounter>(), "EnumerationTraits<RendererCounter>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::ShadingModel>(), "EnumerationTraits<ShadingModel>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::AlphaMode>(), "EnumerationTraits<AlphaMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::TextureSlot>(), "EnumerationTraits<TextureSlot>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::GeometryTarget>(), "EnumerationTraits<GeometryTarget>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification

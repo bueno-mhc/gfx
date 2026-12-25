@@ -152,13 +152,50 @@ struct MeshAsset
 ///        (its winding kept, its provoking vertex not): decoded, the triangles are the same, their first corners may differ.
 [[nodiscard]] auto write_mesh(const MeshAsset& mesh) -> std::expected<std::vector<std::byte>, AssetError>;
 
+/// @brief The transform of a texture's coordinates (KHR_texture_transform): uv' = offset + rotation(scale × uv), where the rotation
+///        by r maps (u, v) to (cos r · u + sin r · v, −sin r · u + cos r · v).
+struct MaterialTextureTransform
+{
+    std::array<float, 2> offset{0.0F, 0.0F}; ///< Added last.
+    float rotation = 0.0F;                   ///< Radians.
+    std::array<float, 2> scale{1.0F, 1.0F};  ///< Applied first.
+
+    [[nodiscard]] auto operator==(const MaterialTextureTransform&) const -> bool = default;
+};
+
 /// @brief A texture slot of a material.
 struct MaterialTextureSlot
 {
     std::uint32_t dependency = NO_MATERIAL_TEXTURE; ///< The material's dependency holding the texture (or none).
     std::uint32_t texcoord = 0;                     ///< The texture coordinates it reads (0: UV0, 1: UV1).
+    MaterialTextureTransform transform{};           ///< The transform of those coordinates.
 
     [[nodiscard]] auto operator==(const MaterialTextureSlot&) const -> bool = default;
+};
+
+/// @brief The values of glTF's material extensions (each the extension's default unless MaterialAsset::extensions names it).
+struct MaterialExtensionFactors
+{
+    float ior = 1.5F;                                     ///< KHR_materials_ior: index of refraction (at least 1).
+    float specular = 1.0F;                                ///< KHR_materials_specular: factor.
+    std::array<float, 3> specular_color{1.0F, 1.0F, 1.0F}; ///< KHR_materials_specular: color (linear).
+    float clearcoat = 0.0F;                               ///< KHR_materials_clearcoat: factor.
+    float clearcoat_roughness = 0.0F;                     ///< KHR_materials_clearcoat: roughness.
+    std::array<float, 3> sheen_color{0.0F, 0.0F, 0.0F};   ///< KHR_materials_sheen: color (linear).
+    float sheen_roughness = 0.0F;                         ///< KHR_materials_sheen: roughness.
+    float transmission = 0.0F;                            ///< KHR_materials_transmission: factor.
+    float thickness = 0.0F;                               ///< KHR_materials_volume: thickness (in the mesh's units).
+    float attenuation_distance = 0.0F;                    ///< KHR_materials_volume: attenuation distance (0: none, glTF's infinity).
+    std::array<float, 3> attenuation_color{1.0F, 1.0F, 1.0F}; ///< KHR_materials_volume: attenuation color (linear).
+    float anisotropy = 0.0F;                              ///< KHR_materials_anisotropy: strength.
+    float anisotropy_rotation = 0.0F;                     ///< KHR_materials_anisotropy: rotation (radians).
+    float iridescence = 0.0F;                             ///< KHR_materials_iridescence: factor.
+    float iridescence_ior = 1.3F;                         ///< KHR_materials_iridescence: the film's index of refraction.
+    float iridescence_thickness_minimum = 100.0F;         ///< KHR_materials_iridescence: thinnest film (nanometers).
+    float iridescence_thickness_maximum = 400.0F;         ///< KHR_materials_iridescence: thickest film (nanometers).
+    float dispersion = 0.0F;                              ///< KHR_materials_dispersion: dispersion (20 / Abbe number).
+
+    [[nodiscard]] auto operator==(const MaterialExtensionFactors&) const -> bool = default;
 };
 
 /// @brief A metallic-roughness PBR material (as glTF's), CPU only: the application builds its GPU parameters.
@@ -176,10 +213,12 @@ struct MaterialAsset
     float alpha_cutoff = 0.5F;                                ///< MASK's threshold.
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::SOLID;  ///< How alpha is used.
     MaterialFlag flags = MaterialFlag::NONE;                  ///< Double-sided, unlit.
+    MaterialExtension extensions = MaterialExtension::NONE;   ///< The glTF extensions it uses.
+    MaterialExtensionFactors factors{};                       ///< Their values.
     std::array<MaterialTextureSlot, MATERIAL_TEXTURE_SLOTS> textures{}; ///< By MaterialTexture.
     std::vector<UntypedAssetHandle> dependencies{};           ///< The handles of its dependencies (its textures), in order.
 
-    /// @brief Reads a cooked material: CORRUPT when damaged or naming a dependency it does not have.
+    /// @brief Reads a cooked material (version 1 or 2): CORRUPT when damaged or naming a dependency it does not have.
     static auto decode(const DecodeInput& input) -> std::expected<MaterialAsset, AssetError>;
 
     /// @brief The default material (white, rough, dielectric... as glTF's default).
@@ -202,7 +241,7 @@ struct MaterialAsset
     }
 };
 
-/// @brief The cooked bytes of @p material.
+/// @brief The cooked bytes of @p material (version 2).
 [[nodiscard]] auto write_material(const MaterialAsset& material) -> std::vector<std::byte>;
 
 } // namespace gfx::assets

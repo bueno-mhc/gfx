@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Clears a view's counters and, with occlusion culling, this frame's visibility bits (atomics add to them).
+// Clears a view's counters, the tiles' indirect dispatches (x = 0 tiles, y = z = 1) and, with occlusion culling, this frame's
+// visibility bits (atomics add to them).
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 64) in;
@@ -10,6 +11,7 @@ layout(push_constant) uniform Push
     uint counters;
     uint bits;
     uint bit_words;
+    uint tiles;
 } push;
 
 void main()
@@ -22,5 +24,10 @@ void main()
     if (invocation < push.bit_words)
     {
         gfx_renderer_words[nonuniformEXT(push.bits)].words[invocation] = 0u;
+    }
+    if (invocation < RENDERER_TILE_HEADER_WORDS)
+    {
+        const bool group_count = invocation < RENDERER_SHADING_MODELS * 3u && invocation % 3u != 0u;
+        gfx_renderer_words[nonuniformEXT(push.tiles)].words[invocation] = group_count ? 1u : 0u;
     }
 }

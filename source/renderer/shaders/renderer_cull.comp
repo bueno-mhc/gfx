@@ -1,6 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// A view's culling (gfx.renderer:culling is the same operations on the CPU). One invocation per instance slot.
+// A view's culling (gfx.renderer:culling is the same operations on the CPU). One invocation per instance slot. A draw goes to one of
+// RENDERER_DRAW_LISTS lists by its material (masked × 2 + double-sided), each drawn with its pipeline; the lists' counts follow the
+// counters from RENDERER_LIST_COUNTERS (the first phase's lists, then the second phase's).
 //   mode 0, single pass: live instances in the frustum (or all, CULLING_NONE) get a draw of the first phase.
 //   mode 1, first phase: instances visible last frame and in the frustum get a draw of the first phase.
 //   mode 2, second phase: every live instance is tested (frustum, then the hierarchical depth the first phase left); visible ones
@@ -21,12 +23,23 @@ layout(push_constant) uniform Push
     uint current_bits;   // this frame's (mode 2)
     uint depth;          // sampled index of the hierarchical depth, every level (mode 2)
     uint mode;
+    uint materials;
+    uint list_capacity;  // draws a list holds (the instance capacity)
 } push;
 
 float view_float(uint word)
 {
     return load_float(push.constants, push.view_word + word);
 }
+
+#define VIEW_PLANES GFX_RENDERER_VIEW_PLANE_0_WORD
+#define VIEW_VIEW_PROJECTION GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD
+#define VIEW_WIDTH GFX_RENDERER_VIEW_WIDTH_WORD
+#define VIEW_HEIGHT GFX_RENDERER_VIEW_HEIGHT_WORD
+#define VIEW_DEPTH_LEVELS GFX_RENDERER_VIEW_HIERARCHICAL_DEPTH_LEVELS_WORD
+#define VIEW_FLAGS GFX_RENDERER_VIEW_FLAGS_WORD
+#define VIEW_CULLING GFX_RENDERER_VIEW_CULLING_WORD
+#define VIEW_INSTANCE_SLOTS GFX_RENDERER_VIEW_INSTANCE_SLOTS_WORD
 
 uint view_uint(uint word)
 {
@@ -57,7 +70,7 @@ uint texel_of(float coordinate, uint size)
 }
 
 // Whether the box of mesh `mesh` placed by `model` is hidden behind the hierarchical depth.
-bool occluded(Model model, Mesh mesh)
+bool occluded(Model model, GfxRendererMesh mesh)
 {
     const mat4 view_projection = load_matrix(push.constants, push.view_word + VIEW_VIEW_PROJECTION);
     float minimum_u = 3.402823466e38;
@@ -117,10 +130,13 @@ bool occluded(Model model, Mesh mesh)
     return false;
 }
 
-void add_draw(uint counter, uint instance, Mesh mesh)
+// A draw of `mesh` for `instance` in list `list` of the phase whose total counter is `counter`.
+void add_draw(uint counter, uint list, uint instance, GfxRendererMesh mesh)
 {
-    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[counter], 1u);
-    const uint word = index * RENDERER_DRAW_WORDS;
+    atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[counter], 1u);
+    const uint phase_lists = RENDERER_LIST_COUNTERS + (counter == COUNTER_SECOND_PHASE_DRAWS ? RENDERER_DRAW_LISTS : 0u);
+    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[phase_lists + list], 1u);
+    const uint word = (list * push.list_capacity + index) * RENDERER_DRAW_WORDS;
     gfx_renderer_words[nonuniformEXT(push.draws)].words[word] = mesh.index_count;
     gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 1u] = 1u;
     gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 2u] = mesh.first_index;
@@ -145,18 +161,21 @@ void main()
     {
         return;
     }
-    const Instance record = load_instance(push.instances, instance);
+    const GfxRendererInstance record = load_instance(push.instances, instance);
     if ((record.flags & GPU_INSTANCE_LIVE) == 0u)
     {
         return;
     }
-    const Mesh mesh = load_mesh(push.meshes, record.mesh);
+    const GfxRendererMesh mesh = load_mesh(push.meshes, record.mesh);
+    const Model model = instance_model(record);
+    const GfxRendererMaterial material = load_material(push.materials, record.material);
+    const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
     if (mesh.index_count == 0u)
     {
         return; // geometry not uploaded whole yet
     }
     const uint culling = view_uint(VIEW_CULLING);
-    const bool in_frustum = culling == CULLING_NONE || sphere_in_frustum(apply_model(record.model, mesh.center), mesh.radius * record.maximum_scale);
+    const bool in_frustum = culling == CULLING_NONE || sphere_in_frustum(apply_model(model, mesh.center), mesh.radius * record.maximum_scale);
 
     if (push.mode == 0u)
     {
@@ -167,14 +186,14 @@ void main()
             return;
         }
         count(COUNTER_VISIBLE);
-        add_draw(COUNTER_FIRST_PHASE_DRAWS, instance, mesh);
+        add_draw(COUNTER_FIRST_PHASE_DRAWS, list, instance, mesh);
         return;
     }
     if (push.mode == 1u)
     {
         if (in_frustum && was_visible(instance))
         {
-            add_draw(COUNTER_FIRST_PHASE_DRAWS, instance, mesh);
+            add_draw(COUNTER_FIRST_PHASE_DRAWS, list, instance, mesh);
         }
         return;
     }
@@ -186,7 +205,7 @@ void main()
         return;
     }
     const bool testable = ((record.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_NO_OCCLUSION_CULLING) == 0u;
-    if (testable && occluded(record.model, mesh))
+    if (testable && occluded(model, mesh))
     {
         count(COUNTER_OCCLUSION_CULLED);
         return;
@@ -195,6 +214,6 @@ void main()
     atomicOr(gfx_renderer_words[nonuniformEXT(push.current_bits)].words[instance >> 5u], 1u << (instance & 31u));
     if (!was_visible(instance))
     {
-        add_draw(COUNTER_SECOND_PHASE_DRAWS, instance, mesh);
+        add_draw(COUNTER_SECOND_PHASE_DRAWS, list, instance, mesh);
     }
 }

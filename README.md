@@ -14,7 +14,7 @@ to present frames.
 | platform | `import gfx.platform;` | windows, monitors, cursors, events, input devices, action mapping ([Platform library](#platform-library-windows-and-input)) |
 | bridge | `import gfx.platform.graphics;` | swapchains for platform windows ([Presenting](#presenting-to-a-window)) |
 | render graph | `import gfx.render_graph;` | a frame declared as passes and the resources they use; the graph orders them, places barriers, layouts and semaphores, aliases transient memory, spreads work over queues and records it in parallel ([Render graph](#render-graph)) |
-| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a thin G-buffer, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
+| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, rivers and lakes too ([Physics](#physics), [on the GPU](#physics-on-the-gpu), [water](#water-on-the-gpu)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
@@ -56,7 +56,7 @@ to present frames.
 > streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
 > ([examples](#examples)) — and no library opens content files itself any more
 > ([docs/asset-migration.md](docs/asset-migration.md)). The [render graph](#render-graph) is complete; the
-> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R4 of R14 —
+> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R5 of R14 —
 > the GPU scene, culling, the visibility buffer and debug views).
 
 ```cpp
@@ -396,9 +396,15 @@ and instances — translations in double precision, uploaded relative to an orig
 a million kilometers away renders the same pictures as one at the origin. Each frame `declare()` uploads what changed within a
 budget, then for each view: GPU-driven culling (every instance tested against the view volume; with occlusion culling, last frame's
 visible instances drawn first, a depth pyramid built from them, the rest tested against it), indirect draws into a **visibility
-buffer** (instance and triangle per pixel), a resolve rebuilding barycentrics into a thin G-buffer and the color (a preview light,
-or a debug view: base color, normals, depth, instances, triangles, barycentrics, culling phase, depth pyramid), and the output.
-Culling changes no pixel (tested against frames that draw everything); steady frames allocate nothing.
+buffer** (instance and triangle per pixel), a resolve rebuilding barycentrics and sampling the materials' textures into a
+G-buffer, tiles classified by shading model and shaded by one indirect dispatch per model, and the output. Materials are
+metallic-roughness (glTF's, with KHR_materials_ior and _specular, alpha masks, double sides, normal maps, texture transforms): GGX
+with multiple-scattering compensation from a DFG table the GPU computes, energy-preserving diffuse, specular anti-aliasing. Lights
+are in physical units — directional (lux), point and spot (candela, with IES photometric profiles), sphere, tube, rectangle and disk
+(nits) — listed per cluster of the view (16 × 9 × 24, depth sliced logarithmically). Debug views show base color, normals,
+roughness, metallic, emission, occlusion, shading models, lights per cluster, depth, instances, triangles, barycentrics, the
+culling phase and the depth pyramid. Culling changes no pixel (tested against frames that draw everything); the shading is tested
+against the same equations on the CPU (a white furnace reflects what it receives); steady frames allocate nothing.
 
 ```cpp
 import std;
@@ -430,7 +436,10 @@ int main()
                               MeshVertex{.position = {.x = -1, .y = 2}, .normal = {.z = 1}}};
     const std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
     const MeshHandle panel = scene.add_mesh({.vertices = vertices, .indices = indices, .debug_name = "panel"});
-    const MaterialHandle red = scene.add_material({.base_color = {.x = 0.8F, .y = 0.1F, .z = 0.1F, .w = 1.0F}});
+    const MaterialHandle red = scene.add_material({.base_color = {.x = 0.8F, .y = 0.1F, .z = 0.1F, .w = 1.0F}, .roughness = 0.4F});
+    // A sun (lux) and a lamp (candela).
+    (void)scene.add_light({.kind = LightKind::DIRECTIONAL, .direction = {.x = 0.3F, .y = -1.0F, .z = -0.4F}, .intensity = 3.0F});
+    (void)scene.add_light({.kind = LightKind::POINT, .position = WorldPoint{} + Vector3{.y = 2.0F, .z = -8.0F}, .intensity = 20.0F});
     for (int index = 0; index < 100; ++index)
     {
         (void)scene.add_instance({.mesh = panel, .material = red, .transform = {.translation = {.x = 3.0 * index - 150.0, .z = -10.0}}});
@@ -475,8 +484,8 @@ int main()
 }
 ```
 
-It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Materials and lights (R5), image-based lighting and
-the sky (R6), shadows (R7), virtualized geometry (R8) and virtual textures (R9) come with the next phases of the plan.
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Image-based lighting and the sky
+(R6), shadows (R7), virtualized geometry (R8) and virtual textures (R9) come with the next phases of the plan.
 
 ## Platform library: windows and input
 

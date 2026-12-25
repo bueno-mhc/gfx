@@ -21,7 +21,7 @@ namespace
 constexpr std::array<std::byte, 4> MESH_MAGIC{std::byte{'G'}, std::byte{'M'}, std::byte{'S'}, std::byte{'H'}};
 constexpr std::array<std::byte, 4> MATERIAL_MAGIC{std::byte{'G'}, std::byte{'M'}, std::byte{'A'}, std::byte{'T'}};
 constexpr std::uint16_t MESH_VERSION = 1;
-constexpr std::uint16_t MATERIAL_VERSION = 1;
+constexpr std::uint16_t MATERIAL_VERSION = 2;
 constexpr auto KNOWN_ATTRIBUTES = static_cast<std::uint16_t>(0x7F);
 constexpr auto KNOWN_MATERIAL_FLAGS = static_cast<std::uint16_t>(0x3);
 
@@ -304,17 +304,80 @@ write_mesh(const MeshAsset& mesh) -> std::expected<std::vector<std::byte>, Asset
     return bytes;
 }
 
-// Material (MATERIAL_BYTES): magic[4] (0), version u16 (4), flags u16 (6), alpha mode u8 (8), reserved[3], base color f32×4
-// (12), emissive f32×3 (28), emissive strength (40), metallic (44), roughness (48), normal scale (52), occlusion strength (56),
-// alpha cutoff (60), texture slots × 5 {dependency u32, texcoord u32} (64), reserved to 128.
+// Material version 1 (MATERIAL_VERSION_1_BYTES): magic[4] (0), version u16 (4), flags u16 (6), alpha mode u8 (8), reserved[3],
+// base color f32×4 (12), emissive f32×3 (28), emissive strength (40), metallic (44), roughness (48), normal scale (52),
+// occlusion strength (56), alpha cutoff (60), texture slots × 5 {dependency u32, texcoord u32} (64), reserved to 128.
+// Version 2 (MATERIAL_BYTES) keeps those 128 bytes, then: extensions u32 (128), the extension factors (132 to 228: ior,
+// specular, specular color × 3, clearcoat, clearcoat roughness, sheen color × 3, sheen roughness, transmission, thickness,
+// attenuation distance, attenuation color × 3, anisotropy, anisotropy rotation, iridescence, iridescence ior, iridescence
+// thickness minimum and maximum, dispersion), reserved to 256, texture slots 5 to 16 {dependency, texcoord} (256), each slot's
+// transform {offset × 2, rotation, scale × 2, reserved u32} (352, 24 bytes each), reserved to 768.
+
+namespace
+{
+
+constexpr std::size_t MATERIAL_EXTENSIONS_OFFSET = 128;
+constexpr std::size_t MATERIAL_FACTORS_OFFSET = 132;
+constexpr std::size_t MATERIAL_FACTOR_COUNT = 24;
+constexpr std::size_t MATERIAL_EXTRA_SLOTS_OFFSET = 256;
+constexpr std::size_t MATERIAL_TRANSFORMS_OFFSET = 352;
+constexpr std::size_t MATERIAL_TRANSFORM_BYTES = 24;
+constexpr auto KNOWN_MATERIAL_EXTENSIONS = static_cast<std::uint32_t>(0x3FF);
+
+static_assert(MATERIAL_FACTORS_OFFSET + MATERIAL_FACTOR_COUNT * 4 <= MATERIAL_EXTRA_SLOTS_OFFSET);
+static_assert(MATERIAL_EXTRA_SLOTS_OFFSET + (MATERIAL_TEXTURE_SLOTS - MATERIAL_VERSION_1_TEXTURE_SLOTS) * 8 == MATERIAL_TRANSFORMS_OFFSET);
+static_assert(MATERIAL_TRANSFORMS_OFFSET + MATERIAL_TEXTURE_SLOTS * MATERIAL_TRANSFORM_BYTES <= MATERIAL_BYTES);
+static_assert(sizeof(MaterialExtensionFactors) == MATERIAL_FACTOR_COUNT * sizeof(float));
+
+/// The extension factors in their stored order.
+auto
+factor_pointers(MaterialExtensionFactors& factors) noexcept -> std::array<float*, MATERIAL_FACTOR_COUNT>
+{
+    return {&factors.ior,
+            &factors.specular,
+            &factors.specular_color[0],
+            &factors.specular_color[1],
+            &factors.specular_color[2],
+            &factors.clearcoat,
+            &factors.clearcoat_roughness,
+            &factors.sheen_color[0],
+            &factors.sheen_color[1],
+            &factors.sheen_color[2],
+            &factors.sheen_roughness,
+            &factors.transmission,
+            &factors.thickness,
+            &factors.attenuation_distance,
+            &factors.attenuation_color[0],
+            &factors.attenuation_color[1],
+            &factors.attenuation_color[2],
+            &factors.anisotropy,
+            &factors.anisotropy_rotation,
+            &factors.iridescence,
+            &factors.iridescence_ior,
+            &factors.iridescence_thickness_minimum,
+            &factors.iridescence_thickness_maximum,
+            &factors.dispersion};
+}
+
+/// Where the {dependency, texcoord} of texture slot @p slot is stored.
+constexpr auto
+slot_offset(std::size_t slot) noexcept -> std::size_t
+{
+    return slot < MATERIAL_VERSION_1_TEXTURE_SLOTS ? 64 + slot * 8 : MATERIAL_EXTRA_SLOTS_OFFSET + (slot - MATERIAL_VERSION_1_TEXTURE_SLOTS) * 8;
+}
+
+} // namespace
 
 auto
 MaterialAsset::decode(const DecodeInput& input) -> std::expected<MaterialAsset, AssetError>
 {
     const std::span<const std::byte> bytes = input.bytes;
-    if (bytes.size() != MATERIAL_BYTES || !std::ranges::equal(bytes.first(4), MATERIAL_MAGIC) || load_little_endian<std::uint16_t>(bytes, 4) != MATERIAL_VERSION)
+    const std::uint16_t version = bytes.size() >= 6 ? load_little_endian<std::uint16_t>(bytes, 4) : 0;
+    const bool version_1 = version == 1 && bytes.size() == MATERIAL_VERSION_1_BYTES;
+    const bool version_2 = version == MATERIAL_VERSION && bytes.size() == MATERIAL_BYTES;
+    if (bytes.size() < 6 || !std::ranges::equal(bytes.first(4), MATERIAL_MAGIC) || !(version_1 || version_2))
     {
-        return corrupt("not a cooked material (magic GMAT, version 1, 128 bytes)");
+        return corrupt("not a cooked material (magic GMAT, version 1 of 128 bytes or 2 of 768)");
     }
     MaterialAsset material{};
     const auto flags = load_little_endian<std::uint16_t>(bytes, 6);
@@ -345,14 +408,50 @@ MaterialAsset::decode(const DecodeInput& input) -> std::expected<MaterialAsset, 
     {
         return corrupt("a material factor that is not finite");
     }
-    for (std::size_t slot = 0; slot < MATERIAL_TEXTURE_SLOTS; ++slot)
+    const std::size_t slots = version_2 ? MATERIAL_TEXTURE_SLOTS : MATERIAL_VERSION_1_TEXTURE_SLOTS;
+    if (version_2)
     {
-        material.textures[slot] = MaterialTextureSlot{.dependency = load_little_endian<std::uint32_t>(bytes, 64 + slot * 8),
-                                                      .texcoord = load_little_endian<std::uint32_t>(bytes, 68 + slot * 8)};
-        const MaterialTextureSlot& texture = material.textures[slot];
+        const auto extensions = load_little_endian<std::uint32_t>(bytes, MATERIAL_EXTENSIONS_OFFSET);
+        if ((extensions & ~KNOWN_MATERIAL_EXTENSIONS) != 0)
+        {
+            return corrupt("unknown material extensions");
+        }
+        material.extensions = static_cast<MaterialExtension>(extensions);
+        const std::array<float*, MATERIAL_FACTOR_COUNT> factors = factor_pointers(material.factors);
+        for (std::size_t index = 0; index < factors.size(); ++index)
+        {
+            *factors[index] = load_little_endian<float>(bytes, MATERIAL_FACTORS_OFFSET + index * 4);
+            if (!std::isfinite(*factors[index]))
+            {
+                return corrupt("a material extension factor that is not finite");
+            }
+        }
+        if (material.factors.ior < 1.0F || material.factors.attenuation_distance < 0.0F)
+        {
+            return corrupt("an index of refraction below 1 or a negative attenuation distance");
+        }
+    }
+    for (std::size_t slot = 0; slot < slots; ++slot)
+    {
+        MaterialTextureSlot& texture = material.textures[slot];
+        texture.dependency = load_little_endian<std::uint32_t>(bytes, slot_offset(slot));
+        texture.texcoord = load_little_endian<std::uint32_t>(bytes, slot_offset(slot) + 4);
         if (texture.texcoord > 1 || (texture.dependency != NO_MATERIAL_TEXTURE && !input.dependencies.empty() && texture.dependency >= input.dependencies.size()))
         {
             return corrupt("a texture slot naming a dependency the material does not have, or texture coordinates past UV1");
+        }
+        if (version_2)
+        {
+            const std::size_t at = MATERIAL_TRANSFORMS_OFFSET + slot * MATERIAL_TRANSFORM_BYTES;
+            texture.transform = {.offset = {load_little_endian<float>(bytes, at), load_little_endian<float>(bytes, at + 4)},
+                                 .rotation = load_little_endian<float>(bytes, at + 8),
+                                 .scale = {load_little_endian<float>(bytes, at + 12), load_little_endian<float>(bytes, at + 16)}};
+            const std::array values{texture.transform.offset[0], texture.transform.offset[1], texture.transform.rotation, texture.transform.scale[0],
+                                    texture.transform.scale[1]};
+            if (!finite(values))
+            {
+                return corrupt("a texture transform that is not finite");
+            }
         }
     }
     material.dependencies.assign(input.dependencies.begin(), input.dependencies.end());
@@ -381,10 +480,24 @@ write_material(const MaterialAsset& material) -> std::vector<std::byte>
     store_little_endian<float>(bytes, 52, material.normal_scale);
     store_little_endian<float>(bytes, 56, material.occlusion_strength);
     store_little_endian<float>(bytes, 60, material.alpha_cutoff);
+    store_little_endian<std::uint32_t>(bytes, MATERIAL_EXTENSIONS_OFFSET, std::to_underlying(material.extensions));
+    MaterialExtensionFactors factors = material.factors;
+    const std::array<float*, MATERIAL_FACTOR_COUNT> pointers = factor_pointers(factors);
+    for (std::size_t index = 0; index < pointers.size(); ++index)
+    {
+        store_little_endian<float>(bytes, MATERIAL_FACTORS_OFFSET + index * 4, *pointers[index]);
+    }
     for (std::size_t slot = 0; slot < MATERIAL_TEXTURE_SLOTS; ++slot)
     {
-        store_little_endian<std::uint32_t>(bytes, 64 + slot * 8, material.textures[slot].dependency);
-        store_little_endian<std::uint32_t>(bytes, 68 + slot * 8, material.textures[slot].texcoord);
+        const MaterialTextureSlot& texture = material.textures[slot];
+        store_little_endian<std::uint32_t>(bytes, slot_offset(slot), texture.dependency);
+        store_little_endian<std::uint32_t>(bytes, slot_offset(slot) + 4, texture.texcoord);
+        const std::size_t at = MATERIAL_TRANSFORMS_OFFSET + slot * MATERIAL_TRANSFORM_BYTES;
+        store_little_endian<float>(bytes, at, texture.transform.offset[0]);
+        store_little_endian<float>(bytes, at + 4, texture.transform.offset[1]);
+        store_little_endian<float>(bytes, at + 8, texture.transform.rotation);
+        store_little_endian<float>(bytes, at + 12, texture.transform.scale[0]);
+        store_little_endian<float>(bytes, at + 16, texture.transform.scale[1]);
     }
     return bytes;
 }

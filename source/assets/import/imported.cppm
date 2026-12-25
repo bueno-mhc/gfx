@@ -147,7 +147,8 @@ struct ImportedImage
 struct ImportedMaterialTexture
 {
     std::uint32_t image = NO_IMPORTED_INDEX; ///< The scene's image (or none).
-    std::uint32_t texcoord = 0;              ///< The texture coordinates it reads (0 or 1).
+    std::uint32_t texcoord = 0;              ///< The texture coordinates it reads (0 or 1; KHR_texture_transform's override applied).
+    MaterialTextureTransform transform{};    ///< KHR_texture_transform.
 
     [[nodiscard]] auto operator==(const ImportedMaterialTexture&) const -> bool = default;
 };
@@ -166,6 +167,8 @@ struct ImportedMaterial
     float alpha_cutoff = 0.5F;                                ///< MASK's threshold.
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::SOLID;  ///< How alpha is used.
     MaterialFlag flags = MaterialFlag::NONE;                  ///< Double-sided, unlit.
+    MaterialExtension extensions = MaterialExtension::NONE;   ///< The glTF material extensions it uses.
+    MaterialExtensionFactors factors{};                       ///< Their values.
     std::array<ImportedMaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{}; ///< By MaterialTexture.
 
     [[nodiscard]] auto operator==(const ImportedMaterial&) const -> bool = default;

@@ -74,7 +74,6 @@ target_sources(gfx_assets
         errors.cpp
         foundation/counters.cpp
         core/gpu.cpp
-        core/gpu_records.cpp
         core/source.cpp
         core/residency.cpp
         core/manager.cpp

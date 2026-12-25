@@ -779,3 +779,147 @@ in R3. Release full run: 2446 passed; the same fence timeout and `GlfwEventsTest
 (seen failing under load before: W1's log); both pass alone, three times each. The renderer's tests pass on both GPUs in both
 builds; the measurement test's scene was changed after the full runs (its first scene put the test scene's wall in front of the
 field) and passes again in both builds.
+
+### R5 — materials, shading, lights (2026-12-25)
+
+**Built.**
+
+- *GPU records described once (A25; R4's deviation 1 closed).* The asset manager's record machinery moved to core:
+  `gfx.core.gpu_records` (`GpuRecordField`, `GpuRecordLayout`, `read_gpu_field` / `write_gpu_field` with a component index,
+  `gpu_record_glsl(records, word_macro)`), `GpuFieldType` in core's enums with FLOAT_2 and FLOAT_4 added; gfx.assets.core re-exports
+  it (its GLSL wrapper names `GFX_ASSET_WORD`). The renderer's records (`gfx.renderer.records`, in a small target
+  `gfx_renderer_records` holding the enums and the records, so that the build-time tool links without the renderer) are C++ structs
+  with a `records::*` layout each whose offsets are checked against `offsetof`; the tool `gfx_renderer_shader_records` writes
+  `gfx/renderer/records.glsl` at build time (per field `GFX_<RECORD>_<FIELD>_WORD`, shifts and bits, `_WORDS`, loaders); cache
+  variables `GFX_RENDERER_RECORDS_GLSL`, `GFX_RENDERER_SHADER_INCLUDE_DIRECTORIES`, `GFX_RENDERER_SHADER_DEPENDENCIES`
+  (`gfx_add_shaders` DEPENDS on it).
+- *Records.* Vertex 6 words: position, octahedral snorm16 normal, half UV, and the **tangent** as octahedral snorm15 × 2 with its
+  sign in bit 31; the scene generates tangents when a mesh has none (per triangle from the UV gradients, Lengyel, angle-weighted
+  per vertex, Gram-Schmidt against the normal; the bitangent points toward decreasing v, glTF's convention). Material 64 words:
+  shading model (bits 0–7), alpha mode (8–15) and double-sided (bit 16) in one word; base color, emissive × strength, metallic,
+  roughness, normal scale, occlusion strength, alpha cutoff, F0 = min(((ior − 1)/(ior + 1))² · specular color, 1) · specular factor
+  and F90 = specular factor (KHR_materials_ior and _specular resolved on the CPU); five texture slots of 8 words (bindless image and
+  sampler, the KHR_texture_transform rows u' = cos·sx·u + sin·sy·v + ox, v' = −sin·sx·u + cos·sy·v + oy). Light 24 words. View 128
+  words (exposure, ambient radiance, background, cluster planes).
+- *Materials.* `MaterialDescription` (STANDARD or UNLIT, SOLID or MASK — BLEND refused until R12 —, double-sided, the factors, ior,
+  specular factor and color, five `MaterialTexture` {SampledImageIndex, SamplerIndex, TextureTransform}), checked whole. Four draw
+  lists and four visibility pipelines: (masked × 2 + double-sided); the cull shader appends each instance to its material's list;
+  the masked fragment shader samples the base color's opacity (through the transform) and discards below the cutoff; double-sided
+  pipelines cull nothing.
+- *Lights.* `LightDescription` in physical units: DIRECTIONAL (lux, angular radius), POINT and SPOT (candela; sphere radius; glTF's
+  spot scale/offset), TUBE, RECTANGLE, DISK (nits). A range of 0 is derived: where the peak falls to `RENDERER_LIGHT_CUTOFF` 0.05
+  lux, sqrt(peak / cutoff) + the light's extent; a windowed inverse-square falloff (Karis) ends it there. **IES** profiles
+  (`read_ies_profile()`: LM-63-1995/2002, type C, every symmetry — 0°, 0–90°, 0–180°, full —, TILT=NONE or INCLUDE (read, then ignored), TILT=<file> refused; `IesError` lists the line
+  and problem) resampled into 64 × 32 tables (vertical × horizontal, peak 1) in a storage buffer, sampled bilinearly in the shader;
+  a light uses its profile once the table is uploaded within the geometry budget (`NO_IES_PROFILE` until then). Point and spot lights
+  of a radius use Karis's representative point with the widened lobe's normalization; tubes the sphere's representative point about the segment's point nearest the
+  reflected ray; rectangles and disks the point of the surface nearest the reflected ray's crossing; their diffuse term sums sample
+  points (tube 8, rectangle and disk 4 × 4, disks by Shirley–Chiu's concentric map), each with its own cosines and 1/d².
+- *Clusters.* 16 × 9 × 24 froxels, depth sliced logarithmically from `cluster_near` (at least 1 cm) to 1000 m; a compute pass per
+  view (`renderer_lights.comp`, one workgroup per cluster) tests every light's range sphere against the froxel's box (from the inverse
+  view-projection, in the origin's frame) and writes the lights in slot order by a workgroup prefix scan, 64 at a time, up to 128 per
+  cluster (the overflow counted: `CLUSTER_OVERFLOWS`); one more list (index CLUSTER_COUNT) holds the directional lights.
+- *Shading (A24).* GGX, height-correlated Smith visibility, Fresnel–Schlick with F90; the DFG table (32 × 32 RGBA16F: scale and
+  bias of the split sum, 1024 Hammersley samples) computed on the GPU by the first frame (`renderer_dfg.comp`) and read bilinearly by
+  hand; multiple-scattering compensation 1 + F0 (1/(A + B) − 1) (Fdez-Agüera); diffuse = Lambert × (1 − specular albedo); specular
+  anti-aliasing (Tokuyoshi–Kaplanyan) from the normal's screen derivatives in the resolve. The CPU reference
+  (`gfx.renderer:shading`: ggx, smith, hammersley, dfg, energy_compensation, antialiased_roughness, channel_lobes, distance_falloff,
+  spot falloff…) does the same operations; the shading tests mirror the GLSL on the CPU.
+- *Classification (A25).* The resolve writes a G-buffer (normal + roughness RGBA16F, base color + metallic RGBA8, emissive +
+  occlusion RGBA16F, specular F0 + F90 RGBA16F) and the debug views, and lists each 8 × 8 tile under every shading model its pixels
+  use (counters BACKGROUND/UNLIT/STANDARD_TILES; the tile buffer's header holds {count, 1, 1} per model = indirect dispatch
+  arguments). `renderer_shade.comp` runs once per model by an indirect dispatch, three pipelines specialized by constant 0 (the
+  model): positions rebuilt from depth through the inverse view-projection; uniform ambient (`ViewDescription::ambient`, until R6's
+  sky), the directional list, then the cluster's lights, then emission; BACKGROUND writes the view's background.
+- *Debug views* added: ROUGHNESS, METALLIC, EMISSIVE, OCCLUSION, SHADING_MODEL, LIGHT_COUNT (a heat map of each pixel's cluster
+  list). `ViewOutputs` gains emissive, specular, tiles, clusters and dfg; `ViewCounters` the tiles per model, cluster lights and
+  overflows, the lists' draws; `Renderer::exposure_from_ev100()`.
+- *MaterialAsset version 2* (docs/asset-formats.md "Cooked materials"): 768 bytes; the version-1 record, the extensions used
+  (`MaterialExtension`), the values of KHR_materials_ior, _specular, _clearcoat, _sheen, _transmission, _volume, _anisotropy,
+  _iridescence and _dispersion (each its default when unused), twelve more texture slots (`MaterialTexture` SPECULAR …
+  IRIDESCENCE_THICKNESS), each slot's KHR_texture_transform; version 1 is still read. The glTF importer (1.1) reads every extension
+  cgltf parses and KHR_texture_transform (its texCoord replacing the view's); the scene cooker cooks the specular and sheen colors as
+  color textures, the clearcoat normals as a normal map.
+
+**Found and fixed: `ImageCreationOption::ALIASED` meant the wrong thing in the Vulkan backend.** It was translated to
+`VK_IMAGE_CREATE_ALIAS_BIT`, whose meaning (Vulkan §12.9, "memory aliasing") is the opposite of what the render graph wants: two
+images with that flag, identical creation parameters and bound to the same memory are *the same image* (shared contents and
+layout). The graph's transients that reuse memory at other times are different images, each starting UNDEFINED; with the flag, the
+drivers may track one layout for both. The renderer's allocation test (an occlusion-culled view followed by a frustum view, whose
+transients alias each other's memory) reported VUID-vkCmdDraw-None-09600 (an image expected in GENERAL found in UNDEFINED or
+SHADER_READ_ONLY) on both GPUs. ALIASED now creates the image with no flag (Vulkan allows any images to share memory; the barriers
+from UNDEFINED are the graph's), and the enumerator's documentation says so. Tests: `Gpu/RendererTest.ViewsOfEveryCullingModeShareAFrame`
+(three views with every culling mode in one renderer equal each rendered alone, byte for byte; fails on the RTX 5060 with the old
+flag) and `Gpu/VulkanEveryDeviceSynchronizationTest.ImagesReusingMemoryAtOtherTimesKeepTheirOwnLayouts` (two ALIASED images in one
+memory used in turn — written, read and written, sampled, copied — over six rounds recorded twice; contents checked). The second
+does not reproduce the defect with the old flag (four command sequences tried: the drivers here did not merge those two images'
+layouts); it guards the contract, and the renderer test guards the defect.
+
+**Deviations.**
+1. *glTF sample materials.* The phase's tests name image tests of glTF sample materials; the renderer reads no assets until R13's
+   bridge (A20). The image tests use procedural scenes (spheres sweeping metallic × roughness, every light kind, cutouts, textures
+   with transforms) against reference pictures; the glTF material extensions are tested at the asset level (import and cook).
+2. *Area lights approximated.* A26 names rectangle, disk and tube lights; they are shaded with representative points (specular) and
+   sample points (diffuse), not linearly transformed cosines: an LTC table is a texture set to measure against (R14). Far away each
+   equals a point light of its intensity within 0.3 % (test).
+3. *IES tables in a storage buffer*, not 1D/2D textures (A26): bilinear by hand, no sampler, one buffer for every profile.
+4. *Intermediate metalness is not exactly energy-conserving.* The white furnace is exact (to 5e-4) for metallic 0 and 1; between them
+   the F0 mix (Filament's) is the usual approximation.
+5. *Virtual-texture references in material slots* (A25) come with R9; version 2's slots name regular textures.
+6. *Extended lobes* (clearcoat, sheen, anisotropy, transmission, volume, iridescence, dispersion) are carried by the asset format and
+   the importer but not shaded: R12 (extended materials). The renderer's material shades ior and specular only.
+7. *Tangents are not MikkTSpace* bit for bit: per-triangle gradients, angle-weighted. Normal maps baked by MikkTSpace tools differ
+   slightly at seams; the asset bridge (R13) can carry the source's tangents.
+
+**Tests.**
+- `gfx_core_tests` + 2 (`GpuRecordsTest`: two- and four-float vectors cover their words, overlaps refused; the GLSL reads vectors
+  through the macro it is given).
+- `gfx_renderer_tests` 24 (+ 10): `ShadingTest` — GGX integrates to one over projected half vectors (every roughness); smooth
+  surfaces reflect Schlick's Fresnel alone (the DFG table's limits); the DFG table holds the specular lobe's integral (against a
+  direct integration over the hemisphere); a white furnace on the CPU (dielectric and metal, every roughness and view: 1); lights fall
+  off as their units say (1/d² and the range window, spot cones, dielectric reflectance from the ior, specular anti-aliasing,
+  the scene's automatic range). `IesProfileTest` — a profile read with its symmetry
+  (a quadrant mirrored into the other three; the table the GPU reads against the profile); damaged profiles refused with their line. `SceneMaterialTest` —
+  tangents generated from the texture coordinates (direction and sign); materials checked whole and packed with their texture
+  transforms (every field through `read_gpu_field` and the records' layout); lights checked whole, their ranges derived, their
+  profile named once its table is uploaded. The include test now reads the generated `records.glsl`: every field's word, shift and
+  bits against the C++ layouts, every new enumerator and constant.
+- `gfx_renderer_gpu_tests` (+ 9 × 2 GPUs, synchronization validation on): `LightingTest` — the DFG table against the CPU's
+  integration (largest difference 9.8e-4 on the Intel GPU, 3.9e-3 on the RTX 5060 at the grazing column: its sqrt and division
+  differ; bound 1.5e-3 + 5e-3 × value); every light reaching a pixel is in its cluster's list (CPU froxels in double precision; 6090
+  lights listed, 181 033 pixel–light pairs checked; pixels on a slice boundary skipped); every pixel is shaded as the CPU shades its
+  G-buffer (172 800 values, every one within 1 %, largest relative difference 0.0010; bound: 99.9 % within 0.5 %); a white furnace
+  on the GPU reflects what it receives (largest difference from 1: 4.9e-4, bound 2e-3); area lights far away shine as point lights
+  of the same intensity (tube, rectangle, disk within 0.3 %, sphere exact; bound 1 %); tiles are listed for every shading model
+  their pixels use (each tile's models against the pixels'); masked materials cut holes, double-sided ones show their backs, textures
+  follow their transforms (6272 holes and 6272 opaque texels against the CPU's checker, 12 548 transformed texels, 378 back pixels
+  with flipped normals); the material and light pictures match their references (`materials.png`, `lights.png`; and `cutouts.png`).
+  `RendererTest.ViewsOfEveryCullingModeShareAFrame` (above). Reference pictures added: cutouts, emissive, light_count, lights,
+  materials, metallic, occlusion, roughness, shading_model; `shaded.png` made again (the preview light became a sun and a lamp).
+- `gfx_vulkan_tests` + 2 (`ImagesReusingMemoryAtOtherTimesKeepTheirOwnLayouts` × 2 GPUs).
+- `gfx_asset_import_tests` + 2: `MaterialAssetTest.ExtensionsAndTextureTransformsRoundTripAndVersionOneIsStillRead` (every factor
+  and transform distinct; version 1 = the first 128 bytes with version 1; damage: an unknown extension, ior below 1, a non-finite
+  factor or transform, a slot past the dependencies), `SceneImportTest.MaterialExtensionsAndTextureTransformsAreReadAndCooked` (a
+  glTF material using every extension and KHR_texture_transform with its texCoord, imported and cooked: factors, transforms, the
+  textures' classes).
+- Mutations (scratchpad `r5_mutate.py`, `r5_asset_mutate.py`), each caught: no energy compensation (white furnace: 0.14 off),
+  masked fragments kept, the texture rotation transposed (GPU texels and the CPU's packed rows), clusters missing lights near their
+  edges, cluster lists off by one, DFG entries off their texel centers, the cluster lights not shaded, version 2's extra slots at
+  version 1's offsets, KHR_texture_transform's texCoord ignored. A DFG integrated over 1025 samples instead of 1024 (0.1 %) is
+  below the DFG test's resolution, which the RTX 5060's own difference from the CPU sets (0.4 % at the grazing column). The shading
+  test now also requires that cluster lights give a fifth of their light to at least 1000 pixels (1561 on both GPUs), so that the
+  comparison keeps its meaning if the scene changes. *A finding about the method*: gtest prints `[  PASSED  ] 0 tests.` when every
+  selected test failed, so a mutation script must recognize "no test selected" by `Running 0 tests`, not by that line.
+
+**Measurements** (`Gpu/RendererTest.AFieldOfTenThousandInstancesIsMeasured`, Release, validation layers on; R4's field of 10 000
+instances at 1920 × 1080, lit by a sun and a lamp). GPU times per frame (RTX 5060 / Intel UHD): light clusters 0.036 / 0.13 ms;
+resolve 0.164 / 2.27 ms (R4: 0.084 / 1.08 — it now samples textures, writes four G-buffer images and classifies tiles); shade
+0.082 / 1.04 ms (one dispatch per shading model); output 0.035 / 0.39 ms; the culled view's visibility 0.075 / 0.69 ms as in R4.
+The Intel GPU stays bandwidth-bound in the per-pixel passes (2 million pixels, four 64-bit images written by the resolve).
+
+**Test counts.** 2482 tests (34 new: 2 core, 10 renderer CPU, 9 × 2 renderer GPU, 1 × 2 Vulkan, 2 asset import). Debug full run:
+2480 passed; the failures were the file-read lint (`AssetMigration.SourcesOpenFilesOnlyThroughTheAssetManager`: the new build-time
+tool `gfx_renderer_shader_records` writes `records.glsl`; `renderer/tools/` is now on the lint's allow-list with its reason) and
+`Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` timing out under the full load, as in R3 and R4.
+Release full run: 2481 passed, the same fence timeout. Both pass alone afterwards (the fence test 51.9 s on the Intel GPU, 46.9 s on
+the RTX 5060).

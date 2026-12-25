@@ -1,12 +1,12 @@
 /// @file gpu_records.cpp
 /// @brief Reading and writing described fields, and their GLSL.
-module gfx.assets.core;
+module gfx.core.gpu_records;
 
 import std;
 import gfx.core.binary;
-import gfx.assets.enums;
+import gfx.core.enums;
 
-namespace gfx::assets
+namespace gfx
 {
 
 namespace
@@ -50,11 +50,12 @@ screaming_case(std::string_view name) -> std::string
     return result;
 }
 
-/// The GLSL expression reading word @p word of the record (relative to `word`).
+/// The GLSL expression reading word @p word of the record (relative to `word`) through @p macro.
 [[nodiscard]] auto
-word_expression(std::uint32_t word) -> std::string
+macro_word(std::string_view macro,
+                std::uint32_t word) -> std::string
 {
-    return word == 0 ? std::string{"GFX_ASSET_WORD(source, word)"} : std::format("GFX_ASSET_WORD(source, word + {}u)", word);
+    return word == 0 ? std::format("{}(source, word)", macro) : std::format("{}(source, word + {}u)", macro, word);
 }
 
 } // namespace
@@ -88,8 +89,10 @@ write_gpu_field(std::span<std::byte> bytes,
 }
 
 auto
-gpu_record_glsl(std::span<const GpuRecordLayout> records) -> std::string
+gpu_record_glsl(std::span<const GpuRecordLayout> records,
+                std::string_view word_macro) -> std::string
 {
+    const auto word_expression = [word_macro](std::uint32_t word) { return macro_word(word_macro, word); };
     std::string text;
     for (const GpuRecordLayout& record : records)
     {
@@ -109,7 +112,8 @@ gpu_record_glsl(std::span<const GpuRecordLayout> records) -> std::string
         std::format_to(std::back_inserter(text), "struct {}\n{{\n", type);
         for (const GpuRecordField& field : record.fields)
         {
-            const std::string_view glsl_type = field.type == GpuFieldType::FLOAT ? "float" : field.type == GpuFieldType::FLOAT_3 ? "vec3" : "uint";
+            const std::array<std::string_view, 5> types{"uint", "float", "vec3", "vec2", "vec4"};
+            const std::string_view glsl_type = types[std::to_underlying(field.type)];
             std::format_to(std::back_inserter(text), "    {} {}; // {}\n", glsl_type, field.name, field.description);
         }
         std::format_to(std::back_inserter(text), "}};\n");
@@ -132,9 +136,17 @@ gpu_record_glsl(std::span<const GpuRecordLayout> records) -> std::string
                 case GpuFieldType::FLOAT:
                     std::format_to(std::back_inserter(text), "    record.{} = uintBitsToFloat({});\n", field.name, word_expression(word));
                     break;
+                case GpuFieldType::FLOAT_2:
+                    std::format_to(std::back_inserter(text), "    record.{} = uintBitsToFloat(uvec2({}, {}));\n", field.name, word_expression(word),
+                                   word_expression(word + 1));
+                    break;
                 case GpuFieldType::FLOAT_3:
                     std::format_to(std::back_inserter(text), "    record.{} = uintBitsToFloat(uvec3({}, {}, {}));\n", field.name, word_expression(word),
                                    word_expression(word + 1), word_expression(word + 2));
+                    break;
+                case GpuFieldType::FLOAT_4:
+                    std::format_to(std::back_inserter(text), "    record.{} = uintBitsToFloat(uvec4({}, {}, {}, {}));\n", field.name, word_expression(word),
+                                   word_expression(word + 1), word_expression(word + 2), word_expression(word + 3));
                     break;
             }
         }
@@ -143,4 +155,4 @@ gpu_record_glsl(std::span<const GpuRecordLayout> records) -> std::string
     return text;
 }
 
-} // namespace gfx::assets
+} // namespace gfx

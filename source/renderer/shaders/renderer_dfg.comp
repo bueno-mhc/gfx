@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The DFG table (render-design.md A24): entry (column, row) for the view cosine column / (size − 1) and the perceptual roughness
+// row / (size − 1), by importance sampling the GGX lobe with RENDERER_DFG_SAMPLES Hammersley points (gfx.renderer:shading's
+// dfg_entry() is the same on the CPU). Red: the specular albedo's F0 part, green: its F90 part.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint table;
+} push;
+
+void main()
+{
+    const uvec2 entry = gl_GlobalInvocationID.xy;
+    if (entry.x >= RENDERER_DFG_SIZE || entry.y >= RENDERER_DFG_SIZE)
+    {
+        return;
+    }
+    const float n_dot_v = max(float(entry.x) / float(RENDERER_DFG_SIZE - 1u), RENDERER_MINIMUM_COSINE);
+    const float perceptual_roughness = float(entry.y) / float(RENDERER_DFG_SIZE - 1u);
+    const vec2 value = dfg_integrate(n_dot_v, alpha_of(perceptual_roughness), RENDERER_DFG_SAMPLES);
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.table)], ivec2(entry), vec4(value, 0.0, 1.0));
+}

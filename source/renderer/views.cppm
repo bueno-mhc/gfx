@@ -31,20 +31,11 @@ import gfx.interface;
 import gfx.render_graph;
 import gfx.renderer.enums;
 import gfx.renderer.handles;
-import :records;
+export import gfx.renderer.records;
 import :scene;
 
 export namespace gfx::renderer
 {
-
-/// @brief The light the SHADED view uses until R5's lights (a directional light and a uniform ambient term).
-struct PreviewLight
-{
-    Vector3 direction{.x = 0.4F, .y = 0.8F, .z = 0.45F}; ///< Toward the light (normalized by the renderer).
-    float intensity = 2.5F;                              ///< Its intensity.
-    Vector3 color{.x = 1.0F, .y = 0.97F, .z = 0.92F};    ///< Its color (linear).
-    float ambient = 0.3F;                                ///< Uniform ambient light.
-};
 
 /// @brief Describes a view.
 struct ViewDescription
@@ -53,11 +44,11 @@ struct ViewDescription
                                                ///< replaced: the renderer uses depth in [0, 1], reversed, and +Y down.
     WorldPoint camera_origin{};                ///< Added to camera.position (large worlds: keep camera.position small).
     Extent extent{.width = 1, .height = 1, .depth = 1}; ///< Size of the view's images.
-    DebugView debug_view = DebugView::SHADED;  ///< What the resolve writes.
+    DebugView debug_view = DebugView::SHADED;  ///< What the view's color shows.
     CullingMode culling = CullingMode::FRUSTUM_AND_OCCLUSION; ///< How instances are culled.
-    PreviewLight light{};                      ///< The SHADED view's light.
-    Vector3 background{.x = 0.18F, .y = 0.22F, .z = 0.3F}; ///< Color where nothing is drawn (linear).
-    float exposure = 1.0F;                     ///< Exposure before tonemapping (SHADED).
+    Vector3 ambient{.x = 0.2F, .y = 0.22F, .z = 0.25F};    ///< Uniform ambient radiance lighting every surface (linear; R6's sky replaces it).
+    Vector3 background{.x = 0.18F, .y = 0.22F, .z = 0.3F}; ///< Radiance where nothing is drawn (linear).
+    float exposure = 1.0F;                     ///< Exposure before tonemapping (SHADED): exposure_from_ev100() for physical light units.
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -65,12 +56,17 @@ struct ViewDescription
 struct ViewOutputs
 {
     render_graph::GraphTexture output{};             ///< Display-referred color, RENDERER_OUTPUT_FORMAT (sRGB-encoded values).
-    render_graph::GraphTexture color{};              ///< Linear shaded color (or the debug view), RENDERER_COLOR_FORMAT.
+    render_graph::GraphTexture color{};              ///< Linear shaded radiance (or the debug view), RENDERER_COLOR_FORMAT.
     render_graph::GraphTexture visibility{};         ///< Instance + 1 and triangle per pixel, RENDERER_VISIBILITY_FORMAT.
     render_graph::GraphTexture depth{};              ///< Reversed depth, RENDERER_DEPTH_FORMAT.
     render_graph::GraphTexture hierarchical_depth{}; ///< The farthest depth per region, every level (invalid without occlusion culling).
-    render_graph::GraphTexture normal{};             ///< World normal and roughness (thin G-buffer).
-    render_graph::GraphTexture base_color{};         ///< Base color and metallic (thin G-buffer).
+    render_graph::GraphTexture normal{};             ///< World shading normal and perceptual roughness after specular anti-aliasing (G-buffer).
+    render_graph::GraphTexture base_color{};         ///< Base color and metallic (G-buffer).
+    render_graph::GraphTexture emissive{};           ///< Emitted radiance and ambient occlusion (G-buffer).
+    render_graph::GraphTexture specular{};           ///< The dielectric part's F0 and F90 (G-buffer).
+    render_graph::GraphBuffer tiles{};               ///< Per shading model an indirect dispatch, then its tiles (RENDERER_TILE_HEADER_WORDS first).
+    render_graph::GraphBuffer clusters{};            ///< The clusters' light lists (RENDERER_CLUSTER_WORDS each; the last: the directional lights).
+    render_graph::GraphTexture dfg{};                ///< The DFG table the shading read (the frame's, shared by its views).
     render_graph::GraphBuffer counters{};            ///< RENDERER_COUNTER_WORDS words in RendererCounter order.
     render_graph::GraphBuffer visibility_bits{};     ///< One bit per instance slot: visible at the end of the frame (occlusion culling only).
 };
@@ -84,7 +80,19 @@ struct ViewCounters
     std::uint32_t frustum_culled = 0;     ///< Outside the view volume.
     std::uint32_t occlusion_culled = 0;   ///< Hidden behind what the first phase drew.
     std::uint32_t visible = 0;            ///< Visible at the end of the frame.
+    std::array<std::uint32_t, RENDERER_SHADING_MODELS> tiles{}; ///< Classification tiles holding each shading model's pixels (ShadingModel order).
+    std::uint32_t cluster_lights = 0;     ///< Light references in the clusters' lists.
+    std::uint32_t cluster_overflows = 0;  ///< Clusters that dropped lights.
+    std::array<std::uint32_t, RENDERER_DRAW_LISTS> first_phase_lists{};  ///< The first phase's draws per list (solid, solid double-sided, masked, masked double-sided).
+    std::array<std::uint32_t, RENDERER_DRAW_LISTS> second_phase_lists{}; ///< The second phase's.
 };
+
+/// @brief The exposure that maps a scene metered at @p ev100 (exposure value at ISO 100) to the output (Lagarde: 1 / (1.2 × 2^EV)).
+[[nodiscard]] inline auto
+exposure_from_ev100(double ev100) noexcept -> float
+{
+    return static_cast<float>(1.0 / (1.2 * std::exp2(ev100)));
+}
 
 /// @brief Describes a renderer.
 struct RendererDescription
@@ -105,6 +113,7 @@ struct RendererStatistics
     std::uint32_t mesh_records = 0;         ///< Mesh records it uploaded.
     std::uint32_t material_records = 0;     ///< Material records it uploaded.
     std::uint32_t instance_records = 0;     ///< Instance records it uploaded.
+    std::uint32_t light_records = 0;        ///< Light records it uploaded.
     std::uint64_t geometry_bytes = 0;       ///< Geometry bytes it copied.
     std::uint32_t views = 0;                ///< Views it declared.
     std::uint64_t origin_moves = 0;         ///< Times the frame's origin moved since the renderer was made.
@@ -166,6 +175,19 @@ public:
 
     /// @brief What the last declared frame did.
     [[nodiscard]] auto statistics() const noexcept -> const RendererStatistics&;
+
+    /// @brief The DFG table (RENDERER_DFG_SIZE², RENDERER_DFG_FORMAT: the specular albedo's F0 and F90 parts in red and green),
+    ///        computed on the GPU by the first declared frame; in ResourceState::SHADER_SAMPLED_READ between frames afterwards.
+    [[nodiscard]] auto dfg_table() const noexcept -> const Image&;
+
+    /// @brief Whether a declared frame has computed the DFG table.
+    [[nodiscard]] auto dfg_table_ready() const noexcept -> bool;
+
+    /// @brief The photometric profiles' tables (IES_TABLE_VALUES floats each, by profile slot), storage, read by the shading.
+    [[nodiscard]] auto ies_tables() const noexcept -> const Buffer&;
+
+    /// @brief The light records (GpuLight by slot), storage.
+    [[nodiscard]] auto light_records() const noexcept -> const Buffer&;
 
     /// @brief The device.
     [[nodiscard]] auto device() const noexcept -> Device&;

@@ -14,8 +14,10 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4. **User 2026-12-24 (latest): after R3, continue to the next phases without
-> stopping** (an earlier "wait at R4" was withdrawn). Next: R5 (materials v2, material table, metallic-roughness shading, lights, IES).
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5. **User 2026-12-24: after R3, continue to the next phases without
+> stopping** (an earlier "wait at R4" was withdrawn). **User 2026-12-25**: after R5, pictures of every render pass and effect built so far,
+> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R6
+> (image-based lighting, sky, atmosphere).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2676,7 +2678,28 @@ Original hard requirements (from the user's initial specification):
   + origin crossing, add/remove, multi-view, history, debug views vs tests/renderer/references (A32 via examples/render_graph/common/
   image.cppm), a 10 000-instance measurement), gfx_renderer_allocation_tests (0 allocations). 8 mutations caught (scratchpad
   renderer_mutate.py). Deviation: GPU records hand-written (R5 moves GpuRecordLayout to core and generates them).
-- **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
+- **Renderer R5 as built (2026-12-25)** — docs/render-design.md §E "R5" (7 deviations). `gfx.core.gpu_records` (moved from gfx.assets.core,
+  which re-exports it; GpuFieldType + FLOAT_2/FLOAT_4 in core enums); renderer records described once (`gfx.renderer.records` in target
+  `gfx_renderer_records` = enums + records) and `gfx/renderer/records.glsl` generated at build time by tool `gfx_renderer_shader_records`
+  (cache vars GFX_RENDERER_RECORDS_GLSL, _SHADER_INCLUDE_DIRECTORIES, _SHADER_DEPENDENCIES). Vertex 6 words (tangent octahedral snorm15 × 2 +
+  sign bit 31; generated when absent, bitangent toward decreasing v), material 64 words (5 slots of 8: bindless image + sampler + texture
+  transform rows; F0/F90 from ior + specular on the CPU), light 24, view 128. Materials STANDARD/UNLIT, SOLID/MASK (BLEND refused until R12),
+  double-sided: 4 draw lists/visibility pipelines, masked fragment shader alpha-tests. Lights in physical units (directional lux, point/spot
+  candela, tube/rectangle/disk nits, sphere radius), range 0 → derived from RENDERER_LIGHT_CUTOFF 0.05; IES LM-63 type C (`read_ies_profile`)
+  → 64 × 32 tables in a storage buffer. Clusters 16 × 9 × 24 log-sliced (renderer_lights.comp, prefix scan, ≤ 128 a cluster + overflow count;
+  last list = directional). DFG 32 × 32 RGBA16F computed on the GPU by the first frame; compensation, specular AA; resolve → G-buffer (normal +
+  roughness, base color + metallic, emissive + occlusion, specular F0 + F90) + 8 × 8 tile classification per shading model → renderer_shade.comp
+  one indirect dispatch per model (3 pipelines, specialization constant 0). Debug views + ROUGHNESS, METALLIC, EMISSIVE, OCCLUSION,
+  SHADING_MODEL, LIGHT_COUNT. **MaterialAsset v2** (768 bytes: v1 + MaterialExtension bits + 24 extension factors + 12 more slots + per-slot
+  KHR_texture_transform; v1 still read); glTF importer 1.1 reads every KHR_materials_* cgltf parses. **Vulkan defect fixed**:
+  ImageCreationOption::ALIASED was VK_IMAGE_CREATE_ALIAS_BIT (images with it + same parameters + same memory = one image sharing layout) →
+  the graph's aliased transients got each other's layouts (VUID-vkCmdDraw-None-09600 in the renderer's allocation test); now no flag.
+  Tests: gfx_renderer_tests 24 (ShadingTest 5, IesProfileTest 2, SceneMaterialTest 3), gfx_renderer_gpu_tests + LightingTest 8
+  (lighting_gpu_test.cpp: DFG vs CPU, cluster lists vs CPU froxels, every pixel vs the CPU shading of its G-buffer, GPU white furnace, far area
+  lights = point lights, tiles, cutouts/backs/transforms, reference pictures materials + lights) + RendererTest.ViewsOfEveryCullingModeShareAFrame,
+  VulkanEveryDeviceSynchronizationTest.ImagesReusingMemoryAtOtherTimesKeepTheirOwnLayouts, GpuRecordsTest 2, MaterialAssetTest + 1,
+  SceneImportTest + 1. Mutations: scratchpad r5_mutate.py (gtest prints "[  PASSED  ] 0 tests" when all fail — a verdict must look for
+  "Running 0 tests" instead).- **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
   + semaphores: acquisition semaphores image_count + 1 to start with, **returned through the device Deleter**
@@ -3325,11 +3348,12 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed**; R5–R14 to do (user 2026-12-24: continue without stopping) |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed**; R6–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: render worktree after R4 (2026-12-25): 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
+Test count at last report: render worktree after R5 (2026-12-25): 2482 (+ 34); Debug 2480/2482 (the file-read lint, fixed: renderer/tools/ allowed;
+the Intel water fence timeout), Release 2481/2482 (the fence timeout); both pass alone. After R4: 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
 timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
 passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
 (3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug

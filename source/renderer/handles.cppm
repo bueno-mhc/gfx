@@ -1,5 +1,6 @@
 /// @file handles.cppm
-/// @brief The renderer's typed handles: MeshHandle, MaterialHandle, InstanceHandle and ViewHandle name what a Scene or a
+/// @brief The renderer's typed handles: MeshHandle, MaterialHandle, InstanceHandle, LightHandle, IesProfileHandle and ViewHandle
+///        name what a Scene or a
 ///        Renderer made. Each is a gfx::Handle (a slot index and a generation, null by default); only the renderer creates
 ///        them, handles of different kinds do not mix, and a handle whose object was removed is refused with a descriptive
 ///        error.
@@ -35,6 +36,18 @@ struct ViewTag
     static constexpr std::string_view NAME = "View";
 };
 
+/// @brief Tag of LightHandle.
+struct LightTag
+{
+    static constexpr std::string_view NAME = "Light";
+};
+
+/// @brief Tag of IesProfileHandle.
+struct IesProfileTag
+{
+    static constexpr std::string_view NAME = "IesProfile";
+};
+
 /// @brief Geometry in the renderer's pool: vertices, triangles and bounds.
 using MeshHandle = Handle<MeshTag>;
 
@@ -47,10 +60,16 @@ using InstanceHandle = Handle<InstanceTag>;
 /// @brief A camera and what the renderer draws for it.
 using ViewHandle = Handle<ViewTag>;
 
+/// @brief A light of the scene.
+using LightHandle = Handle<LightTag>;
+
+/// @brief A photometric profile (an IES file's intensity distribution) lights may use.
+using IesProfileHandle = Handle<IesProfileTag>;
+
 /// @brief Any handle of the renderer.
 template<class Type>
 concept RendererHandle = std::same_as<Type, MeshHandle> || std::same_as<Type, MaterialHandle> || std::same_as<Type, InstanceHandle> ||
-                         std::same_as<Type, ViewHandle>;
+                         std::same_as<Type, ViewHandle> || std::same_as<Type, LightHandle> || std::same_as<Type, IesProfileHandle>;
 
 } // namespace gfx::renderer
 
@@ -60,3 +79,5 @@ template class gfx::Handle<gfx::renderer::MeshTag>;
 template class gfx::Handle<gfx::renderer::MaterialTag>;
 template class gfx::Handle<gfx::renderer::InstanceTag>;
 template class gfx::Handle<gfx::renderer::ViewTag>;
+template class gfx::Handle<gfx::renderer::LightTag>;
+template class gfx::Handle<gfx::renderer::IesProfileTag>;

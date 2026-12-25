@@ -829,6 +829,49 @@ TEST_P(RendererTest, AFieldOfTenThousandInstancesIsMeasured)
     EXPECT_GT(timed, 0U);
 }
 
+TEST_P(RendererTest, ViewsOfEveryCullingModeShareAFrame)
+{
+    // A view with occlusion culling followed by a frustum-culled one and one drawing everything: their transients reuse each other's
+    // memory (the planner aliases images of identical descriptions), and each view's picture equals the same view rendered alone.
+    // Found by the allocation test: the Vulkan backend gave aliased images VK_IMAGE_CREATE_ALIAS_BIT, which made two such images
+    // share one layout, and validation reported the other view's layouts (render-design.md §E R5).
+    Renderer together{*m_device, renderer_description()};
+    TestScene scene{};
+    scene.build(together.scene());
+    constexpr std::array<CullingMode, 3> MODES{CullingMode::FRUSTUM_AND_OCCLUSION, CullingMode::FRUSTUM, CullingMode::NONE};
+    std::vector<ViewHandle> views{};
+    std::vector<std::unique_ptr<ViewReader>> readers{};
+    std::vector<std::pair<ViewHandle, ViewReader*>> reads{};
+    for (const CullingMode mode : MODES)
+    {
+        views.push_back(together.add_view(view_at(moving_eye(4), SMALL_EXTENT, mode)));
+        readers.push_back(std::make_unique<ViewReader>(*m_device, SMALL_EXTENT, 256));
+        reads.emplace_back(views.back(), readers.back().get());
+    }
+    FrameRunner runner{*m_device, SMALL_EXTENT};
+    std::uint64_t ran = 0;
+    for (std::uint32_t frame = 0; frame < 3; ++frame)
+    {
+        ran = runner.run(together, reads);
+    }
+    for (std::size_t index = 0; index < MODES.size(); ++index)
+    {
+        Renderer alone{*m_device, renderer_description()};
+        TestScene alone_scene{};
+        alone_scene.build(alone.scene());
+        const ViewHandle view = alone.add_view(view_at(moving_eye(4), SMALL_EXTENT, MODES[index]));
+        ViewReader reader{*m_device, SMALL_EXTENT, 256};
+        const std::array alone_reads{std::pair{view, &reader}};
+        FrameRunner alone_runner{*m_device, SMALL_EXTENT};
+        std::uint64_t alone_ran = 0;
+        for (std::uint32_t frame = 0; frame < 3; ++frame)
+        {
+            alone_ran = alone_runner.run(alone, alone_reads);
+        }
+        EXPECT_EQ(readers[index]->read(ran).output, reader.read(alone_ran).output) << to_string(MODES[index]);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Gpu, RendererTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),
                          [](const testing::TestParamInfo<std::size_t>& information) { return std::format("Device{}", information.param); });
 

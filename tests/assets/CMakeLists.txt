@@ -49,6 +49,7 @@ set(_gfx_file_reads_allowed
     "assets/storage/"                                   # the virtual filesystem, packs, IO backends
     "assets/import/"                                    # importers, the cooker, its derived-data cache, the file watcher (tools)
     "assets/tools/"                                     # gfx_asset_shader_records (build time)
+    "renderer/tools/"                                   # gfx_renderer_shader_records (build time: writes records.glsl)
     "animation/import/"                                 # gfx_animation_importer and its importers (build time)
     "ui/font/"                                          # gfx_ui_atlas_builder's font sources (build time)
     "ui/tools/"                                         # gfx_ui_atlas_builder (build time)

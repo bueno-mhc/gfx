@@ -1,0 +1,392 @@
+// The shading's CPU reference (gfx.renderer:shading): the BRDF's integrals against closed forms, the DFG table, a white furnace,
+// the lights' falloffs; photometric profiles (gfx.renderer:ies); the scene's materials, lights and generated tangents.
+#include <gtest/gtest.h>
+
+import std;
+import gfx;
+import gfx.core.math;
+import gfx.renderer;
+
+namespace
+{
+
+using namespace gfx;
+using namespace gfx::renderer;
+namespace shading = gfx::renderer::shading;
+using shading::Double3;
+
+constexpr double PI = 3.14159265358979323846;
+
+/// ∫ over the hemisphere of @p integrand(direction) dω, by the midpoint rule in (cos θ, φ) (dω = d(cos θ) dφ).
+template<class Integrand>
+auto
+hemisphere_integral(std::uint32_t steps,
+                    Integrand&& integrand) -> Double3
+{
+    Double3 sum{};
+    for (std::uint32_t i = 0; i < steps; ++i)
+    {
+        const double cosine = (i + 0.5) / steps;
+        const double sine = std::sqrt(1.0 - cosine * cosine);
+        for (std::uint32_t j = 0; j < steps; ++j)
+        {
+            const double phi = 2.0 * PI * (j + 0.5) / steps;
+            const Double3 value = integrand(Double3{.x = sine * std::cos(phi), .y = sine * std::sin(phi), .z = cosine});
+            sum = {.x = sum.x + value.x, .y = sum.y + value.y, .z = sum.z + value.z};
+        }
+    }
+    const double weight = 2.0 * PI / (static_cast<double>(steps) * steps);
+    return {.x = sum.x * weight, .y = sum.y * weight, .z = sum.z * weight};
+}
+
+TEST(ShadingTest, TheGgxDistributionIntegratesToOneOverProjectedHalfVectors)
+{
+    // ∫ D(h) (n·h) dω_h = 1 for every roughness (the normalization of the microfacet distribution).
+    for (const double alpha : {0.05, 0.1, 0.25, 0.5, 1.0})
+    {
+        double sum = 0.0;
+        constexpr std::uint32_t STEPS = 200000;
+        for (std::uint32_t step = 0; step < STEPS; ++step)
+        {
+            // In cos θ, denser near the peak: cos θ = 1 − t², d(cos θ) = 2t dt.
+            const double t = (step + 0.5) / STEPS;
+            const double cosine = 1.0 - t * t;
+            sum += shading::ggx_distribution(cosine, alpha) * cosine * 2.0 * t / STEPS;
+        }
+        EXPECT_NEAR(sum * 2.0 * PI, 1.0, 2e-3) << "alpha " << alpha;
+    }
+}
+
+TEST(ShadingTest, SmoothSurfacesReflectSchlicksFresnelAlone)
+{
+    // At the smallest roughness every half vector is the normal: the DFG table's entries are 1 − F_w(n·v) and F_w(n·v), with
+    // F_w(c) = (1 − c)⁵ (the visibility term is 1 / (4 n·v n·l) there).
+    for (const double n_dot_v : {0.2, 0.5, 0.9})
+    {
+        const auto [first, second] = shading::dfg(n_dot_v, 1e-4, 1024);
+        const double weight = std::pow(1.0 - n_dot_v, 5.0);
+        EXPECT_NEAR(first, 1.0 - weight, 2e-3) << "n·v " << n_dot_v;
+        EXPECT_NEAR(second, weight, 2e-3) << "n·v " << n_dot_v;
+    }
+}
+
+TEST(ShadingTest, TheDfgTableHoldsTheSpecularLobesIntegral)
+{
+    // The table's F0 and F90 parts against the specular lobe integrated directly over the hemisphere (rough enough for a grid).
+    for (const double perceptual : {0.5, 0.75, 1.0})
+    {
+        for (const double n_dot_v : {0.25, 0.6, 1.0})
+        {
+            const double alpha = shading::alpha_of(perceptual);
+            const Double3 view{.x = std::sqrt(1.0 - n_dot_v * n_dot_v), .y = 0.0, .z = n_dot_v};
+            const Double3 integral = hemisphere_integral(1024, [&](Double3 light) -> Double3
+            {
+                const Double3 half = shading::normalized({.x = view.x + light.x, .y = view.y + light.y, .z = view.z + light.z});
+                const double lobe = shading::ggx_distribution(half.z, alpha) * shading::smith_visibility(n_dot_v, light.z, alpha) * light.z;
+                const double weight = shading::schlick_weight(std::clamp(shading::dot(view, half), 0.0, 1.0));
+                return {.x = lobe * (1.0 - weight), .y = lobe * weight};
+            });
+            const auto [first, second] = shading::dfg(n_dot_v, alpha, 4096);
+            EXPECT_NEAR(integral.x, first, 0.01) << "roughness " << perceptual << ", n·v " << n_dot_v;
+            EXPECT_NEAR(integral.y, second, 0.01) << "roughness " << perceptual << ", n·v " << n_dot_v;
+        }
+    }
+}
+
+TEST(ShadingTest, AWhiteFurnaceReflectsWhatItReceivesOnTheCpu)
+{
+    // White dielectrics and white metals under a uniform radiance of 1: the reflected radiance integrated over every direction
+    // (diffuse lobe scaled by the specular albedo's complement, specular lobe compensated for multiple scattering) is 1, and the
+    // ambient term the shading uses (the DFG table's albedo) is 1 too.
+    const std::vector<std::pair<double, double>> table = shading::dfg_table();
+    const auto lookup = [&table](double n_dot_v, double roughness) { return shading::dfg_lookup(table, n_dot_v, roughness); };
+    for (const double metallic : {0.0, 1.0})
+    {
+        for (const double perceptual : {0.5, 0.75, 1.0})
+        {
+            for (const double n_dot_v : {0.3, 0.7, 1.0})
+            {
+                const shading::Surface surface{.base_color = {.x = 1.0, .y = 1.0, .z = 1.0}, .metallic = metallic, .perceptual_roughness = perceptual};
+                const Double3 view{.x = std::sqrt(1.0 - n_dot_v * n_dot_v), .y = 0.0, .z = n_dot_v};
+                const Double3 reflected = hemisphere_integral(1024, [&](Double3 light) { return shading::reflected(surface, view, light, lookup); });
+                EXPECT_NEAR(reflected.x, 1.0, 0.02) << "metallic " << metallic << ", roughness " << perceptual << ", n·v " << n_dot_v;
+                const Double3 ambient = shading::ambient_reflected(surface, n_dot_v, lookup);
+                EXPECT_NEAR(ambient.x, 1.0, 1e-12);
+            }
+        }
+    }
+}
+
+TEST(ShadingTest, LightsFallOffAsTheirUnitsSay)
+{
+    // A point light's falloff: 1/d² well inside its range, 0 at and beyond it.
+    EXPECT_NEAR(shading::distance_falloff(1.0, 100.0), 1.0, 1e-6);
+    EXPECT_NEAR(shading::distance_falloff(4.0, 100.0), 0.25, 1e-6);
+    EXPECT_EQ(shading::distance_falloff(100.0 * 100.0, 100.0), 0.0);
+    EXPECT_EQ(shading::distance_falloff(200.0 * 200.0, 100.0), 0.0);
+    // A spot: full intensity inside its inner cone, none outside its outer cone (glTF's KHR_lights_punctual).
+    const auto [scale, offset] = shading::spot_scale_offset(0.3, 0.6);
+    EXPECT_NEAR(shading::spot_falloff(std::cos(0.3), scale, offset), 1.0, 1e-9);
+    EXPECT_NEAR(shading::spot_falloff(std::cos(0.6), scale, offset), 0.0, 1e-9);
+    EXPECT_EQ(shading::spot_falloff(std::cos(0.0), scale, offset), 1.0);
+    EXPECT_EQ(shading::spot_falloff(std::cos(1.0), scale, offset), 0.0);
+    // Dielectric reflectance from the index of refraction.
+    EXPECT_NEAR(shading::dielectric_reflectance(1.5), 0.04, 1e-12);
+    EXPECT_EQ(shading::dielectric_reflectance(1.0), 0.0);
+    // Specular anti-aliasing: unchanged without variation, widened up to its threshold.
+    EXPECT_NEAR(shading::antialiased_roughness(0.3, 0.0), 0.3, 1e-12);
+    EXPECT_NEAR(shading::antialiased_roughness(0.0, 100.0), std::sqrt(std::sqrt(RENDERER_SPECULAR_ANTIALIASING_THRESHOLD)), 1e-12);
+    // The scene's automatic range: where the light's peak falls to RENDERER_LIGHT_CUTOFF lux, plus its radius.
+    Scene scene{{.maximum_instances = 4, .maximum_meshes = 2, .maximum_materials = 2, .maximum_lights = 4, .maximum_ies_profiles = 1, .maximum_vertices = 64,
+                 .maximum_indices = 64}};
+    const LightHandle point = scene.add_light({.kind = LightKind::POINT, .color = {.x = 0.5F, .y = 1.0F, .z = 0.25F}, .intensity = 5.0F, .radius = 0.1F});
+    const GpuLight record = scene.light_record(point, {});
+    EXPECT_NEAR(record.range, std::sqrt(5.0 / RENDERER_LIGHT_CUTOFF) + 0.1, 1e-4);
+    EXPECT_FLOAT_EQ(record.intensity[0], 2.5F);
+    EXPECT_FLOAT_EQ(record.spot_scale, 0.0F);
+    EXPECT_FLOAT_EQ(record.spot_offset, 1.0F);
+}
+
+constexpr std::string_view PROFILE_TEXT = R"ies(IESNA:LM-63-2002
+[TEST] a profile written for the renderer's tests
+[MANUFAC] gfx
+TILT=NONE
+1 1000 1 5 3 1 2 0.1 0.1 0
+1 1 100
+0 45 90 135 180
+0 45 90
+1000 800 400 100 0
+900 700 350 80 0
+800 600 300 60 0
+)ies";
+
+auto
+bytes_of(std::string_view text) -> std::vector<std::byte>
+{
+    std::vector<std::byte> bytes(text.size());
+    std::ranges::transform(text, bytes.begin(), [](char character) { return static_cast<std::byte>(character); });
+    return bytes;
+}
+
+TEST(IesProfileTest, AProfileIsReadWithItsSymmetry)
+{
+    const std::vector<std::byte> bytes = bytes_of(PROFILE_TEXT);
+    const std::expected<IesProfile, IesError> read = read_ies_profile(bytes);
+    ASSERT_TRUE(read.has_value()) << read.error().line << ": " << read.error().message;
+    const IesProfile& profile = *read;
+    EXPECT_EQ(profile.keywords.size(), 2U);
+    EXPECT_EQ(profile.vertical_angles, (std::vector<double>{0, 45, 90, 135, 180}));
+    EXPECT_EQ(profile.horizontal_angles, (std::vector<double>{0, 45, 90}));
+    EXPECT_DOUBLE_EQ(profile.maximum_candela, 1000.0);
+    EXPECT_DOUBLE_EQ(profile.intensity(0.0, 0.0), 1000.0);
+    EXPECT_DOUBLE_EQ(profile.intensity(45.0, 90.0), 600.0);
+    EXPECT_DOUBLE_EQ(profile.intensity(22.5, 0.0), 900.0); // between 1000 and 800
+    // A quadrant (0 to 90°) mirrors into the other three.
+    EXPECT_DOUBLE_EQ(profile.intensity(45.0, 270.0), profile.intensity(45.0, 90.0));
+    EXPECT_DOUBLE_EQ(profile.intensity(45.0, 180.0), profile.intensity(45.0, 0.0));
+    EXPECT_DOUBLE_EQ(profile.intensity(45.0, 315.0), profile.intensity(45.0, 45.0));
+    // The table the GPU reads: relative to the peak, IES_TABLE_VALUES values, looked up as the shader does.
+    const std::vector<float> table = profile.resampled();
+    ASSERT_EQ(table.size(), IES_TABLE_VALUES);
+    EXPECT_FLOAT_EQ(*std::ranges::max_element(table), 1.0F);
+    EXPECT_NEAR(ies_table_lookup(table, 0.0, 0.0), 1.0, 1e-6);
+    EXPECT_NEAR(ies_table_lookup(table, 180.0, 0.0), 0.0, 1e-6);
+    EXPECT_NEAR(ies_table_lookup(table, 90.0, 90.0), profile.intensity(90.0, 90.0) / 1000.0, 0.01);
+    EXPECT_NEAR(ies_table_lookup(table, 60.0, 200.0), profile.intensity(60.0, 200.0) / 1000.0, 0.02);
+}
+
+TEST(IesProfileTest, DamagedProfilesAreRefusedWithTheirLine)
+{
+    const auto refusal = [](std::string text) -> IesError
+    {
+        const std::vector<std::byte> bytes = bytes_of(text);
+        const std::expected<IesProfile, IesError> read = read_ies_profile(bytes);
+        EXPECT_FALSE(read.has_value()) << text;
+        return read.has_value() ? IesError{} : read.error();
+    };
+    const std::string text{PROFILE_TEXT};
+    const auto replaced = [&text](std::string_view from, std::string_view to)
+    {
+        std::string copy = text;
+        copy.replace(copy.find(from), from.size(), to);
+        return copy;
+    };
+    EXPECT_NE(refusal(replaced("TILT=NONE", "TILT=lamp.tlt")).message.find("names another file"), std::string::npos);
+    EXPECT_NE(refusal(replaced("TILT=NONE\n", "")).message.find("no TILT="), std::string::npos);
+    EXPECT_NE(refusal(replaced("1 1000 1 5 3 1 2", "1 1000 1 5 3 2 2")).message.find("photometric type 2"), std::string::npos);
+    EXPECT_NE(refusal(replaced("0 45 90 135 180", "0 45 45 135 180")).message.find("vertical angles"), std::string::npos);
+    EXPECT_NE(refusal(replaced("0 45 90\n", "0 45 100\n")).message.find("horizontal angles"), std::string::npos);
+    const IesError missing = refusal(replaced("800 600 300 60 0\n", "800 600\n"));
+    EXPECT_NE(missing.message.find("candela value"), std::string::npos);
+    EXPECT_GT(missing.line, 8U);
+    EXPECT_NE(refusal(replaced("1000 800 400 100 0\n900 700 350 80 0\n800 600 300 60 0", "0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0")).message.find("every candela value is 0"),
+              std::string::npos);
+}
+
+constexpr SceneDescription SMALL{.maximum_instances = 16, .maximum_meshes = 8, .maximum_materials = 8, .maximum_lights = 8, .maximum_ies_profiles = 2,
+                                 .maximum_vertices = 1024, .maximum_indices = 2048};
+
+/// A quad in the xz plane facing +y, u along +x (or −x when @p mirrored), v along +z.
+auto
+quad(bool mirrored) -> std::array<MeshVertex, 4>
+{
+    std::array<MeshVertex, 4> vertices{};
+    for (std::uint32_t corner = 0; corner < 4; ++corner)
+    {
+        const float x = static_cast<float>(corner & 1U);
+        const float z = static_cast<float>(corner >> 1U);
+        vertices[corner] = {.position = {.x = x, .z = z}, .normal = {.y = 1.0F}, .uv = {.x = mirrored ? 1.0F - x : x, .y = z}};
+    }
+    return vertices;
+}
+
+TEST(SceneMaterialTest, TangentsAreGeneratedFromTheTextureCoordinates)
+{
+    // The tangent follows increasing u; the sign makes cross(normal, tangent) × sign point toward decreasing v (glTF: the normal
+    // map's green channel points up the image).
+    Scene scene{SMALL};
+    constexpr std::array<std::uint32_t, 6> INDICES{0, 2, 1, 1, 2, 3};
+    for (const bool mirrored : {false, true})
+    {
+        const std::array<MeshVertex, 4> vertices = quad(mirrored);
+        const MeshHandle mesh = scene.add_mesh({.vertices = vertices, .indices = INDICES});
+        const std::span<const GpuVertex> packed = scene.pending_vertices(mesh);
+        ASSERT_EQ(packed.size(), 4U);
+        for (const GpuVertex& vertex : packed)
+        {
+            const auto [tangent, sign] = unpack_octahedral_tangent(vertex.tangent);
+            EXPECT_NEAR(tangent.x, mirrored ? -1.0F : 1.0F, 1e-3F);
+            EXPECT_NEAR(tangent.y, 0.0F, 1e-3F);
+            EXPECT_NEAR(tangent.z, 0.0F, 1e-3F);
+            const Vector3 bitangent = cross(Vector3{.y = 1.0F}, tangent) * sign;
+            EXPECT_NEAR(bitangent.z, -1.0F, 1e-3F) << (mirrored ? "mirrored" : "plain") << ": toward decreasing v (−z)";
+        }
+    }
+    // Given tangents are kept; a zero one is refused with the vertex named.
+    std::array<MeshVertex, 4> given = quad(false);
+    for (MeshVertex& vertex : given)
+    {
+        vertex.tangent = {.z = 1.0F, .w = -1.0F};
+    }
+    const MeshHandle mesh = scene.add_mesh({.vertices = given, .indices = INDICES});
+    const auto [tangent, sign] = unpack_octahedral_tangent(scene.pending_vertices(mesh)[0].tangent);
+    EXPECT_NEAR(tangent.z, 1.0F, 1e-3F);
+    EXPECT_EQ(sign, -1.0F);
+    given[2].tangent = {.w = 1.0F};
+    try
+    {
+        (void)scene.add_mesh({.vertices = given, .indices = INDICES});
+        FAIL() << "a zero tangent was accepted";
+    }
+    catch (const InvalidUsageError& error)
+    {
+        EXPECT_NE(std::string_view{error.what()}.find("vertex 2 has a tangent"), std::string_view::npos) << error.what();
+    }
+}
+
+TEST(SceneMaterialTest, MaterialsAreCheckedWholeAndPackedWithTheirTextureTransforms)
+{
+    Scene scene{SMALL};
+    try
+    {
+        (void)scene.add_material({.metallic = 1.5F, .roughness = -0.1F, .ior = 0.5F});
+        FAIL() << "an invalid material was accepted";
+    }
+    catch (const InvalidUsageError& error)
+    {
+        const std::string_view message = error.what();
+        EXPECT_NE(message.find("must lie in [0, 1]"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("index of refraction 0.5 is below 1"), std::string_view::npos) << message;
+    }
+    MaterialDescription description{.base_color = {.x = 0.5F, .y = 0.25F, .z = 1.0F, .w = 0.75F},
+                                    .emissive = {.x = 1.0F, .y = 0.5F},
+                                    .emissive_strength = 4.0F,
+                                    .alpha_mode = AlphaMode::MASK,
+                                    .alpha_cutoff = 0.3F,
+                                    .double_sided = true,
+                                    .ior = 1.5F,
+                                    .specular_factor = 0.5F,
+                                    .specular_color = {.x = 1.0F, .y = 0.5F, .z = 0.25F}};
+    constexpr TextureTransform TRANSFORM{.offset = {.x = 0.25F, .y = -0.5F}, .rotation = 0.5F, .scale = {.x = 2.0F, .y = 3.0F}};
+    description.textures[std::to_underlying(TextureSlot::NORMAL)] = {.image = SampledImageIndex{7}, .sampler = SamplerIndex{3}, .transform = TRANSFORM};
+    const MaterialHandle material = scene.add_material(description);
+    const GpuMaterial record = scene.material_record(material);
+    // Emission × strength; F0 = ((ior − 1) / (ior + 1))² × specular color × factor (at most 1), F90 = the factor.
+    EXPECT_FLOAT_EQ(record.emissive[0], 4.0F);
+    EXPECT_FLOAT_EQ(record.emissive[1], 2.0F);
+    EXPECT_NEAR(record.dielectric_f0[0], 0.04F * 1.0F * 0.5F, 1e-6F);
+    EXPECT_NEAR(record.dielectric_f0[1], 0.04F * 0.5F * 0.5F, 1e-6F);
+    EXPECT_NEAR(record.dielectric_f0[2], 0.04F * 0.25F * 0.5F, 1e-6F);
+    EXPECT_FLOAT_EQ(record.dielectric_f90, 0.5F);
+    EXPECT_FLOAT_EQ(record.alpha_cutoff, 0.3F);
+    // Flags: shading model, alpha mode, double-sided, where the records' description puts them.
+    const auto flag = [&record](std::string_view name) { return read_gpu_field(std::as_bytes(std::span{&record, 1}), 0, records::MATERIAL.field(name)); };
+    EXPECT_EQ(flag("shading_model"), std::to_underlying(ShadingModel::STANDARD));
+    EXPECT_EQ(flag("alpha_mode"), std::to_underlying(AlphaMode::MASK));
+    EXPECT_EQ(flag("double_sided"), 1U);
+    // KHR_texture_transform: u' = cos·sx·u + sin·sy·v + ox, v' = −sin·sx·u + cos·sy·v + oy.
+    const GpuTextureSlot& slot = record.textures[std::to_underlying(TextureSlot::NORMAL)];
+    EXPECT_EQ(slot.image_index, 7U);
+    EXPECT_EQ(slot.sampler_index, 3U);
+    const float cosine = std::cos(TRANSFORM.rotation);
+    const float sine = std::sin(TRANSFORM.rotation);
+    EXPECT_NEAR(slot.transform_u[0], cosine * 2.0F, 1e-6F);
+    EXPECT_NEAR(slot.transform_u[1], sine * 3.0F, 1e-6F);
+    EXPECT_NEAR(slot.transform_u[2], 0.25F, 1e-6F);
+    EXPECT_NEAR(slot.transform_v[0], -sine * 2.0F, 1e-6F);
+    EXPECT_NEAR(slot.transform_v[1], cosine * 3.0F, 1e-6F);
+    EXPECT_NEAR(slot.transform_v[2], -0.5F, 1e-6F);
+    EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::BASE_COLOR)].image_index, NO_TEXTURE);
+    // An image without a sampler is refused.
+    MaterialDescription unsampled{};
+    unsampled.textures[std::to_underlying(TextureSlot::EMISSIVE)].image = SampledImageIndex{2};
+    EXPECT_THROW((void)scene.add_material(unsampled), InvalidUsageError);
+}
+
+TEST(SceneMaterialTest, LightsAreCheckedWhole)
+{
+    Scene scene{SMALL};
+    const auto problems = [&scene](const LightDescription& description) -> std::string
+    {
+        try
+        {
+            (void)scene.add_light(description);
+        }
+        catch (const InvalidUsageError& error)
+        {
+            return error.what();
+        }
+        return {};
+    };
+    EXPECT_NE(problems({.kind = LightKind::POINT, .intensity = -1.0F, .range = -2.0F}).find("must be finite and not negative"), std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::SPOT, .inner_cone_angle = 0.5F, .outer_cone_angle = 0.4F}).find("cone angles"), std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::DIRECTIONAL, .radius = 1.0F}).find("quarter turn"), std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::RECTANGLE, .width = 1.0F}).find("width and a height"), std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::DISK}).find("disk needs a radius"), std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::RECTANGLE, .direction = {.x = 1.0F}, .axis = {.x = 1.0F}, .width = 1.0F, .height = 1.0F}).find("parallel to its direction"),
+              std::string::npos);
+    EXPECT_NE(problems({.kind = LightKind::POINT, .direction = {}}).find("direction is zero"), std::string::npos);
+    // Profiles: only point and spot lights take one, and it must be live.
+    IesProfile profile = *read_ies_profile(bytes_of(PROFILE_TEXT));
+    const IesProfileHandle handle = scene.add_ies_profile(profile);
+    EXPECT_NE(problems({.kind = LightKind::TUBE, .length = 1.0F, .ies_profile = handle}).find("only point and spot"), std::string::npos);
+    const LightHandle shaped = scene.add_light({.kind = LightKind::SPOT, .axis = {.x = 1.0F, .y = 1.0F}, .ies_profile = handle});
+    // The axis is made perpendicular to the direction (−y): x remains.
+    const GpuLight record = scene.light_record(shaped, {});
+    EXPECT_NEAR(record.axis[0], 1.0F, 1e-6F);
+    EXPECT_NEAR(record.axis[1], 0.0F, 1e-6F);
+    // Until its table is uploaded the light shines without its profile; then its record names the profile's slot.
+    EXPECT_EQ(record.ies_profile, NO_IES_PROFILE);
+    std::vector<std::byte> staging(IES_TABLE_VALUES * sizeof(float));
+    std::vector<GeometryCopy> copies{};
+    scene.plan_geometry(staging, copies);
+    ASSERT_EQ(copies.size(), 1U);
+    EXPECT_EQ(copies[0].target, GeometryTarget::IES_TABLES);
+    EXPECT_EQ(scene.light_record(shaped, {}).ies_profile, scene.slot(handle));
+    EXPECT_THROW(scene.remove_ies_profile(handle), InvalidUsageError) << "a profile in use cannot be removed";
+    scene.remove_light(shaped);
+    scene.remove_ies_profile(handle);
+    EXPECT_NE(problems({.kind = LightKind::POINT, .ies_profile = handle}).find("removed"), std::string::npos);
+}
+
+} // namespace

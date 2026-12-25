@@ -195,11 +195,124 @@ TEST_P(VulkanEveryDeviceTest, SampledReadsSeeStorageWritesAfterABarrier)
     EXPECT_EQ(wrong, 0U) << "first: " << first;
 }
 
+/// @brief A device on each GPU of the machine with synchronization validation.
+class VulkanEveryDeviceSynchronizationTest : public VulkanEveryDeviceTest
+{
+protected:
+    [[nodiscard]] auto validation_features() const -> ValidationFeature override
+    {
+        return ValidationFeature::SYNCHRONIZATION;
+    }
+};
+
+TEST_P(VulkanEveryDeviceSynchronizationTest, ImagesReusingMemoryAtOtherTimesKeepTheirOwnLayouts)
+{
+    // Two images of identical descriptions placed in the same memory (ImageCreationOption::ALIASED), used one after the other as a
+    // render graph's transients are: each starts UNDEFINED, is written as a storage image, written again as a storage image read
+    // and written, then read through the sampler, and is left in its last state when the other starts; each round reads its own
+    // contents. (The backend once gave such images VK_IMAGE_CREATE_ALIAS_BIT, which makes them one image with one layout; this
+    // sequence did not make validation report it, the renderer's two views did: RendererTest.ViewsOfEveryCullingModeShareAFrame,
+    // render-design.md §E R5.)
+    constexpr std::uint32_t SIZE = 64;
+    constexpr std::uint32_t ROUNDS = 6;
+    std::unique_ptr<ShaderModule> pattern_shader = m_device->create_shader_module(shaders::storage_pattern_comp);
+    std::unique_ptr<ShaderModule> copy_shader = m_device->create_shader_module(shaders::sampled_copy_comp);
+    std::unique_ptr<ComputePipeline> pattern = m_device->create_compute_pipeline({.shader = pattern_shader->handle(), .debug_name = "pattern"});
+    std::unique_ptr<ComputePipeline> copy = m_device->create_compute_pipeline({.shader = copy_shader->handle(), .debug_name = "sampled copy"});
+    const ImageDescription description{.format = Format::R8G8B8A8_UNORM,
+                                       .extent = {.width = SIZE, .height = SIZE, .depth = 1},
+                                       .usage = ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                                       .options = ImageCreationOption::ALIASED};
+    const MemoryRequirements requirements = m_device->memory_requirements(description);
+    std::unique_ptr<DeviceMemory> memory =
+        m_device->allocate_memory({.size = requirements.size, .memory_type_bits = requirements.memory_type_bits, .debug_name = "shared memory"});
+    std::array<std::unique_ptr<Image>, 2> images{};
+    std::array<std::unique_ptr<ImageView>, 2> views{};
+    for (std::size_t index = 0; index < images.size(); ++index)
+    {
+        ImageDescription placed = description;
+        placed.placement = MemoryPlacement{.memory = memory->handle(), .offset = 0};
+        placed.debug_name = index == 0 ? "first image" : "second image";
+        images[index] = m_device->create_image(placed);
+        views[index] = m_device->create_image_view({.image = images[index]->handle(), .debug_name = placed.debug_name});
+    }
+    std::unique_ptr<Sampler> sampler = m_device->create_sampler({.magnification_filter = Filter::NEAREST,
+                                                                 .minification_filter = Filter::NEAREST,
+                                                                 .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                                 .debug_name = "nearest"});
+    std::unique_ptr<Buffer> words = m_device->create_buffer({.size = std::uint64_t{ROUNDS} * SIZE * SIZE * sizeof(std::uint32_t),
+                                                             .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE,
+                                                             .debug_name = "read patterns"});
+    // Rounds alternate between the images in one command buffer, as a graph's chunk records them: written, written again as a
+    // storage image read and written (GENERAL to GENERAL), then sampled.
+    const auto record_rounds = [&](ComputeRecorder& recorder)
+    {
+        for (std::uint32_t round = 0; round < ROUNDS; ++round)
+        {
+            const std::size_t index = round % 2;
+            const ImageHandle image = images[index]->handle();
+            const std::array to_write{image_barrier(image, ResourceState::UNDEFINED, ResourceState::COMPUTE_SHADER_STORAGE_WRITE)};
+            recorder.barrier({.image_barriers = to_write});
+            recorder.bind_pipeline(pattern->handle());
+            recorder.push_constants(PatternPush{.image = views[index]->storage_index().value(), .round = round + 100, .size = SIZE});
+            recorder.dispatch(SIZE / 8, SIZE / 8);
+            const std::array to_rewrite{
+                image_barrier(image, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE)};
+            recorder.barrier({.image_barriers = to_rewrite});
+            recorder.push_constants(PatternPush{.image = views[index]->storage_index().value(), .round = round, .size = SIZE});
+            recorder.dispatch(SIZE / 8, SIZE / 8);
+            const std::array to_read{
+                image_barrier(image, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE, ResourceState::COMPUTE_SHADER_SAMPLED_READ)};
+            recorder.barrier({.image_barriers = to_read});
+            recorder.bind_pipeline(copy->handle());
+            recorder.push_constants(SampledCopyPush{.image = views[index]->sampled_index().value(),
+                                                    .sampler = sampler->bindless_index().value(),
+                                                    .target = words->bindless_index().value(),
+                                                    .round = round,
+                                                    .size = SIZE});
+            recorder.dispatch(SIZE / 8, SIZE / 8);
+            // The sampled reads end before the next round writes the shared memory.
+            const std::array done{GlobalMemoryBarrier{.source_stages = PipelineStage::COMPUTE_SHADER,
+                                                      .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
+                                                      .destination_stages = PipelineStage::COMPUTE_SHADER,
+                                                      .destination_access = MemoryAccess::SHADER_STORAGE_WRITE | MemoryAccess::SHADER_SAMPLED_READ}};
+            recorder.barrier({.memory_barriers = done});
+        }
+    };
+    // Twice, as a graph's frames repeat (the images keep their last layouts in between).
+    run<QueueType::COMPUTE>(record_rounds);
+    run<QueueType::COMPUTE>(record_rounds);
+
+    const std::vector<std::uint32_t> result =
+        read_buffer<std::uint32_t>(*words, std::size_t{ROUNDS} * SIZE * SIZE, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+    std::uint32_t wrong = 0;
+    for (std::uint32_t round = 0; round < ROUNDS; ++round)
+    {
+        for (std::uint32_t texel = 0; texel < SIZE * SIZE; ++texel)
+        {
+            const std::uint32_t x = texel % SIZE;
+            const std::uint32_t y = texel / SIZE;
+            std::uint32_t expected = 0;
+            for (std::uint32_t component = 0; component < 4; ++component)
+            {
+                expected |= ((round * 37 + x * 3 + y * 5 + component * 11) & 255U) << (component * 8);
+            }
+            wrong += result[std::size_t{round} * SIZE * SIZE + texel] != expected ? 1U : 0U;
+        }
+    }
+    EXPECT_EQ(wrong, 0U);
+}
+
 INSTANTIATE_TEST_SUITE_P(Gpu,
                          VulkanEveryDeviceTest,
                          testing::ValuesIn(gfx::tests::usable_physical_devices()),
                          [](const testing::TestParamInfo<std::size_t>& parameter) { return std::format("Device{}", parameter.param); });
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(VulkanEveryDeviceTest);
+INSTANTIATE_TEST_SUITE_P(Gpu,
+                         VulkanEveryDeviceSynchronizationTest,
+                         testing::ValuesIn(gfx::tests::usable_physical_devices()),
+                         [](const testing::TestParamInfo<std::size_t>& parameter) { return std::format("Device{}", parameter.param); });
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(VulkanEveryDeviceSynchronizationTest);
 
 TEST_F(VulkanInstanceTest, ValidationFeaturesNeedTheValidation)
 {

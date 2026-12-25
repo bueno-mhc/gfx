@@ -1,0 +1,152 @@
+// gfx_renderer_shader_records — writes the GLSL of the renderer's GPU records and of the constants its shaders use
+// (docs/render-design.md A25): the build runs it to make gfx/renderer/records.glsl from the C++ descriptions (gfx.renderer.records)
+// and constants (gfx.renderer.enums), which gfx/renderer/scene.glsl includes. The file is rewritten only when its text changes.
+//
+//   gfx_renderer_shader_records <output directory>
+import std;
+import gfx.renderer.records;
+
+namespace
+{
+
+using namespace gfx;
+using namespace gfx::renderer;
+
+/// Writes @p text to @p path unless it already holds it: false on failure.
+auto
+write_if_changed(const std::filesystem::path& path,
+                 std::string_view text) -> bool
+{
+    {
+        std::ifstream existing{path, std::ios::binary};
+        if (existing)
+        {
+            const std::string held{std::istreambuf_iterator<char>{existing}, std::istreambuf_iterator<char>{}};
+            if (held == text)
+            {
+                return true;
+            }
+        }
+    }
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    file.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(file);
+}
+
+/// A #define of an unsigned constant.
+void
+define(std::string& text,
+       std::string_view name,
+       std::uint32_t value)
+{
+    std::format_to(std::back_inserter(text), "#define {} {}u\n", name, value);
+}
+
+/// A #define of a floating-point constant (shortest decimal that reads back to the same float).
+void
+define(std::string& text,
+       std::string_view name,
+       double value)
+{
+    std::format_to(std::back_inserter(text), "#define {} {}\n", name, static_cast<float>(value));
+}
+
+/// A #define per enumerator of @p Enumeration, named PREFIX_ENUMERATOR (bitmask enumerations: their bit values).
+template<class Enumeration>
+void
+define_enumerators(std::string& text,
+                   std::string_view prefix)
+{
+    std::format_to(std::back_inserter(text), "\n// {}\n", prefix);
+    for (const auto& enumerator : EnumerationTraits<Enumeration>::NAMES)
+    {
+        std::format_to(std::back_inserter(text), "#define {}_{} {}u\n", prefix, enumerator.name,
+                       static_cast<std::uint32_t>(std::to_underlying(enumerator.value)));
+    }
+}
+
+[[nodiscard]] auto
+records_glsl() -> std::string
+{
+    std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
+                       "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
+                       "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 30>{{
+             {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
+             {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
+             {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
+             {"RENDERER_TEXTURE_SLOT_WORDS", RENDERER_TEXTURE_SLOT_WORDS},
+             {"RENDERER_MATERIAL_TEXTURES_WORD", RENDERER_MATERIAL_TEXTURES_WORD},
+             {"RENDERER_INSTANCE_WORDS", RENDERER_INSTANCE_WORDS},
+             {"RENDERER_VIEW_WORDS", RENDERER_VIEW_WORDS},
+             {"RENDERER_LIGHT_WORDS", RENDERER_LIGHT_WORDS},
+             {"RENDERER_DRAW_WORDS", RENDERER_DRAW_WORDS},
+             {"RENDERER_DRAW_LISTS", RENDERER_DRAW_LISTS},
+             {"RENDERER_COUNTER_WORDS", RENDERER_COUNTER_WORDS},
+             {"RENDERER_LIST_COUNTERS", RENDERER_LIST_COUNTERS},
+             {"RENDERER_CULLING_WORKGROUP", RENDERER_CULLING_WORKGROUP},
+             {"RENDERER_IMAGE_WORKGROUP", RENDERER_IMAGE_WORKGROUP},
+             {"RENDERER_OCCLUSION_TEXELS", RENDERER_OCCLUSION_TEXELS},
+             {"RENDERER_DEBUG_DEPTH_LEVEL", RENDERER_DEBUG_DEPTH_LEVEL},
+             {"RENDERER_DFG_SIZE", RENDERER_DFG_SIZE},
+             {"RENDERER_DFG_SAMPLES", RENDERER_DFG_SAMPLES},
+             {"RENDERER_CLUSTER_COLUMNS", RENDERER_CLUSTER_COLUMNS},
+             {"RENDERER_CLUSTER_ROWS", RENDERER_CLUSTER_ROWS},
+             {"RENDERER_CLUSTER_SLICES", RENDERER_CLUSTER_SLICES},
+             {"RENDERER_CLUSTER_LIGHTS", RENDERER_CLUSTER_LIGHTS},
+             {"RENDERER_CLUSTER_WORDS", RENDERER_CLUSTER_WORDS},
+             {"RENDERER_LIGHT_WORKGROUP", RENDERER_LIGHT_WORKGROUP},
+             {"RENDERER_SHADING_MODELS", RENDERER_SHADING_MODELS},
+             {"RENDERER_TILE_HEADER_WORDS", RENDERER_TILE_HEADER_WORDS},
+             {"IES_TABLE_VERTICAL", IES_TABLE_VERTICAL},
+             {"IES_TABLE_HORIZONTAL", IES_TABLE_HORIZONTAL},
+             {"NO_TEXTURE", NO_TEXTURE},
+             {"NO_IES_PROFILE", NO_IES_PROFILE},
+         }})
+    {
+        define(text, name, value);
+    }
+    define(text, "GPU_INSTANCE_LIVE", GPU_INSTANCE_LIVE);
+    define(text, "GPU_INSTANCE_FLAG_SHIFT", GPU_INSTANCE_FLAG_SHIFT);
+    define(text, "GPU_VIEW_HISTORY_VALID", GPU_VIEW_HISTORY_VALID);
+    define(text, "GPU_VIEW_ORTHOGRAPHIC", GPU_VIEW_ORTHOGRAPHIC);
+    define(text, "RENDERER_NEAR_W", static_cast<double>(RENDERER_NEAR_W));
+    define(text, "RENDERER_MINIMUM_ROUGHNESS", RENDERER_MINIMUM_ROUGHNESS);
+    define(text, "RENDERER_MINIMUM_COSINE", RENDERER_MINIMUM_COSINE);
+    define(text, "RENDERER_MINIMUM_LIGHT_DISTANCE", RENDERER_MINIMUM_LIGHT_DISTANCE);
+    define(text, "RENDERER_SPECULAR_ANTIALIASING_VARIANCE", RENDERER_SPECULAR_ANTIALIASING_VARIANCE);
+    define(text, "RENDERER_SPECULAR_ANTIALIASING_THRESHOLD", RENDERER_SPECULAR_ANTIALIASING_THRESHOLD);
+    define_enumerators<DebugView>(text, "DEBUG_VIEW");
+    define_enumerators<CullingMode>(text, "CULLING");
+    define_enumerators<InstanceFlag>(text, "INSTANCE_FLAG");
+    define_enumerators<RendererCounter>(text, "COUNTER");
+    define_enumerators<ShadingModel>(text, "SHADING_MODEL");
+    define_enumerators<AlphaMode>(text, "ALPHA_MODE");
+    define_enumerators<TextureSlot>(text, "TEXTURE_SLOT");
+    define_enumerators<LightKind>(text, "LIGHT_KIND");
+    text += gpu_record_glsl(records::ALL, "GFX_RENDERER_WORD");
+    text += "\n#endif\n";
+    return text;
+}
+
+} // namespace
+
+auto
+main(int argument_count,
+     char** arguments) -> int
+{
+    if (argument_count != 2)
+    {
+        std::println(std::cerr, "usage: gfx_renderer_shader_records <output directory>");
+        return 2;
+    }
+    const std::filesystem::path path = std::filesystem::path{arguments[1]} / "gfx" / "renderer" / "records.glsl";
+    if (!write_if_changed(path, records_glsl()))
+    {
+        std::println(std::cerr, "gfx_renderer_shader_records: cannot write {}", path.string());
+        return 1;
+    }
+    return 0;
+}

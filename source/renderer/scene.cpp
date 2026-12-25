@@ -6,6 +6,7 @@ module gfx.renderer;
 import std;
 import gfx.core.math;
 import gfx.core.types;
+import gfx.interface;
 import gfx.renderer.enums;
 import gfx.renderer.errors;
 import gfx.renderer.handles;
@@ -128,6 +129,65 @@ finite(Vector3 value) noexcept -> bool
     return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
 }
 
+[[nodiscard]] auto
+finite(Vector4 value) noexcept -> bool
+{
+    return finite(to_vector3(value)) && std::isfinite(value.w);
+}
+
+/// Tangents of @p vertices from their positions and texture coordinates (Lengyel's per-triangle tangents, accumulated at each
+/// corner weighted by its angle, made perpendicular to the normal): the tangent along +u, the bitangent sign so that
+/// w × cross(normal, tangent) points toward decreasing v (the image's top: glTF's normal maps, green up). Not MikkTSpace bit for
+/// bit (render-design.md §E R5). Triangles without texture area add nothing; vertices left without a tangent get one perpendicular
+/// to their normal.
+[[nodiscard]] auto
+generate_tangents(std::span<const MeshVertex> vertices,
+                  std::span<const std::uint32_t> indices) -> std::vector<Vector4>
+{
+    std::vector<Vector3> tangents(vertices.size());
+    std::vector<Vector3> bitangents(vertices.size());
+    for (std::size_t triangle = 0; triangle + 2 < indices.size(); triangle += 3)
+    {
+        const std::array corners{indices[triangle], indices[triangle + 1], indices[triangle + 2]};
+        const Vector3 p0 = vertices[corners[0]].position;
+        const Vector3 e1 = vertices[corners[1]].position - p0;
+        const Vector3 e2 = vertices[corners[2]].position - p0;
+        const Vector2 uv0 = vertices[corners[0]].uv;
+        const float du1 = vertices[corners[1]].uv.x - uv0.x;
+        const float dv1 = vertices[corners[1]].uv.y - uv0.y;
+        const float du2 = vertices[corners[2]].uv.x - uv0.x;
+        const float dv2 = vertices[corners[2]].uv.y - uv0.y;
+        const float area = du1 * dv2 - du2 * dv1;
+        if (std::abs(area) < 1e-20F)
+        {
+            continue;
+        }
+        const Vector3 tangent = (e1 * dv2 - e2 * dv1) / area;
+        const Vector3 bitangent = (e2 * du1 - e1 * du2) / area;
+        for (std::size_t corner = 0; corner < 3; ++corner)
+        {
+            const Vector3 at = vertices[corners[corner]].position;
+            const Vector3 a = vertices[corners[(corner + 1) % 3]].position - at;
+            const Vector3 b = vertices[corners[(corner + 2) % 3]].position - at;
+            const float lengths = length(a) * length(b);
+            const float angle = lengths > 0.0F ? std::acos(std::clamp(dot(a, b) / lengths, -1.0F, 1.0F)) : 0.0F;
+            tangents[corners[corner]] = tangents[corners[corner]] + tangent * angle;
+            bitangents[corners[corner]] = bitangents[corners[corner]] + bitangent * angle;
+        }
+    }
+    std::vector<Vector4> result(vertices.size());
+    for (std::size_t index = 0; index < vertices.size(); ++index)
+    {
+        const Vector3 normal = normalized(vertices[index].normal);
+        Vector3 tangent = tangents[index] - normal * dot(normal, tangents[index]);
+        tangent = length(tangent) > 1e-12F ? normalized(tangent) : normalized(gfx::any_perpendicular(normal));
+        // Lengyel's bitangent points toward increasing v; glTF's normal maps want it toward the image's top (decreasing v).
+        const float sign = dot(cross(normal, tangent), bitangents[index]) > 0.0F ? -1.0F : 1.0F;
+        result[index] = Vector4{.x = tangent.x, .y = tangent.y, .z = tangent.z, .w = sign};
+    }
+    return result;
+}
+
 } // namespace
 
 struct Scene::State
@@ -168,23 +228,49 @@ struct Scene::State
         InstanceFlag flags{InstanceFlag::NONE};
     };
 
+    struct LightSlot
+    {
+        std::uint32_t generation{0};
+        bool live{false};
+        bool dirty{false};
+        LightDescription description{};
+        std::uint32_t profile{NO_IES_PROFILE};
+    };
+
+    struct ProfileSlot
+    {
+        std::uint32_t generation{0};
+        bool live{false};
+        bool uploaded{false};
+        std::vector<float> table{};
+        std::uint32_t references{0};
+    };
+
     SceneDescription description{};
     std::vector<MeshSlot> meshes{};
     std::vector<MaterialSlot> materials{};
     std::vector<InstanceSlot> instances{};
+    std::vector<LightSlot> lights{};
+    std::vector<ProfileSlot> profiles{};
     SlotPool mesh_slots;
     SlotPool material_slots;
     SlotPool instance_slots;
+    SlotPool light_slots;
+    SlotPool profile_slots;
     RangeAllocator vertex_ranges;
     RangeAllocator index_ranges;
     std::vector<std::uint32_t> dirty_meshes{};
     std::vector<std::uint32_t> dirty_materials{};
     std::vector<std::uint32_t> dirty_instances{};
+    std::vector<std::uint32_t> dirty_lights{};
     std::vector<std::uint32_t> pending_meshes{}; // geometry not planned whole, in order of addition
+    std::vector<std::uint32_t> pending_profiles{}; // tables not uploaded yet
     std::vector<std::uint32_t> carried{};        // scratch: dirty entries kept for the next frame
     std::uint32_t live_meshes{0};
     std::uint32_t live_materials{0};
     std::uint32_t live_instances{0};
+    std::uint32_t live_lights{0};
+    std::uint32_t live_profiles{0};
     std::uint32_t used_vertices{0};
     std::uint32_t used_indices{0};
 
@@ -193,17 +279,23 @@ struct Scene::State
         , mesh_slots{scene.maximum_meshes}
         , material_slots{scene.maximum_materials}
         , instance_slots{scene.maximum_instances}
+        , light_slots{scene.maximum_lights}
+        , profile_slots{scene.maximum_ies_profiles}
         , vertex_ranges{scene.maximum_vertices}
         , index_ranges{scene.maximum_indices}
     {
         meshes.resize(scene.maximum_meshes);
         materials.resize(scene.maximum_materials);
         instances.resize(scene.maximum_instances);
+        lights.resize(scene.maximum_lights);
+        profiles.resize(scene.maximum_ies_profiles);
         dirty_meshes.reserve(scene.maximum_meshes);
         dirty_materials.reserve(scene.maximum_materials);
         dirty_instances.reserve(scene.maximum_instances);
+        dirty_lights.reserve(scene.maximum_lights);
         pending_meshes.reserve(scene.maximum_meshes);
-        carried.reserve(std::max({scene.maximum_meshes, scene.maximum_materials, scene.maximum_instances}));
+        pending_profiles.reserve(scene.maximum_ies_profiles);
+        carried.reserve(std::max({scene.maximum_meshes, scene.maximum_materials, scene.maximum_instances, scene.maximum_lights}));
     }
 
     // ------------------------------------------------------------------------------------------------- handles
@@ -274,6 +366,15 @@ struct Scene::State
         }
     }
 
+    void mark_light(std::uint32_t slot)
+    {
+        if (!lights[slot].dirty)
+        {
+            lights[slot].dirty = true;
+            dirty_lights.push_back(slot);
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------- records
 
     [[nodiscard]] auto instance_record(std::uint32_t slot,
@@ -295,6 +396,9 @@ struct Scene::State
         record.maximum_scale = std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
         return record;
     }
+
+    [[nodiscard]] auto light_record(std::uint32_t slot,
+                                    const WorldPoint& origin) const -> GpuLight;
 
     /// Writes entries (slot, record words) of @p dirty into @p destination from @p word, as many as fit; the rest stay dirty.
     template<class Record, class MakeRecord, class Settled>
@@ -334,17 +438,18 @@ struct Scene::State
 Scene::Scene(const SceneDescription& description)
 {
     if (description.maximum_instances == 0 || description.maximum_meshes == 0 || description.maximum_materials == 0 ||
-        description.maximum_vertices == 0 || description.maximum_indices == 0)
+        description.maximum_vertices == 0 || description.maximum_indices == 0 || description.maximum_lights == 0 || description.maximum_ies_profiles == 0)
     {
         throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene", "a capacity of the scene description is 0",
                             "give every SceneDescription capacity a value of at least 1");
     }
     if (description.maximum_instances > MAXIMUM_HANDLE_INDEX + 1 || description.maximum_meshes > MAXIMUM_HANDLE_INDEX + 1 ||
-        description.maximum_materials > MAXIMUM_HANDLE_INDEX + 1)
+        description.maximum_materials > MAXIMUM_HANDLE_INDEX + 1 || description.maximum_lights > MAXIMUM_HANDLE_INDEX + 1 ||
+        description.maximum_ies_profiles > MAXIMUM_HANDLE_INDEX + 1)
     {
         throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene",
                             std::format("a capacity exceeds the {} slots a handle can name", MAXIMUM_HANDLE_INDEX + 1),
-                            "lower maximum_instances, maximum_meshes or maximum_materials");
+                            "lower maximum_instances, maximum_meshes, maximum_materials, maximum_lights or maximum_ies_profiles");
     }
     m_state = std::make_unique<State>(description);
 }
@@ -377,11 +482,21 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
             break;
         }
     }
+    const bool generate = std::ranges::all_of(description.vertices, [](const MeshVertex& vertex)
+                                              { return vertex.tangent.x == 0.0F && vertex.tangent.y == 0.0F && vertex.tangent.z == 0.0F && vertex.tangent.w == 0.0F; });
     for (std::size_t index = 0; index < description.vertices.size(); ++index)
     {
-        if (!finite(description.vertices[index].position) || !finite(description.vertices[index].normal))
+        const MeshVertex& vertex = description.vertices[index];
+        if (!finite(vertex.position) || !finite(vertex.normal) || !std::isfinite(vertex.uv.x) || !std::isfinite(vertex.uv.y) || length(vertex.normal) <= 0.0F)
         {
-            problems.push_back(std::format("vertex {} has a position or normal that is not finite", index));
+            problems.push_back(std::format("vertex {} has a position, normal or texture coordinate that is not finite, or a zero normal", index));
+            break;
+        }
+        if (!generate && (!finite(vertex.tangent) || length(to_vector3(vertex.tangent)) <= 0.0F || (vertex.tangent.w != 1.0F && vertex.tangent.w != -1.0F)))
+        {
+            problems.push_back(std::format("vertex {} has a tangent that is zero or not finite, or a bitangent sign other than ±1 (give every vertex a "
+                                           "tangent, or none to have them generated)",
+                                           index));
             break;
         }
     }
@@ -394,7 +509,8 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
         }
         text.pop_back();
         throw_invalid_usage(RendererSubsystem::SCENE, OPERATION, std::move(text),
-                            "give a mesh at least one triangle: three indices per triangle, each below the vertex count, finite positions and normals");
+                            "give a mesh at least one triangle: three indices per triangle, each below the vertex count, finite positions, normals and "
+                            "texture coordinates, and tangents on every vertex or on none");
     }
     const auto vertex_count = static_cast<std::uint32_t>(description.vertices.size());
     const auto index_count = static_cast<std::uint32_t>(description.indices.size());
@@ -449,11 +565,14 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
                           .box_maximum = {maximum.x, maximum.y, maximum.z}};
     mesh.index_count = index_count;
     mesh.vertices.resize(vertex_count);
+    const std::vector<Vector4> generated = generate ? generate_tangents(description.vertices, description.indices) : std::vector<Vector4>{};
     for (std::uint32_t index = 0; index < vertex_count; ++index)
     {
         const MeshVertex& vertex = description.vertices[index];
+        const Vector4 tangent = generate ? generated[index] : vertex.tangent;
         mesh.vertices[index] = GpuVertex{.position = {vertex.position.x, vertex.position.y, vertex.position.z},
                                          .normal = pack_octahedral_normal(normalized(vertex.normal)),
+                                         .tangent = pack_octahedral_tangent(normalized(to_vector3(tangent)), tangent.w),
                                          .uv = pack_half_pair(vertex.uv)};
     }
     mesh.indices.assign(description.indices.begin(), description.indices.end());
@@ -517,22 +636,112 @@ Scene::mesh_resident(MeshHandle mesh) const -> bool
 namespace
 {
 
+/// The slot of @p texture (an affine map from KHR_texture_transform: offset + rotation × (scale × uv)).
 [[nodiscard]] auto
-material_record(const MaterialDescription& description,
+texture_slot(const MaterialTexture& texture) noexcept -> GpuTextureSlot
+{
+    GpuTextureSlot slot{};
+    if (!texture.image.is_valid())
+    {
+        return slot;
+    }
+    const TextureTransform& transform = texture.transform;
+    const float cosine = std::cos(transform.rotation);
+    const float sine = std::sin(transform.rotation);
+    slot.image_index = texture.image.value();
+    slot.sampler_index = texture.sampler.value();
+    slot.transform_u = {cosine * transform.scale.x, sine * transform.scale.y, transform.offset.x};
+    slot.transform_v = {-sine * transform.scale.x, cosine * transform.scale.y, transform.offset.y};
+    return slot;
+}
+
+[[nodiscard]] auto
+make_material_record(const MaterialDescription& description,
                 std::string_view operation) -> GpuMaterial
 {
+    // Every problem at once.
+    std::vector<std::string> problems{};
     const auto unit = [](float value) { return value >= 0.0F && value <= 1.0F; };
-    if (!unit(description.metallic) || !unit(description.roughness) || !finite(to_vector3(description.base_color)) ||
-        !std::isfinite(description.base_color.w) || !finite(description.emissive))
+    if (!unit(description.metallic) || !unit(description.roughness) || !unit(description.occlusion_strength) || !unit(description.specular_factor) ||
+        !unit(description.alpha_cutoff))
     {
-        throw_invalid_usage(RendererSubsystem::SCENE, operation,
-                            std::format("metallic {} or roughness {} is outside [0, 1], or a color is not finite", description.metallic, description.roughness),
-                            "give metallic and roughness in [0, 1] and finite colors");
+        problems.push_back(std::format("metallic {}, roughness {}, occlusion strength {}, specular factor {} and alpha cutoff {} must lie in [0, 1]",
+                                       description.metallic, description.roughness, description.occlusion_strength, description.specular_factor,
+                                       description.alpha_cutoff));
     }
-    return GpuMaterial{.base_color = {description.base_color.x, description.base_color.y, description.base_color.z, description.base_color.w},
-                       .emissive = {description.emissive.x, description.emissive.y, description.emissive.z},
-                       .metallic = description.metallic,
-                       .roughness = description.roughness};
+    if (!finite(description.base_color) || !finite(description.emissive) || !finite(description.specular_color) ||
+        !std::isfinite(description.emissive_strength) || !std::isfinite(description.normal_scale) || description.emissive_strength < 0.0F ||
+        description.emissive.x < 0.0F || description.emissive.y < 0.0F || description.emissive.z < 0.0F)
+    {
+        problems.emplace_back("a color or factor is not finite, or an emission is negative");
+    }
+    if (!(description.ior >= 1.0F) || !std::isfinite(description.ior))
+    {
+        problems.push_back(std::format("the index of refraction {} is below 1", description.ior));
+    }
+    if (description.shading_model == ShadingModel::BACKGROUND)
+    {
+        problems.emplace_back("BACKGROUND is no material's shading model");
+    }
+    if (description.alpha_mode == AlphaMode::BLEND)
+    {
+        problems.emplace_back("alpha mode BLEND (transparency) arrives with R12");
+    }
+    for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
+    {
+        const MaterialTexture& texture = description.textures[slot];
+        if (texture.image.is_valid() && !texture.sampler.is_valid())
+        {
+            problems.push_back(std::format("the {} texture has an image but no sampler", to_string(static_cast<TextureSlot>(slot))));
+        }
+        if (!std::isfinite(texture.transform.rotation) || !std::isfinite(texture.transform.offset.x) || !std::isfinite(texture.transform.offset.y) ||
+            !std::isfinite(texture.transform.scale.x) || !std::isfinite(texture.transform.scale.y))
+        {
+            problems.push_back(std::format("the {} texture's transform is not finite", to_string(static_cast<TextureSlot>(slot))));
+        }
+    }
+    if (!problems.empty())
+    {
+        std::string text = "the material is refused:";
+        for (const std::string& problem : problems)
+        {
+            text += std::format(" {};", problem);
+        }
+        text.pop_back();
+        throw_invalid_usage(RendererSubsystem::SCENE, operation, std::move(text),
+                            "give factors in their ranges, finite colors, an index of refraction of at least 1, a SOLID or MASK alpha mode and a "
+                            "sampler with each image");
+    }
+    // KHR_materials_ior and _specular: F0 of the dielectric part = min(((ior − 1) / (ior + 1))² × color, 1) × factor, F90 = factor.
+    const auto reflectance = static_cast<float>(shading::dielectric_reflectance(description.ior));
+    GpuMaterial record{};
+    record.base_color = {description.base_color.x, description.base_color.y, description.base_color.z, description.base_color.w};
+    record.emissive = {description.emissive.x * description.emissive_strength, description.emissive.y * description.emissive_strength,
+                       description.emissive.z * description.emissive_strength};
+    record.alpha_cutoff = description.alpha_cutoff;
+    record.metallic = description.metallic;
+    record.roughness = description.roughness;
+    record.normal_scale = description.normal_scale;
+    record.occlusion_strength = description.occlusion_strength;
+    record.dielectric_f0 = {std::min(reflectance * description.specular_color.x, 1.0F) * description.specular_factor,
+                            std::min(reflectance * description.specular_color.y, 1.0F) * description.specular_factor,
+                            std::min(reflectance * description.specular_color.z, 1.0F) * description.specular_factor};
+    record.dielectric_f90 = description.specular_factor;
+    record.ior = description.ior;
+    record.specular_factor = description.specular_factor;
+    // Flags placed where the record's description says (records::MATERIAL).
+    const auto place = [](std::string_view field, std::uint32_t value)
+    {
+        const GpuRecordField& described = records::MATERIAL.field(field);
+        return value << described.shift;
+    };
+    record.flags = place("shading_model", std::to_underlying(description.shading_model)) | place("alpha_mode", std::to_underlying(description.alpha_mode)) |
+                   place("double_sided", description.double_sided ? 1U : 0U);
+    for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
+    {
+        record.textures[slot] = texture_slot(description.textures[slot]);
+    }
+    return record;
 }
 
 } // namespace
@@ -541,7 +750,7 @@ auto
 Scene::add_material(const MaterialDescription& description) -> MaterialHandle
 {
     State& state = *m_state;
-    const GpuMaterial record = material_record(description, "Scene::add_material");
+    const GpuMaterial record = make_material_record(description, "Scene::add_material");
     const std::optional<std::uint32_t> slot = state.material_slots.acquire();
     if (!slot)
     {
@@ -565,7 +774,7 @@ Scene::update_material(MaterialHandle material,
 {
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.materials, material, "Scene::update_material");
-    state.materials[slot].record = material_record(description, "Scene::update_material");
+    state.materials[slot].record = make_material_record(description, "Scene::update_material");
     state.mark_material(slot);
 }
 
@@ -681,6 +890,310 @@ Scene::remove_instance(InstanceHandle instance)
 }
 
 auto
+Scene::add_ies_profile(const IesProfile& profile) -> IesProfileHandle
+{
+    State& state = *m_state;
+    if (profile.vertical_angles.size() < 2 || profile.horizontal_angles.empty() ||
+        profile.candela.size() != profile.vertical_angles.size() * profile.horizontal_angles.size() || !(profile.maximum_candela > 0.0))
+    {
+        throw_invalid_usage(RendererSubsystem::LIGHTS, "Scene::add_ies_profile",
+                            "the profile has fewer than 2 vertical angles, no horizontal angle, a value count that is not their product, or no light",
+                            "add profiles read by read_ies_profile()");
+    }
+    const std::optional<std::uint32_t> slot = state.profile_slots.acquire();
+    if (!slot)
+    {
+        throw_invalid_usage(RendererSubsystem::LIGHTS, "Scene::add_ies_profile",
+                            std::format("the scene holds its {} photometric profiles already", state.description.maximum_ies_profiles),
+                            "remove profiles no longer used, or raise SceneDescription::maximum_ies_profiles");
+    }
+    State::ProfileSlot& record = state.profiles[*slot];
+    record.live = true;
+    record.generation = next_generation(record.generation);
+    record.table = profile.resampled();
+    record.uploaded = false;
+    record.references = 0;
+    state.pending_profiles.push_back(*slot);
+    ++state.live_profiles;
+    return State::make<IesProfileTag>(*slot, record.generation);
+}
+
+void
+Scene::remove_ies_profile(IesProfileHandle profile)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.profiles, profile, "Scene::remove_ies_profile");
+    if (state.profiles[slot].references != 0)
+    {
+        throw_invalid_usage(RendererSubsystem::LIGHTS, "Scene::remove_ies_profile",
+                            std::format("the profile is used by {} light(s)", state.profiles[slot].references), "remove or change those lights first");
+    }
+    std::erase(state.pending_profiles, slot);
+    state.profiles[slot].live = false;
+    state.profiles[slot].table = {};
+    state.profile_slots.release(slot);
+    --state.live_profiles;
+}
+
+namespace
+{
+
+/// The checked copy of @p description (directions normalized, the axis made perpendicular where it must be), or an error naming
+/// every problem; @p profile_live tells whether its profile handle names a live profile.
+[[nodiscard]] auto
+checked_light(const LightDescription& description,
+              bool profile_live,
+              std::string_view operation) -> LightDescription
+{
+    std::vector<std::string> problems{};
+    LightDescription light = description;
+    if (!finite(light.color) || light.color.x < 0.0F || light.color.y < 0.0F || light.color.z < 0.0F || !std::isfinite(light.intensity) ||
+        light.intensity < 0.0F)
+    {
+        problems.emplace_back("its color and intensity must be finite and not negative");
+    }
+    if (!std::isfinite(light.range) || light.range < 0.0F || !std::isfinite(light.radius) || light.radius < 0.0F)
+    {
+        problems.emplace_back("its range and radius must be finite and not negative");
+    }
+    if (!finite(light.direction) || length(light.direction) <= 0.0F)
+    {
+        problems.emplace_back("its direction is zero or not finite");
+    }
+    else
+    {
+        light.direction = normalized(light.direction);
+    }
+    if (light.kind == LightKind::SPOT &&
+        !(light.inner_cone_angle >= 0.0F && light.inner_cone_angle < light.outer_cone_angle && light.outer_cone_angle <= std::numbers::pi_v<float> / 2.0F))
+    {
+        problems.push_back(std::format("its cone angles {} and {} must satisfy 0 ≤ inner < outer ≤ π/2", light.inner_cone_angle, light.outer_cone_angle));
+    }
+    if (light.kind == LightKind::DIRECTIONAL && light.radius >= std::numbers::pi_v<float> / 4.0F)
+    {
+        problems.push_back(std::format("its angular radius {} is a quarter turn or more", light.radius));
+    }
+    if (light.kind == LightKind::TUBE && !(light.length >= 0.0F && std::isfinite(light.length)))
+    {
+        problems.emplace_back("a tube's length must be finite and not negative");
+    }
+    if (light.kind == LightKind::RECTANGLE && !(light.width > 0.0F && light.height > 0.0F && std::isfinite(light.width) && std::isfinite(light.height)))
+    {
+        problems.emplace_back("a rectangle needs a width and a height above 0");
+    }
+    if (light.kind == LightKind::DISK && !(light.radius > 0.0F))
+    {
+        problems.emplace_back("a disk needs a radius above 0");
+    }
+    if (light.ies_profile.is_valid())
+    {
+        if (light.kind != LightKind::POINT && light.kind != LightKind::SPOT)
+        {
+            problems.emplace_back("only point and spot lights take a photometric profile");
+        }
+        else if (!profile_live)
+        {
+            problems.emplace_back("its photometric profile was removed or made by another scene");
+        }
+    }
+    // The axis: a tube's along its length; rectangles, disks and profiles need it perpendicular to the direction.
+    const bool needs_axis = light.kind == LightKind::TUBE || light.kind == LightKind::RECTANGLE || light.kind == LightKind::DISK || light.ies_profile.is_valid();
+    if (needs_axis && problems.empty())
+    {
+        Vector3 axis = light.axis;
+        if (light.kind != LightKind::TUBE)
+        {
+            axis = axis - light.direction * dot(axis, light.direction);
+        }
+        if (!finite(axis) || length(axis) <= 1e-6F)
+        {
+            problems.emplace_back(light.kind == LightKind::TUBE ? "a tube's axis is zero" : "its axis is zero or parallel to its direction");
+        }
+        else
+        {
+            light.axis = normalized(axis);
+        }
+    }
+    if (!problems.empty())
+    {
+        std::string text = std::format("the {} light is refused:", to_string(description.kind));
+        for (const std::string& problem : problems)
+        {
+            text += std::format(" {};", problem);
+        }
+        text.pop_back();
+        throw_invalid_usage(RendererSubsystem::LIGHTS, operation, std::move(text), "give the light values within the ranges LightDescription states");
+    }
+    return light;
+}
+
+/// The range of @p light: its own, or where its peak (in candela, or the candela an area light sends straight ahead) falls to
+/// RENDERER_LIGHT_CUTOFF lux.
+[[nodiscard]] auto
+light_range(const LightDescription& light) noexcept -> float
+{
+    if (light.range > 0.0F)
+    {
+        return light.range;
+    }
+    double peak = std::max({light.color.x, light.color.y, light.color.z}) * static_cast<double>(light.intensity);
+    switch (light.kind)
+    {
+        case LightKind::TUBE:
+            peak *= 2.0 * light.radius * light.length;
+            break;
+        case LightKind::RECTANGLE:
+            peak *= static_cast<double>(light.width) * light.height;
+            break;
+        case LightKind::DISK:
+            peak *= std::numbers::pi * light.radius * light.radius;
+            break;
+        default:
+            break;
+    }
+    // From the center: the distance where the peak falls to the cutoff, plus the light's own half extent.
+    const double extent = light.kind == LightKind::TUBE        ? 0.5 * light.length + light.radius
+                          : light.kind == LightKind::RECTANGLE ? 0.5 * std::hypot(static_cast<double>(light.width), static_cast<double>(light.height))
+                          : light.kind == LightKind::DISK      ? static_cast<double>(light.radius)
+                                                               : static_cast<double>(light.radius);
+    const double range = std::sqrt(peak / RENDERER_LIGHT_CUTOFF) + extent;
+    return static_cast<float>(std::max(range, RENDERER_MINIMUM_LIGHT_DISTANCE));
+}
+
+} // namespace
+
+auto
+Scene::State::light_record(std::uint32_t slot,
+                           const WorldPoint& origin) const -> GpuLight
+{
+    const LightSlot& entry = lights[slot];
+    GpuLight record{};
+    if (!entry.live)
+    {
+        // A dead slot: no light (zero intensity, a range the clusters skip).
+        record.range = 0.0F;
+        record.intensity = {};
+        record.kind = std::to_underlying(LightKind::POINT);
+        record.position = {0.0F, 0.0F, 0.0F};
+        return record;
+    }
+    const LightDescription& light = entry.description;
+    const Vector3 position = light.position.relative_to(origin);
+    record.position = {position.x, position.y, position.z};
+    record.range = light.kind == LightKind::DIRECTIONAL ? 0.0F : light_range(light);
+    record.direction = {light.direction.x, light.direction.y, light.direction.z};
+    record.kind = std::to_underlying(light.kind);
+    record.intensity = {light.color.x * light.intensity, light.color.y * light.intensity, light.color.z * light.intensity};
+    record.radius = light.radius;
+    if (light.kind == LightKind::SPOT)
+    {
+        const auto [scale, offset] = shading::spot_scale_offset(light.inner_cone_angle, light.outer_cone_angle);
+        record.spot_scale = static_cast<float>(scale);
+        record.spot_offset = static_cast<float>(offset);
+    }
+    else
+    {
+        record.spot_scale = 0.0F;
+        record.spot_offset = 1.0F;
+    }
+    // A profile whose table is not uploaded yet: the light shines without it meanwhile.
+    record.ies_profile = entry.profile != NO_IES_PROFILE && profiles[entry.profile].uploaded ? entry.profile : NO_IES_PROFILE;
+    record.axis = {light.axis.x, light.axis.y, light.axis.z};
+    record.half_length = light.kind == LightKind::TUBE ? 0.5F * light.length : light.kind == LightKind::RECTANGLE ? 0.5F * light.width : 0.0F;
+    record.half_height = light.kind == LightKind::RECTANGLE ? 0.5F * light.height : 0.0F;
+    return record;
+}
+
+auto
+Scene::add_light(const LightDescription& description) -> LightHandle
+{
+    constexpr std::string_view OPERATION = "Scene::add_light";
+    State& state = *m_state;
+    const LightDescription light = checked_light(description, state.alive(state.profiles, description.ies_profile), OPERATION);
+    const std::optional<std::uint32_t> slot = state.light_slots.acquire();
+    if (!slot)
+    {
+        throw_invalid_usage(RendererSubsystem::LIGHTS, OPERATION, std::format("the scene holds its {} lights already", state.description.maximum_lights),
+                            "remove lights no longer shining, or raise SceneDescription::maximum_lights");
+    }
+    State::LightSlot& record = state.lights[*slot];
+    record.live = true;
+    record.generation = next_generation(record.generation);
+    record.description = light;
+    record.profile = light.ies_profile.is_valid() ? light.ies_profile.index(handle_key()) : NO_IES_PROFILE;
+    if (record.profile != NO_IES_PROFILE)
+    {
+        ++state.profiles[record.profile].references;
+    }
+    state.mark_light(*slot);
+    ++state.live_lights;
+    return State::make<LightTag>(*slot, record.generation);
+}
+
+void
+Scene::update_light(LightHandle light,
+                    const LightDescription& description)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.lights, light, "Scene::update_light");
+    const LightDescription checked = checked_light(description, state.alive(state.profiles, description.ies_profile), "Scene::update_light");
+    State::LightSlot& record = state.lights[slot];
+    if (record.profile != NO_IES_PROFILE)
+    {
+        --state.profiles[record.profile].references;
+    }
+    record.description = checked;
+    record.profile = checked.ies_profile.is_valid() ? checked.ies_profile.index(handle_key()) : NO_IES_PROFILE;
+    if (record.profile != NO_IES_PROFILE)
+    {
+        ++state.profiles[record.profile].references;
+    }
+    state.mark_light(slot);
+}
+
+void
+Scene::remove_light(LightHandle light)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.lights, light, "Scene::remove_light");
+    State::LightSlot& record = state.lights[slot];
+    if (record.profile != NO_IES_PROFILE)
+    {
+        --state.profiles[record.profile].references;
+    }
+    record.live = false;
+    record.profile = NO_IES_PROFILE;
+    state.mark_light(slot); // uploads the dead record before the slot is reused
+    state.light_slots.release(slot);
+    --state.live_lights;
+}
+
+auto
+Scene::light(LightHandle light) const -> const LightDescription&
+{
+    State& state = *m_state;
+    return state.lights[state.resolve(state.lights, light, "Scene::light")].description;
+}
+
+auto
+Scene::contains(LightHandle light) const noexcept -> bool
+{
+    return m_state->alive(m_state->lights, light);
+}
+
+auto
+Scene::slot(LightHandle light) const -> std::uint32_t
+{
+    return m_state->resolve(m_state->lights, light, "Scene::slot");
+}
+
+auto
+Scene::slot(IesProfileHandle profile) const -> std::uint32_t
+{
+    return m_state->resolve(m_state->profiles, profile, "Scene::slot");
+}
+
+auto
 Scene::contains(InstanceHandle instance) const noexcept -> bool
 {
     return m_state->alive(m_state->instances, instance);
@@ -738,9 +1251,13 @@ Scene::statistics() const noexcept -> SceneStatistics
             .materials = state.live_materials,
             .instances = state.live_instances,
             .instance_slots = state.instance_slots.high_water(),
+            .lights = state.live_lights,
+            .light_slots = state.light_slots.high_water(),
+            .ies_profiles = state.live_profiles,
             .vertices = state.used_vertices,
             .indices = state.used_indices,
-            .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size())};
+            .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size() +
+                                                        state.dirty_lights.size())};
 }
 
 auto
@@ -749,8 +1266,14 @@ Scene::instance_slots() const noexcept -> std::uint32_t
     return m_state->instance_slots.high_water();
 }
 
+auto
+Scene::light_slots() const noexcept -> std::uint32_t
+{
+    return m_state->light_slots.high_water();
+}
+
 void
-Scene::mark_instances_dirty() noexcept
+Scene::mark_placed_dirty() noexcept
 {
     State& state = *m_state;
     for (std::uint32_t slot = 0; slot < state.instance_slots.high_water(); ++slot)
@@ -758,6 +1281,13 @@ Scene::mark_instances_dirty() noexcept
         if (state.instances[slot].live)
         {
             state.mark_instance(slot);
+        }
+    }
+    for (std::uint32_t slot = 0; slot < state.light_slots.high_water(); ++slot)
+    {
+        if (state.lights[slot].live)
+        {
+            state.mark_light(slot);
         }
     }
 }
@@ -768,12 +1298,36 @@ Scene::plan_geometry(std::span<std::byte> staging,
 {
     State& state = *m_state;
     std::uint64_t used = 0;
+    // Photometric tables first (small, whole): their lights are uploaded again to name them.
+    std::size_t profiles_done = 0;
+    constexpr std::uint64_t TABLE_BYTES = std::uint64_t{IES_TABLE_VALUES} * sizeof(float);
+    for (const std::uint32_t slot : state.pending_profiles)
+    {
+        if (staging.size() - used < TABLE_BYTES)
+        {
+            break;
+        }
+        State::ProfileSlot& profile = state.profiles[slot];
+        std::memcpy(staging.data() + used, profile.table.data(), TABLE_BYTES);
+        copies.push_back({.target = GeometryTarget::IES_TABLES, .staging_offset = used, .destination_offset = std::uint64_t{slot} * TABLE_BYTES, .size = TABLE_BYTES});
+        used += TABLE_BYTES;
+        profile.uploaded = true;
+        for (std::uint32_t light = 0; light < state.light_slots.high_water(); ++light)
+        {
+            if (state.lights[light].live && state.lights[light].profile == slot)
+            {
+                state.mark_light(light);
+            }
+        }
+        ++profiles_done;
+    }
+    state.pending_profiles.erase(state.pending_profiles.begin(), state.pending_profiles.begin() + static_cast<std::ptrdiff_t>(profiles_done));
     std::size_t finished = 0;
     for (const std::uint32_t slot : state.pending_meshes)
     {
         State::MeshSlot& mesh = state.meshes[slot];
         // Vertices, then indices, each in as large a copy as the staging buffer still holds (whole elements).
-        const auto plan = [&](auto& elements, std::uint32_t& planned, std::uint64_t first_element, bool indices) -> bool
+        const auto plan = [&](auto& elements, std::uint32_t& planned, std::uint64_t first_element, GeometryTarget target) -> bool
         {
             using Element = std::remove_cvref_t<decltype(elements[0])>;
             const auto total = static_cast<std::uint32_t>(elements.size());
@@ -782,7 +1336,7 @@ Scene::plan_geometry(std::span<std::byte> staging,
             if (count != 0)
             {
                 std::memcpy(staging.data() + used, elements.data() + planned, std::size_t{count} * sizeof(Element));
-                copies.push_back({.indices = indices,
+                copies.push_back({.target = target,
                                   .staging_offset = used,
                                   .destination_offset = (first_element + planned) * sizeof(Element),
                                   .size = std::uint64_t{count} * sizeof(Element)});
@@ -791,8 +1345,8 @@ Scene::plan_geometry(std::span<std::byte> staging,
             }
             return planned == total;
         };
-        const bool vertices_done = plan(mesh.vertices, mesh.vertices_planned, mesh.record.first_vertex, false);
-        const bool indices_done = vertices_done && plan(mesh.indices, mesh.indices_planned, mesh.record.first_index, true);
+        const bool vertices_done = plan(mesh.vertices, mesh.vertices_planned, mesh.record.first_vertex, GeometryTarget::VERTICES);
+        const bool indices_done = vertices_done && plan(mesh.indices, mesh.indices_planned, mesh.record.first_index, GeometryTarget::INDICES);
         if (!indices_done)
         {
             break; // in order of addition: the next mesh waits
@@ -846,6 +1400,14 @@ Scene::write_records(std::span<std::byte> destination,
             instance.dirty = false;
             return true;
         });
+    uploads.light_word = word;
+    uploads.light_count = state.write_table<GpuLight>(
+        words, word, state.dirty_lights, [&state, &origin](std::uint32_t slot) { return state.light_record(slot, origin); },
+        [&state](std::uint32_t slot)
+        {
+            state.lights[slot].dirty = false;
+            return true;
+        });
     // Entries not written because the destination was full stay dirty (their flags too).
     uploads.bytes = std::uint64_t{word} * 4;
     return uploads;
@@ -864,6 +1426,35 @@ Scene::mesh_record(MeshHandle mesh) const -> GpuMesh
 {
     State& state = *m_state;
     return state.meshes[state.resolve(state.meshes, mesh, "Scene::mesh_record")].record;
+}
+
+auto
+Scene::material_record(MaterialHandle material) const -> GpuMaterial
+{
+    State& state = *m_state;
+    return state.materials[state.resolve(state.materials, material, "Scene::material_record")].record;
+}
+
+auto
+Scene::light_record(LightHandle light,
+                    const WorldPoint& origin) const -> GpuLight
+{
+    State& state = *m_state;
+    return state.light_record(state.resolve(state.lights, light, "Scene::light_record"), origin);
+}
+
+auto
+Scene::pending_vertices(MeshHandle mesh) const -> std::span<const GpuVertex>
+{
+    State& state = *m_state;
+    return state.meshes[state.resolve(state.meshes, mesh, "Scene::pending_vertices")].vertices;
+}
+
+auto
+Scene::ies_table(IesProfileHandle profile) const -> std::span<const float>
+{
+    State& state = *m_state;
+    return state.profiles[state.resolve(state.profiles, profile, "Scene::ies_table")].table;
 }
 
 } // namespace gfx::renderer

@@ -317,7 +317,8 @@ enum class ImageCreationOption : std::uint8_t
     NONE            = 0,      ///< No option.
     CUBE_COMPATIBLE = 1U << 0, ///< Cube and cube-array views may be created (six layers per cube).
     MUTABLE_FORMAT  = 1U << 1, ///< Views may use a different but compatible format.
-    ALIASED         = 1U << 2, ///< Shares memory with other resources (render graph aliasing).
+    ALIASED         = 1U << 2, ///< Shares memory with resources used at other times (render graph aliasing: each starts UNDEFINED);
+                               ///< not Vulkan's VK_IMAGE_CREATE_ALIAS_BIT, whose images share their contents and layout.
     SPARSE_RESIDENCY = 1U << 3, ///< Partially resident: memory is bound per tile (Queue::bind_sparse()).
 };
 

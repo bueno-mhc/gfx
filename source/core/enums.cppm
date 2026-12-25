@@ -52,6 +52,16 @@ enum class LogSeverity : std::uint8_t
     CRITICAL,    ///< Something failed and the library carries on in a degraded way.
 };
 
+/// @brief How shaders read a field of a GPU-visible record (gfx.core.gpu_records).
+enum class GpuFieldType : std::uint8_t
+{
+    UINT,    ///< A 32-bit unsigned integer, or some of its bits.
+    FLOAT,   ///< A 32-bit float.
+    FLOAT_3, ///< Three 32-bit floats (a vec3).
+    FLOAT_2, ///< Two 32-bit floats (a vec2).
+    FLOAT_4, ///< Four 32-bit floats (a vec4).
+};
+
 /// @brief Windowing system of a NativeWindowHandle: which alternative it holds.
 enum class NativeWindowKind : std::uint8_t
 {
@@ -569,6 +579,19 @@ struct EnumerationTraits<ValidationLevel>
         EnumeratorName{ValidationLevel::NONE, "NONE"},
         EnumeratorName{ValidationLevel::CREATION, "CREATION"},
         EnumeratorName{ValidationLevel::COMMANDS, "COMMANDS"},
+    };
+};
+
+template<>
+struct EnumerationTraits<GpuFieldType>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{GpuFieldType::UINT, "UINT"},
+        EnumeratorName{GpuFieldType::FLOAT, "FLOAT"},
+        EnumeratorName{GpuFieldType::FLOAT_3, "FLOAT_3"},
+        EnumeratorName{GpuFieldType::FLOAT_2, "FLOAT_2"},
+        EnumeratorName{GpuFieldType::FLOAT_4, "FLOAT_4"},
     };
 };
 
@@ -1480,6 +1503,7 @@ verify() -> bool
 static_assert(verify<ValidationLevel>(), "EnumerationTraits<ValidationLevel>::NAMES is out of sync with the enumeration");
 static_assert(verify<MemoryDomain>(), "EnumerationTraits<MemoryDomain>::NAMES is out of sync with the enumeration");
 static_assert(verify<LogSeverity>(), "EnumerationTraits<LogSeverity>::NAMES is out of sync with the enumeration");
+static_assert(verify<GpuFieldType>(), "EnumerationTraits<GpuFieldType>::NAMES is out of sync with the enumeration");
 static_assert(verify<NativeWindowKind>(), "EnumerationTraits<NativeWindowKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<Key>(), "EnumerationTraits<Key>::NAMES is out of sync with the enumeration");
 static_assert(verify<KeyCode>(), "EnumerationTraits<KeyCode>::NAMES is out of sync with the enumeration");

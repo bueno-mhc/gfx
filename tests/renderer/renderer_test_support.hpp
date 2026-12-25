@@ -163,6 +163,8 @@ struct TestScene
     std::vector<MaterialHandle> materials{};
     std::vector<Placed> instances{};
     InstanceHandle mover{};
+    LightHandle sun{};
+    LightHandle lamp{};
 
     /// Adds the scene to @p scene, every position offset by @p offset.
     void build(Scene& scene,
@@ -206,6 +208,16 @@ struct TestScene
         place(SPHERE, 2, {.x = 0.6F, .y = 0.65F, .z = -2.5F}, {}, {.x = 1.2F, .y = 1.2F, .z = 1.2F});
         place(SPHERE, 1, {.x = -1.2F, .y = 2.6F, .z = -6.5F}, {}, {.x = 0.8F, .y = 1.6F, .z = 0.8F});
         mover = place(CUBE, 3, {.x = 1.5F, .y = 3.0F, .z = -3.5F}, tilted, {.x = 0.7F, .y = 0.7F, .z = 0.7F});
+        // A sun from the upper left and a warm point light between the front objects (lights in physical units; exposure 1).
+        sun = scene.add_light({.kind = LightKind::DIRECTIONAL,
+                               .direction = normalized(Vector3{.x = 0.4F, .y = -0.8F, .z = -0.45F}),
+                               .color = {.x = 1.0F, .y = 0.96F, .z = 0.9F},
+                               .intensity = 2.5F});
+        lamp = scene.add_light({.kind = LightKind::POINT,
+                                .position = offset + Vector3{.x = 0.0F, .y = 1.6F, .z = -3.2F},
+                                .color = {.x = 1.0F, .y = 0.7F, .z = 0.4F},
+                                .intensity = 1.5F,
+                                .radius = 0.05F});
         // Behind the camera and far to the sides: frustum culled.
         for (std::uint32_t index = 0; index < 6; ++index)
         {
@@ -479,7 +491,13 @@ protected:
 
     [[nodiscard]] static auto renderer_description(std::uint32_t views = 4) -> RendererDescription
     {
-        return {.scene = {.maximum_instances = 256, .maximum_meshes = 16, .maximum_materials = 16, .maximum_vertices = 1U << 16U, .maximum_indices = 1U << 18U},
+        return {.scene = {.maximum_instances = 256,
+                          .maximum_meshes = 16,
+                          .maximum_materials = 16,
+                          .maximum_lights = 64,
+                          .maximum_ies_profiles = 4,
+                          .maximum_vertices = 1U << 16U,
+                          .maximum_indices = 1U << 18U},
                 .maximum_views = views,
                 .frames_in_flight = 2,
                 .record_upload_bytes = 256U * 1024U,

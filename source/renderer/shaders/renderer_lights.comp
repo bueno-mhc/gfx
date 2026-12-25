@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The lights' clusters: one workgroup per froxel (RENDERER_CLUSTER_COLUMNS × ROWS × SLICES, slices logarithmic in view depth), its
+// box in the view's space built from the inverse view-projection; each light whose range sphere reaches the box is listed, in
+// increasing slot order (a prefix sum per round of 64 lights: the same list every run), up to RENDERER_CLUSTER_LIGHTS. The last
+// workgroup lists the directional lights. A list: its count, then the light slots (RENDERER_CLUSTER_WORDS words).
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint lights;
+    uint clusters;
+    uint counters;
+} push;
+
+shared uint g_prefix[64];
+
+#define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
+
+vec3 unproject(mat4 inverse_view_projection, vec3 device)
+{
+    const vec4 point = inverse_view_projection * vec4(device, 1.0);
+    return point.xyz / point.w;
+}
+
+void main()
+{
+    const uint cluster = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const bool directional_list = cluster == CLUSTER_COUNT;
+    const uint light_slots = load_word(push.constants, push.view_word + GFX_RENDERER_VIEW_LIGHT_SLOTS_WORD);
+
+    // The froxel's box: its four corner rays (from the near plane through depth 0.5), cut at its two slice depths.
+    vec3 box_minimum = vec3(0.0);
+    vec3 box_maximum = vec3(0.0);
+    if (!directional_list)
+    {
+        const uint column = cluster % RENDERER_CLUSTER_COLUMNS;
+        const uint row = (cluster / RENDERER_CLUSTER_COLUMNS) % RENDERER_CLUSTER_ROWS;
+        const uint slice = cluster / (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS);
+        const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+        const vec3 camera = load_vector3(push.constants, push.view_word + GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+        const vec3 forward = load_vector3(push.constants, push.view_word + GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD);
+        const float cluster_near = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_CLUSTER_NEAR_WORD);
+        const float cluster_scale = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_CLUSTER_SCALE_WORD);
+        const float depth_low = cluster_near * exp(float(slice) / cluster_scale);
+        const float depth_high = slice + 1u == RENDERER_CLUSTER_SLICES ? 3.402823466e38 : cluster_near * exp(float(slice + 1u) / cluster_scale);
+        box_minimum = vec3(3.402823466e38);
+        box_maximum = vec3(-3.402823466e38);
+        for (uint corner = 0u; corner < 4u; ++corner)
+        {
+            const float x = float(column + (corner & 1u)) / float(RENDERER_CLUSTER_COLUMNS) * 2.0 - 1.0;
+            const float y = float(row + (corner >> 1u)) / float(RENDERER_CLUSTER_ROWS) * 2.0 - 1.0;
+            const vec3 near_point = unproject(inverse_view_projection, vec3(x, y, 1.0));
+            const vec3 direction = unproject(inverse_view_projection, vec3(x, y, 0.5)) - near_point;
+            const float near_depth = view_depth(near_point - camera, forward);
+            const float rate = dot(direction, forward);
+            for (uint end = 0u; end < 2u; ++end)
+            {
+                const float depth = end == 0u ? depth_low : min(depth_high, 1.0e30);
+                const vec3 point = near_point + direction * ((depth - near_depth) / rate);
+                box_minimum = min(box_minimum, point);
+                box_maximum = max(box_maximum, point);
+            }
+        }
+    }
+
+    // Rounds of 64 lights: each lane tests one, a prefix sum places the kept ones in slot order.
+    const uint list = cluster * RENDERER_CLUSTER_WORDS;
+    uint count = 0u;
+    for (uint first = 0u; first < light_slots; first += 64u)
+    {
+        const uint slot = first + lane;
+        bool take = false;
+        if (slot < light_slots)
+        {
+            const GfxRendererLight light = load_light(push.lights, slot);
+            const bool shines = max(max(light.intensity.x, light.intensity.y), light.intensity.z) > 0.0;
+            if (light.kind == LIGHT_KIND_DIRECTIONAL)
+            {
+                take = directional_list && shines;
+            }
+            else if (!directional_list && shines && light.range > 0.0)
+            {
+                const vec3 nearest = clamp(light.position, box_minimum, box_maximum) - light.position;
+                take = dot(nearest, nearest) <= light.range * light.range;
+            }
+        }
+        g_prefix[lane] = take ? 1u : 0u;
+        barrier();
+        for (uint step = 1u; step < 64u; step <<= 1u)
+        {
+            const uint value = g_prefix[lane] + (lane >= step ? g_prefix[lane - step] : 0u);
+            barrier();
+            g_prefix[lane] = value;
+            barrier();
+        }
+        const uint index = count + g_prefix[lane] - (take ? 1u : 0u);
+        if (take && index < RENDERER_CLUSTER_LIGHTS)
+        {
+            gfx_renderer_words[nonuniformEXT(push.clusters)].words[list + 1u + index] = slot;
+        }
+        count += g_prefix[63];
+        barrier();
+    }
+    if (lane == 0u)
+    {
+        const uint kept = min(count, RENDERER_CLUSTER_LIGHTS);
+        gfx_renderer_words[nonuniformEXT(push.clusters)].words[list] = kept;
+        atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[COUNTER_CLUSTER_LIGHTS], kept);
+        if (count > RENDERER_CLUSTER_LIGHTS)
+        {
+            atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[COUNTER_CLUSTER_OVERFLOWS], 1u);
+        }
+    }
+}

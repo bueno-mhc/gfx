@@ -159,7 +159,7 @@ TEST(CullingTest, BoxesAreOccludedOnlyBehindTheFarthestDepthOfTheirRegion)
 auto
 glsl_defines() -> std::map<std::string, std::string>
 {
-    std::ifstream file{GFX_RENDERER_SCENE_GLSL};
+    std::ifstream file{GFX_RENDERER_RECORDS_GLSL};
     std::map<std::string, std::string> defines{};
     std::string line{};
     while (std::getline(file, line))
@@ -179,7 +179,7 @@ glsl_defines() -> std::map<std::string, std::string>
 TEST(RendererShaderTest, TheIncludeDefinesTheLibrarysConstants)
 {
     const std::map<std::string, std::string> defines = glsl_defines();
-    ASSERT_FALSE(defines.empty()) << GFX_RENDERER_SCENE_GLSL;
+    ASSERT_FALSE(defines.empty()) << GFX_RENDERER_RECORDS_GLSL;
     const auto expect = [&defines](std::string_view name, std::uint32_t value)
     {
         const auto found = defines.find(std::string{name});
@@ -213,26 +213,60 @@ TEST(RendererShaderTest, TheIncludeDefinesTheLibrarysConstants)
     {
         expect(std::format("CULLING_{}", to_string(static_cast<CullingMode>(mode))), mode);
     }
-    // The view's words.
-    expect("VIEW_VIEW_PROJECTION", static_cast<std::uint32_t>(offsetof(GpuView, view_projection) / 4));
-    expect("VIEW_PREVIOUS_VIEW_PROJECTION", static_cast<std::uint32_t>(offsetof(GpuView, previous_view_projection) / 4));
-    expect("VIEW_PLANES", static_cast<std::uint32_t>(offsetof(GpuView, planes) / 4));
-    expect("VIEW_CAMERA_POSITION", static_cast<std::uint32_t>(offsetof(GpuView, camera_position) / 4));
-    expect("VIEW_NEAR_PLANE", static_cast<std::uint32_t>(offsetof(GpuView, near_plane) / 4));
-    expect("VIEW_WIDTH", static_cast<std::uint32_t>(offsetof(GpuView, width) / 4));
-    expect("VIEW_HEIGHT", static_cast<std::uint32_t>(offsetof(GpuView, height) / 4));
-    expect("VIEW_DEPTH_LEVELS", static_cast<std::uint32_t>(offsetof(GpuView, hierarchical_depth_levels) / 4));
-    expect("VIEW_DEBUG_VIEW", static_cast<std::uint32_t>(offsetof(GpuView, debug_view) / 4));
-    expect("VIEW_LIGHT_DIRECTION", static_cast<std::uint32_t>(offsetof(GpuView, light_direction) / 4));
-    expect("VIEW_LIGHT_INTENSITY", static_cast<std::uint32_t>(offsetof(GpuView, light_intensity) / 4));
-    expect("VIEW_LIGHT_COLOR", static_cast<std::uint32_t>(offsetof(GpuView, light_color) / 4));
-    expect("VIEW_AMBIENT", static_cast<std::uint32_t>(offsetof(GpuView, ambient) / 4));
-    expect("VIEW_BACKGROUND", static_cast<std::uint32_t>(offsetof(GpuView, background) / 4));
-    expect("VIEW_EXPOSURE", static_cast<std::uint32_t>(offsetof(GpuView, exposure) / 4));
-    expect("VIEW_FRAME", static_cast<std::uint32_t>(offsetof(GpuView, frame) / 4));
-    expect("VIEW_FLAGS", static_cast<std::uint32_t>(offsetof(GpuView, flags) / 4));
-    expect("VIEW_CULLING", static_cast<std::uint32_t>(offsetof(GpuView, culling) / 4));
-    expect("VIEW_INSTANCE_SLOTS", static_cast<std::uint32_t>(offsetof(GpuView, instance_slots) / 4));
+    for (std::uint32_t model = 0; model < ENUMERATOR_COUNT<ShadingModel>; ++model)
+    {
+        expect(std::format("SHADING_MODEL_{}", to_string(static_cast<ShadingModel>(model))), model);
+    }
+    for (std::uint32_t mode = 0; mode < ENUMERATOR_COUNT<AlphaMode>; ++mode)
+    {
+        expect(std::format("ALPHA_MODE_{}", to_string(static_cast<AlphaMode>(mode))), mode);
+    }
+    for (std::uint32_t slot = 0; slot < ENUMERATOR_COUNT<TextureSlot>; ++slot)
+    {
+        expect(std::format("TEXTURE_SLOT_{}", to_string(static_cast<TextureSlot>(slot))), slot);
+    }
+    for (std::uint32_t kind = 0; kind < ENUMERATOR_COUNT<LightKind>; ++kind)
+    {
+        expect(std::format("LIGHT_KIND_{}", to_string(static_cast<LightKind>(kind))), kind);
+    }
+    expect("RENDERER_LIGHT_WORDS", RENDERER_LIGHT_WORDS);
+    expect("RENDERER_TEXTURE_SLOT_WORDS", RENDERER_TEXTURE_SLOT_WORDS);
+    expect("RENDERER_MATERIAL_TEXTURES_WORD", RENDERER_MATERIAL_TEXTURES_WORD);
+    expect("RENDERER_DRAW_LISTS", RENDERER_DRAW_LISTS);
+    expect("RENDERER_LIST_COUNTERS", RENDERER_LIST_COUNTERS);
+    expect("RENDERER_DFG_SIZE", RENDERER_DFG_SIZE);
+    expect("RENDERER_DFG_SAMPLES", RENDERER_DFG_SAMPLES);
+    expect("RENDERER_CLUSTER_COLUMNS", RENDERER_CLUSTER_COLUMNS);
+    expect("RENDERER_CLUSTER_ROWS", RENDERER_CLUSTER_ROWS);
+    expect("RENDERER_CLUSTER_SLICES", RENDERER_CLUSTER_SLICES);
+    expect("RENDERER_CLUSTER_LIGHTS", RENDERER_CLUSTER_LIGHTS);
+    expect("RENDERER_CLUSTER_WORDS", RENDERER_CLUSTER_WORDS);
+    expect("RENDERER_SHADING_MODELS", RENDERER_SHADING_MODELS);
+    expect("RENDERER_TILE_HEADER_WORDS", RENDERER_TILE_HEADER_WORDS);
+    expect("IES_TABLE_VERTICAL", IES_TABLE_VERTICAL);
+    expect("IES_TABLE_HORIZONTAL", IES_TABLE_HORIZONTAL);
+    expect("NO_TEXTURE", NO_TEXTURE);
+    expect("NO_IES_PROFILE", NO_IES_PROFILE);
+    expect("GPU_VIEW_ORTHOGRAPHIC", GPU_VIEW_ORTHOGRAPHIC);
+
+    // Every field of every record: its word as described (the descriptions mirror the C++ structures: static_asserted).
+    for (const GpuRecordLayout& record : records::ALL)
+    {
+        std::string upper = std::format("GFX_{}", record.name);
+        std::ranges::transform(upper, upper.begin(), [](char character) { return static_cast<char>(std::toupper(static_cast<unsigned char>(character))); });
+        expect(std::format("{}_WORDS", upper), record.bytes / 4);
+        for (const GpuRecordField& field : record.fields)
+        {
+            std::string name = std::format("{}_{}_WORD", upper, field.name);
+            std::ranges::transform(name, name.begin(), [](char character) { return static_cast<char>(std::toupper(static_cast<unsigned char>(character))); });
+            expect(name, field.offset / 4);
+        }
+    }
+    // Spot checks of the descriptions against the structures' members, in words.
+    expect("GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD", static_cast<std::uint32_t>(offsetof(GpuView, inverse_view_projection) / 4));
+    expect("GFX_RENDERER_VIEW_TILE_ROWS_WORD", static_cast<std::uint32_t>(offsetof(GpuView, tile_rows) / 4));
+    expect("GFX_RENDERER_MATERIAL_SPECULAR_FACTOR_WORD", static_cast<std::uint32_t>(offsetof(GpuMaterial, specular_factor) / 4));
+    expect("GFX_RENDERER_LIGHT_HALF_HEIGHT_WORD", static_cast<std::uint32_t>(offsetof(GpuLight, half_height) / 4));
 }
 
 } // namespace

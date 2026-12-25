@@ -579,23 +579,34 @@ the frame's staging.
 
 ## Cooked materials (`MaterialAsset`)
 
-A material is 128 bytes, little-endian; its dependencies are its textures (`TextureAsset`), each named once:
+A material is 768 bytes (version 2), little-endian; its dependencies are its textures (`TextureAsset`), each named once. The
+first 128 bytes are version 1's layout, which is still read (as a material without extensions or texture transforms):
 
 | Offset | Type | Field |
 |---|---|---|
 | 0 | char[4] | magic `GMAT` |
-| 4 | u16 | version (1) |
+| 4 | u16 | version (2; 1 for the 128-byte layout) |
 | 6 | u16 | flags (`MaterialFlag`: `DOUBLE_SIDED` 1, `UNLIT` 2) |
 | 8 | u8 | alpha mode (`MaterialAlphaMode`: `SOLID` 0, `MASK` 1, `BLEND` 2) |
 | 9 | u8[3] | reserved (0) |
 | 12 | f32 × 4 | base color factor (linear RGBA) |
 | 28 | f32 × 3 | emissive factor (linear RGB) |
 | 40 | f32 | emissive strength (KHR_materials_emissive_strength) |
-| 44 | f32 × 6 | metallic, roughness, normal scale, occlusion strength, alpha cutoff |
-| 64 | 8 × 5 | texture slots by `MaterialTexture` (base color, metallic-roughness, normal, occlusion, emissive): the dependency holding it u32 (`NO_MATERIAL_TEXTURE` 0xFFFFFFFF: none), the texture coordinates it reads u32 (0 or 1) |
+| 44 | f32 × 5 | metallic, roughness, normal scale, occlusion strength, alpha cutoff |
+| 64 | 8 × 5 | texture slots 0 to 4 by `MaterialTexture` (base color, metallic-roughness, normal, occlusion, emissive): the dependency holding it u32 (`NO_MATERIAL_TEXTURE` 0xFFFFFFFF: none), the texture coordinates it reads u32 (0 or 1) |
 | 104 | | reserved (0) to 128 |
+| 128 | u32 | extensions used (`MaterialExtension`: `IOR` 1, `SPECULAR` 2, `CLEARCOAT` 4, `SHEEN` 8, `TRANSMISSION` 16, `VOLUME` 32, `ANISOTROPY` 64, `IRIDESCENCE` 128, `DISPERSION` 256, `TEXTURE_TRANSFORM` 512) |
+| 132 | f32 × 24 | the extensions' values, each its extension's default when unused: ior (1.5, at least 1), specular (1), specular color × 3 (1), clearcoat (0), clearcoat roughness (0), sheen color × 3 (0), sheen roughness (0), transmission (0), thickness (0), attenuation distance (0 = none, glTF's infinity; not negative), attenuation color × 3 (1), anisotropy strength (0), anisotropy rotation (0, radians), iridescence (0), iridescence ior (1.3), iridescence thickness minimum (100 nm) and maximum (400 nm), dispersion (0) |
+| 228 | | reserved (0) to 256 |
+| 256 | 8 × 12 | texture slots 5 to 16 (`SPECULAR`, `SPECULAR_COLOR`, `CLEARCOAT`, `CLEARCOAT_ROUGHNESS`, `CLEARCOAT_NORMAL`, `SHEEN_COLOR`, `SHEEN_ROUGHNESS`, `TRANSMISSION`, `THICKNESS`, `ANISOTROPY`, `IRIDESCENCE`, `IRIDESCENCE_THICKNESS`), as slots 0 to 4 |
+| 352 | 24 × 17 | each slot's texture transform (KHR_texture_transform): offset f32 × 2, rotation f32 (radians), scale f32 × 2, reserved u32; uv' = offset + R(rotation) (scale × uv), R mapping (u, v) to (cos r · u + sin r · v, −sin r · u + cos r · v) |
+| 760 | | reserved (0) to 768 |
 
-Every factor must be finite; a slot must name an existing dependency.
+Every factor and transform must be finite; a slot must name an existing dependency. The glTF importer reads the extensions
+cgltf parses (KHR_materials_ior, _specular, _clearcoat, _sheen, _transmission, _volume, _anisotropy, _iridescence,
+_dispersion, _emissive_strength, _unlit, and KHR_texture_transform, whose `texCoord` replaces the view's); the
+specular-glossiness model and KHR_materials_diffuse_transmission are not read. The scene cooker cooks the specular and sheen
+colors as color textures, the clearcoat normals as a normal map, the rest as data.
 
 ## Cooked scenes
 

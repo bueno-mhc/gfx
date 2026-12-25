@@ -622,6 +622,160 @@ TEST(MaterialAssetTest, MaterialsRoundTripAndDamagedOnesAreRefused)
     store_little_endian<float>(nan, 44, std::numeric_limits<float>::quiet_NaN());
     EXPECT_FALSE(MaterialAsset::decode(DecodeInput{.bytes = nan}));
     EXPECT_FALSE(MaterialAsset::decode(DecodeInput{.bytes = std::span{bytes}.first(127)}));
+    EXPECT_FALSE(MaterialAsset::decode(DecodeInput{.bytes = std::span{bytes}.first(MATERIAL_VERSION_1_BYTES)})) << "version 2 is 768 bytes";
+}
+
+TEST(MaterialAssetTest, ExtensionsAndTextureTransformsRoundTripAndVersionOneIsStillRead)
+{
+    // Every extension factor and every slot's transform distinct, so a field stored in another's place shows.
+    MaterialAsset material{};
+    material.roughness = 0.375F;
+    material.extensions = MaterialExtension::IOR | MaterialExtension::CLEARCOAT | MaterialExtension::DISPERSION | MaterialExtension::TEXTURE_TRANSFORM;
+    material.factors = {.ior = 1.25F,
+                        .specular = 0.5F,
+                        .specular_color = {0.25F, 0.125F, 0.0625F},
+                        .clearcoat = 0.75F,
+                        .clearcoat_roughness = 0.1F,
+                        .sheen_color = {0.2F, 0.3F, 0.4F},
+                        .sheen_roughness = 0.6F,
+                        .transmission = 0.7F,
+                        .thickness = 0.8F,
+                        .attenuation_distance = 3.0F,
+                        .attenuation_color = {0.9F, 0.8F, 0.7F},
+                        .anisotropy = 0.65F,
+                        .anisotropy_rotation = 1.5F,
+                        .iridescence = 0.55F,
+                        .iridescence_ior = 1.45F,
+                        .iridescence_thickness_minimum = 150.0F,
+                        .iridescence_thickness_maximum = 350.0F,
+                        .dispersion = 0.35F};
+    for (std::uint32_t slot = 0; slot < MATERIAL_TEXTURE_SLOTS; ++slot)
+    {
+        const auto value = static_cast<float>(slot);
+        material.textures[slot] = {.dependency = slot % 3 == 0 ? NO_MATERIAL_TEXTURE : slot % 2,
+                                   .texcoord = slot % 2,
+                                   .transform = {.offset = {value, -value}, .rotation = value * 0.25F, .scale = {1 + value, 2 + value}}};
+    }
+    const std::vector<std::byte> bytes = write_material(material);
+    const std::array dependencies{UntypedAssetHandle{}, UntypedAssetHandle{}};
+    const std::expected<MaterialAsset, AssetError> read = MaterialAsset::decode(DecodeInput{.bytes = bytes, .dependencies = dependencies});
+    ASSERT_TRUE(read) << read.error().message;
+    EXPECT_EQ(read->extensions, material.extensions);
+    EXPECT_EQ(read->factors, material.factors);
+    EXPECT_EQ(read->textures, material.textures);
+    EXPECT_EQ(read->roughness, material.roughness);
+    EXPECT_EQ(write_material(*read), bytes);
+
+    // Version 1: the first 128 bytes, five slots, no extensions and no transforms.
+    std::vector<std::byte> version_1(bytes.begin(), bytes.begin() + MATERIAL_VERSION_1_BYTES);
+    store_little_endian<std::uint16_t>(version_1, 4, 1);
+    const std::expected<MaterialAsset, AssetError> old = MaterialAsset::decode(DecodeInput{.bytes = version_1, .dependencies = dependencies});
+    ASSERT_TRUE(old) << old.error().message;
+    EXPECT_EQ(old->extensions, MaterialExtension::NONE);
+    EXPECT_EQ(old->factors, MaterialExtensionFactors{});
+    EXPECT_EQ(old->roughness, material.roughness);
+    for (std::uint32_t slot = 0; slot < MATERIAL_TEXTURE_SLOTS; ++slot)
+    {
+        const MaterialTextureSlot expected = slot < MATERIAL_VERSION_1_TEXTURE_SLOTS
+                                                 ? MaterialTextureSlot{.dependency = material.textures[slot].dependency, .texcoord = material.textures[slot].texcoord}
+                                                 : MaterialTextureSlot{};
+        EXPECT_EQ(old->textures[slot], expected) << "slot " << slot;
+    }
+    EXPECT_FALSE(MaterialAsset::decode(DecodeInput{.bytes = std::span{version_1}.first(127)}));
+
+    // Damaged: an unknown extension, an index of refraction below 1, a NaN factor, a NaN transform, an extra slot past the
+    // dependencies.
+    const auto damaged = [&](std::size_t offset, auto value)
+    {
+        std::vector<std::byte> copy = bytes;
+        store_little_endian<decltype(value)>(copy, offset, value);
+        return !MaterialAsset::decode(DecodeInput{.bytes = copy, .dependencies = dependencies});
+    };
+    EXPECT_TRUE(damaged(128, std::uint32_t{1U << 20U}));
+    EXPECT_TRUE(damaged(132, 0.5F));
+    EXPECT_TRUE(damaged(132 + 4 * 23, std::numeric_limits<float>::infinity()));
+    EXPECT_TRUE(damaged(352 + 24 * 16 + 8, std::numeric_limits<float>::quiet_NaN()));
+    EXPECT_TRUE(damaged(256 + 8 * 11, std::uint32_t{2}));
+    EXPECT_FALSE(damaged(256 + 8 * 11, std::uint32_t{1})) << "slot 16 naming dependency 1 is fine";
+}
+
+TEST(SceneImportTest, MaterialExtensionsAndTextureTransformsAreReadAndCooked)
+{
+    GltfBuilder builder;
+    build_scene(builder);
+    builder.materials.emplace_back(
+        R"({"name":"layered","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":)"
+        R"({"offset":[0.25,0.5],"rotation":0.5,"scale":[2,3],"texCoord":1}}}},"extensions":{)"
+        R"("KHR_materials_ior":{"ior":1.75},)"
+        R"("KHR_materials_specular":{"specularFactor":0.875,"specularColorFactor":[0.75,0.5,0.25],"specularColorTexture":{"index":0}},)"
+        R"("KHR_materials_clearcoat":{"clearcoatFactor":0.625,"clearcoatRoughnessFactor":0.125,"clearcoatNormalTexture":{"index":0}},)"
+        R"("KHR_materials_sheen":{"sheenColorFactor":[0.375,0.25,0.125],"sheenRoughnessFactor":0.4375},)"
+        R"("KHR_materials_transmission":{"transmissionFactor":0.5},)"
+        R"("KHR_materials_volume":{"thicknessFactor":0.0625,"attenuationDistance":2,"attenuationColor":[0.875,0.5,0.25]},)"
+        R"("KHR_materials_anisotropy":{"anisotropyStrength":0.6875,"anisotropyRotation":1.25},)"
+        R"("KHR_materials_iridescence":{"iridescenceFactor":0.8125,"iridescenceIor":1.375,"iridescenceThicknessMinimum":120,"iridescenceThicknessMaximum":380},)"
+        R"("KHR_materials_dispersion":{"dispersion":0.25}}})");
+    builder.extensions = R"(,"extensionsUsed":["KHR_materials_emissive_strength","KHR_texture_transform","KHR_materials_ior","KHR_materials_specular",)"
+                         R"("KHR_materials_clearcoat","KHR_materials_sheen","KHR_materials_transmission","KHR_materials_volume","KHR_materials_anisotropy",)"
+                         R"("KHR_materials_iridescence","KHR_materials_dispersion"])";
+    const std::vector<std::byte> glb = builder.glb();
+    const std::expected<ImportedScene, ImportError> scene = make_gltf_importer()->import({.bytes = glb, .path = "scene.glb"}, {}, {});
+    ASSERT_TRUE(scene) << scene.error().message;
+    ASSERT_EQ(scene->materials.size(), 2U);
+    EXPECT_EQ(scene->materials[0].extensions, MaterialExtension::NONE) << "emissive strength is a version 1 field";
+    const ImportedMaterial& layered = scene->materials[1];
+    EXPECT_EQ(layered.extensions, MaterialExtension::IOR | MaterialExtension::SPECULAR | MaterialExtension::CLEARCOAT | MaterialExtension::SHEEN |
+                                      MaterialExtension::TRANSMISSION | MaterialExtension::VOLUME | MaterialExtension::ANISOTROPY |
+                                      MaterialExtension::IRIDESCENCE | MaterialExtension::DISPERSION | MaterialExtension::TEXTURE_TRANSFORM);
+    const MaterialExtensionFactors expected{.ior = 1.75F,
+                                            .specular = 0.875F,
+                                            .specular_color = {0.75F, 0.5F, 0.25F},
+                                            .clearcoat = 0.625F,
+                                            .clearcoat_roughness = 0.125F,
+                                            .sheen_color = {0.375F, 0.25F, 0.125F},
+                                            .sheen_roughness = 0.4375F,
+                                            .transmission = 0.5F,
+                                            .thickness = 0.0625F,
+                                            .attenuation_distance = 2.0F,
+                                            .attenuation_color = {0.875F, 0.5F, 0.25F},
+                                            .anisotropy = 0.6875F,
+                                            .anisotropy_rotation = 1.25F,
+                                            .iridescence = 0.8125F,
+                                            .iridescence_ior = 1.375F,
+                                            .iridescence_thickness_minimum = 120.0F,
+                                            .iridescence_thickness_maximum = 380.0F,
+                                            .dispersion = 0.25F};
+    EXPECT_EQ(layered.factors, expected);
+    const ImportedMaterialTexture& base = layered.textures[std::to_underlying(MaterialTexture::BASE_COLOR)];
+    EXPECT_EQ(base.texcoord, 1U) << "KHR_texture_transform's texCoord replaces the view's";
+    EXPECT_EQ(base.transform, (MaterialTextureTransform{.offset = {0.25F, 0.5F}, .rotation = 0.5F, .scale = {2.0F, 3.0F}}));
+    EXPECT_EQ(layered.textures[std::to_underlying(MaterialTexture::SPECULAR_COLOR)].image, 0U);
+    EXPECT_EQ(layered.textures[std::to_underlying(MaterialTexture::CLEARCOAT_NORMAL)].image, 0U);
+    EXPECT_EQ(layered.textures[std::to_underlying(MaterialTexture::CLEARCOAT_NORMAL)].transform, MaterialTextureTransform{});
+    EXPECT_EQ(layered.textures[std::to_underlying(MaterialTexture::SHEEN_COLOR)].image, NO_IMPORTED_INDEX);
+
+    // Cooked: the specular color read as a color texture, the coat's normals as a normal map; factors and transforms kept.
+    const ImporterRegistry registry = ImporterRegistry::with_builtins();
+    const std::expected<CookedScene, ImportError> cooked = cook_scene(*scene, SceneCookSettings{.textures = {.quality = BlockCompressionQuality::FAST}}, registry, {});
+    ASSERT_TRUE(cooked) << cooked.error().message;
+    const auto found = std::ranges::find(cooked->assets, std::string{"material/1"}, &CookedSceneAsset::key);
+    ASSERT_NE(found, cooked->assets.end());
+    std::vector<UntypedAssetHandle> handles(found->dependencies.size());
+    const std::expected<MaterialAsset, AssetError> material = MaterialAsset::decode(DecodeInput{.bytes = found->bytes, .dependencies = handles});
+    ASSERT_TRUE(material) << material.error().message;
+    EXPECT_EQ(material->extensions, layered.extensions);
+    EXPECT_EQ(material->factors, expected);
+    EXPECT_EQ(material->textures[std::to_underlying(MaterialTexture::BASE_COLOR)].transform, base.transform);
+    EXPECT_EQ(material->textures[std::to_underlying(MaterialTexture::BASE_COLOR)].texcoord, 1U);
+    const auto key_of = [&](MaterialTexture slot)
+    {
+        const std::uint32_t dependency = material->textures[std::to_underlying(slot)].dependency;
+        return dependency < found->dependencies.size() ? cooked->assets.at(found->dependencies[dependency]).key : std::string{};
+    };
+    EXPECT_EQ(key_of(MaterialTexture::BASE_COLOR), "texture/0/COLOR");
+    EXPECT_EQ(key_of(MaterialTexture::SPECULAR_COLOR), "texture/0/COLOR");
+    EXPECT_EQ(key_of(MaterialTexture::CLEARCOAT_NORMAL), "texture/0/NORMAL");
+    EXPECT_EQ(key_of(MaterialTexture::SHEEN_COLOR), "");
 }
 
 // ================================================================================================= Cooking scenes
