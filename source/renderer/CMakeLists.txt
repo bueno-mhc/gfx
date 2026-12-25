@@ -52,10 +52,14 @@ target_sources(gfx_renderer
             culling.cppm
             ies.cppm
             shading.cppm
+            atmosphere.cppm
+            environment.cppm
             scene.cppm
             views.cppm
             renderer.cppm
     PRIVATE
+        atmosphere.cpp
+        environment.cpp
         ies.cpp
         scene.cpp
         views.cpp)
@@ -91,7 +95,10 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_dfg.comp
         shaders/renderer_resolve.comp
         shaders/renderer_shade.comp
-        shaders/renderer_output.comp)
+        shaders/renderer_output.comp
+        shaders/renderer_atmosphere.comp
+        shaders/renderer_environment.comp
+        shaders/renderer_irradiance.comp)
 
 set(GFX_RENDERER_FORBIDDEN_DEPENDENCIES
     gfx_profiler gfx_profiler_graphics gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools

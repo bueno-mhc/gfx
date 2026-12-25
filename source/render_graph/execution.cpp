@@ -4,7 +4,8 @@
 ///        plan's semaphores, timestamps read back once a frame in flight is reused, and the lookups passes make.
 ///
 /// Frames in flight never share a transient: each frame slot holds its own heaps, images and buffers (made when the slot is
-/// first used with a plan), so a frame's first accesses discard what an earlier frame left without waiting for it. History
+/// first used with a plan; one set per cached plan, every set placed in the slot's heaps, which only one plan uses in a frame),
+/// so a frame's first accesses discard what an earlier frame left without waiting for it. History
 /// resources are one pair shared by every frame (the compiler orders a frame's accesses after the previous frame's). Steady
 /// frames allocate nothing: every vector keeps its capacity, command buffers, events and query pools are reused, views are made
 /// with the resources.
@@ -264,29 +265,75 @@ collect_view_ranges(const RenderGraphState& state,
 namespace
 {
 
-/// Makes the transients of frame slot @p slot for the plan (the previous ones go: the GPU finished the frame that used them).
+/// Whether transient set @p set of frame slot @p slot was made for the plan and its heaps are still the ones it was placed in.
+[[nodiscard]] auto
+holds_plan(const FrameSlot& slot,
+           const SlotTransients& set,
+           std::uint64_t key) noexcept -> bool
+{
+    if (!set.built || set.plan_key != key)
+    {
+        return false;
+    }
+    for (std::size_t index = 0; index < set.heaps.size(); ++index)
+    {
+        if (slot.heaps[set.heaps[index]].generation != set.heap_generations[index])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Makes transient set @p set of frame slot @p slot for the plan (what it held goes: the GPU finished the frame that used it).
+/// The plan's j-th heap of a class (images or buffers, memory types) is the slot's j-th heap of that class, made or remade
+/// larger as needed (the sets placed in a remade heap are made again when their plan comes back).
 void
 build_slot(RenderGraphState& state,
            FrameSlot& slot,
+           SlotTransients& set,
            std::uint32_t slot_index)
 {
     Device& device = *state.device;
     const CompiledGraph& plan = state.plan;
-    slot.extra_views.clear();
-    slot.resources.clear();
-    slot.heaps.clear();
-    slot.resources.resize(plan.resources.size());
+    set.clear();
+    set.resources.resize(plan.resources.size());
 
     // The heaps transients are placed in.
     std::uint64_t bytes = 0;
     for (std::uint32_t index = 0; index < plan.heaps.size(); ++index)
     {
         const PlannedHeap& heap = plan.heaps[index];
-        const std::string name = std::format("{}: {} heap {} (frame slot {})", state.description.debug_name,
-                                             heap.kind == GraphResourceKind::TEXTURE ? "image" : "buffer", index, slot_index);
-        slot.heaps.push_back(device.allocate_memory(
-            {.size = heap.size, .location = MemoryLocation::DEVICE_LOCAL, .memory_type_bits = heap.memory_type_bits, .debug_name = name}));
-        bytes += heap.size;
+        std::uint32_t rank = 0;
+        for (std::uint32_t earlier = 0; earlier < index; ++earlier)
+        {
+            rank += plan.heaps[earlier].kind == heap.kind && plan.heaps[earlier].memory_type_bits == heap.memory_type_bits ? 1U : 0U;
+        }
+        std::uint32_t found = static_cast<std::uint32_t>(slot.heaps.size());
+        for (std::uint32_t candidate = 0, seen = 0; candidate < slot.heaps.size(); ++candidate)
+        {
+            if (slot.heaps[candidate].kind == heap.kind && slot.heaps[candidate].memory_type_bits == heap.memory_type_bits && seen++ == rank)
+            {
+                found = candidate;
+                break;
+            }
+        }
+        if (found == slot.heaps.size())
+        {
+            slot.heaps.push_back({.kind = heap.kind, .memory_type_bits = heap.memory_type_bits});
+        }
+        SlotHeap& shared = slot.heaps[found];
+        if (shared.size < heap.size)
+        {
+            const std::string name = std::format("{}: {} heap {} (frame slot {})", state.description.debug_name,
+                                                 heap.kind == GraphResourceKind::TEXTURE ? "image" : "buffer", found, slot_index);
+            shared.memory = device.allocate_memory(
+                {.size = heap.size, .location = MemoryLocation::DEVICE_LOCAL, .memory_type_bits = heap.memory_type_bits, .debug_name = name});
+            shared.size = heap.size;
+            ++shared.generation;
+        }
+        set.heaps.push_back(found);
+        set.heap_generations.push_back(shared.generation);
     }
 
     // The transients, placed as planned, and their views.
@@ -298,11 +345,12 @@ build_slot(RenderGraphState& state,
         {
             continue;
         }
-        PhysicalResource& physical = slot.resources[index];
+        PhysicalResource& physical = set.resources[index];
         const std::string name = std::format("{}: {} (frame slot {})", state.description.debug_name, planned.name, slot_index);
         const std::optional<MemoryPlacement> placement =
-            planned.heap != PlannedResource::NO_HEAP ? std::optional{MemoryPlacement{.memory = slot.heaps[planned.heap]->handle(), .offset = planned.offset}}
-                                                     : std::nullopt;
+            planned.heap != PlannedResource::NO_HEAP
+                ? std::optional{MemoryPlacement{.memory = slot.heaps[set.heaps[planned.heap]].memory->handle(), .offset = planned.offset}}
+                : std::nullopt;
         switch (planned.kind)
         {
             case GraphResourceKind::TEXTURE:
@@ -378,9 +426,9 @@ build_slot(RenderGraphState& state,
             }
         }
     }
-    slot.plan_key = plan.key;
-    slot.built = true;
-    slot.memory_bytes = bytes;
+    set.plan_key = plan.key;
+    set.built = true;
+    set.unplaced_bytes = bytes;
 }
 
 /// Makes (or remakes) the physical pairs of the history resources declared this frame.
@@ -548,7 +596,7 @@ bind_resources(RenderGraphState& state,
                 continue;
             }
             case ResourceLifetime::TRANSIENT:
-                physical = &slot.resources[index];
+                physical = &slot.transients[slot.current].resources[index];
                 break;
             case ResourceLifetime::HISTORY_PREVIOUS:
             case ResourceLifetime::HISTORY_CURRENT:
@@ -1133,6 +1181,10 @@ RenderGraph::execute(const GraphExecution& execution_description)
         state.execution = std::make_unique<ExecutionState>();
         ExecutionState& made = *state.execution;
         made.slots.resize(state.description.frames_in_flight);
+        for (FrameSlot& made_slot : made.slots)
+        {
+            made_slot.transients.reserve(state.description.cached_plans);
+        }
         made.frame_timeline =
             device.create_timeline_semaphore({.initial_value = 0, .debug_name = std::format("{}: frames", state.description.debug_name)});
         const auto& families = device.physical_device().queue_families();
@@ -1184,12 +1236,38 @@ RenderGraph::execute(const GraphExecution& execution_description)
         return view->last_used_frame + state.description.frames_in_flight + 2 < state.frame;
     });
 
-    // Physical resources: the slot's transients for this plan, the history pairs, every resource bound.
-    if (!slot.built || slot.plan_key != plan.key)
+    // Physical resources: the slot's transients for this plan (made in a free set, else in the least recently used one), the
+    // history pairs, every resource bound.
+    const auto held = std::ranges::find_if(slot.transients, [&slot, &plan](const SlotTransients& set) { return holds_plan(slot, set, plan.key); });
+    if (held != slot.transients.end())
     {
-        build_slot(state, slot, slot_index);
-        ++state.statistics.slot_builds;
+        slot.current = static_cast<std::uint32_t>(held - slot.transients.begin());
     }
+    else
+    {
+        if (slot.transients.size() < state.description.cached_plans)
+        {
+            slot.transients.emplace_back();
+            slot.current = static_cast<std::uint32_t>(slot.transients.size() - 1);
+        }
+        else
+        {
+            slot.current = static_cast<std::uint32_t>(std::ranges::min_element(slot.transients, {}, &SlotTransients::last_used_frame) -
+                                                      slot.transients.begin());
+        }
+        build_slot(state, slot, slot.transients[slot.current], slot_index);
+        ++state.statistics.slot_builds;
+        slot.memory_bytes = 0;
+        for (const SlotHeap& heap : slot.heaps)
+        {
+            slot.memory_bytes += heap.size;
+        }
+        for (const SlotTransients& set : slot.transients)
+        {
+            slot.memory_bytes += set.unplaced_bytes;
+        }
+    }
+    slot.transients[slot.current].last_used_frame = state.frame;
     prepare_history(state, execution);
     bind_resources(state, execution, slot);
     execution.current_slot = &slot;
@@ -1495,7 +1573,8 @@ PassContext::find_view(std::uint32_t resource,
 
     // Other views: made the first time a pass asks, kept (with the slot's transients, or for a few frames for imported images).
     const std::scoped_lock lock{execution.views_mutex};
-    std::vector<std::unique_ptr<PhysicalView>>& cache = bound.imported ? execution.imported_views : execution.current_slot->extra_views;
+    std::vector<std::unique_ptr<PhysicalView>>& cache =
+        bound.imported ? execution.imported_views : execution.current_slot->transients[execution.current_slot->current].extra_views;
     for (const std::unique_ptr<PhysicalView>& view : cache)
     {
         if (view->image == bound.image && view->range == resolved && view->attachment == attachment_view)

@@ -69,6 +69,8 @@ struct ViewOutputs
     render_graph::GraphTexture dfg{};                ///< The DFG table the shading read (the frame's, shared by its views).
     render_graph::GraphBuffer counters{};            ///< RENDERER_COUNTER_WORDS words in RendererCounter order.
     render_graph::GraphBuffer visibility_bits{};     ///< One bit per instance slot: visible at the end of the frame (occlusion culling only).
+    render_graph::GraphTexture sky_view{};           ///< The sky-view table around its camera (physical skies; else invalid).
+    render_graph::GraphTexture aerial_perspective{}; ///< The aerial perspective volume of its view (physical skies with it; else invalid).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).
@@ -117,6 +119,10 @@ struct RendererStatistics
     std::uint64_t geometry_bytes = 0;       ///< Geometry bytes it copied.
     std::uint32_t views = 0;                ///< Views it declared.
     std::uint64_t origin_moves = 0;         ///< Times the frame's origin moved since the renderer was made.
+    bool atmosphere_tables_computed = false; ///< The frame computed the atmosphere's transmittance and multiple-scattering tables.
+    bool environment_captured = false;      ///< The frame captured the environment (its levels, prefiltered levels and irradiance).
+    bool reflection_probe_captured = false; ///< The frame captured a reflection probe (its slot: captured_reflection_probe).
+    std::uint32_t captured_reflection_probe = 0; ///< The probe slot the frame captured.
 };
 
 /// @brief The renderer (see the module's documentation).
@@ -182,6 +188,29 @@ public:
 
     /// @brief Whether a declared frame has computed the DFG table.
     [[nodiscard]] auto dfg_table_ready() const noexcept -> bool;
+
+    /// @brief The atmosphere's transmittance table (RENDERER_TRANSMITTANCE_WIDTH × RENDERER_TRANSMITTANCE_HEIGHT,
+    ///        RENDERER_ATMOSPHERE_TABLE_FORMAT), computed by a frame of a physical sky when the atmosphere changed.
+    [[nodiscard]] auto transmittance_table() const noexcept -> const Image&;
+
+    /// @brief The atmosphere's multiple-scattering table (RENDERER_MULTIPLE_SCATTERING_SIZE², RENDERER_ATMOSPHERE_TABLE_FORMAT).
+    [[nodiscard]] auto multiple_scattering_table() const noexcept -> const Image&;
+
+    /// @brief The environment captured around the first view (RENDERER_ENVIRONMENT_SIZE², six layers, RENDERER_ENVIRONMENT_LEVELS
+    ///        levels: each the mean of the one above), RENDERER_ENVIRONMENT_FORMAT.
+    [[nodiscard]] auto environment_cube() const noexcept -> const Image&;
+
+    /// @brief The environment's prefiltered cube (six layers, RENDERER_SPECULAR_LEVELS levels: level l for perceptual roughness
+    ///        l / (levels − 1)).
+    [[nodiscard]] auto specular_cube() const noexcept -> const Image&;
+
+    /// @brief The environment's irradiance: RENDERER_SH_COEFFICIENTS spherical-harmonic RGB coefficients (four floats each), the
+    ///        clamped cosine's convolution applied (irradiance(n) = Σ c_k Y_k(n)).
+    [[nodiscard]] auto irradiance_buffer() const noexcept -> const Buffer&;
+
+    /// @brief The reflection probes' prefiltered cubes (RENDERER_REFLECTION_PROBE_SIZE², six layers per probe slot,
+    ///        RENDERER_SPECULAR_LEVELS levels).
+    [[nodiscard]] auto reflection_probe_cubes() const noexcept -> const Image&;
 
     /// @brief The photometric profiles' tables (IES_TABLE_VALUES floats each, by profile slot), storage, read by the shading.
     [[nodiscard]] auto ies_tables() const noexcept -> const Buffer&;

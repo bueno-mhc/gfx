@@ -11,6 +11,9 @@
 /// scene.set_transform(box, {.translation = {.x = 3.5}}); // drawn there from the next frame, with last frame's place kept
 /// @endcode
 ///
+/// The sky and reflection probes (SkyDescription, ReflectionProbeDescription) are scene state too: the renderer captures probes and
+/// renders the sky from them.
+///
 /// Steady frames allocate nothing: every list is reserved to its capacity when the scene is made. Adding a mesh copies its
 /// vertices until they are uploaded. A Scene is not thread-safe: change it from one thread, between frames.
 export module gfx.renderer:scene;
@@ -23,6 +26,7 @@ import gfx.interface;
 import gfx.renderer.handles;
 export import gfx.renderer.records;
 import :ies;
+export import :atmosphere;
 
 export namespace gfx::renderer
 {
@@ -123,6 +127,7 @@ struct SceneDescription
     std::uint32_t maximum_materials = DEFAULT_MAXIMUM_MATERIALS; ///< Materials at once.
     std::uint32_t maximum_lights = DEFAULT_MAXIMUM_LIGHTS;       ///< Lights at once.
     std::uint32_t maximum_ies_profiles = DEFAULT_MAXIMUM_IES_PROFILES; ///< Photometric profiles at once.
+    std::uint32_t maximum_reflection_probes = DEFAULT_MAXIMUM_REFLECTION_PROBES; ///< Reflection probes at once.
     std::uint32_t maximum_vertices = DEFAULT_MAXIMUM_VERTICES;   ///< Vertices of every mesh together.
     std::uint32_t maximum_indices = DEFAULT_MAXIMUM_INDICES;     ///< Indices of every mesh together.
 };
@@ -147,6 +152,8 @@ struct SceneStatistics
     std::uint32_t lights = 0;           ///< Live lights.
     std::uint32_t light_slots = 0;      ///< Light slots in use (the high-water mark the light culling covers).
     std::uint32_t ies_profiles = 0;     ///< Live photometric profiles.
+    std::uint32_t reflection_probes = 0; ///< Live reflection probes.
+    std::uint32_t reflection_probes_captured = 0; ///< Live reflection probes holding a capture.
     std::uint32_t vertices = 0;         ///< Vertices of the live meshes.
     std::uint32_t indices = 0;          ///< Indices of the live meshes.
     std::uint32_t dirty_records = 0;    ///< Records waiting to be uploaded.
@@ -173,6 +180,42 @@ struct RecordUploads
     std::uint32_t light_word = 0;       ///< First word of the light table.
     std::uint32_t light_count = 0;      ///< Light entries.
     std::uint64_t bytes = 0;            ///< Bytes written.
+};
+
+/// @brief The scene's sky (render-design.md R6): what lights surfaces from every direction and what is seen where nothing is drawn.
+///
+/// A physical sky is an atmosphere scattering the sun's light (gfx.renderer:atmosphere): the background shows it and the sun's
+/// disk, the air between the camera and surfaces adds its light and dims theirs (aerial perspective), and the sun's light reaching
+/// a surface is dimmed by the air above it — so the sun's light gives its color × illuminance **above** the atmosphere (about
+/// 120 000 lux of white for Earth's sun; the ground then receives about 100 000 at noon, warmer and dimmer at sunrise). Without a
+/// physical sky the environment is a constant radiance. Either way surfaces are lit by the environment captured around the
+/// first view (a cube prefiltered for each roughness and an irradiance in spherical harmonics), within the reflection probes'
+/// boxes by their captures. Without a sky (the default) views keep their ambient and background (ViewDescription).
+struct SkyDescription
+{
+    bool enabled = false;                       ///< Whether the scene has a sky.
+    bool physical = true;                       ///< The atmosphere scatters the sun's light (else the environment is constant_environment).
+    AtmosphereDescription atmosphere{};         ///< The atmosphere of a physical sky.
+    LightHandle sun{};                          ///< The directional light that is the sun (its direction and its color × illuminance
+                                                ///< above the atmosphere, in lux; its angular radius the disk's); empty: no sun.
+    bool sun_disk = true;                       ///< The background shows the sun's disk (physical skies).
+    bool aerial_perspective = true;             ///< The air between the camera and surfaces scatters and absorbs (physical skies).
+    Vector3 constant_environment{.x = 1.0F, .y = 1.0F, .z = 1.0F}; ///< The environment's radiance without a physical sky (linear).
+    float environment_intensity = 1.0F;         ///< Scales the environment's lighting of surfaces (not the background).
+};
+
+/// @brief Describes a reflection probe: the surroundings captured at a point (by the renderer, from six views, once and again
+///        when asked) light the reflections of surfaces inside its influence box, projected on its parallax box (the room's
+///        walls: a reflection then lines up with what it reflects). Boxes are relative to the position.
+struct ReflectionProbeDescription
+{
+    WorldPoint position{};                                               ///< Where it captures its surroundings.
+    Vector3 influence_minimum{.x = -5.0F, .y = -5.0F, .z = -5.0F};       ///< The box it lights: smallest corner.
+    Vector3 influence_maximum{.x = 5.0F, .y = 5.0F, .z = 5.0F};          ///< The box it lights: largest corner.
+    Vector3 parallax_minimum{.x = -5.0F, .y = -5.0F, .z = -5.0F};        ///< The box reflected rays are projected on: smallest corner.
+    Vector3 parallax_maximum{.x = 5.0F, .y = 5.0F, .z = 5.0F};           ///< The box reflected rays are projected on: largest corner.
+    float blend_distance = 1.0F;                                         ///< Its weight rises from 0 at its influence box's faces to 1 this far inside.
+    float intensity = 1.0F;                                              ///< Scales its radiance.
 };
 
 /// @brief Meshes, materials, instances, lights and photometric profiles (see the module's documentation).
@@ -251,6 +294,39 @@ public:
     /// @brief A light's description.
     [[nodiscard]] auto light(LightHandle light) const -> const LightDescription&;
 
+    /// @brief Sets the sky (from the next frame). @throws InvalidUsageError for values out of their range, or a sun that is not a
+    ///        live directional light.
+    void set_sky(const SkyDescription& sky);
+
+    /// @brief The sky.
+    [[nodiscard]] auto sky() const noexcept -> const SkyDescription&;
+
+    /// @brief Adds a reflection probe, captured by a coming frame (one probe a frame, in order of request).
+    /// @throws InvalidUsageError for an empty box, values out of their range or a full probe table.
+    auto add_reflection_probe(const ReflectionProbeDescription& description) -> ReflectionProbeHandle;
+
+    /// @brief Changes a reflection probe; it is captured again.
+    void update_reflection_probe(ReflectionProbeHandle probe,
+                                 const ReflectionProbeDescription& description);
+
+    /// @brief Asks for a reflection probe to be captured again (its surroundings changed); its old capture lights until then.
+    void recapture_reflection_probe(ReflectionProbeHandle probe);
+
+    /// @brief Removes a reflection probe.
+    void remove_reflection_probe(ReflectionProbeHandle probe);
+
+    /// @brief A reflection probe's description.
+    [[nodiscard]] auto reflection_probe(ReflectionProbeHandle probe) const -> const ReflectionProbeDescription&;
+
+    /// @brief Whether @p probe holds a capture (the shading uses it).
+    [[nodiscard]] auto reflection_probe_captured(ReflectionProbeHandle probe) const -> bool;
+
+    /// @brief Whether @p probe names a live reflection probe.
+    [[nodiscard]] auto contains(ReflectionProbeHandle probe) const noexcept -> bool;
+
+    /// @brief The slot of @p probe (its records and its cube in the probes' array).
+    [[nodiscard]] auto slot(ReflectionProbeHandle probe) const -> std::uint32_t;
+
     /// @brief Whether @p light names a live light.
     [[nodiscard]] auto contains(LightHandle light) const noexcept -> bool;
 
@@ -294,6 +370,25 @@ public:
 
     /// @brief Light slots in use: the light culling covers slots [0, light_slots()).
     [[nodiscard]] auto light_slots() const noexcept -> std::uint32_t;
+
+    /// @brief Reflection probe slots in use: the shading covers slots [0, reflection_probe_slots()).
+    [[nodiscard]] auto reflection_probe_slots() const noexcept -> std::uint32_t;
+
+    /// @brief The sky's record (its sun read from its light now).
+    [[nodiscard]] auto atmosphere_record() const -> GpuAtmosphere;
+
+    /// @brief The record of reflection probe slot @p probe_slot relative to @p origin (flags 0 for a free slot).
+    [[nodiscard]] auto reflection_probe_record(std::uint32_t probe_slot,
+                                               const WorldPoint& origin) const -> GpuReflectionProbe;
+
+    /// @brief The slot of the probe waiting longest for its capture, if any.
+    [[nodiscard]] auto next_reflection_probe_capture() const noexcept -> std::optional<std::uint32_t>;
+
+    /// @brief Where reflection probe slot @p probe_slot captures.
+    [[nodiscard]] auto reflection_probe_position(std::uint32_t probe_slot) const -> const WorldPoint&;
+
+    /// @brief Records that the probe in @p probe_slot was captured by a declared frame (it leaves the queue; the shading uses it).
+    void mark_reflection_probe_captured(std::uint32_t probe_slot) noexcept;
 
     /// @brief Marks every live instance and light to be uploaded again (the frame's origin moved).
     void mark_placed_dirty() noexcept;

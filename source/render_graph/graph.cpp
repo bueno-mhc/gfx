@@ -193,8 +193,20 @@ RenderGraph::RenderGraph(Device& device,
             .suggestion = "record at least one frame ahead of the GPU (2 is usual)",
         });
     }
+    // At least one cached plan.
+    if (description.cached_plans == 0)
+    {
+        throw InvalidUsageError({
+            .backend = device.backend(),
+            .operation = "RenderGraph::RenderGraph",
+            .problem = "cached_plans is 0",
+            .suggestion = "keep at least the frame's own plan (DEFAULT_GRAPH_CACHED_PLANS is usual)",
+        });
+    }
     m_state->device = &device;
     m_state->description = description;
+    m_state->cached_plans.reserve(description.cached_plans - 1);
+    m_state->cached_plan_frames.reserve(description.cached_plans - 1);
 
     // The device's queues: the compute and transfer queues only when the device has them.
     const auto information = [&device](QueueType type) -> QueueInformation
@@ -552,20 +564,11 @@ RenderGraph::compile() -> const CompiledGraph&
 {
     const auto start = std::chrono::steady_clock::now();
 
-    // The same topology as the cached plan, and nothing wrong in the declarations: the plan stands.
-    const std::uint64_t key = render_graph::topology_key(*m_state);
-    if (m_state->has_plan && m_state->plan.key == key && m_state->issues.empty())
+    RenderGraphState& state = *m_state;
+    const auto take_planned_statistics = [&state]
     {
-        ++m_state->statistics.cache_hits;
-    }
-    else
-    {
-        compile_plan(*m_state);
-        m_state->plan.key = key;
-        m_state->has_plan = true;
-        ++m_state->statistics.compilations;
-        const RenderGraphStatistics& planned = m_state->plan.statistics;
-        RenderGraphStatistics& statistics = m_state->statistics;
+        const RenderGraphStatistics& planned = state.plan.statistics;
+        RenderGraphStatistics& statistics = state.statistics;
         statistics.declared_passes = planned.declared_passes;
         statistics.culled_passes = planned.culled_passes;
         statistics.barriers = planned.barriers;
@@ -574,9 +577,62 @@ RenderGraph::compile() -> const CompiledGraph&
         statistics.transient_resources = planned.transient_resources;
         statistics.transient_bytes = planned.transient_bytes;
         statistics.heap_bytes = planned.heap_bytes;
-        statistics.compile_milliseconds =
+    };
+
+    // The same topology as the frame before's plan, and nothing wrong in the declarations: the plan stands.
+    const std::uint64_t key = render_graph::topology_key(state);
+    const auto cached = std::ranges::find(state.cached_plans, key, &CompiledGraph::key);
+    if (state.has_plan && state.plan.key == key && state.issues.empty())
+    {
+        ++state.statistics.cache_hits;
+    }
+    else if (state.has_plan && cached != state.cached_plans.end() && state.issues.empty())
+    {
+        // Another cached plan: it becomes the frame's, the frame before's takes its place in the cache (vectors swapped: nothing
+        // allocated).
+        const auto index = static_cast<std::size_t>(cached - state.cached_plans.begin());
+        std::swap(state.plan, state.cached_plans[index]);
+        state.cached_plan_frames[index] = state.plan_frame;
+        ++state.statistics.cache_hits;
+        ++state.statistics.plan_switches;
+        take_planned_statistics();
+    }
+    else
+    {
+        // Compiled; the frame before's plan is cached (replacing the least recently used one) once the compilation succeeded,
+        // and stays the frame's plan when it fails.
+        CompiledGraph previous = std::move(state.plan);
+        try
+        {
+            compile_plan(state);
+        }
+        catch (...)
+        {
+            state.plan = std::move(previous);
+            throw;
+        }
+        if (state.has_plan && state.description.cached_plans > 1)
+        {
+            if (state.cached_plans.size() + 1 < state.description.cached_plans)
+            {
+                state.cached_plans.push_back(std::move(previous));
+                state.cached_plan_frames.push_back(state.plan_frame);
+            }
+            else
+            {
+                const auto oldest = static_cast<std::size_t>(std::ranges::min_element(state.cached_plan_frames) - state.cached_plan_frames.begin());
+                state.cached_plans[oldest] = std::move(previous);
+                state.cached_plan_frames[oldest] = state.plan_frame;
+            }
+        }
+        state.plan.key = key;
+        state.has_plan = true;
+        ++state.statistics.compilations;
+        take_planned_statistics();
+        state.statistics.compile_milliseconds =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
+    state.plan_frame = state.frame;
 
     m_state->compiled_frame = m_state->frame;
 

@@ -40,6 +40,7 @@ enum class RendererSubsystem : std::uint8_t
     FRAME,  ///< The passes a frame declares on the render graph.
     DEVICE, ///< What the renderer needs of the device.
     LIGHTS, ///< Lights and their photometric profiles.
+    SKY,    ///< The sky: the atmosphere, the sun, the environment lighting and reflection probes.
 };
 
 /// @brief What a view writes into its color: the shaded scene or one of the debug views.
@@ -60,6 +61,10 @@ enum class DebugView : std::uint8_t
     OCCLUSION,          ///< The materials' ambient occlusion, gray.
     SHADING_MODEL,      ///< A color per shading model, as the classification sorted the tiles.
     LIGHT_COUNT,        ///< The lights of each pixel's cluster: black none, blue to red more (red: the cluster's limit).
+    AERIAL_PERSPECTIVE, ///< The light the air adds between the camera and each surface, times the view's exposure (black without a physical sky).
+    IRRADIANCE,         ///< The environment's irradiance at each pixel's normal divided by π, times the view's exposure (black without a sky).
+    REFLECTIONS,        ///< The prefiltered environment each pixel reflects at its roughness (probes, then the sky), times the view's exposure.
+    REFLECTION_PROBES,  ///< A color per reflection probe weighing on each pixel (the sky: black).
 };
 
 /// @brief How a view culls instances before drawing them.
@@ -350,6 +355,120 @@ inline constexpr Format RENDERER_DFG_FORMAT = Format::R16G16B16A16_SFLOAT;
 /// @brief The display-referred output (sRGB-encoded values).
 inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
 
+/// @brief Words of the atmosphere's record (GpuAtmosphere), after the views' constants.
+inline constexpr std::uint32_t RENDERER_ATMOSPHERE_WORDS = 64;
+
+/// @brief Entries of the atmosphere's transmittance table across (zenith cosines).
+inline constexpr std::uint32_t RENDERER_TRANSMITTANCE_WIDTH = 256;
+
+/// @brief Entries of the transmittance table down (altitudes).
+inline constexpr std::uint32_t RENDERER_TRANSMITTANCE_HEIGHT = 64;
+
+/// @brief Integration steps of each transmittance entry.
+inline constexpr std::uint32_t RENDERER_TRANSMITTANCE_STEPS = 40;
+
+/// @brief Entries of the multiple-scattering table along each axis (sun cosine, altitude).
+inline constexpr std::uint32_t RENDERER_MULTIPLE_SCATTERING_SIZE = 32;
+
+/// @brief Directions of a multiple-scattering entry along each axis of its grid on the sphere.
+inline constexpr std::uint32_t RENDERER_MULTIPLE_SCATTERING_DIRECTION_SIDE = 8;
+
+/// @brief Directions of a multiple-scattering entry (the grid: RENDERER_MULTIPLE_SCATTERING_DIRECTION_SIDE²).
+inline constexpr std::uint32_t RENDERER_MULTIPLE_SCATTERING_DIRECTIONS = 64;
+
+/// @brief Integration steps along each direction of a multiple-scattering entry.
+inline constexpr std::uint32_t RENDERER_MULTIPLE_SCATTERING_STEPS = 20;
+
+/// @brief Entries of a view's sky-view table across (azimuth from the sun).
+inline constexpr std::uint32_t RENDERER_SKY_VIEW_WIDTH = 192;
+
+/// @brief Entries of the sky-view table down (zenith angle, denser at the horizon).
+inline constexpr std::uint32_t RENDERER_SKY_VIEW_HEIGHT = 108;
+
+/// @brief Integration steps of each sky-view entry (and of each texel of the captured sky).
+inline constexpr std::uint32_t RENDERER_SKY_VIEW_STEPS = 32;
+
+/// @brief Froxels of a view's aerial perspective volume across and down.
+inline constexpr std::uint32_t RENDERER_AERIAL_PERSPECTIVE_SIZE = 32;
+
+/// @brief Slices of the aerial perspective volume in depth (quadratic to RENDERER_AERIAL_PERSPECTIVE_DEPTH).
+inline constexpr std::uint32_t RENDERER_AERIAL_PERSPECTIVE_SLICES = 32;
+
+/// @brief Distance in kilometers of the aerial perspective volume's last slice (farther: the last slice).
+inline constexpr double RENDERER_AERIAL_PERSPECTIVE_DEPTH = 32.0;
+
+/// @brief Integration steps between two slices of an aerial perspective column (each column is marched once, slice after slice).
+inline constexpr std::uint32_t RENDERER_AERIAL_PERSPECTIVE_SEGMENT_STEPS = 2;
+
+/// @brief Kilometers above the ground the multiple-scattering table starts (rays leave the ground).
+inline constexpr double RENDERER_PLANET_RADIUS_OFFSET = 0.01;
+
+/// @brief Texels across a face of the captured environment cube (level 0).
+inline constexpr std::uint32_t RENDERER_ENVIRONMENT_SIZE = 64;
+
+/// @brief Levels of the captured environment cube (64 to 1 texels).
+inline constexpr std::uint32_t RENDERER_ENVIRONMENT_LEVELS = 7;
+
+/// @brief Levels of a prefiltered cube (64 to 2 texels): level l holds perceptual roughness l / (levels − 1).
+inline constexpr std::uint32_t RENDERER_SPECULAR_LEVELS = 6;
+
+/// @brief GGX samples of each texel of a prefiltered cube (the GPU and the CPU reference alike).
+inline constexpr std::uint32_t RENDERER_PREFILTER_SAMPLES = 128;
+
+/// @brief The environment cube level the irradiance is projected from (16 texels across).
+inline constexpr std::uint32_t RENDERER_IRRADIANCE_LEVEL = 2;
+
+/// @brief Spherical-harmonic coefficients of an irradiance (orders 0 to 2).
+inline constexpr std::uint32_t RENDERER_SH_COEFFICIENTS = 9;
+
+/// @brief Words of an irradiance: RENDERER_SH_COEFFICIENTS RGB coefficients, four words each.
+inline constexpr std::uint32_t RENDERER_IRRADIANCE_WORDS = 36;
+
+/// @brief Invocations of the irradiance projection (one workgroup).
+inline constexpr std::uint32_t RENDERER_IRRADIANCE_WORKGROUP = 256;
+
+/// @brief Reflection probes a renderer holds by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_REFLECTION_PROBES = 16;
+
+/// @brief Texels across a face of a reflection probe's capture (level 0).
+inline constexpr std::uint32_t RENDERER_REFLECTION_PROBE_SIZE = 128;
+
+/// @brief Levels of a reflection probe's capture (128 to 1 texels).
+inline constexpr std::uint32_t RENDERER_REFLECTION_PROBE_LEVELS = 8;
+
+/// @brief Words of a reflection probe's record (GpuReflectionProbe).
+inline constexpr std::uint32_t RENDERER_REFLECTION_PROBE_WORDS = 32;
+
+/// @brief No light (GpuAtmosphere::sun_light without a sun).
+inline constexpr std::uint32_t NO_LIGHT = 0xFFFFFFFFU;
+
+/// @brief GpuView::flags: the scene has a sky (atmosphere tables, environment lighting).
+inline constexpr std::uint32_t GPU_VIEW_SKY = 4U;
+
+/// @brief GpuView::flags: a reflection probe's capture face (no aerial perspective, no probes).
+inline constexpr std::uint32_t GPU_VIEW_CAPTURE = 8U;
+
+/// @brief GpuAtmosphere::flags: the environment and the background are the atmosphere (else a constant radiance).
+inline constexpr std::uint32_t GPU_SKY_ATMOSPHERE = 1U;
+
+/// @brief GpuAtmosphere::flags: the air between the camera and surfaces scatters and absorbs.
+inline constexpr std::uint32_t GPU_SKY_AERIAL_PERSPECTIVE = 2U;
+
+/// @brief GpuAtmosphere::flags: the background shows the sun's disk.
+inline constexpr std::uint32_t GPU_SKY_SUN_DISK = 4U;
+
+/// @brief GpuReflectionProbe::flags: the slot holds a probe.
+inline constexpr std::uint32_t GPU_PROBE_LIVE = 1U;
+
+/// @brief GpuReflectionProbe::flags: its cube holds a capture (else the shading skips it).
+inline constexpr std::uint32_t GPU_PROBE_CAPTURED = 2U;
+
+/// @brief The atmosphere's tables (transmittance, multiple scattering, sky view) and the aerial perspective volume.
+inline constexpr Format RENDERER_ATMOSPHERE_TABLE_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief Environment cubes (the captured sky, reflection probes, their prefiltered levels).
+inline constexpr Format RENDERER_ENVIRONMENT_FORMAT = Format::R16G16B16A16_SFLOAT;
+
 } // namespace gfx::renderer
 
 namespace gfx
@@ -366,6 +485,7 @@ struct EnumerationTraits<renderer::RendererSubsystem>
         EnumeratorName{renderer::RendererSubsystem::FRAME, "FRAME"},
         EnumeratorName{renderer::RendererSubsystem::DEVICE, "DEVICE"},
         EnumeratorName{renderer::RendererSubsystem::LIGHTS, "LIGHTS"},
+        EnumeratorName{renderer::RendererSubsystem::SKY, "SKY"},
     };
 };
 
@@ -389,6 +509,10 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::OCCLUSION, "OCCLUSION"},
         EnumeratorName{renderer::DebugView::SHADING_MODEL, "SHADING_MODEL"},
         EnumeratorName{renderer::DebugView::LIGHT_COUNT, "LIGHT_COUNT"},
+        EnumeratorName{renderer::DebugView::AERIAL_PERSPECTIVE, "AERIAL_PERSPECTIVE"},
+        EnumeratorName{renderer::DebugView::IRRADIANCE, "IRRADIANCE"},
+        EnumeratorName{renderer::DebugView::REFLECTIONS, "REFLECTIONS"},
+        EnumeratorName{renderer::DebugView::REFLECTION_PROBES, "REFLECTION_PROBES"},
     };
 };
 

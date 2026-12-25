@@ -2,16 +2,22 @@
 #extension GL_GOOGLE_include_directive : require
 // The shading of one shading model (a specialization constant: one pipeline per model, no divergent branch on it), dispatched
 // indirectly over the tiles the resolve classified as using it: each workgroup one tile, each invocation one of its pixels, those of
-// other models left alone. STANDARD: the ambient term (uniform radiance × the surface's directional albedo from the DFG table, times
-// occlusion), every light of the pixel's cluster and every directional light, and the emission. UNLIT: the base color and the
-// emission. BACKGROUND: the view's background. The SHADING_MODEL and LIGHT_COUNT debug views are written here too.
+// other models left alone. STANDARD: the environment (with a sky: the irradiance in spherical harmonics × the diffuse color, and
+// the reflection probes' then the sky's prefiltered radiance × the specular albedo, occluded; without: the view's uniform ambient ×
+// the directional albedo), every light of the pixel's cluster and every directional light (the sky's sun dimmed by the air above
+// the point), and the emission. UNLIT: the base color and the emission. Both then seen through the air (aerial perspective).
+// BACKGROUND: the sky (the sky-view table and the sun's disk, or the constant environment), else the view's background. The
+// SHADING_MODEL, LIGHT_COUNT and environment debug views are written here too.
 #include "gfx/renderer/scene.glsl"
 #include "gfx/renderer/shading.glsl"
+#include "gfx/renderer/atmosphere.glsl"
+#include "gfx/renderer/environment.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint SHADING_MODEL = 0u;
 
 layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
+layout(set = 0, binding = 0) uniform texture3D gfx_sampled_volumes[];
 
 layout(push_constant) uniform Push
 {
@@ -32,6 +38,14 @@ layout(push_constant) uniform Push
     uint dfg;         // sampled
     uint color;       // storage rgba16f
     uint tile_count;
+    uint atmosphere_word;     // the sky's record in the constants
+    uint transmittance;       // sampled (physical skies)
+    uint sky_view;            // sampled (physical skies)
+    uint aerial_perspective;  // sampled volume (aerial perspective)
+    uint irradiance;          // storage: RENDERER_IRRADIANCE_WORDS words (skies)
+    uint environment;         // sampled array: the sky's prefiltered cube (skies)
+    uint probe_word;          // the reflection probes' records in the constants
+    uint probes;              // sampled array: the probes' prefiltered cubes
 } push;
 
 #define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
@@ -78,6 +92,128 @@ uint pixel_cluster(uvec2 pixel, uvec2 size, vec3 position)
     return cluster_index(pixel, size, view_depth(position - camera, forward), cluster_near, cluster_scale) * RENDERER_CLUSTER_WORDS;
 }
 
+bool has_sky()
+{
+    return (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_SKY) != 0u;
+}
+
+// The view's camera from the planet's center (km), kept above the ground.
+vec3 planet_camera(GfxRendererAtmosphere atmosphere)
+{
+    const vec3 camera = view_vector3(GFX_RENDERER_VIEW_PLANET_CAMERA_WORD);
+    const float radius = length(camera);
+    const float lowest = atmosphere.bottom_radius + 0.001;
+    return radius < lowest ? camera * (lowest / max(radius, 1.0e-6)) : camera;
+}
+
+// The transmittance of the air from planet position `position` toward the sun (0 where the planet hides it).
+vec3 sun_transmittance(GfxRendererAtmosphere atmosphere, vec3 position)
+{
+    const float radius = max(length(position), atmosphere.bottom_radius);
+    const float mu = dot(position, atmosphere.sun_direction) / length(position);
+    return atmosphere_meets_ground(atmosphere, radius, mu) ? vec3(0.0) : atmosphere_transmittance(atmosphere, push.transmittance, radius, mu);
+}
+
+// The aerial perspective at pixel `pixel` and view depth `depth` (km): the air's light per unit of sun illuminance (rgb) and the
+// mean transmittance (a); bilinear across froxels, linear between slices (none at depth 0).
+vec4 aerial_perspective_at(uvec2 pixel, uvec2 size, float depth)
+{
+    const vec2 position = (vec2(pixel) + 0.5) / vec2(size) * float(RENDERER_AERIAL_PERSPECTIVE_SIZE) - 0.5;
+    const vec2 lower = floor(position);
+    const vec2 fraction = position - lower;
+    const int last = int(RENDERER_AERIAL_PERSPECTIVE_SIZE) - 1;
+    const ivec2 first = clamp(ivec2(lower), ivec2(0), ivec2(last));
+    const ivec2 second = clamp(ivec2(lower) + 1, ivec2(0), ivec2(last));
+    const float slice = sqrt(max(depth, 0.0) / RENDERER_AERIAL_PERSPECTIVE_DEPTH) * float(RENDERER_AERIAL_PERSPECTIVE_SLICES) - 1.0;
+    const float clamped = min(slice, float(RENDERER_AERIAL_PERSPECTIVE_SLICES - 1u));
+    const int lower_slice = int(floor(clamped));
+    const float slice_fraction = clamped - float(lower_slice);
+    vec4 values[2];
+    for (int index = 0; index < 2; ++index)
+    {
+        const int entry = lower_slice + index;
+        if (entry < 0)
+        {
+            values[index] = vec4(0.0, 0.0, 0.0, 1.0);
+            continue;
+        }
+        const int at = min(entry, int(RENDERER_AERIAL_PERSPECTIVE_SLICES) - 1);
+        const vec4 a00 = texelFetch(gfx_sampled_volumes[nonuniformEXT(push.aerial_perspective)], ivec3(first.x, first.y, at), 0);
+        const vec4 a10 = texelFetch(gfx_sampled_volumes[nonuniformEXT(push.aerial_perspective)], ivec3(second.x, first.y, at), 0);
+        const vec4 a01 = texelFetch(gfx_sampled_volumes[nonuniformEXT(push.aerial_perspective)], ivec3(first.x, second.y, at), 0);
+        const vec4 a11 = texelFetch(gfx_sampled_volumes[nonuniformEXT(push.aerial_perspective)], ivec3(second.x, second.y, at), 0);
+        values[index] = mix(mix(a00, a10, fraction.x), mix(a01, a11, fraction.x), fraction.y);
+    }
+    return mix(values[0], values[1], slice_fraction);
+}
+
+// The weight of probe `probe` at `position`: 0 outside its influence box, rising to 1 over its blend distance inside.
+float probe_weight(GfxRendererReflectionProbe probe, vec3 position)
+{
+    const vec3 inside = min(position - probe.influence_minimum, probe.influence_maximum - position);
+    const float distance = min(inside.x, min(inside.y, inside.z));
+    if (distance < 0.0)
+    {
+        return 0.0;
+    }
+    return probe.blend_distance > 0.0 ? min(distance / probe.blend_distance, 1.0) : 1.0;
+}
+
+// The direction to read probe `probe`'s cube for a ray from `position` along `ray`: toward where the ray leaves its parallax box
+// (from inside it), else the ray itself.
+vec3 parallax_direction(GfxRendererReflectionProbe probe, vec3 position, vec3 ray)
+{
+    if (any(lessThan(position, probe.parallax_minimum)) || any(greaterThan(position, probe.parallax_maximum)))
+    {
+        return ray;
+    }
+    const vec3 safe = vec3(abs(ray.x) > 1.0e-6 ? ray.x : 1.0e-6, abs(ray.y) > 1.0e-6 ? ray.y : 1.0e-6, abs(ray.z) > 1.0e-6 ? ray.z : 1.0e-6);
+    const vec3 far = max((probe.parallax_maximum - position) / safe, (probe.parallax_minimum - position) / safe);
+    const float leave = min(far.x, min(far.y, far.z));
+    return normalize(position + ray * leave - probe.position);
+}
+
+// A color per probe slot (the REFLECTION_PROBES view).
+vec3 probe_color(uint slot)
+{
+    const vec3 colors[6] = vec3[6](vec3(1.0, 0.2, 0.2), vec3(0.2, 1.0, 0.2), vec3(0.3, 0.4, 1.0), vec3(1.0, 0.9, 0.2), vec3(1.0, 0.3, 1.0),
+                                   vec3(0.2, 1.0, 1.0));
+    return colors[slot % 6u] * (1.0 - 0.4 * float((slot / 6u) % 2u));
+}
+
+// The prefiltered environment a surface at `position` reflects along `ray` at perceptual roughness `roughness`: the probes in slot
+// order, each taking its weight of what is left, the sky the rest. `probes_seen` gets the probes' colors by weight.
+vec3 reflected_environment(vec3 position, vec3 ray, float roughness, out vec3 probes_seen)
+{
+    const float level = roughness * float(RENDERER_SPECULAR_LEVELS - 1u);
+    float remaining = 1.0;
+    vec3 radiance = vec3(0.0);
+    probes_seen = vec3(0.0);
+    const uint probe_slots = view_uint(GFX_RENDERER_VIEW_REFLECTION_PROBES_WORD);
+    for (uint slot = 0u; slot < probe_slots && remaining > 0.0; ++slot)
+    {
+        const GfxRendererReflectionProbe probe = gfx_load_renderer_reflection_probe(push.constants, push.probe_word + slot * RENDERER_REFLECTION_PROBE_WORDS);
+        if ((probe.flags & GPU_PROBE_CAPTURED) == 0u)
+        {
+            continue;
+        }
+        const float weight = probe_weight(probe, position);
+        if (weight <= 0.0)
+        {
+            continue;
+        }
+        const vec3 direction = parallax_direction(probe, position, ray);
+        radiance += remaining * weight * probe.intensity *
+                    cube_sample(push.probes, 6u * probe.layer, RENDERER_REFLECTION_PROBE_SIZE, RENDERER_SPECULAR_LEVELS, direction, level);
+        probes_seen += remaining * weight * probe_color(slot);
+        remaining *= 1.0 - weight;
+    }
+    return radiance + remaining * cube_sample(push.environment, 0u, RENDERER_ENVIRONMENT_SIZE, RENDERER_SPECULAR_LEVELS, ray, level);
+}
+
+// What the environment debug views show of a surface (zero for the shaded view).
+vec3 g_environment_view;
+
 // The radiance a metallic-roughness surface reflects and emits toward the camera.
 vec3 shade_standard(uvec2 pixel, uvec2 size)
 {
@@ -100,8 +236,36 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     const float n_dot_v = max(dot(normal, view), RENDERER_MINIMUM_COSINE);
     const Lobes lobes = surface_lobes(surface, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v);
 
-    // Ambient (uniform radiance from every direction: the directional albedo), occluded.
-    vec3 radiance = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (lobes.diffuse_color + lobes.specular_albedo) * emissive_occlusion.a;
+    vec3 radiance;
+    const bool sky = has_sky();
+    GfxRendererAtmosphere atmosphere;
+    bool physical = false;
+    vec3 planet_position = vec3(0.0);
+    if (sky)
+    {
+        // The environment: diffuse from the irradiance, specular from the probes and the sky; ambient occlusion and Lagarde's
+        // specular occlusion.
+        atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+        physical = (atmosphere.flags & GPU_SKY_ATMOSPHERE) != 0u;
+        const float occlusion = emissive_occlusion.a;
+        const vec3 irradiance = max(harmonics_irradiance(push.irradiance, 0u, normal), vec3(0.0)) / RENDERER_PI;
+        vec3 probes_seen;
+        const vec3 reflected = reflected_environment(position, reflect(-view, normal), surface.roughness, probes_seen);
+        const float specular_occlusion = clamp(pow(n_dot_v + occlusion, exp2(-16.0 * lobes.alpha - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
+        radiance = (lobes.diffuse_color * irradiance * occlusion + lobes.specular_albedo * reflected * specular_occlusion) * atmosphere.environment_intensity;
+        const uint debug_view = view_uint(GFX_RENDERER_VIEW_DEBUG_VIEW_WORD);
+        g_environment_view = debug_view == DEBUG_VIEW_IRRADIANCE ? irradiance : debug_view == DEBUG_VIEW_REFLECTIONS ? reflected : probes_seen;
+        if (physical)
+        {
+            planet_position = atmosphere_planet_position(planet_camera(atmosphere), view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD), position);
+        }
+    }
+    else
+    {
+        // Ambient (uniform radiance from every direction: the directional albedo), occluded.
+        radiance = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (lobes.diffuse_color + lobes.specular_albedo) * emissive_occlusion.a;
+        g_environment_view = vec3(0.0);
+    }
 
     // Directional lights, then the cluster's lights, in slot order.
     const uint directional = CLUSTER_COUNT * RENDERER_CLUSTER_WORDS;
@@ -112,11 +276,60 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
         const uint count = load_word(push.clusters, list);
         for (uint entry = 0u; entry < count; ++entry)
         {
-            const GfxRendererLight light = load_light(push.lights, load_word(push.clusters, list + 1u + entry));
-            radiance += light_radiance(light, position, normal, view, lobes, push.ies_tables);
+            const uint slot = load_word(push.clusters, list + 1u + entry);
+            const GfxRendererLight light = load_light(push.lights, slot);
+            vec3 light_part = light_radiance(light, position, normal, view, lobes, push.ies_tables);
+            if (physical && slot == atmosphere.sun_light)
+            {
+                light_part *= sun_transmittance(atmosphere, planet_position);
+            }
+            radiance += light_part;
         }
     }
     return radiance + emissive_occlusion.rgb;
+}
+
+// The background toward pixel `pixel`: the sky seen from the camera (the sky-view table and the sun's disk, or the constant
+// environment), else the view's background.
+vec3 background(uvec2 pixel, uvec2 size)
+{
+    if (!has_sky())
+    {
+        return view_vector3(GFX_RENDERER_VIEW_BACKGROUND_WORD);
+    }
+    const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+    if ((atmosphere.flags & GPU_SKY_ATMOSPHERE) == 0u)
+    {
+        return atmosphere.constant_environment;
+    }
+    // The direction through the pixel (orthographic views: the camera's forward axis).
+    const bool orthographic = (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_ORTHOGRAPHIC) != 0u;
+    vec3 direction = view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD);
+    if (!orthographic)
+    {
+        const vec2 device = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+        const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+        const vec4 point = inverse_view_projection * vec4(device, 0.5, 1.0);
+        direction = normalize(point.xyz / point.w - view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD));
+    }
+    const vec3 camera = planet_camera(atmosphere);
+    vec3 radiance = atmosphere_sky_view(atmosphere, push.sky_view, camera, direction, atmosphere.sun_direction) * atmosphere.sun_illuminance;
+    // The sun's disk: its illuminance spread over its solid angle, dimmed by the air.
+    if ((atmosphere.flags & GPU_SKY_SUN_DISK) != 0u && atmosphere.sun_angular_radius > 0.0)
+    {
+        const float disk_cosine = cos(atmosphere.sun_angular_radius);
+        if (dot(direction, atmosphere.sun_direction) >= disk_cosine)
+        {
+            const float radius = length(camera);
+            const float mu = dot(camera, direction) / radius;
+            if (!atmosphere_meets_ground(atmosphere, radius, mu))
+            {
+                radiance += atmosphere.sun_illuminance * atmosphere_transmittance(atmosphere, push.transmittance, radius, mu) /
+                            (2.0 * RENDERER_PI * (1.0 - disk_cosine));
+            }
+        }
+    }
+    return radiance;
 }
 
 void main()
@@ -145,22 +358,43 @@ void main()
             color = count == 0u ? vec3(0.0) : mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.1, 0.05), sqrt(share));
         }
     }
-    else if (debug_view != DEBUG_VIEW_SHADED)
+    else if (debug_view != DEBUG_VIEW_SHADED && debug_view != DEBUG_VIEW_AERIAL_PERSPECTIVE && debug_view != DEBUG_VIEW_IRRADIANCE &&
+             debug_view != DEBUG_VIEW_REFLECTIONS && debug_view != DEBUG_VIEW_REFLECTION_PROBES)
     {
         return; // the resolve wrote this debug view
     }
     else if (SHADING_MODEL == SHADING_MODEL_BACKGROUND)
     {
-        color = view_vector3(GFX_RENDERER_VIEW_BACKGROUND_WORD);
-    }
-    else if (SHADING_MODEL == SHADING_MODEL_UNLIT)
-    {
-        color = texelFetch(gfx_sampled_images[nonuniformEXT(push.base_color)], ivec2(pixel), 0).rgb +
-                texelFetch(gfx_sampled_images[nonuniformEXT(push.emissive)], ivec2(pixel), 0).rgb;
+        color = debug_view == DEBUG_VIEW_SHADED ? background(pixel, size) : vec3(0.0);
     }
     else
     {
-        color = shade_standard(pixel, size);
+        g_environment_view = vec3(0.0);
+        color = SHADING_MODEL == SHADING_MODEL_UNLIT ? texelFetch(gfx_sampled_images[nonuniformEXT(push.base_color)], ivec2(pixel), 0).rgb +
+                                                           texelFetch(gfx_sampled_images[nonuniformEXT(push.emissive)], ivec2(pixel), 0).rgb
+                                                     : shade_standard(pixel, size);
+        // Seen through the air between the camera and the surface.
+        vec3 air = vec3(0.0);
+        const uint flags = view_uint(GFX_RENDERER_VIEW_FLAGS_WORD);
+        if ((flags & GPU_VIEW_SKY) != 0u && (flags & GPU_VIEW_CAPTURE) == 0u)
+        {
+            const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+            if ((atmosphere.flags & GPU_SKY_AERIAL_PERSPECTIVE) != 0u)
+            {
+                const vec3 position = pixel_position(pixel, size);
+                const float depth = view_depth(position - view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD), view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD));
+                const vec4 perspective = aerial_perspective_at(pixel, size, depth * 0.001);
+                air = perspective.rgb * atmosphere.sun_illuminance;
+                color = color * perspective.a + air;
+            }
+        }
+        if (debug_view != DEBUG_VIEW_SHADED)
+        {
+            const float exposure = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_EXPOSURE_WORD);
+            color = debug_view == DEBUG_VIEW_AERIAL_PERSPECTIVE ? air * exposure
+                    : debug_view == DEBUG_VIEW_REFLECTION_PROBES ? g_environment_view
+                                                                 : g_environment_view * exposure;
+        }
     }
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.color)], ivec2(pixel), vec4(color, 1.0));
 }

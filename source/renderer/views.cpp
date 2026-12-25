@@ -1,7 +1,11 @@
 /// @file views.cpp
 /// @brief The Renderer: pipelines and the GPU scene's buffers, views, and the passes a frame declares on the render graph: uploads,
 ///        culling into four draw lists, the visibility buffer, the lights' clusters, the resolve into the G-buffer classifying tiles,
-///        one shading dispatch per shading model, the output, the counters.
+///        one shading dispatch per shading model, the output, the counters; the sky's tables, environment and probe captures.
+module;
+
+#include <stddef.h> // offsetof (macros are not exported by modules)
+
 module gfx.renderer;
 
 import std;
@@ -92,7 +96,99 @@ struct ShadePush
     std::uint32_t dfg{0};
     std::uint32_t color{0};
     std::uint32_t tile_count{0};
+    std::uint32_t atmosphere_word{0};
+    std::uint32_t transmittance{0};
+    std::uint32_t sky_view{0};
+    std::uint32_t aerial_perspective{0};
+    std::uint32_t irradiance{0};
+    std::uint32_t environment{0};
+    std::uint32_t probe_word{0};
+    std::uint32_t probes{0};
 };
+static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
+
+/// The atmosphere pass's modes (renderer_atmosphere.comp).
+enum class AtmosphereMode : std::uint32_t
+{
+    TRANSMITTANCE,
+    MULTIPLE_SCATTERING,
+    SKY_VIEW,
+    AERIAL_PERSPECTIVE,
+    ENVIRONMENT,
+};
+
+struct AtmospherePush
+{
+    std::uint32_t mode{0};
+    std::uint32_t constants{0};
+    std::uint32_t atmosphere_word{0};
+    std::uint32_t view_word{0};
+    std::uint32_t transmittance{0};
+    std::uint32_t multiple_scattering{0};
+    std::uint32_t destination{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+};
+
+/// The environment pass's modes (renderer_environment.comp).
+enum class EnvironmentMode : std::uint32_t
+{
+    DOWNSAMPLE,
+    PREFILTER,
+    STORE,
+};
+
+struct EnvironmentPush
+{
+    std::uint32_t mode{0};
+    std::uint32_t source{0};
+    std::uint32_t destination{0};
+    std::uint32_t first_layer{0};
+    std::uint32_t source_size{0};
+    std::uint32_t source_levels{0};
+    std::uint32_t size{0};
+    std::uint32_t level{0};
+    std::uint32_t roughness_levels{0};
+    std::uint32_t face{0};
+};
+
+struct IrradiancePush
+{
+    std::uint32_t source{0};
+    std::uint32_t size{0};
+    std::uint32_t destination{0};
+};
+
+/// The views a reflection probe's capture renders (one per cube face), after the application's view slots.
+constexpr std::uint32_t CAPTURE_FACES = 6;
+
+/// Each cube face's camera: its forward axis and its up axis (Vulkan's faces +X, −X, +Y, −Y, +Z, −Z; a camera's image is the
+/// mirror of the face left to right, undone when it is stored).
+constexpr std::array<std::pair<Vector3, Vector3>, CAPTURE_FACES> FACE_AXES{
+    std::pair{Vector3{.x = 1.0F}, Vector3{.y = 1.0F}},  std::pair{Vector3{.x = -1.0F}, Vector3{.y = 1.0F}},
+    std::pair{Vector3{.y = 1.0F}, Vector3{.z = -1.0F}}, std::pair{Vector3{.y = -1.0F}, Vector3{.z = 1.0F}},
+    std::pair{Vector3{.z = 1.0F}, Vector3{.y = 1.0F}},  std::pair{Vector3{.z = -1.0F}, Vector3{.y = 1.0F}},
+};
+
+/// Where a capture view sees nothing (meters).
+constexpr float CAPTURE_FAR_PLANE = 10000.0F;
+constexpr float CAPTURE_NEAR_PLANE = 0.05F;
+
+/// Whether @p a and @p b describe the same atmosphere (the tables' parameters: everything before the sun).
+[[nodiscard]] auto
+same_atmosphere(const GpuAtmosphere& a,
+                const GpuAtmosphere& b) noexcept -> bool
+{
+    return std::memcmp(&a, &b, offsetof(GpuAtmosphere, sun_light)) == 0;
+}
+
+/// The camera orientation looking at cube face @p face.
+[[nodiscard]] auto
+face_orientation(std::uint32_t face) noexcept -> Quaternion
+{
+    const auto [forward, up] = FACE_AXES[face];
+    return Quaternion::from_rotation_matrix(Matrix3{.columns = {cross(forward, up), up, -forward}});
+}
 
 struct DepthPyramidPush
 {
@@ -176,8 +272,23 @@ groups(std::uint32_t count,
 }
 
 /// The frame's buffers every view reads.
+/// What the sky's passes made this frame (invalid without a sky).
+struct SkyInputs
+{
+    bool enabled{false};
+    bool physical{false};
+    GraphTexture transmittance{};       ///< The transmittance table (physical skies).
+    GraphTexture multiple_scattering{}; ///< The multiple-scattering table (physical skies).
+    GraphTexture environment{};         ///< The captured environment cube, every level.
+    GraphTexture specular{};            ///< Its prefiltered levels.
+    GraphBuffer irradiance{};           ///< Its irradiance in spherical harmonics.
+    GraphTexture probe_captures{};      ///< The probes' captured cubes.
+    GraphTexture probes{};              ///< The probes' prefiltered cubes.
+};
+
 struct FrameInputs
 {
+    SkyInputs sky{};
     GraphBuffer constants{};
     GraphBuffer vertices{};
     GraphBuffer indices{};
@@ -204,6 +315,8 @@ enum class ViewName : std::uint8_t
     OUTPUT,
     COUNTERS,
     HISTORY,
+    SKY_VIEW,
+    AERIAL_PERSPECTIVE,
     COUNT,
 };
 
@@ -228,6 +341,7 @@ struct Renderer::State : private HandleIssuer
         std::vector<std::uint64_t> readback_frames{};
         ViewOutputs outputs{};
         bool declared{false};
+        bool capture{false}; // a reflection probe's face: no output, no counters, no aerial perspective, no probes
     };
 
     Device& device;
@@ -243,6 +357,9 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> lights_cull{};
     std::unique_ptr<ComputePipeline> dfg{};
     std::array<std::unique_ptr<ComputePipeline>, RENDERER_SHADING_MODELS> shade{};
+    std::unique_ptr<ComputePipeline> atmosphere{};
+    std::unique_ptr<ComputePipeline> environment{};
+    std::unique_ptr<ComputePipeline> irradiance{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     std::unique_ptr<Buffer> vertices{};
     std::unique_ptr<Buffer> indices{};
@@ -253,6 +370,31 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<Buffer> ies_tables{};
     std::unique_ptr<Image> dfg_table{};
     bool dfg_ready{false};
+    // The sky's images: the atmosphere's tables (remade when its parameters change), the environment captured around the first
+    // view (remade when the sky or that camera changes) and the reflection probes' cubes.
+    std::unique_ptr<Image> transmittance_table{};
+    std::unique_ptr<Image> multiple_scattering_table{};
+    std::unique_ptr<Image> environment_cube{};
+    std::unique_ptr<Image> specular_cube{};
+    std::unique_ptr<Buffer> irradiance_buffer{};
+    std::unique_ptr<Image> probe_captures{};
+    std::unique_ptr<Image> probe_cubes{};
+    bool tables_valid{false};
+    GpuAtmosphere tables_key{};
+    bool environment_valid{false};
+    GpuAtmosphere environment_key{};
+    std::array<float, 3> environment_camera{};
+    bool environment_images_written{false};
+    bool probe_images_written{false};
+    GpuAtmosphere atmosphere_constants{};
+    std::vector<GpuReflectionProbe> probe_constants{};
+    std::optional<std::uint32_t> capturing{}; // the probe slot this frame captures
+    GraphTexture capture_sky_view{};           // the sky-view table the probe's six faces share (it depends on the place alone)
+    std::uint64_t probe_captures_done{0};
+    std::uint64_t environment_captures{0};
+    std::uint64_t table_computations{0};
+    std::vector<std::string> environment_level_names{};
+    std::vector<std::string> probe_level_names{};
     std::vector<ViewSlot> views{};
     std::vector<std::byte> record_staging{};
     std::vector<std::byte> geometry_staging{};
@@ -305,6 +447,32 @@ struct Renderer::State : private HandleIssuer
         return (description.scene.maximum_instances + 31) / 32;
     }
 
+    /// The first word of the atmosphere's record in the frame's constants (after every view's, the capture views' included).
+    [[nodiscard]] auto atmosphere_word() const noexcept -> std::uint32_t
+    {
+        return (description.maximum_views + CAPTURE_FACES) * RENDERER_VIEW_WORDS;
+    }
+
+    /// The first word of the reflection probes' records in the frame's constants.
+    [[nodiscard]] auto probe_word() const noexcept -> std::uint32_t
+    {
+        return atmosphere_word() + RENDERER_ATMOSPHERE_WORDS;
+    }
+
+    /// The bytes of the frame's constants.
+    [[nodiscard]] auto constant_bytes() const noexcept -> std::uint64_t
+    {
+        return (std::uint64_t{probe_word()} + std::uint64_t{description.scene.maximum_reflection_probes} * RENDERER_REFLECTION_PROBE_WORDS) * 4;
+    }
+
+    /// The camera of @p description from the planet's center, in kilometers (the planet's surface at the world's y = 0).
+    [[nodiscard]] auto planet_camera(const ViewDescription& view) const noexcept -> std::array<float, 3>
+    {
+        const WorldPoint world = camera_world(view);
+        return {static_cast<float>(world.x * 0.001), static_cast<float>(world.y * 0.001 + scene.sky().atmosphere.bottom_radius),
+                static_cast<float>(world.z * 0.001)};
+    }
+
     // ------------------------------------------------------------------------------------------------- views
 
     void name_view(ViewSlot& slot)
@@ -312,7 +480,7 @@ struct Renderer::State : private HandleIssuer
         slot.name.assign(slot.description.debug_name);
         static constexpr std::array<std::string_view, std::to_underlying(ViewName::COUNT)> SUFFIXES{
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
-            "light clusters", "resolve", "shade", "output", "counters", "visibility bits"};
+            "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -408,6 +576,16 @@ struct Renderer::State : private HandleIssuer
         constants.light_slots = light_slots;
         constants.tile_columns = (view.extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
         constants.tile_rows = (view.extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
+        if (scene.sky().enabled)
+        {
+            constants.flags |= GPU_VIEW_SKY;
+            constants.planet_camera = planet_camera(view);
+            constants.reflection_probes = slot.capture ? 0U : scene.reflection_probe_slots();
+        }
+        if (slot.capture)
+        {
+            constants.flags |= GPU_VIEW_CAPTURE;
+        }
         slot.constants = constants;
     }
 
@@ -462,12 +640,12 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer staging{};
         };
         const bool geometry = !copies.empty();
-        const std::uint64_t constant_bytes = std::uint64_t{description.maximum_views} * sizeof(GpuView);
+        const std::uint64_t constants_size = constant_bytes();
         const FrameData& frame_data = graph.add_host_pass<FrameData>(
             "renderer: frame data",
             [&](PassBuilder& pass, FrameData& data)
             {
-                data.constants = pass.write(pass.create_buffer({.size = constant_bytes, .location = MemoryLocation::HOST_UPLOAD, .debug_name = "renderer: view constants"}),
+                data.constants = pass.write(pass.create_buffer({.size = constants_size, .location = MemoryLocation::HOST_UPLOAD, .debug_name = "renderer: view constants"}),
                                             ResourceState::HOST_WRITE);
                 data.uploads = pass.write(pass.create_buffer({.size = description.record_upload_bytes,
                                                               .location = MemoryLocation::HOST_UPLOAD,
@@ -485,6 +663,8 @@ struct Renderer::State : private HandleIssuer
             {
                 const std::span<std::byte> constants = context.mapped_memory(data.constants);
                 std::memcpy(constants.data(), view_constants.data(), view_constants.size() * sizeof(GpuView));
+                std::memcpy(constants.data() + std::size_t{atmosphere_word()} * 4, &atmosphere_constants, sizeof(GpuAtmosphere));
+                std::memcpy(constants.data() + std::size_t{probe_word()} * 4, probe_constants.data(), probe_constants.size() * sizeof(GpuReflectionProbe));
                 if (uploads.bytes != 0)
                 {
                     std::memcpy(context.mapped_memory(data.uploads).data(), record_staging.data(), uploads.bytes);
@@ -616,6 +796,347 @@ struct Renderer::State : private HandleIssuer
         inputs.instances = scattered.instances;
         inputs.lights = scattered.lights;
         return inputs;
+    }
+
+    // ------------------------------------------------------------------------------------------------- the sky
+
+    /// The sky's frame passes: the atmosphere's tables when its parameters changed, the environment captured around the camera of
+    /// view @p environment_view when the sky or that camera changed (its mip levels, prefiltered levels and irradiance), and the
+    /// imports of the probes' cubes.
+    auto declare_sky(RenderGraph& graph,
+                     const FrameInputs& inputs,
+                     std::optional<std::size_t> environment_view) -> SkyInputs
+    {
+        SkyInputs sky{};
+        sky.enabled = true;
+        sky.physical = (atmosphere_constants.flags & GPU_SKY_ATMOSPHERE) != 0;
+        const auto import_texture = [&graph](Image& image, bool written)
+        {
+            ImportedTexture imported = ImportedTexture::of(image);
+            imported.initial_state = written ? ResourceState::SHADER_SAMPLED_READ : ResourceState::UNDEFINED;
+            imported.final_state = ResourceState::SHADER_SAMPLED_READ;
+            return graph.import_texture(imported);
+        };
+        const std::uint32_t sky_word = atmosphere_word();
+
+        // A pass of the atmosphere shader writing @p destination (sampling up to two tables).
+        struct AtmospherePass
+        {
+            GraphBuffer constants{};
+            GraphTexture transmittance{};
+            GraphTexture multiple_scattering{};
+            GraphTexture destination{};
+            AtmosphereMode mode{AtmosphereMode::TRANSMITTANCE};
+            std::uint32_t view_word{0};
+            std::uint32_t width{0};
+            std::uint32_t height{0};
+            std::uint32_t layers{1};
+        };
+        const auto atmosphere_pass = [&](std::string_view name, AtmosphereMode mode, GraphTexture transmittance, GraphTexture multiple_scattering,
+                                         GraphTexture destination, TextureRange range, std::uint32_t view_word, std::uint32_t width, std::uint32_t height,
+                                         std::uint32_t layers) -> GraphTexture
+        {
+            const AtmospherePass& made = graph.add_compute_pass<AtmospherePass>(
+                name,
+                [&](PassBuilder& pass, AtmospherePass& data)
+                {
+                    data.mode = mode;
+                    data.view_word = view_word;
+                    data.width = width;
+                    data.height = height;
+                    data.layers = layers;
+                    data.constants = inputs.constants;
+                    pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    if (transmittance.is_valid())
+                    {
+                        data.transmittance = transmittance;
+                        pass.read(transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    if (multiple_scattering.is_valid())
+                    {
+                        data.multiple_scattering = multiple_scattering;
+                        pass.read(multiple_scattering, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    data.destination = pass.write(destination, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, range);
+                },
+                [this, sky_word](const AtmospherePass& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(atmosphere->handle());
+                    recorder.push_constants(AtmospherePush{
+                        .mode = std::to_underlying(data.mode),
+                        .constants = context.storage_index(data.constants).value(),
+                        .atmosphere_word = sky_word,
+                        .view_word = data.view_word,
+                        .transmittance = data.transmittance.is_valid() ? context.sampled_index(data.transmittance).value() : 0U,
+                        .multiple_scattering = data.multiple_scattering.is_valid() ? context.sampled_index(data.multiple_scattering).value() : 0U,
+                        .destination = context.storage_index(data.destination).value(),
+                        .width = data.width,
+                        .height = data.height});
+                    recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP), data.layers);
+                });
+            return made.destination;
+        };
+
+        // The atmosphere's tables: transmittance, then multiple scattering from it.
+        if (sky.physical)
+        {
+            sky.transmittance = import_texture(*transmittance_table, tables_valid);
+            sky.multiple_scattering = import_texture(*multiple_scattering_table, tables_valid);
+            if (!tables_valid || !same_atmosphere(tables_key, atmosphere_constants))
+            {
+                sky.transmittance = atmosphere_pass("renderer: transmittance table", AtmosphereMode::TRANSMITTANCE, {}, {}, sky.transmittance,
+                                                    TextureRange::all(), 0, RENDERER_TRANSMITTANCE_WIDTH, RENDERER_TRANSMITTANCE_HEIGHT, 1);
+                sky.multiple_scattering = atmosphere_pass("renderer: multiple-scattering table", AtmosphereMode::MULTIPLE_SCATTERING, sky.transmittance, {},
+                                                          sky.multiple_scattering, TextureRange::all(), 0, RENDERER_MULTIPLE_SCATTERING_SIZE,
+                                                          RENDERER_MULTIPLE_SCATTERING_SIZE, 1);
+                tables_valid = true;
+                tables_key = atmosphere_constants;
+                statistics.atmosphere_tables_computed = true;
+            }
+        }
+
+        // The environment around the first view's camera: level 0 captured, the levels below averaged, prefiltered, projected.
+        sky.environment = import_texture(*environment_cube, environment_images_written);
+        sky.specular = import_texture(*specular_cube, environment_images_written);
+        ImportedBuffer irradiance_import = ImportedBuffer::of(*irradiance_buffer);
+        irradiance_import.initial_state = environment_images_written ? ResourceState::SHADER_STORAGE_READ : ResourceState::UNDEFINED;
+        irradiance_import.final_state = ResourceState::SHADER_STORAGE_READ;
+        sky.irradiance = graph.import_buffer(irradiance_import);
+        if (environment_view)
+        {
+            const std::array<float, 3> camera = planet_camera(views[*environment_view].description);
+            if (!environment_valid || std::memcmp(&environment_key, &atmosphere_constants, sizeof(GpuAtmosphere)) != 0 || camera != environment_camera)
+            {
+                sky.environment = atmosphere_pass("renderer: environment capture", AtmosphereMode::ENVIRONMENT, sky.transmittance, sky.multiple_scattering,
+                                                  sky.environment, TextureRange::mip(0), static_cast<std::uint32_t>(*environment_view * RENDERER_VIEW_WORDS),
+                                                  RENDERER_ENVIRONMENT_SIZE, RENDERER_ENVIRONMENT_SIZE, 6);
+                sky.environment = cube_levels(graph, sky.environment, RENDERER_ENVIRONMENT_SIZE, RENDERER_ENVIRONMENT_LEVELS, 0, environment_level_names);
+                sky.specular = prefilter_pass(graph, "renderer: environment prefilter", sky.environment, sky.specular, RENDERER_ENVIRONMENT_SIZE,
+                                              RENDERER_ENVIRONMENT_LEVELS, 0);
+                sky.irradiance = irradiance_pass(graph, sky.environment, sky.irradiance);
+                environment_valid = true;
+                environment_key = atmosphere_constants;
+                environment_camera = camera;
+                statistics.environment_captured = true;
+            }
+        }
+
+        // The probes' cubes.
+        sky.probe_captures = import_texture(*probe_captures, probe_images_written);
+        sky.probes = import_texture(*probe_cubes, probe_images_written);
+        if (!probe_images_written)
+        {
+            // Before the first frame that drew with the sky the array holds nothing: cleared, so that the shading may read every
+            // layer (it uses only the captured probes' layers).
+            struct Clear
+            {
+                GraphTexture probes{};
+            };
+            const Clear& cleared = graph.add_compute_pass<Clear>(
+                "renderer: reflection probes cleared",
+                [&](PassBuilder& pass, Clear& data) { data.probes = pass.write(sky.probes, ResourceState::TRANSFER_DESTINATION, TextureRange::all()); },
+                [](const Clear& data, PassContext& context, ComputeRecorder& recorder)
+                { recorder.clear_color_image(context.image(data.probes), ImageLayout::TRANSFER_DESTINATION, {0.0F, 0.0F, 0.0F, 0.0F}); });
+            sky.probes = cleared.probes;
+        }
+        return sky;
+    }
+
+    /// The layers [@p first_layer, @p first_layer + 6) of level @p level of a cube array.
+    [[nodiscard]] static constexpr auto cube_range(std::uint32_t level,
+                                                   std::uint32_t first_layer) noexcept -> TextureRange
+    {
+        return {.base_mip_level = level, .mip_level_count = 1, .base_array_layer = first_layer, .array_layer_count = 6};
+    }
+
+    /// The levels 1 to @p levels − 1 of the cube at layer @p first_layer of @p cube (@p size texels across at level 0), each the
+    /// mean of the level above: one pass per level.
+    auto cube_levels(RenderGraph& graph,
+                     GraphTexture cube,
+                     std::uint32_t size,
+                     std::uint32_t levels,
+                     std::uint32_t first_layer,
+                     const std::vector<std::string>& names) -> GraphTexture
+    {
+        struct Level
+        {
+            GraphTexture source{};
+            GraphTexture destination{};
+            std::uint32_t level{0};
+            std::uint32_t first_layer{0};
+            std::uint32_t size{0};
+        };
+        for (std::uint32_t level = 1; level < levels; ++level)
+        {
+            const Level& made = graph.add_compute_pass<Level>(
+                names[level],
+                [&](PassBuilder& pass, Level& data)
+                {
+                    data.level = level;
+                    data.first_layer = first_layer;
+                    data.size = std::max(size >> level, 1U);
+                    data.source = cube;
+                    pass.read(cube, ResourceState::COMPUTE_SHADER_SAMPLED_READ, cube_range(level - 1, first_layer));
+                    data.destination = pass.write(cube, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, cube_range(level, first_layer));
+                },
+                [this](const Level& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(environment->handle());
+                    recorder.push_constants(EnvironmentPush{.mode = std::to_underlying(EnvironmentMode::DOWNSAMPLE),
+                                                            .source = context.sampled_index(data.source, TextureRange::mip(data.level - 1)).value(),
+                                                            .destination = context.storage_index(data.destination, data.level).value(),
+                                                            .first_layer = data.first_layer,
+                                                            .size = data.size,
+                                                            .level = data.level});
+                    recorder.dispatch(groups(data.size, RENDERER_IMAGE_WORKGROUP), groups(data.size, RENDERER_IMAGE_WORKGROUP), 6);
+                });
+            cube = made.destination;
+        }
+        return cube;
+    }
+
+    /// The prefiltered levels (RENDERER_SPECULAR_LEVELS, roughness level / (levels − 1)) of the cube at layer @p first_layer of
+    /// @p source (@p size texels across at level 0, @p source_levels levels) into @p destination (same size, same layers).
+    auto prefilter_pass(RenderGraph& graph,
+                        std::string_view name,
+                        GraphTexture source,
+                        GraphTexture destination,
+                        std::uint32_t size,
+                        std::uint32_t source_levels,
+                        std::uint32_t first_layer) -> GraphTexture
+    {
+        struct Prefilter
+        {
+            GraphTexture source{};
+            GraphTexture destination{};
+            std::uint32_t size{0};
+            std::uint32_t source_levels{0};
+            std::uint32_t first_layer{0};
+        };
+        const Prefilter& made = graph.add_compute_pass<Prefilter>(
+            name,
+            [&](PassBuilder& pass, Prefilter& data)
+            {
+                data.size = size;
+                data.source_levels = source_levels;
+                data.first_layer = first_layer;
+                data.source = source;
+                pass.read(source, ResourceState::COMPUTE_SHADER_SAMPLED_READ,
+                          {.base_mip_level = 0, .mip_level_count = source_levels, .base_array_layer = first_layer, .array_layer_count = 6});
+                data.destination = pass.write(destination, ResourceState::COMPUTE_SHADER_STORAGE_WRITE,
+                                              {.base_mip_level = 0, .mip_level_count = RENDERER_SPECULAR_LEVELS, .base_array_layer = first_layer,
+                                               .array_layer_count = 6});
+            },
+            [this](const Prefilter& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(environment->handle());
+                const std::uint32_t source_index = context.sampled_index(data.source, TextureRange::all()).value();
+                for (std::uint32_t level = 0; level < RENDERER_SPECULAR_LEVELS; ++level)
+                {
+                    const std::uint32_t level_size = std::max(data.size >> level, 1U);
+                    recorder.push_constants(EnvironmentPush{.mode = std::to_underlying(EnvironmentMode::PREFILTER),
+                                                            .source = source_index,
+                                                            .destination = context.storage_index(data.destination, level).value(),
+                                                            .first_layer = data.first_layer,
+                                                            .source_size = data.size,
+                                                            .source_levels = data.source_levels,
+                                                            .size = level_size,
+                                                            .level = level,
+                                                            .roughness_levels = RENDERER_SPECULAR_LEVELS});
+                    recorder.dispatch(groups(level_size, RENDERER_IMAGE_WORKGROUP), groups(level_size, RENDERER_IMAGE_WORKGROUP), 6);
+                }
+            });
+        return made.destination;
+    }
+
+    /// The irradiance of the environment cube @p environment into @p irradiance (spherical harmonics).
+    auto irradiance_pass(RenderGraph& graph,
+                         GraphTexture source,
+                         GraphBuffer destination) -> GraphBuffer
+    {
+        struct Irradiance
+        {
+            GraphTexture source{};
+            GraphBuffer destination{};
+        };
+        const Irradiance& made = graph.add_compute_pass<Irradiance>(
+            "renderer: environment irradiance",
+            [&](PassBuilder& pass, Irradiance& data)
+            {
+                data.source = source;
+                pass.read(source, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(RENDERER_IRRADIANCE_LEVEL));
+                data.destination = pass.write(destination, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this](const Irradiance& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(irradiance->handle());
+                recorder.push_constants(IrradiancePush{.source = context.sampled_index(data.source, TextureRange::mip(RENDERER_IRRADIANCE_LEVEL)).value(),
+                                                       .size = RENDERER_ENVIRONMENT_SIZE,
+                                                       .destination = context.storage_index(data.destination).value()});
+                recorder.dispatch(1);
+            });
+        return made.destination;
+    }
+
+    /// Stores the six capture views' colors into probe slot @p probe's cube, then its levels and its prefiltered levels.
+    auto store_probe(RenderGraph& graph,
+                     SkyInputs& sky,
+                     std::uint32_t probe) -> void
+    {
+        struct Store
+        {
+            std::array<GraphTexture, CAPTURE_FACES> colors{};
+            GraphTexture destination{};
+            std::uint32_t first_layer{0};
+        };
+        const std::uint32_t first_layer = probe * 6;
+        const Store& stored = graph.add_compute_pass<Store>(
+            "renderer: reflection probe store",
+            [&](PassBuilder& pass, Store& data)
+            {
+                data.first_layer = first_layer;
+                for (std::uint32_t face = 0; face < CAPTURE_FACES; ++face)
+                {
+                    data.colors[face] = views[description.maximum_views + face].outputs.color;
+                    pass.read(data.colors[face], ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
+                data.destination = pass.write(sky.probe_captures, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, cube_range(0, first_layer));
+            },
+            [this](const Store& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(environment->handle());
+                for (std::uint32_t face = 0; face < CAPTURE_FACES; ++face)
+                {
+                    recorder.push_constants(EnvironmentPush{.mode = std::to_underlying(EnvironmentMode::STORE),
+                                                            .source = context.sampled_index(data.colors[face]).value(),
+                                                            .destination = context.storage_index(data.destination, 0).value(),
+                                                            .first_layer = data.first_layer,
+                                                            .size = RENDERER_REFLECTION_PROBE_SIZE,
+                                                            .face = face});
+                    recorder.dispatch(groups(RENDERER_REFLECTION_PROBE_SIZE, RENDERER_IMAGE_WORKGROUP), groups(RENDERER_REFLECTION_PROBE_SIZE, RENDERER_IMAGE_WORKGROUP));
+                }
+            });
+        sky.probe_captures = cube_levels(graph, stored.destination, RENDERER_REFLECTION_PROBE_SIZE, RENDERER_REFLECTION_PROBE_LEVELS, first_layer,
+                                         probe_level_names);
+        sky.probes = prefilter_pass(graph, "renderer: reflection probe prefilter", sky.probe_captures, sky.probes, RENDERER_REFLECTION_PROBE_SIZE,
+                                    RENDERER_REFLECTION_PROBE_LEVELS, first_layer);
+    }
+
+    /// Makes the capture views look from probe slot @p probe's position.
+    void aim_capture_views(std::uint32_t probe)
+    {
+        const WorldPoint& position = scene.reflection_probe_position(probe);
+        for (std::uint32_t face = 0; face < CAPTURE_FACES; ++face)
+        {
+            ViewSlot& slot = views[description.maximum_views + face];
+            slot.description.camera = {.projection = camera::PerspectiveProjection{.vertical_field_of_view = std::numbers::pi_v<float> / 2.0F,
+                                                                                   .aspect_ratio = 1.0F,
+                                                                                   .near_plane = CAPTURE_NEAR_PLANE,
+                                                                                   .far_plane = CAPTURE_FAR_PLANE},
+                                       .orientation = face_orientation(face)};
+            slot.description.camera_origin = position;
+            slot.has_previous = false;
+        }
     }
 
     /// A culling pass (mode CULL_SINGLE, CULL_FIRST_PHASE or CULL_SECOND_PHASE) writing new draw records.
@@ -856,7 +1377,7 @@ struct Renderer::State : private HandleIssuer
                                            {.size = std::uint64_t{bit_words()} * 4, .debug_name = "renderer: visibility bits"});
         }
         make_constants(slot, graph.frame());
-        slot.constants.flags = history.previous_valid ? GPU_VIEW_HISTORY_VALID : 0U;
+        slot.constants.flags |= history.previous_valid ? GPU_VIEW_HISTORY_VALID : 0U;
         view_constants[view_index] = slot.constants;
         const GraphBuffer previous_bits = history.previous_valid ? history.previous : GraphBuffer{};
 
@@ -924,6 +1445,87 @@ struct Renderer::State : private HandleIssuer
                                                    .counters = context.storage_index(data.counters).value()});
                 recorder.dispatch(CLUSTER_COUNT + 1);
             });
+
+        // The sky around this view's camera: the sky-view table (the background) and the aerial perspective volume.
+        struct SkyPass
+        {
+            GraphBuffer constants{};
+            GraphTexture transmittance{};
+            GraphTexture multiple_scattering{};
+            GraphTexture destination{};
+            AtmosphereMode mode{AtmosphereMode::SKY_VIEW};
+            std::uint32_t view_word{0};
+            std::uint32_t width{0};
+            std::uint32_t height{0};
+        };
+        const auto sky_pass = [&](ViewName name, AtmosphereMode mode, const GraphTextureDescription& texture, std::uint32_t width, std::uint32_t height)
+        {
+            const std::uint32_t sky_word = atmosphere_word();
+            const SkyPass& made = graph.add_compute_pass<SkyPass>(
+                slot.names[std::to_underlying(name)],
+                [&](PassBuilder& pass, SkyPass& data)
+                {
+                    data.mode = mode;
+                    data.view_word = view_word;
+                    data.width = width;
+                    data.height = height;
+                    data.constants = inputs.constants;
+                    data.transmittance = inputs.sky.transmittance;
+                    data.multiple_scattering = inputs.sky.multiple_scattering;
+                    pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(inputs.sky.multiple_scattering, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.destination = pass.write(pass.create_texture(texture), ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                },
+                [this, sky_word](const SkyPass& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(atmosphere->handle());
+                    recorder.push_constants(AtmospherePush{.mode = std::to_underlying(data.mode),
+                                                           .constants = context.storage_index(data.constants).value(),
+                                                           .atmosphere_word = sky_word,
+                                                           .view_word = data.view_word,
+                                                           .transmittance = context.sampled_index(data.transmittance).value(),
+                                                           .multiple_scattering = context.sampled_index(data.multiple_scattering).value(),
+                                                           .destination = context.storage_index(data.destination).value(),
+                                                           .width = data.width,
+                                                           .height = data.height});
+                    recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            return made.destination;
+        };
+        GraphTexture sky_view{};
+        GraphTexture aerial_perspective{};
+        if (inputs.sky.enabled && inputs.sky.physical)
+        {
+            // The table is in the camera's frame of the planet (up, the sun's azimuth): a probe's six faces, at one place, share it.
+            if (slot.capture && capture_sky_view.is_valid())
+            {
+                sky_view = capture_sky_view;
+            }
+            else
+            {
+                sky_view = sky_pass(ViewName::SKY_VIEW, AtmosphereMode::SKY_VIEW,
+                                    {.format = RENDERER_ATMOSPHERE_TABLE_FORMAT,
+                                     .size = TextureSize::absolute(RENDERER_SKY_VIEW_WIDTH, RENDERER_SKY_VIEW_HEIGHT),
+                                     .debug_name = "renderer: sky view"},
+                                    RENDERER_SKY_VIEW_WIDTH, RENDERER_SKY_VIEW_HEIGHT);
+                if (slot.capture)
+                {
+                    capture_sky_view = sky_view;
+                }
+            }
+            if ((atmosphere_constants.flags & GPU_SKY_AERIAL_PERSPECTIVE) != 0 && !slot.capture)
+            {
+                aerial_perspective = sky_pass(ViewName::AERIAL_PERSPECTIVE, AtmosphereMode::AERIAL_PERSPECTIVE,
+                                              {.dimension = ImageDimension::THREE_DIMENSIONAL,
+                                               .format = RENDERER_ATMOSPHERE_TABLE_FORMAT,
+                                               .size = TextureSize::absolute(Extent{.width = RENDERER_AERIAL_PERSPECTIVE_SIZE,
+                                                                                    .height = RENDERER_AERIAL_PERSPECTIVE_SIZE,
+                                                                                    .depth = RENDERER_AERIAL_PERSPECTIVE_SLICES}),
+                                               .debug_name = "renderer: aerial perspective"},
+                                              RENDERER_AERIAL_PERSPECTIVE_SIZE, RENDERER_AERIAL_PERSPECTIVE_SIZE);
+            }
+        }
 
         // First phase (or the single pass), its draws.
         const CullResult first = cull_pass(graph, slot, inputs, occlusion ? CULL_FIRST_PHASE : CULL_SINGLE, lit.counters, previous_bits, {}, {});
@@ -1033,6 +1635,8 @@ struct Renderer::State : private HandleIssuer
             GraphTexture emissive{};
             GraphTexture specular{};
             GraphTexture color{};
+            GraphTexture sky_view{};
+            GraphTexture aerial_perspective{};
             std::uint32_t view_word{0};
             std::uint32_t tile_count{0};
         };
@@ -1063,10 +1667,28 @@ struct Renderer::State : private HandleIssuer
                     pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 }
                 pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                if (inputs.sky.enabled)
+                {
+                    if (inputs.sky.physical)
+                    {
+                        pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        data.sky_view = sky_view;
+                        pass.read(sky_view, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    if (aerial_perspective.is_valid())
+                    {
+                        data.aerial_perspective = aerial_perspective;
+                        pass.read(aerial_perspective, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    pass.read(inputs.sky.irradiance, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.sky.specular, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                    pass.read(inputs.sky.probes, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                }
                 data.color = pass.read_write(resolved.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
             {
+                const SkyInputs& sky = data.inputs.sky;
                 const ShadePush push{.constants = context.storage_index(data.inputs.constants).value(),
                                      .view_word = data.view_word,
                                      .instances = context.storage_index(data.inputs.instances).value(),
@@ -1083,7 +1705,15 @@ struct Renderer::State : private HandleIssuer
                                      .specular = context.sampled_index(data.specular).value(),
                                      .dfg = context.sampled_index(data.inputs.dfg).value(),
                                      .color = context.storage_index(data.color).value(),
-                                     .tile_count = data.tile_count};
+                                     .tile_count = data.tile_count,
+                                     .atmosphere_word = atmosphere_word(),
+                                     .transmittance = sky.physical ? context.sampled_index(sky.transmittance).value() : 0U,
+                                     .sky_view = data.sky_view.is_valid() ? context.sampled_index(data.sky_view).value() : 0U,
+                                     .aerial_perspective = data.aerial_perspective.is_valid() ? context.sampled_index(data.aerial_perspective).value() : 0U,
+                                     .irradiance = sky.enabled ? context.storage_index(sky.irradiance).value() : 0U,
+                                     .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
+                                     .probe_word = probe_word(),
+                                     .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -1091,6 +1721,24 @@ struct Renderer::State : private HandleIssuer
                     recorder.dispatch_indirect(context.buffer(data.tiles), std::uint64_t{model} * 3 * 4);
                 }
             });
+
+        if (slot.capture)
+        {
+            slot.outputs = ViewOutputs{.color = shaded.color,
+                                       .visibility = targets.visibility,
+                                       .depth = targets.depth,
+                                       .normal = resolved.normal,
+                                       .base_color = resolved.base_color,
+                                       .emissive = resolved.emissive,
+                                       .specular = resolved.specular,
+                                       .tiles = resolved.tiles,
+                                       .clusters = lit.clusters,
+                                       .dfg = inputs.dfg,
+                                       .counters = resolved.counters,
+                                       .sky_view = sky_view};
+            slot.declared = true;
+            return;
+        }
 
         // Output: exposure, tonemapping and sRGB encoding.
         struct Output
@@ -1162,7 +1810,9 @@ struct Renderer::State : private HandleIssuer
                                    .clusters = lit.clusters,
                                    .dfg = inputs.dfg,
                                    .counters = resolved.counters,
-                                   .visibility_bits = current_bits};
+                                   .visibility_bits = current_bits,
+                                   .sky_view = sky_view,
+                                   .aerial_perspective = aerial_perspective};
         slot.declared = true;
 
         // This frame's camera is the next frame's previous.
@@ -1224,6 +1874,9 @@ Renderer::Renderer(Device& device,
     state.output = compute(shaders::renderer_output_comp, "renderer: output");
     state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
     state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
+    state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");
+    state.environment = compute(shaders::renderer_environment_comp, "renderer: environment");
+    state.irradiance = compute(shaders::renderer_irradiance_comp, "renderer: irradiance");
     // The shading pipelines: one per shading model, the model a specialization constant (no divergent branch on it).
     const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
     static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
@@ -1268,12 +1921,62 @@ Renderer::Renderer(Device& device,
     state.ies_tables = buffer(std::uint64_t{scene.maximum_ies_profiles} * IES_TABLE_BYTES, RECORDS, "renderer: photometric tables");
     state.dfg_table = device.create_image({.format = RENDERER_DFG_FORMAT,
                                            .extent = {.width = RENDERER_DFG_SIZE, .height = RENDERER_DFG_SIZE, .depth = 1},
-                                           .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE,
+                                           .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE | ImageUsage::TRANSFER_DESTINATION,
                                            .debug_name = "renderer: DFG table"});
+    // The sky's images.
+    const auto image = [&device](std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::uint32_t levels, Format format, std::string_view name)
+    {
+        return device.create_image({.format = format,
+                                    .extent = {.width = width, .height = height, .depth = 1},
+                                    .mip_level_count = levels,
+                                    .array_layer_count = layers,
+                                    .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE | ImageUsage::TRANSFER_DESTINATION,
+                                    .debug_name = name});
+    };
+    state.transmittance_table = image(RENDERER_TRANSMITTANCE_WIDTH, RENDERER_TRANSMITTANCE_HEIGHT, 1, 1, RENDERER_ATMOSPHERE_TABLE_FORMAT,
+                                      "renderer: transmittance table");
+    state.multiple_scattering_table = image(RENDERER_MULTIPLE_SCATTERING_SIZE, RENDERER_MULTIPLE_SCATTERING_SIZE, 1, 1, RENDERER_ATMOSPHERE_TABLE_FORMAT,
+                                            "renderer: multiple-scattering table");
+    state.environment_cube = image(RENDERER_ENVIRONMENT_SIZE, RENDERER_ENVIRONMENT_SIZE, 6, RENDERER_ENVIRONMENT_LEVELS, RENDERER_ENVIRONMENT_FORMAT,
+                                   "renderer: environment");
+    state.specular_cube = image(RENDERER_ENVIRONMENT_SIZE, RENDERER_ENVIRONMENT_SIZE, 6, RENDERER_SPECULAR_LEVELS, RENDERER_ENVIRONMENT_FORMAT,
+                                "renderer: prefiltered environment");
+    const std::uint32_t probe_layers = 6 * scene.maximum_reflection_probes;
+    state.probe_captures = image(RENDERER_REFLECTION_PROBE_SIZE, RENDERER_REFLECTION_PROBE_SIZE, probe_layers, RENDERER_REFLECTION_PROBE_LEVELS,
+                                 RENDERER_ENVIRONMENT_FORMAT, "renderer: reflection probe captures");
+    state.probe_cubes = image(RENDERER_REFLECTION_PROBE_SIZE, RENDERER_REFLECTION_PROBE_SIZE, probe_layers, RENDERER_SPECULAR_LEVELS,
+                              RENDERER_ENVIRONMENT_FORMAT, "renderer: reflection probes");
+    state.irradiance_buffer = device.create_buffer({.size = std::uint64_t{RENDERER_IRRADIANCE_WORDS} * 4,
+                                                    .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE,
+                                                    .location = MemoryLocation::DEVICE_LOCAL,
+                                                    .debug_name = "renderer: environment irradiance"});
+    for (std::uint32_t level = 0; level < RENDERER_ENVIRONMENT_LEVELS; ++level)
+    {
+        state.environment_level_names.push_back(std::format("renderer: environment level {}", level));
+    }
+    for (std::uint32_t level = 0; level < RENDERER_REFLECTION_PROBE_LEVELS; ++level)
+    {
+        state.probe_level_names.push_back(std::format("renderer: reflection probe level {}", level));
+    }
 
     // CPU staging, reserved once (steady frames allocate nothing).
-    state.views.resize(description.maximum_views);
-    state.view_constants.resize(description.maximum_views);
+    state.views.resize(description.maximum_views + CAPTURE_FACES);
+    state.view_constants.resize(description.maximum_views + CAPTURE_FACES);
+    state.probe_constants.resize(scene.maximum_reflection_probes);
+    // The capture views (a reflection probe's six faces), after the application's.
+    static constexpr std::array<std::string_view, CAPTURE_FACES> FACE_NAMES{"probe capture +X", "probe capture -X", "probe capture +Y",
+                                                                            "probe capture -Y", "probe capture +Z", "probe capture -Z"};
+    for (std::uint32_t face = 0; face < CAPTURE_FACES; ++face)
+    {
+        State::ViewSlot& slot = state.views[description.maximum_views + face];
+        slot.capture = true;
+        slot.description = {.extent = {.width = RENDERER_REFLECTION_PROBE_SIZE, .height = RENDERER_REFLECTION_PROBE_SIZE, .depth = 1},
+                            .culling = CullingMode::FRUSTUM,
+                            .exposure = 1.0F,
+                            .debug_name = FACE_NAMES[face]};
+        state.name_view(slot);
+        slot.description.debug_name = slot.name;
+    }
     state.record_staging.resize(description.record_upload_bytes);
     state.geometry_staging.resize(description.geometry_upload_bytes);
     state.copies.reserve(256);
@@ -1301,10 +2004,11 @@ Renderer::add_view(const ViewDescription& description) -> ViewHandle
 {
     State& state = *m_state;
     State::check_view(description, "Renderer::add_view");
-    const auto free = std::ranges::find_if(state.views, [](const State::ViewSlot& slot) { return !slot.live; });
-    if (free == state.views.end())
+    const std::span<State::ViewSlot> user_views = std::span{state.views}.first(state.description.maximum_views);
+    const auto free = std::ranges::find_if(user_views, [](const State::ViewSlot& slot) { return !slot.live; });
+    if (free == user_views.end())
     {
-        throw_invalid_usage(RendererSubsystem::VIEWS, "Renderer::add_view", std::format("the renderer holds its {} views already", state.views.size()),
+        throw_invalid_usage(RendererSubsystem::VIEWS, "Renderer::add_view", std::format("the renderer holds its {} views already", user_views.size()),
                             "remove views no longer drawn, or raise RendererDescription::maximum_views");
     }
     State::ViewSlot& slot = *free;
@@ -1329,7 +2033,7 @@ Renderer::add_view(const ViewDescription& description) -> ViewHandle
         }
     }
     slot.readback_frames.assign(state.description.frames_in_flight + 1, 0);
-    return State::make<ViewTag>(static_cast<std::uint32_t>(free - state.views.begin()), slot.generation);
+    return State::make<ViewTag>(static_cast<std::uint32_t>(free - user_views.begin()), slot.generation);
 }
 
 void
@@ -1369,8 +2073,9 @@ Renderer::declare(RenderGraph& graph)
     const std::uint64_t frame = graph.frame();
 
     // The frame's origin: the first live view's camera snapped to the grid; moving it uploads every instance again.
-    const auto first_view = std::ranges::find_if(state.views, [](const State::ViewSlot& slot) { return slot.live; });
-    if (first_view != state.views.end())
+    const std::span<State::ViewSlot> user_views = std::span{state.views}.first(state.description.maximum_views);
+    const auto first_view = std::ranges::find_if(user_views, [](const State::ViewSlot& slot) { return slot.live; });
+    if (first_view != user_views.end())
     {
         const WorldPoint origin = State::camera_world(first_view->description).snapped(RENDERER_ORIGIN_GRID);
         if (!state.origin_set || !(origin == state.origin))
@@ -1404,11 +2109,33 @@ Renderer::declare(RenderGraph& graph)
     state.instance_slots = state.scene.instance_slots();
     state.light_slots = state.scene.light_slots();
 
-    // The frame's passes, then each view's.
+    // The sky's records, and the reflection probe this frame captures (with a sky and a view: one a frame, oldest request first).
+    const bool sky = state.scene.sky().enabled;
+    state.statistics.atmosphere_tables_computed = false;
+    state.statistics.environment_captured = false;
+    state.statistics.reflection_probe_captured = false;
+    state.atmosphere_constants = state.scene.atmosphere_record();
+    for (std::uint32_t probe = 0; probe < state.probe_constants.size(); ++probe)
+    {
+        state.probe_constants[probe] = state.scene.reflection_probe_record(probe, state.origin);
+    }
+    const bool has_view = first_view != user_views.end();
+    state.capturing = sky && has_view ? state.scene.next_reflection_probe_capture() : std::nullopt;
+    if (state.capturing)
+    {
+        state.aim_capture_views(*state.capturing);
+    }
+
+    // The frame's passes, the sky's, then each view's (a probe's capture views last).
     std::ranges::fill(state.view_constants, GpuView{});
-    const FrameInputs inputs = state.declare_inputs(graph);
+    FrameInputs inputs = state.declare_inputs(graph);
+    if (sky)
+    {
+        inputs.sky = state.declare_sky(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
+                                                               : std::nullopt);
+    }
     std::uint32_t declared_views = 0;
-    for (State::ViewSlot& slot : state.views)
+    for (State::ViewSlot& slot : user_views)
     {
         slot.declared = false;
         if (slot.live)
@@ -1416,6 +2143,24 @@ Renderer::declare(RenderGraph& graph)
             state.declare_view(graph, slot, inputs);
             ++declared_views;
         }
+    }
+    if (state.capturing)
+    {
+        state.capture_sky_view = {};
+        for (State::ViewSlot& slot : std::span{state.views}.subspan(state.description.maximum_views))
+        {
+            state.declare_view(graph, slot, inputs);
+        }
+        state.store_probe(graph, inputs.sky, *state.capturing);
+        state.scene.mark_reflection_probe_captured(*state.capturing);
+        state.statistics.reflection_probe_captured = true;
+        state.statistics.captured_reflection_probe = *state.capturing;
+    }
+    if (sky && declared_views > 0)
+    {
+        // Every sky image was read (so put in its final state) by this frame's shading.
+        state.environment_images_written = true;
+        state.probe_images_written = true;
     }
 
     state.statistics.frame = frame;
@@ -1508,6 +2253,42 @@ auto
 Renderer::dfg_table_ready() const noexcept -> bool
 {
     return m_state->dfg_ready;
+}
+
+auto
+Renderer::transmittance_table() const noexcept -> const Image&
+{
+    return *m_state->transmittance_table;
+}
+
+auto
+Renderer::multiple_scattering_table() const noexcept -> const Image&
+{
+    return *m_state->multiple_scattering_table;
+}
+
+auto
+Renderer::environment_cube() const noexcept -> const Image&
+{
+    return *m_state->environment_cube;
+}
+
+auto
+Renderer::specular_cube() const noexcept -> const Image&
+{
+    return *m_state->specular_cube;
+}
+
+auto
+Renderer::irradiance_buffer() const noexcept -> const Buffer&
+{
+    return *m_state->irradiance_buffer;
+}
+
+auto
+Renderer::reflection_probe_cubes() const noexcept -> const Image&
+{
+    return *m_state->probe_cubes;
 }
 
 auto

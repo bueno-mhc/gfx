@@ -178,7 +178,8 @@ refused (CONFLICTING_ACCESS): the application imports it where it is used, or CO
 
 **A10. Caching.** A 64-bit topology key hashes the declarations: kinds, flags, accesses (resource index, version, state,
 subresources), resource descriptions, imported resources' descriptions and states (not their handles), the options. An unchanged key
-reuses the plan: physical transients, views, barriers, batches. Imported handles are bound per frame.
+reuses the plan: physical transients, views, barriers, batches. Imported handles are bound per frame. (R6: the last few plans are
+kept, least recently used replaced, each frame in flight holding each plan's transients in shared heaps — §E R6.)
 
 **A11. Execution.** Each batch's passes are cut into recording chunks recorded by jobs of an optional `JobScheduler` (inline
 otherwise); chunk slot *i* of a queue always records into command pool *i* of the frame in flight's set: no pool is shared by two
@@ -923,3 +924,147 @@ tool `gfx_renderer_shader_records` writes `records.glsl`; `renderer/tools/` is n
 `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0` timing out under the full load, as in R3 and R4.
 Release full run: 2481 passed, the same fence timeout. Both pass alone afterwards (the fence test 51.9 s on the Intel GPU, 46.9 s on
 the RTX 5060).
+
+### R6 — the sky, image-based lighting, reflection probes (2026-12-25)
+
+**Built.**
+
+- *Atmosphere (A27).* `gfx.renderer:atmosphere`: `AtmosphereDescription` (Hillaire 2020's parameters, Earth's by default: Rayleigh,
+  Mie scattering and absorption, their scale heights, the Mie phase's g, an ozone layer, the ground's albedo; coefficients per km)
+  and `sun_direction(latitude, day of year, solar hour)` (Spencer's declination, the hour angle; y up, x east, z south) for time of
+  day. The CPU reference, operation by operation as `gfx/renderer/atmosphere.glsl`: the medium at an altitude, distances to the
+  spheres, Bruneton's transmittance parameterization, Hillaire's multiple-scattering transfer Ψ (64 directions, the ground lit by the
+  sun), Rayleigh and Cornette–Shanks phases, scattered light along a ray in midpoint steps with Hillaire's energy-conserving segment
+  integration, the sky-view table's nonlinear parameterization (rows crowded at the horizon), the aerial perspective's quadratic
+  slices, the environment's radiance (the air's light; below the horizon the ground lit by the sun through the air above it, dimmed
+  by the air between). Units: km and per km; the planet's center lies `bottom_radius` below the world's origin (y = 0 is sea level);
+  the camera is kept 1 m above the ground (`RENDERER_PLANET_RADIUS_OFFSET`).
+- *Tables.* Renderer-owned, RGBA16F, entry i at unit coordinate i/(n − 1), read bilinearly by hand: transmittance 256 × 64 (40
+  steps) and multiple scattering 32 × 32, computed again only when the atmosphere's physical parameters change; per view a sky-view
+  table 192 × 108 (32 steps; the camera's frame: up +y, the sun in the x-y plane) and an aerial perspective volume 32 × 32 × 32 to
+  32 km (slice k at depth 32 km · ((k + 1)/32)²; each column marched once, two steps between slices; rgb the air's light per unit
+  of sun illuminance, a the mean transmittance; the lookup fades to nothing at depth 0). `renderer_atmosphere.comp`, five modes.
+- *Sky (`SkyDescription`, `Scene::set_sky`).* Off by default (the R5 ambient and background stay). Physical or constant (a uniform
+  environment radiance); the sun is a scene's directional light (its intensity = illuminance **above** the atmosphere, its angular
+  radius the disk's); sun disk, aerial perspective and an environment intensity can be switched. The sun's light reaching a surface
+  is dimmed by the transmittance from the surface to the sun (0 behind the planet); the background is the sky-view table × the sun's
+  illuminance plus the disk (its illuminance over its solid angle, dimmed); aerial perspective is laid over STANDARD and UNLIT pixels
+  of every user view: color × transmittance + air light × sun illuminance.
+- *Image-based lighting.* The environment around the first user view's camera is captured into a cube (64², seven levels, RGBA16F,
+  six layers of a 2D array: `environment_radiance` per texel × the sun's illuminance), its levels made by 2 × 2 averaging (one pass
+  per level), prefiltered for GGX into a specular cube (six levels, roughness level/5, 128 Hammersley samples each read at the source
+  level matching its solid angle, Karis's split sum; level 0, roughness 0, a copy of the source) and projected on nine spherical harmonics (level 2, one workgroup of 256,
+  reductions in shared memory, the cosine lobe's factors π, 2π/3, π/4 folded in); all again only when the atmosphere record or the
+  camera's planet position changes. Shading with a sky: diffuse = SH irradiance/π × diffuse color × occlusion; specular = the
+  reflected environment × the specular albedo (the DFG split sum) × Lagarde's specular occlusion; both × environment intensity.
+  `gfx.renderer:environment` is the CPU reference (cube directions and texel solid angles with Vulkan's face conventions, the cube's
+  bilinear reads, averaging, the prefilter, the harmonics).
+- *Reflection probes (`ReflectionProbeDescription`, `add/update/recapture/remove_reflection_probe`).* A probe is captured by six
+  internal views of the renderer (90°, 128², frustum culling, near 5 cm; slots after the user views, `GPU_VIEW_CAPTURE`: no aerial
+  perspective, no probes, one sky-view table shared by the six faces), one probe per frame (the oldest request first), only while the sky is on and a user view exists; the six
+  colors are stored mirrored into a cube array (a camera's picture is the mirror of a cube face), averaged into eight levels and
+  prefiltered into six. Shading blends the captured probes in slot order, each taking its influence-box weight (rising over
+  `blend_distance`) of what is left, the sky the rest; each probe is read toward where the reflected ray leaves its parallax box.
+  Probes light reflections only (the diffuse light stays the sky's harmonics).
+- *Debug views* added: AERIAL_PERSPECTIVE (the air's light × exposure), IRRADIANCE, REFLECTIONS (× exposure), REFLECTION_PROBES (each
+  probe's color by weight). Records: `GpuAtmosphere` (64 words), `GpuReflectionProbe` (32 words), GpuView's `planet_camera` and
+  `reflection_probes`, generated into `records.glsl` with 29 more constants. Accessors: `transmittance_table()`,
+  `multiple_scattering_table()`, `environment_cube()`, `specular_cube()`, `irradiance_buffer()`, `reflection_probe_cubes()`;
+  `ViewOutputs::sky_view`/`aerial_perspective`; statistics of tables, environment and probe captures.
+
+**The render graph keeps several plans** (A10 extended). The renderer's frames change topology whenever a probe is captured or the
+environment captured again (a sun moving, a camera moving); with one cached plan, each change compiled again and — worse — rebuilt
+the frame slots' transients (new heaps and images), and frames that alternate (a probe every few frames) did both every frame (the
+renderer's sky allocation test: 1550 allocations a frame). Now `RenderGraphDescription::cached_plans` (`DEFAULT_GRAPH_CACHED_PLANS`
+4, at least 1): compiled plans are kept by topology key, the least recently used replaced, and switching to a cached one swaps
+vectors (nothing allocated; `RenderGraphStatistics::plan_switches`); a compilation that fails leaves the cache and the frame's plan
+as they were. Each frame slot keeps one set of transients per cached plan, all placed in the slot's heaps — a plan's j-th heap of a
+class (images or buffers, memory types) is the slot's j-th heap of that class, made or remade as large as the largest plan needs —
+so memory is the largest plan's, not the sum; a set placed in a heap that was remade larger is made again when its plan comes back
+(heap generations). Images of different plans in one heap never meet in time (one plan per frame; a frame's first access of a
+transient starts from UNDEFINED).
+
+**Found and fixed: the resolve's barycentrics divided by each corner's clip w** (R4). A triangle with a corner on the camera's
+plane (w = 0) — a mesh vertex on a line through the camera, exactly what the axis-aligned probe captures meet on a floor grid —
+gave ∞, then NaN normals. Without a sky nothing showed it (`max(NaN, x)` returns x in the shading), with the sky's irradiance it was
+NaN. The barycentrics are now Olano and Greer's homogeneous form: each corner's weight is the pixel's homogeneous point dotted with
+the cross product of the two other corners' (x, y, w), normalized by their sum — perspective-correct, no division by a corner's w.
+Test `Gpu/SkyGpuTest.TrianglesWithCornersOnTheCamerasPlaneResolve`.
+
+**Found and fixed: the orthographic flag** was overwritten by the history flag in the view's constants (`flags =` instead of
+`|=`); orthographic views shaded with perspective view vectors.
+
+**Found: a GCC module defect.** A `std::optional<std::uint32_t>` member in `RendererStatistics` (partition `gfx.renderer:views`) made
+the partition's module file unreadable for importers ("failed to read compiled module cluster 6: Bad file data"), as §6 defects 10,
+13 and 16 do; it is now a `bool` and an index. Not minimized.
+
+**Deviations.**
+1. *No render-graph cube views.* The graph's views are 2D arrays; cubes are six layers of a 2D array read by hand
+   (`environment.glsl`: face and coordinates from the direction, bilinear within a face, clamped at its edges, linear between
+   levels) — no seamless filtering across faces; the prefilter's sample spread hides the seams at rough levels.
+2. *One environment, the first user view's.* Every view shades with the environment captured around the first view's camera.
+3. *Probes light reflections only, are captured only with the sky on, and one per frame.*
+4. *The ground below the horizon is the planet's surface lit by the sun alone* (no sky light on it), in the background and the
+   environment alike; a scene usually covers it.
+5. *Probe parallax by boxes only* (no spheres), and no probe depth: what a probe saw from its center is reprojected on its box.
+6. *Volumetric fog and clouds* (A27) are not built: R12 (volumetrics).
+
+**Tests.**
+- `gfx_renderer_tests` + 11 (`sky_test.cpp`): `SkyTest` — the sun rises in the east and culminates over the equator at the
+  equinox, a vertical column transmits what its optical depth's closed form says, the tables' parameterizations round trip, the sky
+  is blue at noon and red at sunset, the air between the camera and a surface grows with distance; `EnvironmentTest` — cube
+  directions and solid angles cover the sphere (4π), a uniform environment prefilters and irradiates to its closed forms, a sky over
+  a ground irradiates as the clamped cosine says (π up, 0 down, π/2 sideways), smooth reflections see the environment and rough ones
+  its average; `SkySceneTest` — the sky and its sun are checked, probes are queued for capture and recorded relative to the origin.
+- `gfx_renderer_gpu_tests` + 8 × 2 GPUs (`sky_gpu_test.cpp`, synchronization validation on): the atmosphere's tables and a view's
+  sky-view table and aerial perspective against the CPU (largest relative differences: transmittance 1.4e-3, multiple scattering
+  1.5e-3, sky view 3.1e-3, aerial perspective light 9.5e-3 and transmittance 6.8e-4 absolute) and kept while nothing changes; the
+  environment's seven levels, six prefiltered levels and harmonics against the CPU run on the GPU's own level 0 (largest relative
+  differences 1.6e-3, 8.5e-4, 1.0e-3, 2.4e-7); a white furnace under a constant environment (28 196 pixels, largest difference from
+  1: 4.9e-4); reflection probes captured from six views (every judged texel of the cube, 52 792, shows what the ray from the probe
+  meets in the room) and read with parallax (5580 floor pixels reflect the wall the ray meets, every one reflects the sky without
+  parallax); triangles with corners on the camera's plane; a day's pictures (sunrise, noon, sunset, from 10 km) and the environment's
+  debug views against references (Intel against the RTX 5060's references: 99th percentile ΔE ≤ 0.33, SSIM ≥ 0.9998); the sky's
+  passes measured. `EveryDebugViewMatchesItsReferencePicture` covers the four new views (black without a sky).
+- `gfx_renderer_allocation_tests` + 1 × 2: steady frames under a sky whose sun moves every frame, a probe captured every fourth frame.
+- Mutations (scratchpad `r6_mutate.py`, 16, each built and run against the tests named): barycentrics divided by the corners' w,
+  transmittance in half the steps, multiple scattering left out, the sky view without the ground, levels from one texel, the
+  prefilter's roughness a level off, irradiance band 1 weighed as band 2, probe faces stored unmirrored, parallax ignored, aerial
+  perspective not applied, the sun not dimmed by the air, plans never taken from the cache, one transient set per frame slot, sets
+  kept in heaps remade larger, heaps not shared between plans, a failed compilation losing the frame's plan. The first run caught 13;
+  the three others led to stronger tests: the probe room's walls are now two-colored (a mirrored face swaps a wall's halves, which
+  single-colored walls hid), a picture of the far ground from 300 m (`sky_haze`, a dark ground: a bright one hid the air's light
+  within the pictures' tolerance) and the cache test checking the plan after a refused frame. All 16 are caught.
+
+**Measurements** (`Gpu/SkyGpuTest.TheSkysPassesAreMeasured`, Release, validation off; the test scene at 1920 × 1080 under a sky whose
+sun moves every frame — so the environment is captured, averaged, prefiltered and projected every frame — and a probe captured every
+frame, the worst case). GPU times per frame (Intel UHD / RTX 5060): the six capture faces 2.27 / 0.40 ms (light clusters 0.73 / 0.16,
+shading 0.38 / 0.08, the shared sky view 0.35 / 0.03), the probe's prefilter 2.21 / 0.15 ms; the environment's capture 0.38 / 0.04,
+prefilter 0.62 / 0.06, harmonics 0.06 / 0.02 ms; per view: sky view 0.34 / 0.03, aerial perspective 0.07 / 0.02 ms; the whole frame
+18.7 / 1.76 ms. A sun standing still and no capture leave only the view's sky view and aerial perspective. Three optimizations came
+from the first measurement: the prefiltered level 0 (roughness 0, three quarters of a cube's texels) copies the source instead of
+taking 128 samples that fall within the texel (probe prefilter 8.50 → 2.21 ms, environment 2.19 → 0.62 ms on the Intel GPU; the CPU
+reference does the same); the six faces of a probe share one sky-view table (it depends on the place and the sun, not on the view's
+direction: 2.03 → 0.35 ms); the aerial perspective's columns are marched once, slice after slice, two steps between slices, where each
+slice had been integrated from the camera in 2(k + 1) steps (0.96 → 0.07 ms, 0.28 → 0.02 ms; the CPU reference marches the same way
+and agrees with 256-step integrations within 0.2 %). *Found while measuring*: the measurement first read no picture, so the graph culled
+the view's shading, sky and output — a test of the renderer's passes must use its output. *The shading's cost* (a temporary experiment,
+the same scene): no sky 3.78 / 0.28 ms, the sky's environment lighting and background + 2.2 / 0.18 ms, a probe + 0.4 / 0.04 ms, aerial
+perspective + 0.17 / 0.01 ms. The environment lookups are manual trilinear reads of cube faces (eight fetches and the face's
+coordinates), and the harmonics and the probes' records are read per pixel; hardware-filtered lookups (a sampler over the 2D arrays,
+at the cost of the 8-bit filter weights the CPU comparisons would have to allow) are left to R14's performance work.
+- `gfx_render_graph_tests` + 1: plans cached by topology (switching, the least recently used replaced with two kept, every change
+  compiled with one kept, a refused frame leaving the cache as it was, `cached_plans` 0 refused). `gfx_render_graph_gpu_tests` + 1 ×
+  2: frames alternating between three topologies twice — each compiled once, no slot build in the second round, transient memory
+  twice the largest plan's heaps, every frame's read-back right. `gfx_render_graph_allocation_tests` + 1 × 2: alternating frames
+  allocate nothing after the warm-up. `ResizesAndRenderScales…` now expects the first reference extent's return to take its cached
+  plan (2 compilations, 4 slot builds, 1 plan switch, where a single cached plan compiled 3 and built 6). The render graph benchmark's
+  cold compilations alternate two topologies: with several plans kept they became cache hits (`RenderGraphBenchmark.Smoke` failed in
+  the full runs), so they run on a graph keeping one plan, and a third measurement times switching between two cached plans (Release:
+  0.031 ms RTX 5060, 0.033 ms Intel, under the 0.05 ms target; PERFORMANCE.md §14). `gfx_render_graph_allocation_tests`'s replaced
+  `operator new` is now `[[gnu::noinline]]` too (GCC -O3 saw malloc and the deleting operator together: -Wmismatched-new-delete).
+
+**Test counts.** 2516 tests (34 new: renderer CPU 11, renderer GPU 8 × 2, renderer allocation 1 × 2, render graph CPU 1, GPU 1 × 2,
+allocation 1 × 2). Full runs, Debug and Release: 2514 passed in each; the two failures were the render graph benchmark (fixed as
+above; passes in both builds) and `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`, which has timed out
+under the full load in every run since R3 and passes alone (50 s Debug, 48 s Release).

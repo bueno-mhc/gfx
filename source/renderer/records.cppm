@@ -162,7 +162,9 @@ struct GpuView
     float cluster_far = 0.0F;                         ///< View depth where the last cluster slice ends.
     std::uint32_t tile_columns = 0;                   ///< Classification tiles across (RENDERER_IMAGE_WORKGROUP pixels each).
     std::uint32_t tile_rows = 0;                      ///< Classification tiles down.
-    std::array<std::uint32_t, 28> reserved{};         ///< Unused (0).
+    std::array<float, 3> planet_camera{};             ///< The camera's position from the planet's center, in kilometers (the sky).
+    std::uint32_t reflection_probes = 0;              ///< Reflection probe slots the shading considers (0: none, capture views).
+    std::array<std::uint32_t, 24> reserved{};         ///< Unused (0).
 };
 
 /// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
@@ -184,7 +186,53 @@ struct GpuLight
     std::array<std::uint32_t, 3> reserved1{}; ///< Unused (0).
 };
 
+/// @brief The sky's record (RENDERER_ATMOSPHERE_WORDS words, after the views' constants): the atmosphere in kilometers and per
+///        kilometer (AtmosphereDescription), the sun, and what the sky shows.
+struct GpuAtmosphere
+{
+    float bottom_radius = 0.0F;                       ///< The planet's radius (km).
+    float top_radius = 0.0F;                          ///< Where the atmosphere ends (km).
+    float rayleigh_scale_height = 0.0F;               ///< Rayleigh density falls by e every this many km.
+    float mie_scale_height = 0.0F;                    ///< Mie density falls by e every this many km.
+    std::array<float, 3> rayleigh_scattering{};       ///< At the ground (/km).
+    float mie_anisotropy = 0.0F;                      ///< The Mie phase function's g.
+    std::array<float, 3> mie_scattering{};            ///< At the ground (/km).
+    float ozone_center = 0.0F;                        ///< Altitude of the ozone layer's peak (km).
+    std::array<float, 3> mie_absorption{};            ///< At the ground (/km).
+    float ozone_half_width = 0.0F;                    ///< The ozone layer's density falls to 0 this far from its peak (km).
+    std::array<float, 3> ozone_absorption{};          ///< At the layer's peak (/km).
+    float multiple_scattering_factor = 0.0F;          ///< Scales the multiple-scattering term.
+    std::array<float, 3> ground_albedo{};             ///< The ground's diffuse albedo.
+    std::uint32_t sun_light = NO_LIGHT;               ///< Slot of the directional light that is the sun (NO_LIGHT: none).
+    std::array<float, 3> sun_direction{0.0F, 1.0F, 0.0F}; ///< Unit direction toward the sun.
+    float sun_angular_radius = 0.0F;                  ///< The sun disk's angular radius (radians).
+    std::array<float, 3> sun_illuminance{};           ///< The sun's color × illuminance above the atmosphere (lux).
+    std::uint32_t flags = 0;                          ///< GPU_SKY_* bits.
+    std::array<float, 3> constant_environment{};      ///< The environment's radiance without GPU_SKY_ATMOSPHERE (linear).
+    float environment_intensity = 1.0F;               ///< Scales the environment lighting (diffuse and specular).
+    std::array<std::uint32_t, 28> reserved{};         ///< Unused (0).
+};
+
+/// @brief A reflection probe's record (RENDERER_REFLECTION_PROBE_WORDS words), relative to the frame's origin: where it was
+///        captured, the box it lights (fading over its blend distance) and the box its captured surroundings are projected on.
+struct GpuReflectionProbe
+{
+    std::array<float, 3> position{};          ///< The capture point.
+    std::uint32_t layer = 0;                  ///< Its cube in the probes' array (first of six layers: 6 × layer).
+    std::array<float, 3> influence_minimum{}; ///< The box it lights: smallest corner.
+    float blend_distance = 0.0F;              ///< Its weight rises from 0 at the box's faces to 1 this far inside.
+    std::array<float, 3> influence_maximum{}; ///< The box it lights: largest corner.
+    float intensity = 1.0F;                   ///< Scales its radiance.
+    std::array<float, 3> parallax_minimum{};  ///< The box reflected rays are intersected with: smallest corner.
+    std::uint32_t flags = 0;                  ///< GPU_PROBE_* bits.
+    std::array<float, 3> parallax_maximum{};  ///< The parallax box's largest corner.
+    std::uint32_t reserved0 = 0;              ///< Unused (0).
+    std::array<std::uint32_t, 12> reserved{}; ///< Unused (0).
+};
+
 static_assert(sizeof(GpuVertex) == RENDERER_VERTEX_WORDS * 4);
+static_assert(sizeof(GpuAtmosphere) == RENDERER_ATMOSPHERE_WORDS * 4);
+static_assert(sizeof(GpuReflectionProbe) == RENDERER_REFLECTION_PROBE_WORDS * 4);
 static_assert(sizeof(GpuMesh) == RENDERER_MESH_WORDS * 4);
 static_assert(sizeof(GpuTextureSlot) == RENDERER_TEXTURE_SLOT_WORDS * 4);
 static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
@@ -295,6 +343,43 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "cluster_far", .type = GpuFieldType::FLOAT, .offset = 388, .description = "last slice's far depth"},
     GpuRecordField{.name = "tile_columns", .offset = 392, .description = "classification tiles across"},
     GpuRecordField{.name = "tile_rows", .offset = 396, .description = "classification tiles down"},
+    GpuRecordField{.name = "planet_camera", .type = GpuFieldType::FLOAT_3, .offset = 400, .description = "camera from the planet's center (km)"},
+    GpuRecordField{.name = "reflection_probes", .offset = 412, .description = "reflection probe slots in use"},
+};
+
+inline constexpr std::array ATMOSPHERE_FIELDS{
+    GpuRecordField{.name = "bottom_radius", .type = GpuFieldType::FLOAT, .offset = 0, .description = "planet radius (km)"},
+    GpuRecordField{.name = "top_radius", .type = GpuFieldType::FLOAT, .offset = 4, .description = "atmosphere's top (km)"},
+    GpuRecordField{.name = "rayleigh_scale_height", .type = GpuFieldType::FLOAT, .offset = 8, .description = "Rayleigh scale height (km)"},
+    GpuRecordField{.name = "mie_scale_height", .type = GpuFieldType::FLOAT, .offset = 12, .description = "Mie scale height (km)"},
+    GpuRecordField{.name = "rayleigh_scattering", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "Rayleigh scattering (/km)"},
+    GpuRecordField{.name = "mie_anisotropy", .type = GpuFieldType::FLOAT, .offset = 28, .description = "Mie phase g"},
+    GpuRecordField{.name = "mie_scattering", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "Mie scattering (/km)"},
+    GpuRecordField{.name = "ozone_center", .type = GpuFieldType::FLOAT, .offset = 44, .description = "ozone peak altitude (km)"},
+    GpuRecordField{.name = "mie_absorption", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "Mie absorption (/km)"},
+    GpuRecordField{.name = "ozone_half_width", .type = GpuFieldType::FLOAT, .offset = 60, .description = "ozone layer half width (km)"},
+    GpuRecordField{.name = "ozone_absorption", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "ozone absorption (/km)"},
+    GpuRecordField{.name = "multiple_scattering_factor", .type = GpuFieldType::FLOAT, .offset = 76, .description = "multiple-scattering scale"},
+    GpuRecordField{.name = "ground_albedo", .type = GpuFieldType::FLOAT_3, .offset = 80, .description = "ground albedo"},
+    GpuRecordField{.name = "sun_light", .offset = 92, .description = "the sun's light slot (NO_LIGHT: none)"},
+    GpuRecordField{.name = "sun_direction", .type = GpuFieldType::FLOAT_3, .offset = 96, .description = "toward the sun"},
+    GpuRecordField{.name = "sun_angular_radius", .type = GpuFieldType::FLOAT, .offset = 108, .description = "sun disk radius (radians)"},
+    GpuRecordField{.name = "sun_illuminance", .type = GpuFieldType::FLOAT_3, .offset = 112, .description = "sun color × lux above the air"},
+    GpuRecordField{.name = "flags", .offset = 124, .description = "GPU_SKY_* bits"},
+    GpuRecordField{.name = "constant_environment", .type = GpuFieldType::FLOAT_3, .offset = 128, .description = "constant environment radiance"},
+    GpuRecordField{.name = "environment_intensity", .type = GpuFieldType::FLOAT, .offset = 140, .description = "environment lighting scale"},
+};
+
+inline constexpr std::array REFLECTION_PROBE_FIELDS{
+    GpuRecordField{.name = "position", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "capture point"},
+    GpuRecordField{.name = "layer", .offset = 12, .description = "cube in the probes' array"},
+    GpuRecordField{.name = "influence_minimum", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "lit box's smallest corner"},
+    GpuRecordField{.name = "blend_distance", .type = GpuFieldType::FLOAT, .offset = 28, .description = "weight's fade distance"},
+    GpuRecordField{.name = "influence_maximum", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "lit box's largest corner"},
+    GpuRecordField{.name = "intensity", .type = GpuFieldType::FLOAT, .offset = 44, .description = "radiance scale"},
+    GpuRecordField{.name = "parallax_minimum", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "parallax box's smallest corner"},
+    GpuRecordField{.name = "flags", .offset = 60, .description = "GPU_PROBE_* bits"},
+    GpuRecordField{.name = "parallax_maximum", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "parallax box's largest corner"},
 };
 
 inline constexpr std::array LIGHT_FIELDS{
@@ -321,9 +406,13 @@ inline constexpr GpuRecordLayout MATERIAL{.name = "renderer_material", .bytes = 
 inline constexpr GpuRecordLayout INSTANCE{.name = "renderer_instance", .bytes = sizeof(GpuInstance), .fields = INSTANCE_FIELDS, .description = "An instance's record"};
 inline constexpr GpuRecordLayout VIEW{.name = "renderer_view", .bytes = sizeof(GpuView), .fields = VIEW_FIELDS, .description = "A view's constants"};
 inline constexpr GpuRecordLayout LIGHT{.name = "renderer_light", .bytes = sizeof(GpuLight), .fields = LIGHT_FIELDS, .description = "A light's record"};
+inline constexpr GpuRecordLayout ATMOSPHERE{.name = "renderer_atmosphere", .bytes = sizeof(GpuAtmosphere), .fields = ATMOSPHERE_FIELDS,
+                                            .description = "The sky's record (after the views' constants)"};
+inline constexpr GpuRecordLayout REFLECTION_PROBE{.name = "renderer_reflection_probe", .bytes = sizeof(GpuReflectionProbe), .fields = REFLECTION_PROBE_FIELDS,
+                                                  .description = "A reflection probe's record"};
 
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT};
+inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
 struct MemberOffset
@@ -404,7 +493,37 @@ static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offseto
                                        MemberOffset{"culling", offsetof(GpuView, culling)}, MemberOffset{"instance_slots", offsetof(GpuView, instance_slots)},
                                        MemberOffset{"light_slots", offsetof(GpuView, light_slots)}, MemberOffset{"cluster_near", offsetof(GpuView, cluster_near)},
                                        MemberOffset{"cluster_far", offsetof(GpuView, cluster_far)}, MemberOffset{"tile_columns", offsetof(GpuView, tile_columns)},
-                                       MemberOffset{"tile_rows", offsetof(GpuView, tile_rows)}}));
+                                       MemberOffset{"tile_rows", offsetof(GpuView, tile_rows)}, MemberOffset{"planet_camera", offsetof(GpuView, planet_camera)},
+                                       MemberOffset{"reflection_probes", offsetof(GpuView, reflection_probes)}}));
+static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offsetof(GpuAtmosphere, bottom_radius)},
+                                             MemberOffset{"top_radius", offsetof(GpuAtmosphere, top_radius)},
+                                             MemberOffset{"rayleigh_scale_height", offsetof(GpuAtmosphere, rayleigh_scale_height)},
+                                             MemberOffset{"mie_scale_height", offsetof(GpuAtmosphere, mie_scale_height)},
+                                             MemberOffset{"rayleigh_scattering", offsetof(GpuAtmosphere, rayleigh_scattering)},
+                                             MemberOffset{"mie_anisotropy", offsetof(GpuAtmosphere, mie_anisotropy)},
+                                             MemberOffset{"mie_scattering", offsetof(GpuAtmosphere, mie_scattering)},
+                                             MemberOffset{"ozone_center", offsetof(GpuAtmosphere, ozone_center)},
+                                             MemberOffset{"mie_absorption", offsetof(GpuAtmosphere, mie_absorption)},
+                                             MemberOffset{"ozone_half_width", offsetof(GpuAtmosphere, ozone_half_width)},
+                                             MemberOffset{"ozone_absorption", offsetof(GpuAtmosphere, ozone_absorption)},
+                                             MemberOffset{"multiple_scattering_factor", offsetof(GpuAtmosphere, multiple_scattering_factor)},
+                                             MemberOffset{"ground_albedo", offsetof(GpuAtmosphere, ground_albedo)},
+                                             MemberOffset{"sun_light", offsetof(GpuAtmosphere, sun_light)},
+                                             MemberOffset{"sun_direction", offsetof(GpuAtmosphere, sun_direction)},
+                                             MemberOffset{"sun_angular_radius", offsetof(GpuAtmosphere, sun_angular_radius)},
+                                             MemberOffset{"sun_illuminance", offsetof(GpuAtmosphere, sun_illuminance)},
+                                             MemberOffset{"flags", offsetof(GpuAtmosphere, flags)},
+                                             MemberOffset{"constant_environment", offsetof(GpuAtmosphere, constant_environment)},
+                                             MemberOffset{"environment_intensity", offsetof(GpuAtmosphere, environment_intensity)}}));
+static_assert(mirrors(REFLECTION_PROBE, std::array{MemberOffset{"position", offsetof(GpuReflectionProbe, position)},
+                                                   MemberOffset{"layer", offsetof(GpuReflectionProbe, layer)},
+                                                   MemberOffset{"influence_minimum", offsetof(GpuReflectionProbe, influence_minimum)},
+                                                   MemberOffset{"blend_distance", offsetof(GpuReflectionProbe, blend_distance)},
+                                                   MemberOffset{"influence_maximum", offsetof(GpuReflectionProbe, influence_maximum)},
+                                                   MemberOffset{"intensity", offsetof(GpuReflectionProbe, intensity)},
+                                                   MemberOffset{"parallax_minimum", offsetof(GpuReflectionProbe, parallax_minimum)},
+                                                   MemberOffset{"flags", offsetof(GpuReflectionProbe, flags)},
+                                                   MemberOffset{"parallax_maximum", offsetof(GpuReflectionProbe, parallax_maximum)}}));
 static_assert(mirrors(LIGHT, std::array{MemberOffset{"position", offsetof(GpuLight, position)}, MemberOffset{"range", offsetof(GpuLight, range)},
                                         MemberOffset{"direction", offsetof(GpuLight, direction)}, MemberOffset{"kind", offsetof(GpuLight, kind)},
                                         MemberOffset{"intensity", offsetof(GpuLight, intensity)}, MemberOffset{"radius", offsetof(GpuLight, radius)},

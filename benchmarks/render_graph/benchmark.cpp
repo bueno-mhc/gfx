@@ -1,10 +1,13 @@
 // The render graph's compile times (docs/render-design.md, R2): a frame of 200 passes like a renderer's (shadow cascades, a
 // G-buffer, decals, light culling on the asynchronous compute queue, lighting, a bloom chain of mip levels, a long post chain,
 // temporal history, uploads on the transfer queue) declared on the machine's GPU (Vulkan) and compiled:
-//   cold:   every frame changes the topology (two variants in turn), so every frame compiles a plan;
-//   cached: the same topology every frame, so compile() finds the plan it made.
+//   cold:      every frame changes the topology (two variants in turn) on a graph keeping one plan (cached_plans 1), so every
+//              frame compiles a plan;
+//   cached:    the same topology every frame, so compile() finds the plan it made;
+//   switching: the two variants in turn on a graph keeping several plans (the default), so compile() swaps in the other's.
 // Prints the median and slowest of each (and of declaring the frame). With --check-targets, exits 1 when the median cold
-// compile is 1 ms or more or the median cached one 0.05 ms or more (docs/PERFORMANCE.md; judged in optimized builds only).
+// compile is 1 ms or more or the median cached or switching one 0.05 ms or more (docs/PERFORMANCE.md; judged in optimized builds
+// only).
 //
 // gfx_render_graph_benchmark [--frames 200] [--passes 200] [--check-targets] [--device N] [--only-when-asked]
 // Exit 77: no Vulkan device, or --only-when-asked without GFX_RUN_BENCHMARKS=1 in the environment.
@@ -317,52 +320,75 @@ run(const Options& options) -> int
         QueueRequest{.type = QueueType::TRANSFER, .count = 1, .priority = 1.0F},
     };
     std::unique_ptr<Device> device = physical.create_device({.queues = QUEUES, .debug_name = "benchmark device"});
-    RenderGraph graph{*device, {.debug_name = "benchmark graph"}};
-    graph.set_reference_extent({.width = 2560, .height = 1440, .depth = 1});
-
+    enum class Measured : std::uint8_t
+    {
+        COLD,
+        CACHED,
+        SWITCHING,
+    };
     std::vector<double> declare_times;
     std::vector<double> cold_times;
     std::vector<double> cached_times;
-    std::uint64_t frame = 0;
+    std::vector<double> switching_times;
     std::uint32_t compiled_passes = 0;
     std::uint32_t barriers = 0;
-    for (const bool cold : {true, false})
+    for (const Measured measured : {Measured::COLD, Measured::CACHED, Measured::SWITCHING})
     {
-        for (std::uint32_t index = 0; index < options.frames + 2; ++index)
+        // Each measurement on its own graph: one plan kept for the cold compilations (every change compiles), several otherwise.
+        RenderGraph graph{*device, {.cached_plans = measured == Measured::COLD ? 1U : DEFAULT_GRAPH_CACHED_PLANS, .debug_name = "benchmark graph"}};
+        graph.set_reference_extent({.width = 2560, .height = 1440, .depth = 1});
+        const bool alternating = measured != Measured::CACHED;
+        std::uint64_t frame = 0;
+        for (std::uint32_t index = 0; index < options.frames + 4; ++index)
         {
             graph.begin_frame(++frame);
             const auto start = std::chrono::steady_clock::now();
-            declare_frame(graph, options.passes, cold && index % 2 == 1);
+            declare_frame(graph, options.passes, alternating && index % 2 == 1);
             const auto declared = std::chrono::steady_clock::now();
             const std::uint64_t compilations = graph.statistics().compilations;
             (void)graph.compile();
             const auto compiled = std::chrono::steady_clock::now();
-            if (index < 2)
+            if (index < 4)
             {
-                continue; // the first frames make the history (a plan without its previous version, then with it)
+                continue; // the first frames make the history and, switching, each variant's plan with its previous version
             }
-            declare_times.push_back(std::chrono::duration<double, std::milli>(declared - start).count());
             const double milliseconds = std::chrono::duration<double, std::milli>(compiled - declared).count();
             const bool compiled_now = graph.statistics().compilations != compilations;
-            if (compiled_now != cold)
+            const bool expected = measured == Measured::COLD;
+            if (compiled_now != expected)
             {
-                std::println(std::cerr, "frame {}: the plan was {} (expected {})", frame, compiled_now ? "compiled" : "cached", cold ? "a compilation" : "the cached plan");
+                std::println(std::cerr, "frame {}: the plan was {} (expected {})", frame, compiled_now ? "compiled" : "cached", expected ? "a compilation" : "a cached plan");
                 return 1;
             }
-            (cold ? cold_times : cached_times).push_back(milliseconds);
-            compiled_passes = graph.statistics().declared_passes - graph.statistics().culled_passes;
-            barriers = graph.statistics().barriers;
+            switch (measured)
+            {
+                case Measured::COLD:
+                    declare_times.push_back(std::chrono::duration<double, std::milli>(declared - start).count());
+                    cold_times.push_back(milliseconds);
+                    compiled_passes = graph.statistics().declared_passes - graph.statistics().culled_passes;
+                    barriers = graph.statistics().barriers;
+                    break;
+                case Measured::CACHED:
+                    cached_times.push_back(milliseconds);
+                    break;
+                case Measured::SWITCHING:
+                    switching_times.push_back(milliseconds);
+                    break;
+            }
         }
     }
 
     const Summary declare = summarize(declare_times);
     const Summary cold = summarize(cold_times);
     const Summary cached = summarize(cached_times);
+    const Summary switching = summarize(switching_times);
     std::println("Render graph of {} passes ({} kept, {} barriers) on '{}', {} frames each:", options.passes, compiled_passes, barriers,
                  physical.properties().name, options.frames);
     std::println("  declaring the frame:  median {:.4f} ms, slowest {:.4f} ms", declare.median, declare.slowest);
     std::println("  compiling (cold):     median {:.4f} ms, slowest {:.4f} ms (target < {} ms)", cold.median, cold.slowest, COLD_TARGET_MILLISECONDS);
     std::println("  compiling (cached):   median {:.4f} ms, slowest {:.4f} ms (target < {} ms)", cached.median, cached.slowest,
+                 CACHED_TARGET_MILLISECONDS);
+    std::println("  compiling (switching): median {:.4f} ms, slowest {:.4f} ms (target < {} ms)", switching.median, switching.slowest,
                  CACHED_TARGET_MILLISECONDS);
     if (!options.check_targets)
     {
@@ -382,6 +408,11 @@ run(const Options& options) -> int
     if (cached.median >= CACHED_TARGET_MILLISECONDS)
     {
         std::println("MISSED: cached compile median {:.4f} ms >= {} ms", cached.median, CACHED_TARGET_MILLISECONDS);
+        met = false;
+    }
+    if (switching.median >= CACHED_TARGET_MILLISECONDS)
+    {
+        std::println("MISSED: switching compile median {:.4f} ms >= {} ms", switching.median, CACHED_TARGET_MILLISECONDS);
         met = false;
     }
     std::println("{}", met ? "Targets met." : "Targets missed.");

@@ -237,6 +237,15 @@ struct Scene::State
         std::uint32_t profile{NO_IES_PROFILE};
     };
 
+    struct ProbeSlot
+    {
+        std::uint32_t generation{0};
+        bool live{false};
+        bool captured{false};
+        bool queued{false};
+        ReflectionProbeDescription description{};
+    };
+
     struct ProfileSlot
     {
         std::uint32_t generation{0};
@@ -252,11 +261,14 @@ struct Scene::State
     std::vector<InstanceSlot> instances{};
     std::vector<LightSlot> lights{};
     std::vector<ProfileSlot> profiles{};
+    std::vector<ProbeSlot> probes{};
+    SkyDescription sky{};
     SlotPool mesh_slots;
     SlotPool material_slots;
     SlotPool instance_slots;
     SlotPool light_slots;
     SlotPool profile_slots;
+    SlotPool probe_slots;
     RangeAllocator vertex_ranges;
     RangeAllocator index_ranges;
     std::vector<std::uint32_t> dirty_meshes{};
@@ -265,12 +277,14 @@ struct Scene::State
     std::vector<std::uint32_t> dirty_lights{};
     std::vector<std::uint32_t> pending_meshes{}; // geometry not planned whole, in order of addition
     std::vector<std::uint32_t> pending_profiles{}; // tables not uploaded yet
+    std::vector<std::uint32_t> probe_captures{};   // probe slots waiting for their capture, oldest first (reserved: no allocation)
     std::vector<std::uint32_t> carried{};        // scratch: dirty entries kept for the next frame
     std::uint32_t live_meshes{0};
     std::uint32_t live_materials{0};
     std::uint32_t live_instances{0};
     std::uint32_t live_lights{0};
     std::uint32_t live_profiles{0};
+    std::uint32_t live_probes{0};
     std::uint32_t used_vertices{0};
     std::uint32_t used_indices{0};
 
@@ -281,6 +295,7 @@ struct Scene::State
         , instance_slots{scene.maximum_instances}
         , light_slots{scene.maximum_lights}
         , profile_slots{scene.maximum_ies_profiles}
+        , probe_slots{scene.maximum_reflection_probes}
         , vertex_ranges{scene.maximum_vertices}
         , index_ranges{scene.maximum_indices}
     {
@@ -289,12 +304,14 @@ struct Scene::State
         instances.resize(scene.maximum_instances);
         lights.resize(scene.maximum_lights);
         profiles.resize(scene.maximum_ies_profiles);
+        probes.resize(scene.maximum_reflection_probes);
         dirty_meshes.reserve(scene.maximum_meshes);
         dirty_materials.reserve(scene.maximum_materials);
         dirty_instances.reserve(scene.maximum_instances);
         dirty_lights.reserve(scene.maximum_lights);
         pending_meshes.reserve(scene.maximum_meshes);
         pending_profiles.reserve(scene.maximum_ies_profiles);
+        probe_captures.reserve(scene.maximum_reflection_probes);
         carried.reserve(std::max({scene.maximum_meshes, scene.maximum_materials, scene.maximum_instances, scene.maximum_lights}));
     }
 
@@ -438,18 +455,19 @@ struct Scene::State
 Scene::Scene(const SceneDescription& description)
 {
     if (description.maximum_instances == 0 || description.maximum_meshes == 0 || description.maximum_materials == 0 ||
-        description.maximum_vertices == 0 || description.maximum_indices == 0 || description.maximum_lights == 0 || description.maximum_ies_profiles == 0)
+        description.maximum_vertices == 0 || description.maximum_indices == 0 || description.maximum_lights == 0 || description.maximum_ies_profiles == 0 ||
+        description.maximum_reflection_probes == 0)
     {
         throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene", "a capacity of the scene description is 0",
                             "give every SceneDescription capacity a value of at least 1");
     }
     if (description.maximum_instances > MAXIMUM_HANDLE_INDEX + 1 || description.maximum_meshes > MAXIMUM_HANDLE_INDEX + 1 ||
         description.maximum_materials > MAXIMUM_HANDLE_INDEX + 1 || description.maximum_lights > MAXIMUM_HANDLE_INDEX + 1 ||
-        description.maximum_ies_profiles > MAXIMUM_HANDLE_INDEX + 1)
+        description.maximum_ies_profiles > MAXIMUM_HANDLE_INDEX + 1 || description.maximum_reflection_probes > MAXIMUM_HANDLE_INDEX + 1)
     {
         throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene",
                             std::format("a capacity exceeds the {} slots a handle can name", MAXIMUM_HANDLE_INDEX + 1),
-                            "lower maximum_instances, maximum_meshes, maximum_materials, maximum_lights or maximum_ies_profiles");
+                            "lower maximum_instances, maximum_meshes, maximum_materials, maximum_lights, maximum_ies_profiles or maximum_reflection_probes");
     }
     m_state = std::make_unique<State>(description);
 }
@@ -1027,6 +1045,84 @@ checked_light(const LightDescription& description,
     return light;
 }
 
+/// Every problem of @p sky (@p sun_problem: why its sun is refused, if it is), or nothing.
+[[nodiscard]] auto
+sky_problems(const SkyDescription& sky,
+             std::string_view sun_problem) -> std::vector<std::string>
+{
+    std::vector<std::string> problems{};
+    if (!sun_problem.empty())
+    {
+        problems.emplace_back(sun_problem);
+    }
+    const AtmosphereDescription& air = sky.atmosphere;
+    const auto non_negative = [](shading::Double3 value) { return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) &&
+                                                                  value.x >= 0.0 && value.y >= 0.0 && value.z >= 0.0; };
+    if (!(air.bottom_radius > 0.0 && air.top_radius > air.bottom_radius && std::isfinite(air.top_radius)))
+    {
+        problems.push_back(std::format("the atmosphere's radii {} and {} km must satisfy 0 < bottom < top", air.bottom_radius, air.top_radius));
+    }
+    if (!non_negative(air.rayleigh_scattering) || !non_negative(air.mie_scattering) || !non_negative(air.mie_absorption) ||
+        !non_negative(air.ozone_absorption) || !non_negative(air.ground_albedo))
+    {
+        problems.emplace_back("the atmosphere's coefficients and the ground's albedo must be finite and not negative");
+    }
+    if (!(air.rayleigh_scale_height > 0.0 && air.mie_scale_height > 0.0 && air.ozone_half_width > 0.0 && std::isfinite(air.rayleigh_scale_height) &&
+          std::isfinite(air.mie_scale_height) && std::isfinite(air.ozone_half_width) && std::isfinite(air.ozone_center)))
+    {
+        problems.emplace_back("the atmosphere's scale heights and the ozone layer's half width must be finite and above 0");
+    }
+    if (!(air.mie_anisotropy > -1.0 && air.mie_anisotropy < 1.0) || !(air.multiple_scattering_factor >= 0.0 && std::isfinite(air.multiple_scattering_factor)))
+    {
+        problems.emplace_back("the Mie anisotropy must lie in (−1, 1) and the multiple-scattering factor be finite and not negative");
+    }
+    if (!finite(sky.constant_environment) || sky.constant_environment.x < 0.0F || sky.constant_environment.y < 0.0F || sky.constant_environment.z < 0.0F ||
+        !(sky.environment_intensity >= 0.0F && std::isfinite(sky.environment_intensity)))
+    {
+        problems.emplace_back("the constant environment and the environment intensity must be finite and not negative");
+    }
+    return problems;
+}
+
+/// Every problem of @p probe.
+[[nodiscard]] auto
+probe_problems(const ReflectionProbeDescription& probe) -> std::vector<std::string>
+{
+    std::vector<std::string> problems{};
+    const auto box = [](Vector3 minimum, Vector3 maximum)
+    { return finite(minimum) && finite(maximum) && minimum.x < maximum.x && minimum.y < maximum.y && minimum.z < maximum.z; };
+    if (!box(probe.influence_minimum, probe.influence_maximum))
+    {
+        problems.emplace_back("its influence box is empty or not finite");
+    }
+    if (!box(probe.parallax_minimum, probe.parallax_maximum))
+    {
+        problems.emplace_back("its parallax box is empty or not finite");
+    }
+    if (!(probe.blend_distance >= 0.0F && std::isfinite(probe.blend_distance)) || !(probe.intensity >= 0.0F && std::isfinite(probe.intensity)))
+    {
+        problems.emplace_back("its blend distance and intensity must be finite and not negative");
+    }
+    return problems;
+}
+
+/// Throws the problems of a refused description.
+[[noreturn]] void
+refuse(RendererSubsystem subsystem,
+       std::string_view operation,
+       std::string_view what,
+       const std::vector<std::string>& problems,
+       std::string_view suggestion)
+{
+    std::string text = std::format("{} is refused:", what);
+    for (const std::string& problem : problems)
+    {
+        text += std::format(" {};", problem);
+    }
+    text.pop_back();
+    throw_invalid_usage(subsystem, operation, std::move(text), std::string{suggestion});
+}
+
 /// The range of @p light: its own, or where its peak (in candela, or the candela an area light sends straight ahead) falls to
 /// RENDERER_LIGHT_CUTOFF lux.
 [[nodiscard]] auto
@@ -1175,6 +1271,240 @@ Scene::light(LightHandle light) const -> const LightDescription&
     return state.lights[state.resolve(state.lights, light, "Scene::light")].description;
 }
 
+void
+Scene::set_sky(const SkyDescription& sky)
+{
+    constexpr std::string_view OPERATION = "Scene::set_sky";
+    State& state = *m_state;
+    std::string_view sun_problem{};
+    if (sky.sun.is_valid())
+    {
+        if (!state.alive(state.lights, sky.sun))
+        {
+            sun_problem = "its sun was removed or made by another scene";
+        }
+        else if (state.lights[state.resolve(state.lights, sky.sun, OPERATION)].description.kind != LightKind::DIRECTIONAL)
+        {
+            sun_problem = "its sun is not a directional light";
+        }
+    }
+    const std::vector<std::string> problems = sky_problems(sky, sun_problem);
+    if (!problems.empty())
+    {
+        refuse(RendererSubsystem::SKY, OPERATION, "the sky", problems, "give the sky values within the ranges SkyDescription states");
+    }
+    state.sky = sky;
+}
+
+auto
+Scene::sky() const noexcept -> const SkyDescription&
+{
+    return m_state->sky;
+}
+
+auto
+Scene::add_reflection_probe(const ReflectionProbeDescription& description) -> ReflectionProbeHandle
+{
+    constexpr std::string_view OPERATION = "Scene::add_reflection_probe";
+    State& state = *m_state;
+    const std::vector<std::string> problems = probe_problems(description);
+    if (!problems.empty())
+    {
+        refuse(RendererSubsystem::SKY, OPERATION, "the reflection probe", problems, "give the probe values within the ranges ReflectionProbeDescription states");
+    }
+    const std::optional<std::uint32_t> slot = state.probe_slots.acquire();
+    if (!slot)
+    {
+        throw_invalid_usage(RendererSubsystem::SKY, OPERATION,
+                            std::format("the scene holds its {} reflection probes already", state.description.maximum_reflection_probes),
+                            "remove probes no longer needed, or raise SceneDescription::maximum_reflection_probes");
+    }
+    State::ProbeSlot& probe = state.probes[*slot];
+    probe.live = true;
+    probe.generation = next_generation(probe.generation);
+    probe.captured = false;
+    probe.description = description;
+    probe.queued = true;
+    state.probe_captures.push_back(*slot);
+    ++state.live_probes;
+    return State::make<ReflectionProbeTag>(*slot, probe.generation);
+}
+
+void
+Scene::update_reflection_probe(ReflectionProbeHandle probe,
+                               const ReflectionProbeDescription& description)
+{
+    constexpr std::string_view OPERATION = "Scene::update_reflection_probe";
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.probes, probe, OPERATION);
+    const std::vector<std::string> problems = probe_problems(description);
+    if (!problems.empty())
+    {
+        refuse(RendererSubsystem::SKY, OPERATION, "the reflection probe", problems, "give the probe values within the ranges ReflectionProbeDescription states");
+    }
+    state.probes[slot].description = description;
+    recapture_reflection_probe(probe);
+}
+
+void
+Scene::recapture_reflection_probe(ReflectionProbeHandle probe)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.probes, probe, "Scene::recapture_reflection_probe");
+    if (!state.probes[slot].queued)
+    {
+        state.probes[slot].queued = true;
+        state.probe_captures.push_back(slot);
+    }
+}
+
+void
+Scene::remove_reflection_probe(ReflectionProbeHandle probe)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.probes, probe, "Scene::remove_reflection_probe");
+    State::ProbeSlot& record = state.probes[slot];
+    record.live = false;
+    record.captured = false;
+    if (record.queued)
+    {
+        std::erase(state.probe_captures, slot);
+        record.queued = false;
+    }
+    state.probe_slots.release(slot);
+    --state.live_probes;
+}
+
+auto
+Scene::reflection_probe(ReflectionProbeHandle probe) const -> const ReflectionProbeDescription&
+{
+    return m_state->probes[m_state->resolve(m_state->probes, probe, "Scene::reflection_probe")].description;
+}
+
+auto
+Scene::reflection_probe_captured(ReflectionProbeHandle probe) const -> bool
+{
+    return m_state->probes[m_state->resolve(m_state->probes, probe, "Scene::reflection_probe_captured")].captured;
+}
+
+auto
+Scene::contains(ReflectionProbeHandle probe) const noexcept -> bool
+{
+    return m_state->alive(m_state->probes, probe);
+}
+
+auto
+Scene::slot(ReflectionProbeHandle probe) const -> std::uint32_t
+{
+    return m_state->resolve(m_state->probes, probe, "Scene::slot");
+}
+
+auto
+Scene::reflection_probe_slots() const noexcept -> std::uint32_t
+{
+    return m_state->probe_slots.high_water();
+}
+
+auto
+Scene::atmosphere_record() const -> GpuAtmosphere
+{
+    const State& state = *m_state;
+    const SkyDescription& sky = state.sky;
+    const AtmosphereDescription& air = sky.atmosphere;
+    const auto vector = [](shading::Double3 value) -> std::array<float, 3>
+    { return {static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)}; };
+    GpuAtmosphere record{};
+    record.bottom_radius = static_cast<float>(air.bottom_radius);
+    record.top_radius = static_cast<float>(air.top_radius);
+    record.rayleigh_scale_height = static_cast<float>(air.rayleigh_scale_height);
+    record.mie_scale_height = static_cast<float>(air.mie_scale_height);
+    record.rayleigh_scattering = vector(air.rayleigh_scattering);
+    record.mie_anisotropy = static_cast<float>(air.mie_anisotropy);
+    record.mie_scattering = vector(air.mie_scattering);
+    record.ozone_center = static_cast<float>(air.ozone_center);
+    record.mie_absorption = vector(air.mie_absorption);
+    record.ozone_half_width = static_cast<float>(air.ozone_half_width);
+    record.ozone_absorption = vector(air.ozone_absorption);
+    record.multiple_scattering_factor = static_cast<float>(air.multiple_scattering_factor);
+    record.ground_albedo = vector(air.ground_albedo);
+    record.constant_environment = {sky.constant_environment.x, sky.constant_environment.y, sky.constant_environment.z};
+    record.environment_intensity = sky.environment_intensity;
+    record.flags = (sky.physical ? GPU_SKY_ATMOSPHERE : 0U) | (sky.physical && sky.aerial_perspective ? GPU_SKY_AERIAL_PERSPECTIVE : 0U) |
+                   (sky.physical && sky.sun_disk ? GPU_SKY_SUN_DISK : 0U);
+    if (sky.sun.is_valid() && state.alive(state.lights, sky.sun))
+    {
+        const LightDescription& sun = state.lights[sky.sun.index(handle_key())].description;
+        if (sun.kind == LightKind::DIRECTIONAL)
+        {
+            record.sun_light = sky.sun.index(handle_key());
+            record.sun_direction = {-sun.direction.x, -sun.direction.y, -sun.direction.z};
+            record.sun_angular_radius = sun.radius;
+            record.sun_illuminance = {sun.color.x * sun.intensity, sun.color.y * sun.intensity, sun.color.z * sun.intensity};
+        }
+    }
+    return record;
+}
+
+auto
+Scene::reflection_probe_record(std::uint32_t probe_slot,
+                               const WorldPoint& origin) const -> GpuReflectionProbe
+{
+    const State& state = *m_state;
+    GpuReflectionProbe record{};
+    if (probe_slot >= state.probes.size() || !state.probes[probe_slot].live)
+    {
+        return record;
+    }
+    const State::ProbeSlot& probe = state.probes[probe_slot];
+    const ReflectionProbeDescription& description = probe.description;
+    const Vector3 position = description.position.relative_to(origin);
+    const auto at = [&position](Vector3 offset) -> std::array<float, 3>
+    { return {position.x + offset.x, position.y + offset.y, position.z + offset.z}; };
+    record.position = {position.x, position.y, position.z};
+    record.layer = probe_slot;
+    record.influence_minimum = at(description.influence_minimum);
+    record.influence_maximum = at(description.influence_maximum);
+    record.parallax_minimum = at(description.parallax_minimum);
+    record.parallax_maximum = at(description.parallax_maximum);
+    record.blend_distance = description.blend_distance;
+    record.intensity = description.intensity;
+    record.flags = GPU_PROBE_LIVE | (probe.captured ? GPU_PROBE_CAPTURED : 0U);
+    return record;
+}
+
+auto
+Scene::next_reflection_probe_capture() const noexcept -> std::optional<std::uint32_t>
+{
+    if (m_state->probe_captures.empty())
+    {
+        return std::nullopt;
+    }
+    return m_state->probe_captures.front();
+}
+
+auto
+Scene::reflection_probe_position(std::uint32_t probe_slot) const -> const WorldPoint&
+{
+    return m_state->probes.at(probe_slot).description.position;
+}
+
+void
+Scene::mark_reflection_probe_captured(std::uint32_t probe_slot) noexcept
+{
+    State& state = *m_state;
+    if (probe_slot >= state.probes.size())
+    {
+        return;
+    }
+    State::ProbeSlot& probe = state.probes[probe_slot];
+    if (probe.queued)
+    {
+        std::erase(state.probe_captures, probe_slot);
+        probe.queued = false;
+    }
+    probe.captured = probe.live;
+}
+
 auto
 Scene::contains(LightHandle light) const noexcept -> bool
 {
@@ -1254,6 +1584,9 @@ Scene::statistics() const noexcept -> SceneStatistics
             .lights = state.live_lights,
             .light_slots = state.light_slots.high_water(),
             .ies_profiles = state.live_profiles,
+            .reflection_probes = state.live_probes,
+            .reflection_probes_captured = static_cast<std::uint32_t>(std::ranges::count_if(state.probes, [](const State::ProbeSlot& probe)
+                                                                                            { return probe.live && probe.captured; })),
             .vertices = state.used_vertices,
             .indices = state.used_indices,
             .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size() +

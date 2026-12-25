@@ -14,10 +14,10 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5. **User 2026-12-24: after R3, continue to the next phases without
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5 (48d76b3), R6. **User 2026-12-24: after R3, continue to the next phases without
 > stopping** (an earlier "wait at R4" was withdrawn). **User 2026-12-25**: after R5, pictures of every render pass and effect built so far,
-> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R6
-> (image-based lighting, sky, atmosphere).
+> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R7
+> (cascaded shadows, contact shadows, virtual shadow maps).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2699,7 +2699,37 @@ Original hard requirements (from the user's initial specification):
   lights = point lights, tiles, cutouts/backs/transforms, reference pictures materials + lights) + RendererTest.ViewsOfEveryCullingModeShareAFrame,
   VulkanEveryDeviceSynchronizationTest.ImagesReusingMemoryAtOtherTimesKeepTheirOwnLayouts, GpuRecordsTest 2, MaterialAssetTest + 1,
   SceneImportTest + 1. Mutations: scratchpad r5_mutate.py (gtest prints "[  PASSED  ] 0 tests" when all fail — a verdict must look for
-  "Running 0 tests" instead).- **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
+  "Running 0 tests" instead).
+- **Renderer R6 as built (2026-12-25)** — docs/render-design.md §E "R6" (6 deviations). `gfx.renderer:atmosphere` (AtmosphereDescription,
+  Earth defaults, km and /km; `sun_direction(latitude, day, solar hour)`; CPU reference of `gfx/renderer/atmosphere.glsl` operation by
+  operation: Bruneton transmittance parameterization, Hillaire Ψ, phases, scattered light, sky-view nonlinear rows, AP slices,
+  `environment_radiance` = air light + ground lit by the sun below the horizon), `gfx.renderer:environment` (cube directions with Vulkan face
+  conventions, solid angles, averaging, GGX prefilter, SH9 irradiance). Planet center `bottom_radius` below world y = 0. Tables RGBA16F, entry i
+  ↔ i/(n−1), manual bilinear: transmittance 256×64 and multiple scattering 32×32 (renderer-owned, remade when GpuAtmosphere's physical part
+  changes), per view sky view 192×108 (now holds the lit ground below the horizon: the background showed black between the scene and the
+  horizon otherwise) and AP 32³ to 32 km. `SkyDescription`/`Scene::set_sky` (off by default; physical or constant environment; sun = a
+  directional light whose intensity is lux ABOVE the atmosphere; disk; AP; environment intensity). IBL: environment cube 64² × 7 levels (2D array,
+  6 layers) around the first user view's planet camera → levels by 2×2 average → specular cube 6 levels (roughness l/5, 128 samples) + SH9 (level 2,
+  ×π, 2π/3, π/4), remade only on atmosphere/camera change. Probes (`ReflectionProbeDescription`, add/update/recapture/remove): 6 internal capture
+  views (slots after the user views, GPU_VIEW_CAPTURE, 128², 90°), one probe a frame, only with the sky on; faces stored mirrored; 8 + 6 levels;
+  shading blends probes in slot order by influence weight with box parallax, sky the rest; reflections only. Debug views AERIAL_PERSPECTIVE,
+  IRRADIANCE, REFLECTIONS, REFLECTION_PROBES. Records GpuAtmosphere 64 words, GpuReflectionProbe 32. Shaders renderer_atmosphere/environment/
+  irradiance.comp. **Render graph: several cached plans** (`RenderGraphDescription::cached_plans`, DEFAULT_GRAPH_CACHED_PLANS 4; LRU; switching swaps
+  vectors; `plan_switches`; a failed compile keeps the cache): each frame slot keeps one SlotTransients per plan, placed in SlotHeaps shared by its
+  plans (j-th heap of a class (kind, memory bits) = slot's j-th; grown to the largest; generations invalidate sets placed in a remade heap) — found
+  by the renderer's sky allocation test (1550 allocations a frame when probe captures alternated). **Fixed (R4 defect)**: the resolve's
+  barycentrics divided by corners' clip w → NaN for a corner on the camera's plane (axis-aligned captures over a grid floor); now Olano–Greer
+  homogeneous form. **Fixed**: the orthographic flag was overwritten by the history flag (`|=`). **GCC module defect**: a
+  `std::optional<std::uint32_t>` member in RendererStatistics made gfx.renderer:views unreadable (now bool + index; not minimized). Tests:
+  gfx_renderer_tests + 11 (sky_test.cpp), gfx_renderer_gpu_tests + SkyGpuTest 8 × 2 (tables/sky view/AP vs CPU, environment levels/prefilter/SH vs
+  CPU, constant-environment furnace, probe capture texel by texel + parallax, corners on the camera plane, day pictures sky_* + sky_debug_*
+  references, measurement), 4 black references for EveryDebugView, allocation test under a moving sun + probes, render graph + 1 CPU (cache),
+  + 1 × 2 GPU (alternating topologies), + 1 × 2 allocation. Mutations: scratchpad r6_mutate.py (16, all caught after 3 test fixes).
+  Measured (Release, 1080p, sun moving + probe every frame): Intel 18.7 ms / RTX 1.76 ms a frame; optimizations from it: prefiltered
+  level 0 copies the source, a probe's 6 faces share one sky view, AP columns marched once (0.96 → 0.07 ms Intel). Render graph benchmark:
+  cold compilations on a graph with cached_plans 1 + a "switching" measurement. Shading with the sky +2.2 ms Intel (manual cube reads):
+  hardware-filtered lookups left to R14.
+- **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
   + semaphores: acquisition semaphores image_count + 1 to start with, **returned through the device Deleter**
@@ -3348,11 +3378,12 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed**; R6–R14 to do (user 2026-12-24: continue without stopping) |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed**; R7–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: render worktree after R5 (2026-12-25): 2482 (+ 34); Debug 2480/2482 (the file-read lint, fixed: renderer/tools/ allowed;
+Test count at last report: render worktree after R6 (2026-12-25): 2516 (+ 34); Debug and Release 2514/2516 (the render graph
+benchmark, fixed; the Intel water fence timeout under load, passes alone). After R5: 2482 (+ 34); Debug 2480/2482 (the file-read lint, fixed: renderer/tools/ allowed;
 the Intel water fence timeout), Release 2481/2482 (the fence timeout); both pass alone. After R4: 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
 timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
 passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run

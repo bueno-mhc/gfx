@@ -168,6 +168,11 @@ inline constexpr std::uint32_t MAXIMUM_GRAPH_PASSES = 1U << 16U;
 /// @brief Frames the CPU records ahead of the GPU unless the graph's description says otherwise.
 inline constexpr std::uint32_t DEFAULT_GRAPH_FRAMES_IN_FLIGHT = 2;
 
+/// @brief Compiled plans a graph keeps unless its description says otherwise: frames that alternate between topologies (a
+///        pass now and then, captures every few frames, effects switched on and off) take their plan from the cache, and each
+///        frame in flight keeps every cached plan's transients, placed in heaps the plans share.
+inline constexpr std::uint32_t DEFAULT_GRAPH_CACHED_PLANS = 4;
+
 /// @brief Bytes the per-frame arena of execute callables starts with (it grows to the largest frame, then stays).
 inline constexpr std::size_t GRAPH_ARENA_INITIAL_BYTES = 64U * 1024U;
 

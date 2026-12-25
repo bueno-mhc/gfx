@@ -1,7 +1,8 @@
 // Steady frames of the renderer allocate nothing: this executable counts every operator new while a scene with a moving instance
 // and a moving camera is declared and rendered (two views, one with occlusion culling, counters read back each frame), after
 // warm-up frames that upload the geometry, make the plans and the frames in flight's resources. (Allocations of the driver and
-// the validation layers go through their own modules' allocators: not counted.)
+// the validation layers go through their own modules' allocators: not counted.) The same under a sky whose sun moves, with a
+// reflection probe captured again every few frames.
 #include <gtest/gtest.h>
 
 #include "renderer_test_support.hpp"
@@ -133,6 +134,70 @@ TEST_P(RendererAllocationTest, SteadyFramesAllocateNothing)
     EXPECT_GT(first_frame, 0U) << "the first frame makes the plan and the frame in flight's resources: the counter counts";
     EXPECT_EQ(counted, 0U);
     EXPECT_GT(counters_read, COUNTED_FRAMES / 2);
+}
+
+TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocateNothing)
+{
+    // The sky's sun moves every frame (the atmosphere's tables and the environment are made again each frame) and the camera with
+    // it; the probe is captured again every fourth frame (six capture views, their store, levels and prefilter in those frames).
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    Renderer renderer{*m_device, renderer_description()};
+    TestScene scene{};
+    scene.build(renderer.scene());
+    renderer.scene().set_sky({.enabled = true, .sun = scene.sun});
+    const ReflectionProbeHandle probe = renderer.scene().add_reflection_probe({.position = {.y = 1.5, .z = -3.5}});
+    const auto sun_at = [&](std::uint32_t frame)
+    {
+        const float angle = 0.3F + 0.01F * static_cast<float>(frame % 100U);
+        LightDescription sun = renderer.scene().light(scene.sun);
+        sun.direction = normalized(Vector3{.x = 0.4F, .y = -std::sin(angle), .z = -std::cos(angle)});
+        sun.intensity = 100000.0F;
+        return sun;
+    };
+    const auto view_at = [](std::uint32_t frame)
+    {
+        const auto f = static_cast<float>(frame);
+        return ViewDescription{.camera = test_camera({.x = 2.0F * std::sin(0.1F * f), .y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
+                               .extent = EXTENT,
+                               .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
+                               .exposure = exposure_from_ev100(14.0F)};
+    };
+    const ViewHandle view = renderer.add_view(view_at(0));
+    ViewReader reader{*m_device, EXTENT, 256};
+    const std::array reads{std::pair{view, &reader}};
+    FrameRunner runner{*m_device, EXTENT};
+    std::uint64_t counted = 0;
+    std::uint32_t captures = 0;
+    std::uint32_t environments = 0;
+    for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= WARM_UP_FRAMES;
+        g_allocations.store(0);
+        g_counting.store(counting);
+        renderer.update_view(view, view_at(index));
+        renderer.scene().update_light(scene.sun, sun_at(index));
+        renderer.scene().set_transform(scene.mover, TestScene::mover_transform(index));
+        if (index % 4U == 0U)
+        {
+            renderer.scene().recapture_reflection_probe(probe);
+        }
+        const std::uint64_t frame = runner.run(renderer, reads, false);
+        g_counting.store(false);
+        if (counting)
+        {
+            captures += renderer.statistics().reflection_probe_captured ? 1U : 0U;
+            environments += renderer.statistics().environment_captured ? 1U : 0U;
+        }
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - WARM_UP_FRAMES << ") allocated " << g_allocations.load() << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+    }
+    runner.graph().wait_idle();
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(environments, COUNTED_FRAMES);
+    EXPECT_GE(captures, COUNTED_FRAMES / 4);
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, RendererAllocationTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

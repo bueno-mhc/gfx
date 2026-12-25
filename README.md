@@ -14,7 +14,7 @@ to present frames.
 | platform | `import gfx.platform;` | windows, monitors, cursors, events, input devices, action mapping ([Platform library](#platform-library-windows-and-input)) |
 | bridge | `import gfx.platform.graphics;` | swapchains for platform windows ([Presenting](#presenting-to-a-window)) |
 | render graph | `import gfx.render_graph;` | a frame declared as passes and the resources they use; the graph orders them, places barriers, layouts and semaphores, aliases transient memory, spreads work over queues and records it in parallel ([Render graph](#render-graph)) |
-| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
+| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, a physical sky with aerial perspective and image-based lighting, reflection probes with parallax, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, rivers and lakes too ([Physics](#physics), [on the GPU](#physics-on-the-gpu), [water](#water-on-the-gpu)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
@@ -56,8 +56,8 @@ to present frames.
 > streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
 > ([examples](#examples)) — and no library opens content files itself any more
 > ([docs/asset-migration.md](docs/asset-migration.md)). The [render graph](#render-graph) is complete; the
-> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R5 of R14 —
-> the GPU scene, culling, the visibility buffer and debug views).
+> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R6 of R14 —
+> the GPU scene, culling, the visibility buffer, materials and lights, the sky and image-based lighting).
 
 ```cpp
 import std;
@@ -268,7 +268,9 @@ work on the GPU. Each pass declares, in a setup function, the resources it reads
 records the commands. The graph compiles the declarations into a plan — passes nobody needs culled, an order, barriers and image
 layouts per subresource (split with events where asked), transient textures and buffers placed in shared memory when their lifetimes
 do not meet, asynchronous compute and transfer on their own queues with ownership transfers and semaphores — and reuses the plan
-while the declarations do not change. `execute()` makes the physical resources (per frame in flight), records the passes in chunks
+while the declarations do not change. It keeps the plans of the last few topologies (`cached_plans`, four by default): frames that
+alternate between declarations (a capture every few frames, an effect switched on and off) take theirs from the cache, and each
+frame in flight keeps each plan's transients, in heaps the plans share. `execute()` makes the physical resources (per frame in flight), records the passes in chunks
 (in parallel on a `JobScheduler`), submits them and times each pass on the GPU. A pass using a resource it did not declare is an
 error naming both (Debug).
 
@@ -401,10 +403,16 @@ G-buffer, tiles classified by shading model and shaded by one indirect dispatch 
 metallic-roughness (glTF's, with KHR_materials_ior and _specular, alpha masks, double sides, normal maps, texture transforms): GGX
 with multiple-scattering compensation from a DFG table the GPU computes, energy-preserving diffuse, specular anti-aliasing. Lights
 are in physical units — directional (lux), point and spot (candela, with IES photometric profiles), sphere, tube, rectangle and disk
-(nits) — listed per cluster of the view (16 × 9 × 24, depth sliced logarithmically). Debug views show base color, normals,
-roughness, metallic, emission, occlusion, shading models, lights per cluster, depth, instances, triangles, barycentrics, the
-culling phase and the depth pyramid. Culling changes no pixel (tested against frames that draw everything); the shading is tested
-against the same equations on the CPU (a white furnace reflects what it receives); steady frames allocate nothing.
+(nits) — listed per cluster of the view (16 × 9 × 24, depth sliced logarithmically). A **physical sky** (Hillaire's atmosphere:
+Rayleigh and Mie scattering, ozone, multiple scattering; a sun placed by time of day and place, its light dimmed by the air it
+crosses) draws the background, lays aerial perspective over the surfaces and lights them: the environment around the camera is
+captured into a cube, averaged, prefiltered for GGX on the GPU and projected onto spherical harmonics for the diffuse light.
+**Reflection probes** are captured by six views of the renderer itself (one probe a frame) and read with box parallax, blended by
+their influence boxes. Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models, lights per
+cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the irradiance, the
+reflections and the probes' weights. Culling changes no pixel (tested against frames that draw everything); the shading, the
+atmosphere's tables and the environment's levels are tested against the same equations on the CPU (a white furnace reflects what
+it receives); steady frames allocate nothing, with the sky's sun moving and probes captured again.
 
 ```cpp
 import std;
@@ -437,9 +445,13 @@ int main()
     const std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
     const MeshHandle panel = scene.add_mesh({.vertices = vertices, .indices = indices, .debug_name = "panel"});
     const MaterialHandle red = scene.add_material({.base_color = {.x = 0.8F, .y = 0.1F, .z = 0.1F, .w = 1.0F}, .roughness = 0.4F});
-    // A sun (lux) and a lamp (candela).
-    (void)scene.add_light({.kind = LightKind::DIRECTIONAL, .direction = {.x = 0.3F, .y = -1.0F, .z = -0.4F}, .intensity = 3.0F});
-    (void)scene.add_light({.kind = LightKind::POINT, .position = WorldPoint{} + Vector3{.y = 2.0F, .z = -8.0F}, .intensity = 20.0F});
+    // A sun (lux, above the atmosphere: it is the sky's sun) and a lamp (candela).
+    const LightHandle sun =
+        scene.add_light({.kind = LightKind::DIRECTIONAL, .direction = {.x = 0.3F, .y = -1.0F, .z = -0.4F}, .intensity = 120000.0F});
+    (void)scene.add_light({.kind = LightKind::POINT, .position = WorldPoint{} + Vector3{.y = 2.0F, .z = -8.0F}, .intensity = 2000.0F});
+    // A physical sky (the background, aerial perspective, the environment's light) and a reflection probe before the panels.
+    scene.set_sky({.enabled = true, .sun = sun});
+    (void)scene.add_reflection_probe({.position = WorldPoint{} + Vector3{.y = 1.0F, .z = -8.0F}});
     for (int index = 0; index < 100; ++index)
     {
         (void)scene.add_instance({.mesh = panel, .material = red, .transform = {.translation = {.x = 3.0 * index - 150.0, .z = -10.0}}});
@@ -452,7 +464,8 @@ int main()
                                                                 .near_plane = 0.1F, .far_plane = camera::INFINITE_FAR_PLANE},
                     .position = {.y = 1.0F}},
          .extent = SIZE,
-         .culling = CullingMode::FRUSTUM_AND_OCCLUSION});
+         .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
+         .exposure = exposure_from_ev100(14.0)});
 
     RenderGraph graph{*device, {.frames_in_flight = 2, .reference_extent = SIZE}};
     for (std::uint64_t frame = 1; frame <= 4; ++frame)
@@ -484,8 +497,8 @@ int main()
 }
 ```
 
-It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Image-based lighting and the sky
-(R6), shadows (R7), virtualized geometry (R8) and virtual textures (R9) come with the next phases of the plan.
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Shadows (R7), virtualized geometry
+(R8) and virtual textures (R9) come with the next phases of the plan.
 
 ## Platform library: windows and input
 

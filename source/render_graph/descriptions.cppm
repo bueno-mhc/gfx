@@ -313,6 +313,9 @@ struct RenderGraphDescription
     JobScheduler* scheduler = nullptr;                               ///< Records chunks in parallel (null: on the calling thread).
     RenderGraphOptions options{};                                    ///< Compiler switches.
     bool timestamps = true;                                          ///< Time each pass on the GPU (when the device writes timestamps).
+    std::uint32_t cached_plans = DEFAULT_GRAPH_CACHED_PLANS;         ///< Compiled plans kept, at least 1 (the least recently used one
+                                                                     ///< replaced); each frame in flight keeps the transients of each,
+                                                                     ///< in heaps they share (as large as the largest plan needs).
     std::string_view debug_name = "render graph";                    ///< Prefix of the names of its objects.
 };
 

@@ -546,6 +546,83 @@ protected:
         return statistics;
     }
 
+    /// The color pass @p pass of a frame of another topology clears its texture to in frame @p frame (RGBA8, packed).
+    [[nodiscard]] static constexpr auto variant_color(std::uint64_t frame,
+                                                      std::uint32_t pass) noexcept -> std::uint32_t
+    {
+        const auto channel = [](std::uint64_t value) { return static_cast<std::uint32_t>(value % 256U); };
+        return channel(frame * 7U + pass * 31U) | channel(frame * 3U + 101U) << 8U | channel(pass * 57U + 13U) << 16U | 255U << 24U;
+    }
+
+    /// Declares a frame of topology @p variant (0, 1 or 2): variant + 1 transients, each of its own size (the size depends on the
+    /// variant too), each cleared by its own pass to variant_color(frame, pass), then a texel of each read back into
+    /// @p readback (word `pass`). Frames of different variants use different plans and transients.
+    void declare_variant(RenderGraph& graph,
+                         Buffer& readback,
+                         std::uint32_t variant)
+    {
+        const std::uint64_t frame = graph.frame();
+        const GraphBuffer target = graph.import_buffer({.buffer = readback.handle(),
+                                                        .size = readback.size(),
+                                                        .usage = readback.usage(),
+                                                        .initial_state = ResourceState::UNDEFINED,
+                                                        .final_state = ResourceState::HOST_READ,
+                                                        .debug_name = "read back"});
+        struct Clear
+        {
+            GraphTexture texture{};
+        };
+        std::array<GraphTexture, 3> textures{};
+        for (std::uint32_t pass = 0; pass <= variant; ++pass)
+        {
+            const std::uint32_t side = 8U * (pass + 1U) + 4U * variant;
+            const std::uint32_t color = variant_color(frame, pass);
+            textures[pass] = graph.add_raster_pass<Clear>(
+                                      "clear",
+                                      [side, color](PassBuilder& builder, Clear& data)
+                                      {
+                                          const auto unit = [color](std::uint32_t shift) { return static_cast<float>((color >> shift) & 255U) / 255.0F; };
+                                          data.texture = builder.create_texture(
+                                              {.format = Format::R8G8B8A8_UNORM, .size = TextureSize::absolute(side, side), .debug_name = "cleared"});
+                                          data.texture = builder.color_attachment(data.texture, 0, Load::clear({unit(0), unit(8), unit(16), unit(24)}));
+                                      },
+                                      [](const Clear&, PassContext&, RenderingCommands&) {})
+                                 .texture;
+        }
+        struct Read
+        {
+            std::array<GraphTexture, 3> textures{};
+            std::uint32_t count{0};
+            GraphBuffer target{};
+        };
+        graph.add_transfer_pass<Read>(
+            "read back",
+            [&textures, variant, target](PassBuilder& builder, Read& data)
+            {
+                data.textures = textures;
+                data.count = variant + 1;
+                for (std::uint32_t pass = 0; pass < data.count; ++pass)
+                {
+                    builder.read(data.textures[pass], ResourceState::TRANSFER_SOURCE);
+                }
+                data.target = builder.write(target, ResourceState::TRANSFER_DESTINATION);
+            },
+            [](const Read& data, PassContext& context, TransferRecorder& recorder)
+            {
+                for (std::uint32_t pass = 0; pass < data.count; ++pass)
+                {
+                    const Extent extent = context.scaled_extent(data.textures[pass]);
+                    // The texel at the texture's far corner: a texture of another size would not have it there.
+                    const std::array region{BufferImageCopyRegion{.buffer_offset = std::uint64_t{pass} * 4,
+                                                                  .image_offset = {.x = static_cast<std::int32_t>(extent.width - 1),
+                                                                                   .y = static_cast<std::int32_t>(extent.height - 1)},
+                                                                  .image_extent = {.width = 1, .height = 1, .depth = 1}}};
+                    recorder.copy_image_to_buffer(context.image(data.textures[pass]), ImageLayout::TRANSFER_SOURCE, context.buffer(data.target),
+                                                  region);
+                }
+            });
+    }
+
     std::unique_ptr<ShaderModule> m_words_shader;
     std::unique_ptr<ShaderModule> m_image_shader;
     std::unique_ptr<ShaderModule> m_vertex_shader;

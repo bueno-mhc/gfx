@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Environment cubes (render-design.md R6), one mode per dispatch, as gfx.renderer:environment computes them on the CPU:
+// DOWNSAMPLE (a cube's level from the level above it, each texel the mean of the four it covers), PREFILTER (a prefiltered level:
+// perceptual roughness level / (levels − 1), GGX samples read at the source level matching their solid angle) and STORE (a
+// reflection probe's face: the capture view's color, mirrored left to right — a camera's image is the mirror of a cube face).
+// Cubes are two-dimensional arrays, six layers each from `first_layer`; x and y one texel, z the face.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+#include "gfx/renderer/environment.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray gfx_storage_image_arrays_rgba16f[];
+
+#define MODE_DOWNSAMPLE 0u
+#define MODE_PREFILTER 1u
+#define MODE_STORE 2u
+
+layout(push_constant) uniform Push
+{
+    uint mode;
+    uint source;              // sampled: a view of the cube's level above (DOWNSAMPLE), of every level (PREFILTER), the view's color (STORE)
+    uint destination;         // storage: the level written
+    uint first_layer;         // the cube's first layer
+    uint source_size;         // the source cube's level 0 texels across
+    uint source_levels;       // the source cube's levels (PREFILTER)
+    uint size;                // the level written: texels across
+    uint level;               // the level written (DOWNSAMPLE: the source is level − 1; PREFILTER: the roughness)
+    uint roughness_levels;    // PREFILTER: the prefiltered cube's levels
+    uint face;                // STORE: the face
+} push;
+
+void main()
+{
+    const uvec2 texel = gl_GlobalInvocationID.xy;
+    const uint face = push.mode == MODE_STORE ? push.face : gl_GlobalInvocationID.z;
+    if (texel.x >= push.size || texel.y >= push.size)
+    {
+        return;
+    }
+    const int layer = int(push.first_layer + face);
+    vec3 value;
+    if (push.mode == MODE_DOWNSAMPLE)
+    {
+        const ivec2 corner = ivec2(texel) * 2;
+        const int source_level = 0; // the source is a view of level `level` − 1 alone
+        value = (texelFetch(gfx_sampled_image_arrays[nonuniformEXT(push.source)], ivec3(corner, layer), source_level).rgb +
+                 texelFetch(gfx_sampled_image_arrays[nonuniformEXT(push.source)], ivec3(corner + ivec2(1, 0), layer), source_level).rgb +
+                 texelFetch(gfx_sampled_image_arrays[nonuniformEXT(push.source)], ivec3(corner + ivec2(0, 1), layer), source_level).rgb +
+                 texelFetch(gfx_sampled_image_arrays[nonuniformEXT(push.source)], ivec3(corner + ivec2(1, 1), layer), source_level).rgb) *
+                0.25;
+    }
+    else if (push.mode == MODE_PREFILTER)
+    {
+        const vec3 direction = cube_direction(face, (vec2(texel) + 0.5) / float(push.size));
+        const float roughness = float(push.level) / float(push.roughness_levels - 1u);
+        value = prefiltered_radiance(push.source, push.first_layer, push.source_size, push.source_levels, direction, roughness);
+    }
+    else
+    {
+        value = texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], ivec2(int(push.size - 1u - texel.x), int(texel.y)), 0).rgb;
+    }
+    imageStore(gfx_storage_image_arrays_rgba16f[nonuniformEXT(push.destination)], ivec3(texel, layer), vec4(value, 1.0));
+}

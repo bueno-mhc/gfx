@@ -542,6 +542,104 @@ TEST(RenderGraphCompileTest, PlansAreCachedWhileTheTopologyStays)
     EXPECT_EQ(graph.statistics().compilations, 2U);
 }
 
+TEST(RenderGraphCompileTest, SeveralTopologiesTakeTheirPlansFromTheCacheTheLeastRecentlyUsedReplaced)
+{
+    GraphTestDevice device;
+    // A frame of `passes` clears one after the other into an imported image (another count: another topology).
+    const auto frame = [](RenderGraph& graph, std::uint64_t number, std::uint32_t passes)
+    {
+        graph.begin_frame(number);
+        GraphTexture output = graph.import_texture({.image = TestHandles::make<ImageTag>(1),
+                                                    .format = Format::R8G8B8A8_UNORM,
+                                                    .extent = {.width = 16, .height = 16, .depth = 1},
+                                                    .usage = ImageUsage::COLOR_ATTACHMENT,
+                                                    .debug_name = "output"});
+        for (std::uint32_t pass = 0; pass < passes; ++pass)
+        {
+            struct Clear
+            {
+                GraphTexture output{};
+            };
+            output = graph.add_raster_pass<Clear>(
+                              "clear",
+                              [output, pass](PassBuilder& builder, Clear& data)
+                              {
+                                  data.output = builder.color_attachment(output, 0, pass == 0 ? Load::clear({0.0F, 0.0F, 0.0F, 1.0F}) : Load::keep());
+                              },
+                              [](const Clear&, PassContext&, RenderingCommands&) {})
+                         .output;
+        }
+        return graph.compile().key;
+    };
+
+    // Two topologies in turn, four plans kept: each compiled once, then switched to.
+    {
+        RenderGraph graph{device.device()};
+        const std::uint64_t one = frame(graph, 1, 1);
+        const std::uint64_t two = frame(graph, 2, 2);
+        EXPECT_NE(one, two);
+        EXPECT_EQ(frame(graph, 3, 1), one);
+        EXPECT_EQ(frame(graph, 4, 2), two);
+        EXPECT_EQ(frame(graph, 5, 2), two);
+        EXPECT_EQ(graph.statistics().compilations, 2U);
+        EXPECT_EQ(graph.statistics().cache_hits, 3U);
+        EXPECT_EQ(graph.statistics().plan_switches, 2U);
+        EXPECT_EQ(graph.compiled().passes.size(), 2U) << "the frame's plan is its own";
+    }
+
+    // Three topologies in turn, two plans kept: the least recently used one is replaced, so each comes back compiled again.
+    {
+        RenderGraph graph{device.device(), {.cached_plans = 2}};
+        for (std::uint64_t number = 1; number <= 6; ++number)
+        {
+            (void)frame(graph, number, static_cast<std::uint32_t>(number % 3) + 1);
+        }
+        EXPECT_EQ(graph.statistics().compilations, 6U);
+        // The plans of the last two frames (one clear, then three before it) are the cached ones.
+        (void)frame(graph, 7, 3);
+        (void)frame(graph, 8, 1);
+        EXPECT_EQ(graph.statistics().compilations, 6U);
+        EXPECT_EQ(graph.compiled().passes.size(), 1U);
+    }
+
+    // One plan kept: every change of topology compiles.
+    {
+        RenderGraph graph{device.device(), {.cached_plans = 1}};
+        for (std::uint64_t number = 1; number <= 4; ++number)
+        {
+            (void)frame(graph, number, static_cast<std::uint32_t>(number % 2) + 1);
+        }
+        EXPECT_EQ(graph.statistics().compilations, 4U);
+        EXPECT_EQ(graph.statistics().cache_hits, 0U);
+    }
+
+    // A frame whose declarations are refused leaves the cache as it was: the next frame of a cached topology compiles nothing.
+    {
+        RenderGraph graph{device.device()};
+        (void)frame(graph, 1, 1);
+        (void)frame(graph, 2, 2);
+        graph.begin_frame(3);
+        const GraphTexture never = graph.create_texture(
+            {.format = Format::R8G8B8A8_UNORM, .size = TextureSize::absolute(16, 16), .debug_name = "never written"});
+        graph.add_compute_pass("reader",
+                               [never](PassBuilder& builder)
+                               {
+                                   builder.read(never, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                                   builder.side_effect();
+                               },
+                               [](PassContext&, ComputeRecorder&) {});
+        EXPECT_THROW((void)graph.compile(), RenderGraphError);
+        (void)frame(graph, 4, 2);
+        EXPECT_EQ(graph.compiled().passes.size(), 2U) << "the frame before's plan is whole";
+        (void)frame(graph, 5, 1);
+        EXPECT_EQ(graph.compiled().passes.size(), 1U);
+        EXPECT_EQ(graph.statistics().compilations, 2U);
+    }
+
+    // No plan kept at all is refused.
+    EXPECT_THROW((RenderGraph{device.device(), {.cached_plans = 0}}), InvalidUsageError);
+}
+
 TEST(RenderGraphCompileTest, BarriersWithWorkBetweenProducerAndConsumerAreSplitWithEvents)
 {
     // A writes x; B (unrelated) runs; C reads x: the barrier is set after A and waited before C.

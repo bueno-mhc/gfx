@@ -3,7 +3,7 @@
 // compute, mip chain, raster, culled and transfer passes with a history buffer is executed for several frames in flight and
 // read back, then compared byte for byte with the same arithmetic done on the CPU — for every combination of the compiler's
 // switches, on the calling thread and on a job scheduler, paced by the application or not. Other tests: undeclared accesses,
-// pass timings, reference extents and render scales changing between frames.
+// pass timings, frames alternating between cached plans, reference extents and render scales changing between frames.
 #include <gtest/gtest.h>
 
 #include "gpu_test_frame.hpp"
@@ -144,6 +144,48 @@ TEST_P(RenderGraphGpuTest, TimingsNameEveryPassOnceItsFrameIsRead)
     EXPECT_GT(graph.statistics().history_memory_bytes, 0U);
 }
 
+TEST_P(RenderGraphGpuTest, FramesAlternatingBetweenTopologiesKeepEachPlanAndItsTransients)
+{
+    // Three topologies in an irregular order, twice: each compiled once; each frame in flight makes each plan's transients, again
+    // when a larger plan remade a heap they were placed in, and no more once the heaps reached the largest plan's (the second
+    // round makes none); the plans' transients share the frames in flight's heaps; every frame reads back what it cleared.
+    constexpr std::array<std::uint32_t, 18> ORDER{0, 1, 0, 2, 1, 0, 0, 2, 2, 1, 0, 1, 2, 0, 2, 1, 1, 0};
+    constexpr std::size_t FRAME_COUNT = 2 * ORDER.size();
+    make_readbacks(static_cast<std::uint32_t>(FRAME_COUNT));
+    std::vector<std::uint64_t> frames(FRAME_COUNT);
+    RenderGraph graph{*m_device, {.frames_in_flight = 2, .debug_name = "alternating graph"}};
+    std::uint64_t largest_heaps = 0;
+    std::uint64_t first_round_builds = 0;
+    for (std::size_t index = 0; index < FRAME_COUNT; ++index)
+    {
+        first_round_builds = index == ORDER.size() ? graph.statistics().slot_builds : first_round_builds;
+        frames[index] = m_timeline->begin_frame();
+        graph.begin_frame(frames[index]);
+        declare_variant(graph, *m_readbacks[index], ORDER[index % ORDER.size()]);
+        graph.execute({.frame_signal = m_timeline->frame_signal()});
+        largest_heaps = std::max(largest_heaps, graph.statistics().heap_bytes);
+    }
+    graph.wait_idle();
+    for (std::size_t index = 0; index < FRAME_COUNT; ++index)
+    {
+        Buffer& readback = *m_readbacks[index];
+        readback.invalidate_mapped_range();
+        for (std::uint32_t pass = 0; pass <= ORDER[index % ORDER.size()]; ++pass)
+        {
+            std::uint32_t word = 0;
+            std::memcpy(&word, readback.mapped_memory().data() + std::size_t{pass} * 4, 4);
+            EXPECT_EQ(word, variant_color(frames[index], pass)) << "frame " << index << " (topology " << ORDER[index % ORDER.size()] << ") pass " << pass;
+        }
+    }
+    const RenderGraphStatistics statistics = graph.statistics();
+    EXPECT_EQ(statistics.compilations, 3U);
+    EXPECT_EQ(statistics.cache_hits, FRAME_COUNT - 3);
+    EXPECT_GT(statistics.plan_switches, 16U);
+    EXPECT_GE(first_round_builds, 6U) << "three plans, two frames in flight";
+    EXPECT_EQ(statistics.slot_builds, first_round_builds) << "the second round found every plan's transients in every frame in flight";
+    EXPECT_EQ(statistics.transient_memory_bytes, 2 * largest_heaps) << "each frame in flight's heaps are as large as the largest plan's, not their sum";
+}
+
 TEST_P(RenderGraphGpuTest, ResizesAndRenderScalesKeepTheResultsAndRebuildEachFrameInFlightOnItsTurn)
 {
     // Frames 0-2 at 64 x 48, 3-5 at 40 x 30, 6-8 at 64 x 48 again, 9-11 at 64 x 48 rendered at half scale.
@@ -256,8 +298,10 @@ TEST_P(RenderGraphGpuTest, ResizesAndRenderScalesKeepTheResultsAndRebuildEachFra
         EXPECT_FALSE(first_wrong.has_value()) << "pixel " << first_wrong.value_or(0) << " of " << width << " x " << height;
     }
     const RenderGraphStatistics statistics = graph.statistics();
-    EXPECT_EQ(statistics.compilations, 3U) << "a new reference extent recompiles; a render scale does not";
-    EXPECT_EQ(statistics.slot_builds, 6U) << "each frame in flight is rebuilt for a new plan on its own turn: no frame waits for another";
+    EXPECT_EQ(statistics.compilations, 2U) << "a new reference extent recompiles; a render scale does not; the first extent again takes its cached plan";
+    EXPECT_EQ(statistics.plan_switches, 1U);
+    EXPECT_EQ(statistics.slot_builds, 4U) << "each frame in flight is built for a new plan on its own turn (no frame waits for another), and keeps "
+                                             "the first plan's transients for its return";
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, RenderGraphGpuTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

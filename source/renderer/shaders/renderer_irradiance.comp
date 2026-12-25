@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The environment's irradiance (render-design.md R6) as gfx.renderer:environment's irradiance_coefficients(): level
+// RENDERER_IRRADIANCE_LEVEL of the environment cube projected on the nine spherical harmonics (each texel weighted by its solid
+// angle), times the clamped cosine's coefficient of its order. One workgroup: each invocation sums the texels i, i + 256, …,
+// then 27 reductions in shared memory, in a fixed order (the same bits every frame).
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+#include "gfx/renderer/environment.glsl"
+
+layout(local_size_x = RENDERER_IRRADIANCE_WORKGROUP) in;
+
+layout(push_constant) uniform Push
+{
+    uint source;       // sampled: a view of the environment cube's level RENDERER_IRRADIANCE_LEVEL alone (two-dimensional array)
+    uint size;         // its level 0 texels across
+    uint destination;  // storage: RENDERER_IRRADIANCE_WORDS words
+} push;
+
+shared float partial[RENDERER_IRRADIANCE_WORKGROUP];
+
+void main()
+{
+    const uint invocation = gl_LocalInvocationID.x;
+    const uint width = max(push.size >> RENDERER_IRRADIANCE_LEVEL, 1u);
+    const uint texels = 6u * width * width;
+    float sums[3 * RENDERER_SH_COEFFICIENTS];
+    for (uint index = 0u; index < 3u * RENDERER_SH_COEFFICIENTS; ++index)
+    {
+        sums[index] = 0.0;
+    }
+    for (uint texel = invocation; texel < texels; texel += RENDERER_IRRADIANCE_WORKGROUP)
+    {
+        const uint face = texel / (width * width);
+        const uvec2 position = uvec2(texel % width, (texel / width) % width);
+        const vec3 direction = cube_direction(face, (vec2(position) + 0.5) / float(width));
+        const vec3 radiance = texelFetch(gfx_sampled_image_arrays[nonuniformEXT(push.source)], ivec3(position, face), 0).rgb *
+                              texel_solid_angle(position, width);
+        float basis[RENDERER_SH_COEFFICIENTS];
+        spherical_harmonics(direction, basis);
+        for (uint index = 0u; index < RENDERER_SH_COEFFICIENTS; ++index)
+        {
+            sums[3u * index + 0u] += radiance.r * basis[index];
+            sums[3u * index + 1u] += radiance.g * basis[index];
+            sums[3u * index + 2u] += radiance.b * basis[index];
+        }
+    }
+    for (uint value = 0u; value < 3u * RENDERER_SH_COEFFICIENTS; ++value)
+    {
+        partial[invocation] = sums[value];
+        barrier();
+        for (uint stride = RENDERER_IRRADIANCE_WORKGROUP / 2u; stride > 0u; stride /= 2u)
+        {
+            if (invocation < stride)
+            {
+                partial[invocation] += partial[invocation + stride];
+            }
+            barrier();
+        }
+        if (invocation == 0u)
+        {
+            const uint order_index = value / 3u;
+            const float cosine = order_index == 0u ? RENDERER_PI : order_index < 4u ? 2.0 * RENDERER_PI / 3.0 : RENDERER_PI / 4.0;
+            gfx_renderer_floats[nonuniformEXT(push.destination)].values[4u * order_index + value % 3u] = partial[0] * cosine;
+            if (value % 3u == 2u)
+            {
+                gfx_renderer_floats[nonuniformEXT(push.destination)].values[4u * order_index + 3u] = 0.0;
+            }
+        }
+        barrier();
+    }
+}

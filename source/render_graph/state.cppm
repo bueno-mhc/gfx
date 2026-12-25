@@ -199,18 +199,51 @@ struct TimedPass
     PassQueue queue{PassQueue::GRAPHICS};
 };
 
-/// The objects of one frame in flight: its transients (frames in flight never share a transient, so a frame's first
-/// accesses discard what an earlier frame left without waiting for it), command pools, events and timestamps. Reused once
-/// the GPU finished the frame that last used it.
+/// A heap of a frame in flight, shared by the transients of every plan it holds (one plan runs in a frame: their placements
+/// never overlap in time). Made as large as the largest plan's heap of its class; remade larger when a plan needs more.
+struct SlotHeap
+{
+    GraphResourceKind kind{GraphResourceKind::TEXTURE};
+    std::uint32_t memory_type_bits{0};
+    std::uint64_t size{0};
+    std::uint64_t generation{0};                              // counts its remakes (transients placed in an older one are gone)
+    std::unique_ptr<DeviceMemory> memory{};
+};
+
+/// The transients of one plan in a frame in flight.
+struct SlotTransients
+{
+    std::uint64_t plan_key{0};                                // the plan they were made for
+    std::uint64_t last_used_frame{0};
+    bool built{false};
+    std::uint64_t unplaced_bytes{0};                          // host-visible buffers and acceleration structures (not in heaps)
+    std::vector<std::uint32_t> heaps{};                       // by planned heap: the slot heap it is placed in
+    std::vector<std::uint64_t> heap_generations{};            // by planned heap: that slot heap's generation when placed
+    std::vector<PhysicalResource> resources{};                // by declaration index (transients only)
+    std::vector<std::unique_ptr<PhysicalView>> extra_views{}; // views of transients asked for beyond the planned ranges
+
+    /// Destroys the objects (through the device's deleter).
+    void clear() noexcept
+    {
+        extra_views.clear();
+        resources.clear();
+        heaps.clear();
+        heap_generations.clear();
+        unplaced_bytes = 0;
+        built = false;
+    }
+};
+
+/// The objects of one frame in flight: the transients of each cached plan (frames in flight never share a transient, so a
+/// frame's first accesses discard what an earlier frame left without waiting for it), command pools, events and timestamps.
+/// Reused once the GPU finished the frame that last used it.
 struct FrameSlot
 {
     std::uint64_t frame{0};                                   // the last frame executed with it (0: none)
-    std::uint64_t plan_key{0};                                // the plan its transients were made for
-    bool built{false};
-    std::uint64_t memory_bytes{0};                            // heaps and host-visible buffers of its transients
-    std::vector<std::unique_ptr<DeviceMemory>> heaps{};
-    std::vector<PhysicalResource> resources{};                // by declaration index (transients only)
-    std::vector<std::unique_ptr<PhysicalView>> extra_views{}; // views of transients asked for beyond the planned ranges
+    std::uint64_t memory_bytes{0};                            // heaps and unplaced transients of every plan
+    std::vector<SlotHeap> heaps{};
+    std::vector<SlotTransients> transients{};                 // at most cached_plans (reserved: never reallocated)
+    std::uint32_t current{0};                                 // the transients of the frame being executed
     std::array<std::vector<std::unique_ptr<CommandPool>>, GRAPH_QUEUE_COUNT> pools{};
     std::array<std::vector<std::unique_ptr<CommandBuffer>>, GRAPH_QUEUE_COUNT> command_buffers{};
     std::array<std::uint32_t, GRAPH_QUEUE_COUNT> pools_used{};
@@ -279,8 +312,11 @@ struct RenderGraphState
     ByteArena names{};
     std::vector<HistorySlot> history{};
     std::array<QueueInformation, GRAPH_QUEUE_COUNT> queues{};
-    CompiledGraph plan{};
+    CompiledGraph plan{};             // the plan of the frame (the most recently used)
     bool has_plan{false};
+    std::uint64_t plan_frame{0};      // the frame that last used it
+    std::vector<CompiledGraph> cached_plans{};        // the other plans kept (at most cached_plans - 1; reserved)
+    std::vector<std::uint64_t> cached_plan_frames{};  // the frame that last used each
     std::uint64_t compiled_frame{0};  // the frame compile() last ran for
     std::uint64_t executed_frame{0};  // the frame execute() last submitted
     float render_scale{1.0F};

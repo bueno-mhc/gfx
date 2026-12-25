@@ -1052,6 +1052,11 @@ use at the same time, sorted by offset, finds the same offset (proof in render-d
 ms (lifetimes as bit sets per pass, alias tests per pair), assembling the plan 0.07 ms, the version analysis 0.03 ms, the rest under
 0.02 ms a step. The cached path compares the declarations with the cached plan's (0.03 ms for 200 passes).
 
+**Several plans (R6, 2026-12-25).** The graph keeps the last few plans (`cached_plans`, 4 by default): frames alternating between
+topologies take theirs from the cache. The benchmark's cold compilations now run on a graph keeping one plan, and a third measurement
+alternates the two variants on a graph keeping several: switching to the other cached plan costs what a cached compile does (median
+0.031 ms RTX 5060, 0.033 ms Intel; cold 0.41 / 0.58 ms, cached 0.036 / 0.035 ms that run). The gate judges it against the cached target.
+
 The gate (`RenderGraphBenchmark.Gate`, label `benchmark`, run with `GFX_RUN_BENCHMARKS=1`) runs 1 000 frames with `--check-targets`
 and fails when a median misses its target; targets are judged in optimized builds only.
 

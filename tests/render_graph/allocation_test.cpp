@@ -15,8 +15,9 @@ std::atomic<std::uint64_t> g_allocations{0};
 
 } // namespace
 
-// Global allocation functions of this executable: counted while g_counting is set.
-auto
+// Global allocation functions of this executable: counted while g_counting is set. Never inlined either: a caller that saw
+// malloc() here and the deletion below would warn of mismatched functions (-Wmismatched-new-delete in Release builds).
+[[gnu::noinline]] auto
 operator new(std::size_t size) -> void*
 {
     if (g_counting.load(std::memory_order_relaxed))
@@ -30,7 +31,7 @@ operator new(std::size_t size) -> void*
     throw std::bad_alloc{};
 }
 
-auto
+[[gnu::noinline]] auto
 operator new[](std::size_t size) -> void*
 {
     return operator new(size);
@@ -111,6 +112,41 @@ protected:
         return counted;
     }
 };
+
+TEST_P(RenderGraphAllocationTest, FramesAlternatingBetweenCachedPlansAllocateNothing)
+{
+    // Three topologies in turn, each a cached plan with its transients in every frame in flight after the warm-up — longer here:
+    // a plan's transients are made again once when a larger plan remade a heap they were placed in (in this order the last
+    // such remake is at frame 12).
+    constexpr std::uint32_t ALTERNATING_WARM_UP_FRAMES = 24;
+    make_readbacks(2);
+    RenderGraph graph{*m_device, {.frames_in_flight = 2, .debug_name = "alternating graph"}};
+    std::uint64_t counted = 0;
+    std::uint64_t builds_after_warm_up = 0;
+    for (std::uint32_t index = 0; index < ALTERNATING_WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= ALTERNATING_WARM_UP_FRAMES;
+        builds_after_warm_up = index == ALTERNATING_WARM_UP_FRAMES ? graph.statistics().slot_builds : builds_after_warm_up;
+        g_allocations.store(0);
+        g_counting.store(counting);
+        const std::uint64_t frame = m_timeline->begin_frame();
+        graph.begin_frame(frame);
+        declare_variant(graph, *m_readbacks[frame % 2], (index * 7U / 3U) % 3U);
+        graph.execute({.frame_signal = m_timeline->frame_signal()});
+        g_counting.store(false);
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - ALTERNATING_WARM_UP_FRAMES << ") allocated " << g_allocations.load()
+                          << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+    }
+    graph.wait_idle();
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(graph.statistics().slot_builds, builds_after_warm_up);
+    EXPECT_EQ(graph.statistics().compilations, 3U);
+    EXPECT_GT(graph.statistics().plan_switches, COUNTED_FRAMES / 2);
+}
 
 TEST_P(RenderGraphAllocationTest, SteadyFramesAllocateNothing)
 {
