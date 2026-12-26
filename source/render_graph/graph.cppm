@@ -167,7 +167,8 @@ public:
     /// @brief The bindless storage index of @p buffer, for shaders.
     [[nodiscard]] auto storage_index(GraphBuffer buffer) const -> StorageBufferIndex;
 
-    /// @brief The mapped memory of a host-visible @p buffer (host passes write uploads through it).
+    /// @brief The mapped memory of a host-visible @p buffer (host passes write uploads through it); empty when no kept pass after
+    ///        this one reads it (a transient nothing reads has no memory: there is nothing to write).
     [[nodiscard]] auto mapped_memory(GraphBuffer buffer) const -> std::span<std::byte>;
 
     /// @brief The acceleration structure behind @p structure.

@@ -221,7 +221,28 @@ struct RendererDescription
                                                                      ///< RENDERER_MAXIMUM_VIRTUAL_TEXTURES; 0: none).
     std::uint32_t runtime_texture_entries = DEFAULT_RUNTIME_TEXTURE_ENTRIES; ///< Entries of their page table (a tile of a level each).
     std::uint32_t runtime_feedback_capacity = DEFAULT_RUNTIME_FEEDBACK_CAPACITY; ///< Feedback entries of theirs a frame holds.
+    TraceMethod tracing = TraceMethod::NONE;                         ///< How rays are traced (render-design.md R10): the scene keeps what
+                                                                     ///< the software tracer reads (SceneDescription::trace_hierarchies);
+                                                                     ///< HARDWARE needs DeviceFeature::RAY_QUERY enabled.
+    std::uint64_t trace_build_scratch_bytes = DEFAULT_TRACE_BUILD_SCRATCH_BYTES; ///< The hardware tracer's bottom-level builds' scratch
+                                                                     ///< a frame (a larger mesh is built alone).
     std::string_view debug_name = "renderer";                        ///< Prefix of its objects' names.
+};
+
+/// @brief What the renderer's tracer reads in a declared frame (Renderer::trace_inputs()), for passes tracing rays through
+///        gfx/renderer/tracing.glsl: its TraceSources are these buffers' bindless storage indices (and the top level's index).
+struct TraceInputs
+{
+    TraceMethod method = TraceMethod::NONE;     ///< The tracer (SOFTWARE or HARDWARE; NONE: no rays this frame).
+    render_graph::GraphBuffer scene{};          ///< The trace scene (software): header, the instances' hierarchy, order, records.
+    render_graph::GraphBuffer pool{};           ///< The meshes' hierarchies (software).
+    render_graph::GraphBuffer vertices{};       ///< The scene's vertex pool.
+    render_graph::GraphBuffer indices{};        ///< The scene's index pool.
+    render_graph::GraphBuffer instances{};      ///< The scene's instance records (a hit's instance).
+    render_graph::GraphAccelerationStructure structure{}; ///< The frame's top-level acceleration structure (hardware): read it in
+                                                ///< ACCELERATION_STRUCTURE_READ.
+    AccelerationStructureIndex structure_index{}; ///< Its bindless index (TraceSources::structure).
+    std::uint32_t instance_count = 0;           ///< Instances traced this frame.
 };
 
 /// @brief What the renderer did in its last declared frame.
@@ -248,6 +269,13 @@ struct RendererStatistics
     std::uint64_t virtual_shadow_level_resets = 0; ///< Levels reset alone (their depth range moved with the camera) since then.
     bool geometry_mesh_shading = false;     ///< Mesh shaders draw the clusters of virtualized geometry (else vertex pulling).
     bool wide_software_rasterization = false; ///< The software rasterizer uses 64-bit atomics (one pass; else two with 32-bit ones).
+    TraceMethod tracing = TraceMethod::NONE; ///< The tracer the renderer uses (TraceMethod::AUTOMATIC resolved).
+    std::uint32_t traced_instances = 0;     ///< Instances the frame's rays meet.
+    bool trace_scene_built = false;         ///< The instances' hierarchy was built again this frame (something traced changed).
+    std::uint32_t bottom_levels_built = 0;  ///< Meshes' acceleration structures built this frame (hardware).
+    std::uint32_t bottom_levels_waiting = 0;///< Traced meshes whose acceleration structures wait for a later frame's scratch (hardware).
+    bool top_level_built = false;           ///< The frame's top-level acceleration structure was built (hardware: what is traced changed
+                                            ///< since this copy was last built).
 };
 
 /// @brief What a frame's virtual shadow map did, read back from the GPU (VirtualShadowCounter order).
@@ -337,6 +365,9 @@ public:
 
     /// @brief What @p view's passes produced in the last declared frame.
     [[nodiscard]] auto outputs(ViewHandle view) const -> const ViewOutputs&;
+
+    /// @brief What the tracer reads in the last declared frame (TraceInputs::method NONE when the renderer traces no rays).
+    [[nodiscard]] auto trace_inputs() const noexcept -> const TraceInputs&;
 
     /// @brief @p view's counters of frame @p frame, read back from the GPU: valid once that frame's GPU work finished (frame N −
     ///        frames_in_flight has once frame N was begun: the graph waits for it) and while at most frames_in_flight frames were

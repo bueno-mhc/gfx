@@ -1728,3 +1728,100 @@ caught; the one left is the hemisphere clamp of the horizons, equivalent in exac
 only rises) and kept as Jimenez's formula has it. `RendererTest.EveryDebugView…` gains the two
 debug views (each turns its effect on; references written on the RTX 5060). The sky allocation test's view turns both effects on (0
 allocations).
+
+**Also in R10a's record:** the camera-axes mutation ("the slices' screen y turned up") fails the CPU-port test, the one written to
+see it; the driver's verdict reads NOT CAUGHT because it requires every test a mutation names to fail, and the open-plane and box
+tests it also named cannot see it. It counts among the 18 caught.
+
+#### R10b as built (2026-12-26)
+
+**What a renderer traces.** `RendererDescription::tracing` (`TraceMethod` NONE, SOFTWARE, HARDWARE, AUTOMATIC: hardware where the
+device enabled `DeviceFeature::RAY_QUERY`, else software; HARDWARE without it → BackendCapabilityError naming RAY_QUERY). Each frame
+`Renderer::trace_inputs()` names what a pass tracing rays reads (`TraceInputs`: the method, the software tracer's trace scene and trace
+pool, the vertex and index pools, the instance records, the hardware tracer's top level and its bindless index, the instance count);
+passes include `gfx/renderer/tracing.glsl`, fill `g_trace` (`TraceSources`) and call `trace_closest()` / `trace_any()` with a ray mask
+(`RENDERER_TRACE_MASK_ALL` every instance, `RENDERER_TRACE_MASK_SHADOW` those casting shadows). A hit names the instance's slot, the
+triangle in its mesh, the barycentric weights of its second and third corners and the side met (front = the side a counterclockwise
+triangle faces, in the mesh's space). Traced: live, shown instances of meshes uploaded whole (virtualized meshes through their proxy);
+masked materials as opaque (deviation from per-texel alpha: the hits a ray-traced effect shades are R10c's; recorded).
+
+**The software tracer.** `gfx.renderer:tracing` (tracing.cppm/.cpp, exported): `build_bvh()` = binned surface area heuristic
+(RENDERER_BVH_BINS 16 per axis over the primitives' centers; leaves of RENDERER_BVH_LEAF_TRIANGLES 4 / RENDERER_BVH_LEAF_INSTANCES 2;
+halves where the centers coincide; RENDERER_BVH_MAXIMUM_DEPTH 30, the last level holding what is left; 2n − 1 nodes at most, children
+adjacent, after their parent), `GpuBvhNode` 8 words (minimum, first, maximum, count: count 0 = internal node, first = left child),
+`trace_bvh()` (the shader's traversal operation by operation: slab test with the far side widened by RENDERER_BVH_ROBUST_SCALE
+1 + 2γ₃ — Ize 2013 —, Möller–Trumbore on both faces, a stack of RENDERER_BVH_STACK), `TraceSceneBuilder` (the frame's trace scene:
+a 4-word header, the instances' hierarchy over their boxes relative to the frame's origin, its order, a record of
+RENDERER_TRACE_RECORD_WORDS 20 per instance: the inverse model rows computed in double then rounded, the slot, the mesh's first node
+and first order word, its first vertex and first index, the mask; storage reserved once: builds allocate nothing). The scene
+(`SceneDescription::trace_hierarchies`, `maximum_trace_words` DEFAULT_MAXIMUM_TRACE_WORDS 2²⁴) builds a mesh's hierarchy when the mesh
+is added, keeps it in a first-fit range of the trace pool (refused with the pool's numbers when it does not fit, nothing left behind),
+uploads it with the mesh's geometry (`GeometryTarget::TRACE_HIERARCHIES`, after the indices: a mesh is whole once its hierarchy is),
+and counts what changes what is traced (`trace_changes()`: an instance marked, a mesh made whole); `traced_instances(origin, list)`
+lists them. The renderer rebuilds the trace scene when that count changed — an origin move marks every instance, so it is counted too
+(a separate origin check was found redundant by a mutation and removed) — and copies it into a host buffer in its frame data pass
+(written only when a pass reads it).
+
+**The hardware tracer.** A bottom-level acceleration structure per traced mesh slot (positions read from the vertex pool at stride 24,
+the pool's indices; `GeometryOption::OPAQUE_GEOMETRY`), made the first time an instance of the mesh is traced or when the slot holds
+another mesh (its generation), built in the frame's pass within `RendererDescription::trace_build_scratch_bytes`
+(DEFAULT_TRACE_BUILD_SCRATCH_BYTES 32 MiB; the first build of a frame always: meshes made traceable together are built over several
+frames, their instances traced once built). The top level has **frames_in_flight + 1 copies** owned by the renderer (the copy frame N
+builds was last traced by frame N − frames_in_flight − 1, which finished before frame N − 1 ran), each built again when what is traced
+changed since it was (`trace_version`: the instance list rebuilt, a mesh's structure built); instances = `make_instance(the mesh's
+structure, the model rows relative to the origin, custom index = slot, mask, FORCE_OPAQUE_GEOMETRY)` written by a host pass. One compute
+pass "renderer: acceleration structures" reads the pools in ACCELERATION_STRUCTURE_BUILD_INPUT and writes the imported top level: a
+barrier on the renderer's own scratch (earlier frames' builds on this queue), the meshes' builds (regions of one scratch buffer,
+RENDERER_TRACE_SCRATCH_ALIGNMENT 256 = Vulkan's largest permitted scratch alignment), a barrier (the top level's build reads them; its
+first scope covers every later frame too), the top level's build. Frames where nothing changed declare no pass: the imported copy is
+read as it is. The pools are made with ACCELERATION_STRUCTURE_BUILD_INPUT | SHADER_DEVICE_ADDRESS only when tracing in hardware; the
+trace pool and the hierarchies only in software. Statistics: `bottom_levels_built`, `bottom_levels_waiting`, `top_level_built`,
+`trace_scene_built`, `traced_instances`, `tracing`.
+
+**Finding: ray queries already name the side a counterclockwise triangle faces front** (with `FLIP_TRIANGLE_FACING` set, the RTX
+reported every side reversed against the CPU's casts): no facing option is set; the test compares both tracers' sides with the CPU's.
+
+**Render graph change: a host pass's upload nothing reads has no memory.** The trace scene is written every frame but read only by a
+pass that traces; a transient no kept pass reads gets no object, and `PassContext::mapped_memory()` threw "not a host-visible buffer".
+Options: (a) declare the trace scene only when the application says it traces (an API for something the graph knows); (b) give such
+uploads memory anyway (bytes nobody reads); (c) **`mapped_memory()` returns an empty span for a transient without an object (nothing
+to write), still throwing for a buffer that exists and is not host-visible**. Taken: (c); test
+`RenderGraphGpuTest.HostWritesNothingReadsHaveNoMemory` (both GPUs).
+
+**Tests.** `TracingTest` (gfx_renderer_tests, 6): hierarchies of 0–20 000 random triangles hold every primitive once in nested boxes
+within their leaf size, depth and node bound (12 781 nodes for 20 000); coincident centers split in halves to the depth limit; 5 000
+rays (aimed, random, axis-parallel, finite ranges) meet the same triangle with the same distance, weights and side as a brute-force
+search of every triangle (bit for bit: the same float operations); trace scene records invert 300 random models (within 1e-5) and name
+their meshes; the scene lists shown instances only, a virtualized one through its proxy, masks from CASTS_NO_SHADOW, the hierarchy's
+words adding up, a move counted; a pool too small refuses a mesh with its numbers. `TracingGpuTest` (gfx_renderer_gpu_tests, 2 × 2
+GPUs, synchronization validation): 48 instances of 5 meshes (12 to 4 032 triangles; rotated, scaled 0.5–3 per axis, every fifth casting
+no shadow, every eleventh hidden) around a camera 2 km from the world's origin; 4 096 rays (half aimed at an instance, a quarter with a
+finite range) traced by a probe shader (`trace_probe.glsl`: a software module on every GPU, a ray-query module where offered) — the
+nearest hit, the nearest shadow caster, any shadow caster — against casts in double on the CPU: the same instance, triangle and side,
+the point the distance gives and the point the weights give within 5e-7 × (the ray's distance from the origin + its length) ÷ the
+cosine of its angle with the triangle (largest error 0.27 of that tolerance in software, 0.33 with ray queries); rays the CPU cannot
+judge (another triangle within the tolerance, grazing below a cosine of 1e-3, hits at a range's end) are left out (9 of 8 192 casts;
+90 after the origin moved 1.5 km). The same after an instance moved, one left and a mesh arrived; after the frame's origin moved;
+steady frames rebuild nothing; meshes' structures built one a frame under a one-byte budget (1 built, 4 waiting); on the RTX both
+tracers meet the same triangles with the same sides; AUTOMATIC picks ray queries on the RTX, software on the Intel UHD, which refuses
+HARDWARE. `TracingAllocationTest` (gfx_renderer_allocation_tests, × 2 GPUs): 60 frames tracing rays through a moving instance — its
+hierarchies or its top level built again every frame — allocate nothing.
+
+**Mutations (R10b).** 22 written (scratchpad r10b_mutate.py, r10b_mutate2.py): hierarchy boxes short of a corner, the records' inverse
+rows transposed, hits before t_min kept, the instance's translation ignored, masks ignored, every mesh's nodes read from the pool's
+start, the side reversed (software; ray queries), hidden instances traced, CASTS_NO_SHADOW ignored, a move not counted, the origin
+check dropped, a hit naming the mesh's slot, the top level's copies kept after changes, one copy for every frame, the scratch barrier
+and the barrier before the top level's build dropped, every mesh's vertices read from the pool's start, meshes over the budget never
+built, built meshes built again, AUTOMATIC always software, the render graph's empty mapping dropped. The first run left six: the
+shadow mask and the move (the CPU tests and the allocation test caught them; the GPU test took its expected masks from the scene's own
+list, and moved an instance in the frame that also removed and added ones, which rebuilt the list anyway — it now derives the masks
+from the flags it gave and checks a move alone: both caught); the origin check (equivalent: removed, see above); and three
+synchronization mutations — one top-level copy for every frame, the scratch reused without a barrier, the meshes' structures not
+waited for — **not observable here**: the validation layer's synchronization validation reports no hazard for acceleration-structure
+builds' scratch or structures, and the GPUs' results did not change. They stay as reasoned in the code's comments. So: 18 of 21 caught,
+3 not observable.
+
+**Phase close (R10a + R10b).** 2615 tests (+ 22: R10a 8, R10b 14). Debug 2614/2615 (956 s): the Intel water measurement test
+(`GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0`, its fence timeout under the full load seen in R3–R9); Release
+2613/2615 (817 s): the same test and `CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld` (its held file's timing under the full
+load). All three pass alone (13.5 s, 14.4 s, 1.0 s). R10a's commit ff58426 was a checkpoint: these runs are its suites too.

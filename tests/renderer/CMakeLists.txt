@@ -2,7 +2,7 @@
 # shading's reference (BRDF integrals, the DFG table, the white furnace), photometric profiles, materials and lights, the sky's
 # references (sun, atmosphere, cube maps, prefilter, irradiance) and its scene API, the cascaded shadows' geometry and settings.
 gfx_add_test(gfx_renderer_tests
-    SOURCES scene_test.cpp culling_test.cpp shading_test.cpp sky_test.cpp shadow_test.cpp
+    SOURCES scene_test.cpp culling_test.cpp shading_test.cpp sky_test.cpp shadow_test.cpp tracing_test.cpp
     MODULES ${PROJECT_SOURCE_DIR}/tests/graphics/interface/fake_backend.cppm
     MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/tests
     LIBRARIES gfx::renderer gfx::gfx)
@@ -26,6 +26,7 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
         if(_gfx_renderer_test STREQUAL "gpu")
             gfx_add_test(${_gfx_target}
                 SOURCES gpu_test.cpp lighting_gpu_test.cpp sky_gpu_test.cpp shadow_gpu_test.cpp runtime_texture_gpu_test.cpp screen_space_gpu_test.cpp
+                        tracing_gpu_test.cpp
                         ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cpp
                 MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/examples/render_graph/common
                 MODULES ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cppm
@@ -40,11 +41,14 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
         endif()
         target_compile_definitions(${_gfx_target} PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
         target_include_directories(${_gfx_target} PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
-        # The runtime virtual texture tests' tile producer (runtime_test_support.hpp).
+        # The runtime virtual texture tests' tile producer (runtime_test_support.hpp) and the tracer tests' probe, a module with the
+        # software tracer and one with ray queries (tracing_gpu_test.cpp).
         gfx_add_shaders(${_gfx_target}
             MODULE gfx.tests.renderer_shaders
             NAMESPACE gfx::tests::renderer_shaders
-            SHADERS shaders/runtime_tiles.comp)
+            INCLUDE_DIRECTORIES ${GFX_RENDERER_SHADER_INCLUDE_DIRECTORIES}
+            DEPENDS ${GFX_RENDERER_SHADER_DEPENDENCIES}
+            SHADERS shaders/runtime_tiles.comp shaders/trace_probe_software.comp shaders/trace_probe_hardware.comp)
     endforeach()
 
     # Virtualized geometry (render-design.md R8): toruses cooked by gfx::asset_import, streamed by a GeometryPageProvider and drawn

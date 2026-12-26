@@ -2,11 +2,13 @@
 // and a moving camera is declared and rendered (two views, one with occlusion culling, counters read back each frame), after
 // warm-up frames that upload the geometry, make the plans and the frames in flight's resources. (Allocations of the driver and
 // the validation layers go through their own modules' allocators: not counted.) The same under a sky whose sun moves, with a
-// reflection probe captured again every few frames; and while a runtime virtual texture renders tiles and evicts others every frame.
+// reflection probe captured again every few frames; while a runtime virtual texture renders tiles and evicts others every frame; and
+// while rays are traced through a moving instance (its hierarchies or acceleration structures built again every frame).
 #include <gtest/gtest.h>
 
 #include "renderer_test_support.hpp"
 #include "runtime_test_support.hpp"
+#include "tracing_test_support.hpp"
 
 namespace
 {
@@ -332,7 +334,88 @@ TEST_P(RendererAllocationTest, SteadyFramesRenderingRuntimeTilesAllocateNothing)
     EXPECT_GT(evicted_counted, 0U) << "the counted frames evicted tiles";
 }
 
+/// Ray queries requested where the GPU has them, besides the renderer's features.
+class TracingAllocationTest : public RendererAllocationTest
+{
+protected:
+    [[nodiscard]] auto required_features() const -> std::vector<DeviceFeature> override
+    {
+        std::vector<DeviceFeature> features = RendererAllocationTest::required_features();
+        if (m_physical_device->supports(DeviceFeature::RAY_QUERY))
+        {
+            features.push_back(DeviceFeature::RAY_QUERY);
+        }
+        return features;
+    }
+};
+
+TEST_P(TracingAllocationTest, SteadyFramesTracingAMovingInstanceAllocateNothing)
+{
+    using namespace gfx::tests::renderer_tracing;
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    std::vector<TraceMethod> methods{TraceMethod::SOFTWARE};
+    if (m_device->enabled(DeviceFeature::RAY_QUERY))
+    {
+        methods.push_back(TraceMethod::HARDWARE);
+    }
+    for (const TraceMethod method : methods)
+    {
+        SCOPED_TRACE(to_string(method));
+        RendererDescription description = renderer_description();
+        description.tracing = method;
+        description.scene.maximum_trace_words = 1U << 20U;
+        Renderer renderer{*m_device, description};
+        TestScene scene{};
+        scene.build(renderer.scene());
+        const ViewHandle view = renderer.add_view(
+            {.camera = test_camera({.y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F), .extent = EXTENT, .culling = CullingMode::FRUSTUM});
+        ViewReader reader{*m_device, EXTENT, 256};
+        TraceProbe probe{*m_device, method == TraceMethod::HARDWARE};
+        // Rays from the camera toward the scene, through where the mover circles.
+        std::vector<Ray> rays(256);
+        for (std::size_t index = 0; index < rays.size(); ++index)
+        {
+            const float x = -3.0F + 6.0F * static_cast<float>(index % 16) / 15.0F;
+            const float y = 0.5F + 3.5F * static_cast<float>(index / 16) / 15.0F;
+            const std::array<float, 3> direction{x, y - 2.0F, -9.5F};
+            const float norm = std::hypot(direction[0], direction[1], direction[2]);
+            rays[index] = {.origin = {0.0F, 2.0F, 6.0F}, .t_min = 1.0e-3F, .direction = {direction[0] / norm, direction[1] / norm, direction[2] / norm}, .t_max = 1.0e30F};
+        }
+        probe.set_rays(rays);
+        RenderGraph graph{*m_device, {.frames_in_flight = 2, .reference_extent = EXTENT, .debug_name = "tracing allocation graph"}};
+        std::uint64_t counted = 0;
+        std::uint32_t rebuilt = 0;
+        for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+        {
+            const bool counting = index >= WARM_UP_FRAMES;
+            g_allocations.store(0);
+            g_counting.store(counting);
+            renderer.scene().set_transform(scene.mover, TestScene::mover_transform(index));
+            graph.begin_frame(index + 1);
+            renderer.declare(graph);
+            reader.declare(graph, renderer.outputs(view));
+            probe.declare(graph, renderer.trace_inputs());
+            graph.execute();
+            g_counting.store(false);
+            const RendererStatistics& statistics = renderer.statistics();
+            rebuilt += counting && statistics.trace_scene_built && (method == TraceMethod::SOFTWARE || statistics.top_level_built) ? 1U : 0U;
+            if (counting && g_allocations.load() != 0 && counted == 0)
+            {
+                ADD_FAILURE() << "counted frame " << index - WARM_UP_FRAMES << " allocated " << g_allocations.load() << " times";
+            }
+            counted += counting ? g_allocations.load() : 0;
+        }
+        graph.wait_idle();
+        EXPECT_EQ(counted, 0U);
+        EXPECT_EQ(rebuilt, COUNTED_FRAMES) << "every frame traces the moved instance's new place";
+        const std::vector<GpuResult> results = probe.results();
+        EXPECT_GT(std::ranges::count_if(results, [](const GpuResult& result) { return result.nearest.found; }), 128) << "the rays meet the scene";
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Gpu, RendererAllocationTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),
+                         [](const testing::TestParamInfo<std::size_t>& information) { return std::format("Device{}", information.param); });
+INSTANTIATE_TEST_SUITE_P(Gpu, TracingAllocationTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),
                          [](const testing::TestParamInfo<std::size_t>& information) { return std::format("Device{}", information.param); });
 
 } // namespace

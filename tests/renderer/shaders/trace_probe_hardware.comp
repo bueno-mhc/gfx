@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The probe with ray queries (devices with DeviceFeature::RAY_QUERY).
+#define RENDERER_HARDWARE_RAYS
+#include "trace_probe.glsl"

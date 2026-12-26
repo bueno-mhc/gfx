@@ -189,9 +189,20 @@ enum class TextureSlot : std::uint8_t
 /// @brief Where a frame's geometry copy goes (GeometryCopy).
 enum class GeometryTarget : std::uint8_t
 {
-    VERTICES,   ///< The vertex pool.
-    INDICES,    ///< The index pool.
-    IES_TABLES, ///< The photometric profiles' tables.
+    VERTICES,          ///< The vertex pool.
+    INDICES,           ///< The index pool.
+    IES_TABLES,        ///< The photometric profiles' tables.
+    TRACE_HIERARCHIES, ///< The trace pool: each mesh's bounding volume hierarchy (render-design.md R10b).
+};
+
+/// @brief How a renderer traces rays (render-design.md R10): the scene keeps what its tracer reads, and the ray-traced effects use it.
+enum class TraceMethod : std::uint8_t
+{
+    NONE,      ///< No rays: no hierarchies, no ray-traced effects.
+    SOFTWARE,  ///< Bounding volume hierarchies the CPU builds (a mesh's when it is added, the instances' when they change), traversed by
+               ///< compute shaders: every GPU.
+    HARDWARE,  ///< Ray queries over acceleration structures (DeviceFeature::RAY_QUERY must be enabled).
+    AUTOMATIC, ///< HARDWARE where the device enabled DeviceFeature::RAY_QUERY, else SOFTWARE.
 };
 
 /// @brief What a light is, in physical units (render-design.md A26).
@@ -235,6 +246,10 @@ inline constexpr std::uint32_t DEFAULT_MAXIMUM_VERTICES = 1U << 20U;
 
 /// @brief Indices of every mesh together, by default.
 inline constexpr std::uint32_t DEFAULT_MAXIMUM_INDICES = 1U << 22U;
+
+/// @brief Words of the trace pool (every mesh's bounding volume hierarchy: RENDERER_BVH_NODE_WORDS a node, then a word a triangle;
+///        about 7.5 words a triangle), by default. Only a renderer that traces rays has the pool.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_TRACE_WORDS = 1U << 24U;
 
 /// @brief Record bytes a frame uploads at most, by default (what does not fit waits for the next frame).
 inline constexpr std::uint64_t DEFAULT_RECORD_UPLOAD_BYTES = 4U * 1024U * 1024U;
@@ -760,6 +775,48 @@ inline constexpr float RENDERER_SSR_MAXIMUM_DISTANCE = 1000.0F;
 ///        slice it stands for, which raises the horizon a coplanar neighbor makes; this keeps a flat surface unoccluded.
 inline constexpr float RENDERER_TANGENT_PLANE_TOLERANCE = 0.02F;
 
+/// @brief Words of a bounding volume hierarchy's node as the software tracer reads it: its box's smallest corner, its first child or
+///        primitive, its largest corner, its primitive count (0: an inner node, whose two children are adjacent).
+inline constexpr std::uint32_t RENDERER_BVH_NODE_WORDS = 8;
+
+/// @brief Bins per axis a hierarchy's build sorts its primitives into to find the split of least surface area cost.
+inline constexpr std::uint32_t RENDERER_BVH_BINS = 16;
+
+/// @brief Triangles a leaf of a mesh's hierarchy holds at most (unless the depth limit stops the split).
+inline constexpr std::uint32_t RENDERER_BVH_LEAF_TRIANGLES = 4;
+
+/// @brief Instances a leaf of the instances' hierarchy holds at most (unless the depth limit stops the split).
+inline constexpr std::uint32_t RENDERER_BVH_LEAF_INSTANCES = 2;
+
+/// @brief Depth of a hierarchy's deepest node: a traversal's stack of RENDERER_BVH_STACK entries holds every path.
+inline constexpr std::uint32_t RENDERER_BVH_MAXIMUM_DEPTH = 30;
+
+/// @brief Entries of a traversal's stack (a node popped pushes its two children: depth + 1 entries at most).
+inline constexpr std::uint32_t RENDERER_BVH_STACK = RENDERER_BVH_MAXIMUM_DEPTH + 2;
+
+/// @brief Factor a box's far slab distance is widened by in the tracers' box tests: 1 + 2γ₃ (Ize 2013, "Robust BVH ray traversal"),
+///        so that rounding never loses a hit on a box's face.
+inline constexpr float RENDERER_BVH_ROBUST_SCALE = 1.0000004F;
+
+/// @brief Words of the trace scene's header: instances traced, then the words where its nodes, its order and its records start.
+inline constexpr std::uint32_t RENDERER_TRACE_HEADER_WORDS = 4;
+
+/// @brief Words of an instance's record in the trace scene: its inverse model rows (12, relative to the frame's origin), its slot, its
+///        mesh's first node and first order word in the trace pool, its mesh's first vertex and first index, its mask (bit 0 every ray,
+///        bit 1 shadow rays: it casts shadows), 2 reserved.
+inline constexpr std::uint32_t RENDERER_TRACE_RECORD_WORDS = 20;
+
+/// @brief Ray masks: rays of every kind, and shadow rays (instances casting no shadow are left out).
+inline constexpr std::uint32_t RENDERER_TRACE_MASK_ALL = 1U;
+inline constexpr std::uint32_t RENDERER_TRACE_MASK_SHADOW = 2U;
+
+/// @brief Alignment of the hardware tracer's scratch regions: Vulkan's largest permitted minAccelerationStructureScratchOffsetAlignment.
+inline constexpr std::uint64_t RENDERER_TRACE_SCRATCH_ALIGNMENT = 256;
+
+/// @brief Scratch bytes the hardware tracer's bottom-level builds take in a frame (a mesh larger than it is built alone): meshes made
+///        traceable together are built over several frames, their instances traced once their structures are.
+inline constexpr std::uint64_t DEFAULT_TRACE_BUILD_SCRATCH_BYTES = std::uint64_t{32} << 20U;
+
 /// @brief Slope-scaled depth bias of the shadow maps' casters, in the depth's largest slope across a texel (pushed away from the
 /// light: a surface lit at a grazing angle compares its own texels' depth across the filter without shadowing itself).
 inline constexpr float RENDERER_SHADOW_SLOPE_BIAS = 2.0F;
@@ -956,6 +1013,18 @@ struct EnumerationTraits<renderer::ShadowMethod>
 };
 
 template<>
+struct EnumerationTraits<renderer::TraceMethod>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::TraceMethod::NONE, "NONE"},
+        EnumeratorName{renderer::TraceMethod::SOFTWARE, "SOFTWARE"},
+        EnumeratorName{renderer::TraceMethod::HARDWARE, "HARDWARE"},
+        EnumeratorName{renderer::TraceMethod::AUTOMATIC, "AUTOMATIC"},
+    };
+};
+
+template<>
 struct EnumerationTraits<renderer::AmbientOcclusionMethod>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1093,6 +1162,7 @@ struct EnumerationTraits<renderer::GeometryTarget>
         EnumeratorName{renderer::GeometryTarget::VERTICES, "VERTICES"},
         EnumeratorName{renderer::GeometryTarget::INDICES, "INDICES"},
         EnumeratorName{renderer::GeometryTarget::IES_TABLES, "IES_TABLES"},
+        EnumeratorName{renderer::GeometryTarget::TRACE_HIERARCHIES, "TRACE_HIERARCHIES"},
     };
 };
 
@@ -1126,6 +1196,7 @@ static_assert(verify<renderer::TextureCoordinates>(), "EnumerationTraits<Texture
 static_assert(verify<renderer::TextureSlot>(), "EnumerationTraits<TextureSlot>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::GeometryTarget>(), "EnumerationTraits<GeometryTarget>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::TraceMethod>(), "EnumerationTraits<TraceMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::AmbientOcclusionMethod>(), "EnumerationTraits<AmbientOcclusionMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ReflectionMethod>(), "EnumerationTraits<ReflectionMethod>::NAMES is out of sync with the enumeration");
 

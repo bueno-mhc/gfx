@@ -1712,6 +1712,10 @@ auto
 PassContext::mapped_memory(GraphBuffer buffer) const -> std::span<std::byte>
 {
     const BoundResource& bound = declared(buffer.resource(), GraphResourceKind::BUFFER, "PassContext::mapped_memory");
+    if (!bound.buffer.is_valid())
+    {
+        return {}; // a transient no kept pass reads: no object, nothing to write
+    }
     if (bound.mapped.empty())
     {
         throw InvalidUsageError({

@@ -26,6 +26,7 @@ import gfx.interface;
 import gfx.renderer.handles;
 export import gfx.renderer.records;
 import :ies;
+export import :tracing;
 export import :atmosphere;
 
 export namespace gfx::renderer
@@ -182,6 +183,9 @@ struct SceneDescription
     std::uint32_t maximum_reflection_probes = DEFAULT_MAXIMUM_REFLECTION_PROBES; ///< Reflection probes at once.
     std::uint32_t maximum_vertices = DEFAULT_MAXIMUM_VERTICES;   ///< Vertices of every mesh together.
     std::uint32_t maximum_indices = DEFAULT_MAXIMUM_INDICES;     ///< Indices of every mesh together.
+    bool trace_hierarchies = false;                              ///< Each mesh gets a bounding volume hierarchy for the software tracer
+                                                                 ///< (render-design.md R10b; the Renderer sets it when it traces rays).
+    std::uint32_t maximum_trace_words = DEFAULT_MAXIMUM_TRACE_WORDS; ///< Words of every mesh's hierarchy together (with trace_hierarchies).
 };
 
 /// @brief The bounds of a mesh, in its space.
@@ -223,6 +227,7 @@ struct SceneStatistics
     std::uint32_t vertices = 0;         ///< Vertices of the live meshes.
     std::uint32_t indices = 0;          ///< Indices of the live meshes.
     std::uint32_t dirty_records = 0;    ///< Records waiting to be uploaded.
+    std::uint32_t trace_words = 0;      ///< Words of the live meshes' hierarchies (SceneDescription::trace_hierarchies).
 };
 
 /// @brief A copy of a frame's geometry upload: elements of the vertex or index pool, or profile tables, from the staging buffer.
@@ -528,6 +533,18 @@ public:
 
     /// @brief The table of @p profile as uploaded (IesProfile::resampled()).
     [[nodiscard]] auto ies_table(IesProfileHandle profile) const -> std::span<const float>;
+
+    // ------------------------------------------------------------------------------------- what the tracers read (R10b)
+
+    /// @brief Counts the changes of what is traced (instances added, removed, moved, shown or hidden; meshes uploaded whole): the
+    ///        instances' hierarchy is built again when it moved, or when the frame's origin did.
+    [[nodiscard]] auto trace_changes() const noexcept -> std::uint64_t;
+
+    /// @brief The instances rays meet, relative to @p origin, into @p instances (cleared first; its storage reused): every live,
+    ///        shown instance of a mesh uploaded whole (a virtualized mesh's instances through its proxy, none without one). Needs
+    ///        SceneDescription::trace_hierarchies.
+    void traced_instances(const WorldPoint& origin,
+                          std::vector<TracedInstance>& instances) const;
 
 private:
     struct State;

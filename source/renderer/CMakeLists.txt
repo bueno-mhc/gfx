@@ -56,7 +56,8 @@ target_sources(gfx_renderer
             environment.cppm
             shadowing.cppm
             runtime_textures.cppm
-        screen_space.cppm
+            screen_space.cppm
+            tracing.cppm
             scene.cppm
             views.cppm
             renderer.cppm
@@ -68,6 +69,7 @@ target_sources(gfx_renderer
         shadowing.cpp
         runtime_textures.cpp
         screen_space.cpp
+        tracing.cpp
         views.cpp)
 
 target_compile_features(gfx_renderer PUBLIC cxx_std_23)

@@ -534,6 +534,7 @@ struct FrameInputs
     GraphBuffer instances{};
     GraphBuffer lights{};
     GraphBuffer ies_tables{};
+    GraphBuffer trace_pool{}; // the meshes' hierarchies (software tracer; invalid: no rays)
     GraphTexture dfg{};
     GraphTexture shadow_map{}; // the shadowed light's cascades, a depth layer each, or the virtual shadow map's pool (invalid: no shadows)
     GraphBuffer virtual_pages{}; // the virtual shadow map's page table (invalid: no virtual shadow map)
@@ -736,6 +737,49 @@ struct Renderer::State : private HandleIssuer
     std::vector<BufferCopyRegion> vertex_regions{};
     std::vector<BufferCopyRegion> index_regions{};
     std::vector<BufferCopyRegion> ies_regions{};
+    std::vector<BufferCopyRegion> trace_regions{};
+    // The tracer (render-design.md R10b): the meshes' hierarchies in the trace pool, the instances' rebuilt when something traced
+    // changed (an origin move marks every instance), written into the frame's trace scene when a pass reads it.
+    TraceMethod tracing{TraceMethod::NONE};
+    std::unique_ptr<Buffer> trace_pool{};
+    TraceSceneBuilder trace_builder{};
+    std::vector<TracedInstance> trace_instances{};
+    std::uint64_t trace_built_changes{~std::uint64_t{0}};
+    TraceInputs trace{};
+    // The hardware tracer: an acceleration structure per traced mesh slot, built once its mesh is whole (DEFAULT_TRACE_BUILD_SCRATCH_BYTES
+    // of builds a frame), and the top level's copies — frames_in_flight + 1: the copy a frame builds was last traced by a frame that
+    // finished (frame N − frames_in_flight − 1: the graph waited for it before frame N − 1 ran) — each built again when what is traced
+    // changed since it was (trace_version).
+    struct BottomLevel
+    {
+        std::unique_ptr<Buffer> storage{};
+        std::unique_ptr<AccelerationStructure> structure{};
+        std::uint64_t address{0};
+        std::uint32_t generation{0};
+        bool made{false};
+        bool built{false};
+        std::uint64_t planned_frame{~std::uint64_t{0}};
+        TriangleGeometry geometry{};
+        std::uint64_t scratch_size{0};
+    };
+    struct TopLevel
+    {
+        std::unique_ptr<Buffer> storage{};
+        std::unique_ptr<AccelerationStructure> structure{};
+        std::uint64_t version{~std::uint64_t{0}};
+    };
+    std::vector<BottomLevel> bottom_levels{};
+    std::vector<std::uint32_t> bottom_builds{};          // mesh slots built this frame
+    std::vector<AccelerationStructureBuildDescription> build_descriptions{};
+    std::vector<TopLevel> top_levels{};
+    std::vector<AccelerationStructureInstance> top_instances{};
+    std::uint64_t top_scratch_size{0};
+    std::unique_ptr<Buffer> trace_scratch{};
+    std::uint64_t trace_scratch_size{0};
+    std::uint64_t trace_version{0};
+    std::uint32_t top_level_current{0};
+    bool top_level_build{false};
+    bool bottom_levels_waiting{false};
     std::vector<GpuView> view_constants{};
     RecordUploads uploads{};
     std::uint64_t geometry_bytes{0};
@@ -750,8 +794,243 @@ struct Renderer::State : private HandleIssuer
           const RendererDescription& renderer)
         : device{owner}
         , description{renderer}
-        , scene{renderer.scene}
+        , scene{traced_scene(owner, renderer)}
     {
+    }
+
+    /// The tracer the renderer uses: AUTOMATIC resolved by the device's features, HARDWARE refused without ray queries.
+    [[nodiscard]] static auto resolve_tracing(const Device& device,
+                                              TraceMethod method) -> TraceMethod
+    {
+        const bool ray_queries = device.enabled(DeviceFeature::RAY_QUERY);
+        if (method == TraceMethod::HARDWARE && !ray_queries)
+        {
+            throw_unsupported(RendererSubsystem::FRAME, "Renderer::Renderer", "TraceMethod::HARDWARE",
+                              "the device was created without DeviceFeature::RAY_QUERY",
+                              "request DeviceFeature::RAY_QUERY when the physical device supports it, or use TraceMethod::SOFTWARE or AUTOMATIC");
+        }
+        return method == TraceMethod::AUTOMATIC ? (ray_queries ? TraceMethod::HARDWARE : TraceMethod::SOFTWARE) : method;
+    }
+
+    /// The scene's description: with hierarchies when the renderer traces rays in software.
+    [[nodiscard]] static auto traced_scene(const Device& device,
+                                           const RendererDescription& renderer) -> SceneDescription
+    {
+        SceneDescription scene = renderer.scene;
+        scene.trace_hierarchies = resolve_tracing(device, renderer.tracing) == TraceMethod::SOFTWARE;
+        return scene;
+    }
+
+    [[nodiscard]] static constexpr auto trace_align(std::uint64_t value,
+                                                    std::uint64_t alignment) noexcept -> std::uint64_t
+    {
+        return (value + alignment - 1) / alignment * alignment;
+    }
+
+    /// The hardware tracer's plan of frame @p frame: acceleration structures made for meshes traced first (or whose slot holds another
+    /// mesh), the builds this frame's scratch holds, and the top level's records when this frame's copy is out of date.
+    void plan_acceleration_structures(std::uint64_t frame,
+                                      bool instances_changed)
+    {
+        bottom_builds.clear();
+        top_level_build = false;
+        statistics.bottom_levels_built = 0;
+        statistics.bottom_levels_waiting = 0;
+        statistics.top_level_built = false;
+        if (instances_changed || bottom_levels_waiting)
+        {
+            bottom_levels_waiting = false;
+            std::uint64_t scratch = 0;
+            for (const TracedInstance& instance : trace_instances)
+            {
+                BottomLevel& level = bottom_levels[instance.mesh];
+                if (!level.made || level.generation != instance.mesh_generation)
+                {
+                    // A mesh traced first, or another mesh in a slot: its structure made (the old one released once the GPU is done).
+                    level.geometry = {.vertex_buffer = vertices->handle(),
+                                      .vertex_offset = std::uint64_t{instance.first_vertex} * sizeof(GpuVertex),
+                                      .vertex_format = Format::R32G32B32_SFLOAT,
+                                      .vertex_stride = sizeof(GpuVertex),
+                                      .vertex_count = instance.vertex_count,
+                                      .index_buffer = indices->handle(),
+                                      .index_offset = std::uint64_t{instance.first_index} * 4,
+                                      .index_type = IndexType::UNSIGNED_INTEGER_32,
+                                      .index_count = instance.index_count,
+                                      .options = GeometryOption::OPAQUE_GEOMETRY};
+                    const AccelerationStructureBuildSizes sizes =
+                        device.acceleration_structure_build_sizes({.type = AccelerationStructureType::BOTTOM_LEVEL, .triangles = std::span{&level.geometry, 1}});
+                    level.storage = device.create_buffer({.size = sizes.structure_size,
+                                                          .usage = BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::SHADER_DEVICE_ADDRESS,
+                                                          .location = MemoryLocation::DEVICE_LOCAL,
+                                                          .bindless = false,
+                                                          .debug_name = "renderer: mesh acceleration structure"});
+                    level.structure = device.create_acceleration_structure({.type = AccelerationStructureType::BOTTOM_LEVEL,
+                                                                            .buffer = level.storage->handle(),
+                                                                            .size = sizes.structure_size,
+                                                                            .bindless = false,
+                                                                            .debug_name = "renderer: mesh acceleration structure"});
+                    level.address = level.structure->device_address();
+                    level.scratch_size = sizes.build_scratch_size;
+                    level.generation = instance.mesh_generation;
+                    level.made = true;
+                    level.built = false;
+                }
+                if (level.built || level.planned_frame == frame)
+                {
+                    continue;
+                }
+                // Built this frame when the frame's scratch holds it (the first build always: a mesh larger than the budget alone).
+                const std::uint64_t needed = trace_align(level.scratch_size, RENDERER_TRACE_SCRATCH_ALIGNMENT);
+                if (!bottom_builds.empty() && scratch + needed > description.trace_build_scratch_bytes)
+                {
+                    bottom_levels_waiting = true;
+                    ++statistics.bottom_levels_waiting;
+                    level.planned_frame = frame;
+                    continue;
+                }
+                level.planned_frame = frame;
+                level.built = true; // its build is recorded this frame (the pass writes the top level: never culled)
+                scratch += needed;
+                bottom_builds.push_back(instance.mesh);
+            }
+            if (!bottom_builds.empty())
+            {
+                ++trace_version; // the top level holds more instances from now on
+            }
+            statistics.bottom_levels_built = static_cast<std::uint32_t>(bottom_builds.size());
+        }
+        if (instances_changed)
+        {
+            ++trace_version;
+        }
+
+        // This frame's copy of the top level, built again when out of date: an instance a mesh's built structure (or built this frame).
+        top_level_current = static_cast<std::uint32_t>(frame % top_levels.size());
+        TopLevel& top = top_levels[top_level_current];
+        if (top.version != trace_version)
+        {
+            top_level_build = true;
+            statistics.top_level_built = true;
+            top.version = trace_version;
+            top_instances.clear();
+            for (const TracedInstance& instance : trace_instances)
+            {
+                const BottomLevel& level = bottom_levels[instance.mesh];
+                if (!level.built)
+                {
+                    continue;
+                }
+                // Front faces as the software tracer's without a flip: Vulkan's ray queries name the side a counterclockwise triangle
+                // faces (seen from where the ray starts) its front (tracing_gpu_test.cpp compares the two).
+                top_instances.push_back(make_instance(level.address, instance.model, instance.slot, instance.mask, 0,
+                                                      AccelerationStructureInstanceOption::FORCE_OPAQUE_GEOMETRY));
+            }
+        }
+
+        // The scratch: this frame's bottom-level builds, then the top level's.
+        std::uint64_t scratch = top_level_build ? trace_align(top_scratch_size, RENDERER_TRACE_SCRATCH_ALIGNMENT) : 0;
+        for (const std::uint32_t slot : bottom_builds)
+        {
+            scratch += trace_align(bottom_levels[slot].scratch_size, RENDERER_TRACE_SCRATCH_ALIGNMENT);
+        }
+        if (scratch > trace_scratch_size)
+        {
+            trace_scratch = device.create_buffer({.size = scratch,
+                                                  .usage = BufferUsage::STORAGE | BufferUsage::SHADER_DEVICE_ADDRESS,
+                                                  .location = MemoryLocation::DEVICE_LOCAL,
+                                                  .bindless = false,
+                                                  .debug_name = "renderer: acceleration structure scratch"});
+            trace_scratch_size = scratch;
+        }
+    }
+
+    /// The hardware tracer's pass: this frame's bottom-level builds, then this frame's copy of the top level; @p vertices and
+    /// @p indices are the pools after this frame's geometry copies.
+    auto declare_acceleration_structures(RenderGraph& graph,
+                                         GraphBuffer vertex_pool,
+                                         GraphBuffer index_pool) -> GraphAccelerationStructure
+    {
+        TopLevel& top = top_levels[top_level_current];
+        const GraphAccelerationStructure imported = graph.import_acceleration_structure(
+            {.acceleration_structure = top.structure->handle(), .bindless_index = top.structure->bindless_index()});
+        if (!top_level_build)
+        {
+            return imported;
+        }
+        struct Instances
+        {
+            GraphBuffer records{};
+        };
+        const std::uint64_t record_bytes = std::uint64_t{std::max(description.scene.maximum_instances, 1U)} * sizeof(AccelerationStructureInstance);
+        const Instances& written = graph.add_host_pass<Instances>(
+            "renderer: trace instances",
+            [&](PassBuilder& pass, Instances& data)
+            {
+                data.records = pass.write(pass.create_buffer({.size = record_bytes, .location = MemoryLocation::HOST_UPLOAD, .debug_name = "renderer: trace instances"}),
+                                          ResourceState::HOST_WRITE);
+            },
+            [this](const Instances& data, PassContext& context)
+            {
+                std::memcpy(context.mapped_memory(data.records).data(), top_instances.data(), top_instances.size() * sizeof(AccelerationStructureInstance));
+            });
+        struct Structures
+        {
+            GraphBuffer records{};
+            GraphBuffer vertices{};
+            GraphBuffer indices{};
+            GraphAccelerationStructure top{};
+        };
+        const Structures& built = graph.add_compute_pass<Structures>(
+            "renderer: acceleration structures",
+            [&](PassBuilder& pass, Structures& data)
+            {
+                data.records = written.records;
+                pass.read(data.records, ResourceState::ACCELERATION_STRUCTURE_BUILD_INPUT);
+                if (!bottom_builds.empty())
+                {
+                    data.vertices = vertex_pool;
+                    data.indices = index_pool;
+                    pass.read(data.vertices, ResourceState::ACCELERATION_STRUCTURE_BUILD_INPUT);
+                    pass.read(data.indices, ResourceState::ACCELERATION_STRUCTURE_BUILD_INPUT);
+                }
+                data.top = pass.write(imported, ResourceState::ACCELERATION_STRUCTURE_WRITE);
+            },
+            [this](const Structures& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                // The scratch is the renderer's own: earlier frames' builds on this queue are done with it before these start.
+                constexpr GlobalMemoryBarrier SCRATCH{.source_stages = PipelineStage::ACCELERATION_STRUCTURE_BUILD,
+                                                      .source_access = MemoryAccess::ACCELERATION_STRUCTURE_READ | MemoryAccess::ACCELERATION_STRUCTURE_WRITE,
+                                                      .destination_stages = PipelineStage::ACCELERATION_STRUCTURE_BUILD,
+                                                      .destination_access = MemoryAccess::ACCELERATION_STRUCTURE_READ | MemoryAccess::ACCELERATION_STRUCTURE_WRITE};
+                recorder.barrier({.memory_barriers = std::span{&SCRATCH, 1}});
+                std::uint64_t offset = 0;
+                build_descriptions.clear();
+                for (const std::uint32_t slot : bottom_builds)
+                {
+                    BottomLevel& level = bottom_levels[slot];
+                    build_descriptions.push_back({.type = AccelerationStructureType::BOTTOM_LEVEL,
+                                                  .triangles = std::span{&level.geometry, 1},
+                                                  .destination = level.structure->handle(),
+                                                  .scratch_buffer = trace_scratch->handle(),
+                                                  .scratch_offset = offset});
+                    offset += trace_align(level.scratch_size, RENDERER_TRACE_SCRATCH_ALIGNMENT);
+                }
+                if (!build_descriptions.empty())
+                {
+                    recorder.build_acceleration_structures(build_descriptions);
+                    // The meshes' structures are read by the top level's build (and every later frame's: the barrier's first scope is
+                    // everything this queue ran before it).
+                    recorder.barrier({.memory_barriers = std::span{&SCRATCH, 1}});
+                }
+                const AccelerationStructureBuildDescription top_build{.type = AccelerationStructureType::TOP_LEVEL,
+                                                                      .instances = {.buffer = context.buffer(data.records),
+                                                                                    .count = static_cast<std::uint32_t>(top_instances.size())},
+                                                                      .destination = context.acceleration_structure(data.top),
+                                                                      .scratch_buffer = trace_scratch->handle(),
+                                                                      .scratch_offset = offset};
+                recorder.build_acceleration_structures(std::span{&top_build, 1});
+            });
+        return built.top;
     }
 
     template<class Tag>
@@ -985,6 +1264,7 @@ struct Renderer::State : private HandleIssuer
         inputs.instances = import(*instances);
         inputs.lights = import(*lights);
         inputs.ies_tables = import(*ies_tables);
+        inputs.trace_pool = trace_pool != nullptr ? import(*trace_pool) : GraphBuffer{};
 
         // The DFG table: computed by the first frame, sampled ever after.
         ImportedTexture table = ImportedTexture::of(*dfg_table);
@@ -1015,6 +1295,7 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer constants{};
             GraphBuffer uploads{};
             GraphBuffer staging{};
+            GraphBuffer trace{};
         };
         const bool geometry = !copies.empty();
         const std::uint64_t constants_size = constant_bytes();
@@ -1034,6 +1315,13 @@ struct Renderer::State : private HandleIssuer
                                                                   .location = MemoryLocation::HOST_UPLOAD,
                                                                   .debug_name = "renderer: geometry staging"}),
                                               ResourceState::HOST_WRITE);
+                }
+                if (tracing == TraceMethod::SOFTWARE)
+                {
+                    data.trace = pass.write(pass.create_buffer({.size = TraceSceneBuilder::words_for(description.scene.maximum_instances) * 4,
+                                                                .location = MemoryLocation::HOST_UPLOAD,
+                                                                .debug_name = "renderer: trace scene"}),
+                                            ResourceState::HOST_WRITE);
                 }
             },
             [this](const FrameData& data, PassContext& context)
@@ -1057,6 +1345,13 @@ struct Renderer::State : private HandleIssuer
                 if (uploads.bytes != 0)
                 {
                     std::memcpy(context.mapped_memory(data.uploads).data(), record_staging.data(), uploads.bytes);
+                }
+                // The trace scene: written when a pass of the frame traces rays (else it has no memory).
+                const std::span<std::byte> trace_memory = data.trace.is_valid() ? context.mapped_memory(data.trace) : std::span<std::byte>{};
+                if (!trace_memory.empty())
+                {
+                    const std::span<const std::uint32_t> words = trace_builder.words();
+                    std::memcpy(trace_memory.data(), words.data(), words.size_bytes());
                 }
                 if (data.staging.is_valid() && geometry_bytes != 0)
                 {
@@ -1107,6 +1402,7 @@ struct Renderer::State : private HandleIssuer
                 GraphBuffer vertices{};
                 GraphBuffer indices{};
                 GraphBuffer ies_tables{};
+                GraphBuffer trace_pool{};
             };
             const Copy& copied = graph.add_transfer_pass<Copy>(
                 "renderer: geometry upload",
@@ -1117,6 +1413,7 @@ struct Renderer::State : private HandleIssuer
                     data.vertices = vertex_regions.empty() ? inputs.vertices : pass.write(inputs.vertices, ResourceState::TRANSFER_DESTINATION);
                     data.indices = index_regions.empty() ? inputs.indices : pass.write(inputs.indices, ResourceState::TRANSFER_DESTINATION);
                     data.ies_tables = ies_regions.empty() ? inputs.ies_tables : pass.write(inputs.ies_tables, ResourceState::TRANSFER_DESTINATION);
+                    data.trace_pool = trace_regions.empty() ? inputs.trace_pool : pass.write(inputs.trace_pool, ResourceState::TRANSFER_DESTINATION);
                 },
                 [this](const Copy& data, PassContext& context, TransferRecorder& recorder)
                 {
@@ -1132,10 +1429,27 @@ struct Renderer::State : private HandleIssuer
                     {
                         recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.ies_tables), ies_regions);
                     }
+                    if (!trace_regions.empty())
+                    {
+                        recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.trace_pool), trace_regions);
+                    }
                 });
             inputs.vertices = copied.vertices;
             inputs.indices = copied.indices;
             inputs.ies_tables = copied.ies_tables;
+            inputs.trace_pool = copied.trace_pool;
+        }
+        trace = {.method = tracing,
+                 .scene = frame_data.trace,
+                 .pool = inputs.trace_pool,
+                 .vertices = inputs.vertices,
+                 .indices = inputs.indices,
+                 .instances = inputs.instances,
+                 .instance_count = tracing != TraceMethod::NONE ? static_cast<std::uint32_t>(trace_instances.size()) : 0U};
+        if (tracing == TraceMethod::HARDWARE)
+        {
+            trace.structure = declare_acceleration_structures(graph, inputs.vertices, inputs.indices);
+            trace.structure_index = top_levels[top_level_current].structure->bindless_index();
         }
 
         // Records: scattered from the upload table into the GPU scene (always declared: a steady topology).
@@ -3993,8 +4307,48 @@ Renderer::Renderer(Device& device,
         return device.create_buffer({.size = size, .usage = usage, .location = MemoryLocation::DEVICE_LOCAL, .debug_name = name});
     };
     constexpr BufferUsage RECORDS = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION;
-    state.vertices = buffer(std::uint64_t{scene.maximum_vertices} * sizeof(GpuVertex), RECORDS, "renderer: vertices");
-    state.indices = buffer(std::uint64_t{scene.maximum_indices} * 4, RECORDS | BufferUsage::INDEX, "renderer: indices");
+    // The tracer (render-design.md R10b): hierarchies in the trace pool (software), or the pools as acceleration structures' inputs and
+    // the top level's copies (hardware).
+    state.tracing = State::resolve_tracing(device, description.tracing);
+    const bool hardware_rays = state.tracing == TraceMethod::HARDWARE;
+    constexpr BufferUsage BUILD_INPUT = BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT | BufferUsage::SHADER_DEVICE_ADDRESS;
+    state.vertices = buffer(std::uint64_t{scene.maximum_vertices} * sizeof(GpuVertex), hardware_rays ? RECORDS | BUILD_INPUT : RECORDS, "renderer: vertices");
+    state.statistics.tracing = state.tracing;
+    if (state.tracing != TraceMethod::NONE)
+    {
+        state.trace_builder.reserve(scene.maximum_instances);
+        state.trace_instances.reserve(scene.maximum_instances);
+    }
+    if (state.tracing == TraceMethod::SOFTWARE)
+    {
+        state.trace_pool = buffer(std::uint64_t{scene.maximum_trace_words} * 4, RECORDS, "renderer: trace pool");
+    }
+    if (hardware_rays)
+    {
+        state.bottom_levels.resize(scene.maximum_meshes);
+        state.bottom_builds.reserve(scene.maximum_meshes);
+        state.build_descriptions.reserve(scene.maximum_meshes);
+        state.top_instances.reserve(scene.maximum_instances);
+        const AccelerationStructureBuildSizes top_sizes = device.acceleration_structure_build_sizes(
+            {.type = AccelerationStructureType::TOP_LEVEL, .instances = {.count = std::max(scene.maximum_instances, 1U)}});
+        state.top_scratch_size = top_sizes.build_scratch_size;
+        for (std::uint32_t copy = 0; copy <= description.frames_in_flight; ++copy)
+        {
+            State::TopLevel& top = state.top_levels.emplace_back();
+            top.storage = device.create_buffer({.size = top_sizes.structure_size,
+                                                .usage = BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::SHADER_DEVICE_ADDRESS,
+                                                .location = MemoryLocation::DEVICE_LOCAL,
+                                                .bindless = false,
+                                                .debug_name = "renderer: top-level acceleration structure"});
+            top.structure = device.create_acceleration_structure({.type = AccelerationStructureType::TOP_LEVEL,
+                                                                  .buffer = top.storage->handle(),
+                                                                  .size = top_sizes.structure_size,
+                                                                  .debug_name = "renderer: top-level acceleration structure"});
+        }
+    }
+    state.indices = buffer(std::uint64_t{scene.maximum_indices} * 4,
+                           hardware_rays ? RECORDS | BufferUsage::INDEX | BUILD_INPUT : RECORDS | BufferUsage::INDEX,
+                           "renderer: indices");
     state.meshes = buffer(std::uint64_t{scene.maximum_meshes} * sizeof(GpuMesh), RECORDS, "renderer: mesh records");
     state.materials = buffer(std::uint64_t{scene.maximum_materials} * sizeof(GpuMaterial), RECORDS, "renderer: material records");
     state.instances = buffer(std::uint64_t{scene.maximum_instances} * sizeof(GpuInstance), RECORDS, "renderer: instance records");
@@ -4291,19 +4645,41 @@ Renderer::declare(RenderGraph& graph)
     state.vertex_regions.clear();
     state.index_regions.clear();
     state.ies_regions.clear();
+    state.trace_regions.clear();
     state.scene.plan_geometry(state.geometry_staging, state.copies);
     state.geometry_bytes = 0;
     for (const GeometryCopy& copy : state.copies)
     {
-        std::vector<BufferCopyRegion>& regions = copy.target == GeometryTarget::INDICES   ? state.index_regions
-                                                 : copy.target == GeometryTarget::VERTICES ? state.vertex_regions
-                                                                                           : state.ies_regions;
+        std::vector<BufferCopyRegion>& regions = copy.target == GeometryTarget::INDICES             ? state.index_regions
+                                                 : copy.target == GeometryTarget::VERTICES           ? state.vertex_regions
+                                                 : copy.target == GeometryTarget::TRACE_HIERARCHIES ? state.trace_regions
+                                                                                                     : state.ies_regions;
         regions.push_back({.source_offset = copy.staging_offset, .destination_offset = copy.destination_offset, .size = copy.size});
         state.geometry_bytes = std::max(state.geometry_bytes, copy.staging_offset + copy.size);
     }
     state.uploads = state.scene.write_records(state.record_staging, state.origin);
     state.instance_slots = state.scene.instance_slots();
     state.light_slots = state.scene.light_slots();
+
+    // The instances' hierarchy, built again when something traced changed (an origin move marks every instance: counted too); the host
+    // pass copies its words.
+    state.statistics.trace_scene_built = false;
+    if (state.tracing != TraceMethod::NONE &&
+        state.scene.trace_changes() != state.trace_built_changes)
+    {
+        state.scene.traced_instances(state.origin, state.trace_instances);
+        if (state.tracing == TraceMethod::SOFTWARE)
+        {
+            (void)state.trace_builder.build(state.trace_instances);
+        }
+        state.trace_built_changes = state.scene.trace_changes();
+        state.statistics.trace_scene_built = true;
+    }
+    state.statistics.traced_instances = static_cast<std::uint32_t>(state.trace_instances.size());
+    if (state.tracing == TraceMethod::HARDWARE)
+    {
+        state.plan_acceleration_structures(frame, state.statistics.trace_scene_built);
+    }
 
     // The sky's records, and the reflection probe this frame captures (with a sky and a view: one a frame, oldest request first).
     const bool sky = state.scene.sky().enabled;
@@ -4416,6 +4792,12 @@ Renderer::declare(RenderGraph& graph)
     state.statistics.light_records = state.uploads.light_count;
     state.statistics.geometry_bytes = state.geometry_bytes;
     state.statistics.views = declared_views;
+}
+
+auto
+Renderer::trace_inputs() const noexcept -> const TraceInputs&
+{
+    return m_state->trace;
 }
 
 auto

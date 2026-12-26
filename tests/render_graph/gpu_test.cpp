@@ -117,6 +117,68 @@ TEST_P(RenderGraphGpuTest, PassesUsingWhatTheyDidNotDeclareAreRefused)
     m_timeline->timeline().signal(m_timeline->current_frame());
 }
 
+TEST_P(RenderGraphGpuTest, HostWritesNothingReadsHaveNoMemory)
+{
+    // A host pass writing an upload no GPU pass reads (a frame where nothing uses what it prepares): the buffer gets no memory and its
+    // mapping is empty; one a pass reads is mapped.
+    make_readbacks(1);
+    RenderGraph graph{*m_device};
+    graph.begin_frame(m_timeline->begin_frame());
+    const GraphBuffer target = graph.import_buffer({.buffer = m_readbacks[0]->handle(),
+                                                    .size = READBACK_BYTES,
+                                                    .usage = BufferUsage::TRANSFER_DESTINATION,
+                                                    .initial_state = ResourceState::UNDEFINED,
+                                                    .final_state = ResourceState::HOST_READ,
+                                                    .debug_name = "read back"});
+    struct Uploads
+    {
+        GraphBuffer read{};
+        GraphBuffer unread{};
+    };
+    std::size_t read_bytes = 0;
+    std::size_t unread_bytes = 1;
+    const Uploads& uploads = graph.add_host_pass<Uploads>(
+        "uploads",
+        [](PassBuilder& pass, Uploads& data)
+        {
+            data.read = pass.write(pass.create_buffer({.size = 256, .location = MemoryLocation::HOST_UPLOAD, .debug_name = "read upload"}),
+                                   ResourceState::HOST_WRITE);
+            data.unread = pass.write(pass.create_buffer({.size = 256, .location = MemoryLocation::HOST_UPLOAD, .debug_name = "unread upload"}),
+                                     ResourceState::HOST_WRITE);
+        },
+        [&read_bytes, &unread_bytes](const Uploads& data, PassContext& context)
+        {
+            const std::span<std::byte> read = context.mapped_memory(data.read);
+            std::ranges::fill(read, std::byte{0x5A});
+            read_bytes = read.size();
+            unread_bytes = context.mapped_memory(data.unread).size();
+        });
+    struct Copy
+    {
+        GraphBuffer source{};
+        GraphBuffer target{};
+    };
+    graph.add_transfer_pass<Copy>(
+        "copy",
+        [&uploads, target](PassBuilder& pass, Copy& data)
+        {
+            data.source = uploads.read;
+            pass.read(data.source, ResourceState::TRANSFER_SOURCE);
+            data.target = pass.write(target, ResourceState::TRANSFER_DESTINATION);
+        },
+        [](const Copy& data, PassContext& context, TransferRecorder& recorder)
+        {
+            const std::array regions{BufferCopyRegion{.size = 256}};
+            recorder.copy_buffer(context.buffer(data.source), context.buffer(data.target), regions);
+        });
+    graph.execute({.frame_signal = m_timeline->frame_signal()});
+    graph.wait_idle();
+    EXPECT_GE(read_bytes, 256U);
+    EXPECT_EQ(unread_bytes, 0U);
+    m_readbacks[0]->invalidate_mapped_range();
+    EXPECT_EQ(m_readbacks[0]->mapped_memory()[255], std::byte{0x5A});
+}
+
 TEST_P(RenderGraphGpuTest, TimingsNameEveryPassOnceItsFrameIsRead)
 {
     make_readbacks(FRAMES);

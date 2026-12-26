@@ -203,6 +203,11 @@ struct Scene::State
         std::uint32_t vertices_planned{0};
         std::uint32_t indices_planned{0};
         std::uint32_t index_count{0};
+        std::vector<std::uint32_t> trace{};    // its hierarchy's nodes then order (SceneDescription::trace_hierarchies), until planned whole
+        std::uint32_t trace_planned{0};
+        std::uint32_t first_trace_word{0};
+        std::uint32_t trace_words{0};
+        std::uint32_t trace_nodes{0};
         std::uint32_t references{0};
         MeshHandle proxy{};             // a virtualized mesh's ray-tracing proxy
         std::uint32_t proxy_of{0};      // virtualized meshes this one is the proxy of
@@ -336,6 +341,14 @@ struct Scene::State
     SlotPool probe_slots;
     RangeAllocator vertex_ranges;
     RangeAllocator index_ranges;
+    RangeAllocator trace_ranges;
+    // Scratch of the meshes' hierarchies' builds (reused).
+    std::vector<std::array<float, 3>> trace_positions{};
+    std::vector<BvhPrimitive> trace_primitives{};
+    Bvh trace_build{};
+    BvhScratch trace_scratch{};
+    std::uint64_t trace_changes{0};
+    std::uint32_t used_trace_words{0};
     std::vector<std::uint32_t> dirty_meshes{};
     std::vector<std::uint32_t> dirty_materials{};
     std::vector<std::uint32_t> dirty_instances{};
@@ -366,6 +379,7 @@ struct Scene::State
         , probe_slots{scene.maximum_reflection_probes}
         , vertex_ranges{scene.maximum_vertices}
         , index_ranges{scene.maximum_indices}
+        , trace_ranges{scene.trace_hierarchies ? scene.maximum_trace_words : 0U}
     {
         meshes.resize(scene.maximum_meshes);
         materials.resize(scene.maximum_materials);
@@ -471,6 +485,7 @@ struct Scene::State
 
     void mark_instance(std::uint32_t slot)
     {
+        ++trace_changes; // what is traced may have changed
         if (!instances[slot].dirty)
         {
             instances[slot].dirty = true;
@@ -671,8 +686,36 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
         throw_invalid_usage(RendererSubsystem::SCENE, OPERATION, std::format("the scene holds its {} meshes already", state.description.maximum_meshes),
                             "remove meshes no longer drawn, or raise SceneDescription::maximum_meshes");
     }
+    // The software tracer's hierarchy of its triangles (built before its words are reserved: their count is the build's).
+    std::uint32_t trace_words = 0;
+    if (state.description.trace_hierarchies)
+    {
+        state.trace_positions.resize(description.vertices.size());
+        for (std::size_t index = 0; index < description.vertices.size(); ++index)
+        {
+            const Vector3& position = description.vertices[index].position;
+            state.trace_positions[index] = {position.x, position.y, position.z};
+        }
+        triangle_primitives(state.trace_positions, description.indices, state.trace_primitives);
+        build_bvh(state.trace_primitives, RENDERER_BVH_LEAF_TRIANGLES, state.trace_build, state.trace_scratch);
+        trace_words = static_cast<std::uint32_t>(state.trace_build.nodes.size()) * RENDERER_BVH_NODE_WORDS +
+                      static_cast<std::uint32_t>(state.trace_build.order.size());
+    }
     const std::optional<std::uint32_t> first_vertex = state.vertex_ranges.allocate(vertex_count);
     const std::optional<std::uint32_t> first_index = first_vertex ? state.index_ranges.allocate(index_count) : std::nullopt;
+    const std::optional<std::uint32_t> first_trace_word =
+        !first_index ? std::nullopt : trace_words == 0 ? std::optional<std::uint32_t>{0U} : state.trace_ranges.allocate(trace_words);
+    if (first_index && !first_trace_word)
+    {
+        state.vertex_ranges.release(*first_vertex, vertex_count);
+        state.index_ranges.release(*first_index, index_count);
+        state.mesh_slots.release(*slot);
+        throw_invalid_usage(RendererSubsystem::SCENE, OPERATION,
+                            std::format("mesh '{}' ({} triangles: a hierarchy of {} words) does not fit in the trace pool ({} of {} words used, or too "
+                                        "fragmented)",
+                                        description.debug_name, index_count / 3, trace_words, state.used_trace_words, state.description.maximum_trace_words),
+                            "remove meshes no longer drawn, or raise SceneDescription::maximum_trace_words");
+    }
     if (!first_vertex || !first_index)
     {
         if (first_vertex)
@@ -729,6 +772,17 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
     mesh.indices.assign(description.indices.begin(), description.indices.end());
     mesh.vertices_planned = 0;
     mesh.indices_planned = 0;
+    mesh.trace.resize(trace_words);
+    mesh.trace_planned = 0;
+    mesh.first_trace_word = *first_trace_word;
+    mesh.trace_words = trace_words;
+    mesh.trace_nodes = static_cast<std::uint32_t>(state.description.trace_hierarchies ? state.trace_build.nodes.size() : 0U);
+    if (trace_words != 0)
+    {
+        const std::size_t node_words = std::size_t{mesh.trace_nodes} * RENDERER_BVH_NODE_WORDS;
+        std::memcpy(mesh.trace.data(), state.trace_build.nodes.data(), node_words * 4);
+        std::memcpy(mesh.trace.data() + node_words, state.trace_build.order.data(), state.trace_build.order.size() * 4);
+    }
     mesh.references = 0;
     mesh.name.assign(description.debug_name);
     state.pending_meshes.push_back(*slot);
@@ -736,6 +790,7 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
     ++state.live_meshes;
     state.used_vertices += vertex_count;
     state.used_indices += index_count;
+    state.used_trace_words += trace_words;
     return State::make<MeshTag>(*slot, mesh.generation);
 }
 
@@ -841,6 +896,14 @@ Scene::remove_mesh(MeshHandle mesh)
         state.index_ranges.release(record.record.first_index, record.index_count);
         state.used_vertices -= record.record.vertex_count;
         state.used_indices -= record.index_count;
+        if (record.trace_words != 0)
+        {
+            state.trace_ranges.release(record.first_trace_word, record.trace_words);
+            state.used_trace_words -= record.trace_words;
+        }
+        record.trace = {};
+        record.trace_words = 0;
+        record.trace_nodes = 0;
     }
     std::erase(state.pending_meshes, slot);
     std::erase(state.dirty_meshes, slot);
@@ -1927,7 +1990,8 @@ Scene::statistics() const noexcept -> SceneStatistics
             .vertices = state.used_vertices,
             .indices = state.used_indices,
             .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size() +
-                                                        state.dirty_lights.size())};
+                                                        state.dirty_lights.size()),
+            .trace_words = state.used_trace_words};
 }
 
 auto
@@ -2025,13 +2089,16 @@ Scene::plan_geometry(std::span<std::byte> staging,
         };
         const bool vertices_done = plan(mesh.vertices, mesh.vertices_planned, mesh.record.first_vertex, GeometryTarget::VERTICES);
         const bool indices_done = vertices_done && plan(mesh.indices, mesh.indices_planned, mesh.record.first_index, GeometryTarget::INDICES);
-        if (!indices_done)
+        const bool trace_done = indices_done && plan(mesh.trace, mesh.trace_planned, mesh.first_trace_word, GeometryTarget::TRACE_HIERARCHIES);
+        if (!trace_done)
         {
             break; // in order of addition: the next mesh waits
         }
         mesh.record.index_count = mesh.index_count;
         mesh.vertices = {};
         mesh.indices = {};
+        mesh.trace = {};
+        ++state.trace_changes; // its instances are traced from now on
         state.mark_mesh(slot);
         ++finished;
     }
@@ -2155,6 +2222,57 @@ Scene::ies_table(IesProfileHandle profile) const -> std::span<const float>
 {
     State& state = *m_state;
     return state.profiles[state.resolve(state.profiles, profile, "Scene::ies_table")].table;
+}
+
+auto
+Scene::trace_changes() const noexcept -> std::uint64_t
+{
+    return m_state->trace_changes;
+}
+
+void
+Scene::traced_instances(const WorldPoint& origin,
+                        std::vector<TracedInstance>& instances) const
+{
+    State& state = *m_state;
+    instances.clear();
+    for (std::uint32_t slot = 0; slot < state.instance_slots.high_water(); ++slot)
+    {
+        // Live, shown instances of meshes uploaded whole with a hierarchy (a virtualized mesh's through its proxy).
+        const State::InstanceSlot& instance = state.instances[slot];
+        if (!instance.live || has_any(instance.flags, InstanceFlag::HIDDEN))
+        {
+            continue;
+        }
+        std::uint32_t mesh_slot = instance.mesh;
+        if ((state.meshes[mesh_slot].record.flags & GPU_MESH_VIRTUALIZED) != 0)
+        {
+            if (!state.meshes[mesh_slot].proxy.is_valid())
+            {
+                continue;
+            }
+            mesh_slot = state.resolve(state.meshes, state.meshes[mesh_slot].proxy, "Scene::traced_instances");
+        }
+        // Uploaded whole (with its hierarchy, when the scene keeps them: a mesh is whole once everything of it is).
+        const State::MeshSlot& mesh = state.meshes[mesh_slot];
+        if (mesh.record.index_count == 0)
+        {
+            continue;
+        }
+        instances.push_back({.slot = slot,
+                             .mesh = mesh_slot,
+                             .model = model_rows(instance.current, origin),
+                             .box_minimum = mesh.record.box_minimum,
+                             .box_maximum = mesh.record.box_maximum,
+                             .first_node_word = mesh.first_trace_word,
+                             .order_word = mesh.first_trace_word + mesh.trace_nodes * RENDERER_BVH_NODE_WORDS,
+                             .first_vertex = mesh.record.first_vertex,
+                             .first_index = mesh.record.first_index,
+                             .mask = RENDERER_TRACE_MASK_ALL | (has_any(instance.flags, InstanceFlag::CASTS_NO_SHADOW) ? 0U : RENDERER_TRACE_MASK_SHADOW),
+                             .vertex_count = mesh.record.vertex_count,
+                             .index_count = mesh.record.index_count,
+                             .mesh_generation = mesh.generation});
+    }
 }
 
 } // namespace gfx::renderer
