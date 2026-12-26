@@ -102,7 +102,7 @@ def report(runs: dict[tuple[str, str], list[Run]], shots: list[str], ways: list[
     lines = ["# The water around the player: the ways compared", "", f"{device}; medians of {options.rounds} rounds (each run's own figures are medians too).",
              "", "One step of 1/60 s a frame: *together* is what the GPU does for the water's simulation and for drawing the whole scene in a frame.", ""]
     for shot in shots:
-        lines += [f"## {shot}", "", "| | water, ms a step | drawing, ms a frame | together, ms | against `off` | tiles | updates a substep | million cells updated a step |", "|---|---|---|---|---|---|---|---|"]
+        lines += [f"## {shot}", "", f"| | water, ms a step | drawing, ms a frame | together, ms | against `{ways[0]}` | tiles | updates a substep | million cells updated a step |", "|---|---|---|---|---|---|---|---|"]
         base = None
         for way in ways:
             of_way = runs.get((shot, way))
@@ -110,7 +110,7 @@ def report(runs: dict[tuple[str, str], list[Run]], shots: list[str], ways: list[
                 lines.append(f"| {way} | failed | | | | | | |")
                 continue
             water, drawn = median(run.water for run in of_way), median(run.drawn for run in of_way)
-            base = water + drawn if way == "off" else base
+            base = water + drawn if way == ways[0] else base
             against = "" if base is None else f"{water + drawn - base:+.2f} ms"
             lines.append(f"| {way} | {water:.2f} | {drawn:.2f} | **{water + drawn:.2f}** | {against} | {max(run.tiles for run in of_way)} | "
                          f"{max(run.updates for run in of_way)} | {median(run.cells for run in of_way):.2f} |")
