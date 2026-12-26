@@ -124,6 +124,7 @@ public:
     [[nodiscard]] auto read_tiles() -> std::vector<WaterTileContents>;
     void set_coupling(const WaterCoupling& coupling);
     [[nodiscard]] auto coupling() const -> WaterCoupling;
+    void set_focuses(std::span<const WaterFocus> focuses);
     void set_rendering(bool enabled);
     [[nodiscard]] auto render_data() const -> WaterRenderData;
     void set_debug_enabled(bool enabled);

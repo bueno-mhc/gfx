@@ -795,6 +795,7 @@ struct GpuWater::State
     Described<WaterRegionDescription, WaterRegionTag> regions{};
     Described<WaterBoundaryDescription, WaterBoundaryTag> boundaries{};
     WaterCoupling asked_coupling = description.coupling; ///< For the next step.
+    std::vector<WaterFocus> asked_focuses{};             ///< The same.
     bool layout_edited = true;          ///< Regions or boundaries changed since the last step began.
     WaterStatistics published{};        ///< Of the last completed step,
     std::vector<WaterBodyState> published_bodies{}; ///< and the bodies in it.
@@ -910,6 +911,7 @@ struct GpuWater::State
     bool sources_refused = false;                ///< The pool lacked room for ground the boundaries give water to.
     std::vector<Edit> step_edits{};              ///< This step's.
     WaterCoupling coupling = description.coupling; ///< This step's.
+    std::vector<WaterFocus> focuses{};             ///< The same.
     std::uint32_t start = 0;                     ///< The state the step starts from,
     std::uint32_t source = 0;                    ///< the one the next update reads,
     std::uint32_t target = 0;                    ///< and the one it writes.
@@ -1836,6 +1838,23 @@ GpuWater::State::plan_tiles(std::span<const WaterTrigger> triggers,
             // (Ground above the surface that cells this coarse do not show is a shoreline too.)
             tile.need = std::min(tile.need, description.shoreline_level);
         }
+    }
+
+    // Around the places the application watches.
+    for (const WaterFocus& focus : focuses)
+    {
+        visit_tiles({.x = focus.center.x - focus.radius, .z = focus.center.z - focus.radius}, {.x = focus.center.x + focus.radius, .z = focus.center.z + focus.radius},
+                    [&](std::uint32_t slot) {
+                        PooledTile& tile = tree.tile(slot);
+                        const float side = cell_size(tile.place.level) * static_cast<float>(WATER_TILE_CELLS);
+                        const WaterPoint low{.x = description.domain.minimum_x + static_cast<float>(tile.place.x) * side, .z = description.domain.minimum_z + static_cast<float>(tile.place.z) * side};
+                        const float aside = std::max({low.x - focus.center.x, focus.center.x - low.x - side, 0.0F});
+                        const float along = std::max({low.z - focus.center.z, focus.center.z - low.z - side, 0.0F});
+                        if (tile.water != TileWater::DRY && aside * aside + along * along <= focus.radius * focus.radius)
+                        {
+                            tile.need = std::min(tile.need, focus.level);
+                        }
+                    });
     }
 
     // Around the bodies in the water, and where they go; at the obstacles that pierce its surface.
@@ -2871,6 +2890,28 @@ GpuWater::coupling() const -> WaterCoupling
     return m_state->asked_coupling;
 }
 
+void
+GpuWater::set_focuses(std::span<const WaterFocus> focuses)
+{
+    constexpr std::string_view OPERATION = "Water::set_focuses";
+    std::vector<std::string> problems;
+    for (const WaterFocus& focus : focuses)
+    {
+        if (!std::isfinite(focus.center.x) || !std::isfinite(focus.center.z) || !std::isfinite(focus.radius) || focus.radius < 0.0F)
+        {
+            problems.push_back(std::format("a focus of {} m around ({}, {})", focus.radius, focus.center.x, focus.center.z));
+        }
+        if (focus.level > m_state->description.coarsest_level)
+        {
+            problems.push_back(std::format("a focus at level {}, the coarsest level being {}", focus.level, m_state->description.coarsest_level));
+        }
+    }
+    throw_problems(OPERATION, problems, "give finite places, radii that are not negative and levels the water has");
+    const std::scoped_lock lock{m_state->mutex};
+    m_state->require_world(OPERATION);
+    m_state->asked_focuses.assign(focuses.begin(), focuses.end());
+}
+
 auto
 GpuWater::statistics() const -> WaterStatistics
 {
@@ -3116,6 +3157,7 @@ GpuWater::begin_step(float substep_seconds,
         state.step_edits.append_range(std::move(state.edits) | std::views::as_rvalue);
         state.edits.clear();
         state.coupling = state.asked_coupling;
+        state.focuses.assign(state.asked_focuses.begin(), state.asked_focuses.end());
         if (state.layout_edited)
         {
             state.take_layout();
@@ -3512,6 +3554,12 @@ auto
 Water::coupling() const -> WaterCoupling
 {
     return m_water->coupling();
+}
+
+void
+Water::set_focuses(std::span<const WaterFocus> focuses)
+{
+    m_water->set_focuses(focuses);
 }
 
 void

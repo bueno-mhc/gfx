@@ -45,6 +45,16 @@ struct LinePush
 };
 static_assert(sizeof(LinePush) == 80);
 
+/// scene_depth.comp's push constants.
+struct DepthPush
+{
+    std::uint32_t source = 0;
+    std::uint32_t result = 0;
+    std::uint32_t multisampled = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
 /// A mesh in the shared buffers (its vertices from first_vertex, its indices from first_index, mesh-relative).
 struct StoredMesh
 {
@@ -152,16 +162,27 @@ struct SceneRenderer::State
     std::unique_ptr<gfx::Image> depth_image{};
     std::unique_ptr<gfx::ImageView> depth_view{};
     gfx::Extent target_extent{};
+    bool target_read = false; ///< Whether the targets are those of two passes (SceneView::draw_over).
+    std::unique_ptr<gfx::Image> behind_color{};
+    std::unique_ptr<gfx::ImageView> behind_color_view{};
+    std::unique_ptr<gfx::Image> behind_depth{};
+    std::unique_ptr<gfx::ImageView> behind_depth_view{};
+    std::unique_ptr<gfx::ShaderModule> depth_module{};
+    std::unique_ptr<gfx::ComputePipeline> depth_pipeline{};
     SceneRendererStatistics statistics{};
 
-    /// The multisampled color and the depth images for @p extent (made again when the size changes).
-    void prepare_targets(gfx::Extent extent)
+    /// The multisampled color and the depth images for @p extent (made again when the size changes); with @p read, kept
+    /// between two passes, and what the second reads of the first.
+    void prepare_targets(gfx::Extent extent,
+                         bool read)
     {
-        if (depth_image != nullptr && target_extent == extent)
+        if (depth_image != nullptr && target_extent == extent && target_read == read)
         {
             return;
         }
         target_extent = extent;
+        target_read = read;
+        const gfx::ImageUsage kept = read ? gfx::ImageUsage::NONE : gfx::ImageUsage::TRANSIENT_ATTACHMENT;
         const bool multisampled = description.samples != gfx::SampleCount::ONE;
         color_view.reset();
         color_image.reset();
@@ -170,7 +191,7 @@ struct SceneRenderer::State
             color_image = device.create_image({.format = description.color_format,
                                                .extent = extent,
                                                .samples = description.samples,
-                                               .usage = gfx::ImageUsage::COLOR_ATTACHMENT | gfx::ImageUsage::TRANSIENT_ATTACHMENT,
+                                               .usage = gfx::ImageUsage::COLOR_ATTACHMENT | kept,
                                                .debug_name = "sandbox color"});
             color_view = device.create_image_view({.image = color_image->handle(), .bindless = false, .debug_name = "sandbox color"});
         }
@@ -178,10 +199,35 @@ struct SceneRenderer::State
         depth_image = device.create_image({.format = DEPTH_FORMAT,
                                            .extent = extent,
                                            .samples = description.samples,
-                                           .usage = gfx::ImageUsage::DEPTH_STENCIL_ATTACHMENT | gfx::ImageUsage::TRANSIENT_ATTACHMENT,
+                                           .usage = gfx::ImageUsage::DEPTH_STENCIL_ATTACHMENT | (read ? gfx::ImageUsage::SAMPLED : kept),
                                            .debug_name = "sandbox depth"});
         depth_view = device.create_image_view(
-            {.image = depth_image->handle(), .range = {.aspects = gfx::ImageAspect::DEPTH}, .bindless = false, .debug_name = "sandbox depth"});
+            {.image = depth_image->handle(), .range = {.aspects = gfx::ImageAspect::DEPTH}, .bindless = read, .debug_name = "sandbox depth"});
+
+        // What the second pass reads: the solids' color resolved, their depth.
+        behind_color_view.reset();
+        behind_color.reset();
+        behind_depth_view.reset();
+        behind_depth.reset();
+        if (!read)
+        {
+            return;
+        }
+        behind_color = device.create_image({.format = description.color_format,
+                                            .extent = extent,
+                                            .usage = gfx::ImageUsage::COLOR_ATTACHMENT | gfx::ImageUsage::SAMPLED,
+                                            .debug_name = "sandbox solids"});
+        behind_color_view = device.create_image_view({.image = behind_color->handle(), .debug_name = "sandbox solids"});
+        behind_depth = device.create_image({.format = gfx::Format::R32_SFLOAT,
+                                            .extent = extent,
+                                            .usage = gfx::ImageUsage::STORAGE | gfx::ImageUsage::SAMPLED,
+                                            .debug_name = "sandbox solids' depth"});
+        behind_depth_view = device.create_image_view({.image = behind_depth->handle(), .debug_name = "sandbox solids' depth"});
+        if (depth_pipeline == nullptr)
+        {
+            depth_module = device.create_shader_module(shaders::scene_depth_comp);
+            depth_pipeline = device.create_compute_pipeline({.shader = depth_module->handle(), .debug_name = "sandbox solids' depth"});
+        }
     }
 };
 
@@ -439,7 +485,9 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
     {
         return;
     }
-    state.prepare_targets(extent);
+    // (Two passes need the multisampled color: with one sample a pixel nothing is drawn over the solids.)
+    const bool reads = view.draw_over && state.description.samples != gfx::SampleCount::ONE;
+    state.prepare_targets(extent, reads);
 
     // The instances of ready meshes, grouped by mesh (one-sided first), into the frame's buffer.
     state.order.clear();
@@ -564,32 +612,55 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
         barriers[1] = gfx::image_barrier(state.color_image->handle(), gfx::ResourceState::UNDEFINED, gfx::ResourceState::COLOR_ATTACHMENT_WRITE);
     }
     recorder.barrier({.image_barriers = std::span{barriers}.first(multisampled ? 2 : 1)});
+    if (reads)
+    {
+        const std::array to_attachment{gfx::image_barrier(state.behind_color->handle(), gfx::ResourceState::UNDEFINED, gfx::ResourceState::COLOR_ATTACHMENT_WRITE)};
+        recorder.barrier({.image_barriers = to_attachment});
+    }
     const std::array color{gfx::ColorAttachment{.view = multisampled ? state.color_view->handle() : target,
                                                 .load = gfx::LoadOperation::CLEAR,
-                                                .store = multisampled ? gfx::StoreOperation::DONT_CARE : gfx::StoreOperation::STORE,
+                                                .store = multisampled && !reads ? gfx::StoreOperation::DONT_CARE : gfx::StoreOperation::STORE,
                                                 .clear_color = view.background,
-                                                .resolve_view = multisampled ? target : gfx::ImageViewHandle{},
+                                                .resolve_view = reads ? state.behind_color_view->handle() : (multisampled ? target : gfx::ImageViewHandle{}),
                                                 .resolve_mode = multisampled ? gfx::ResolveMode::AVERAGE : gfx::ResolveMode::NONE}};
     // The part of the image drawn (cleared, viewport, scissor, resolved): the whole of it unless an area is given.
     const gfx::Rectangle region = area.width == 0 || area.height == 0 ? gfx::Rectangle{.width = extent.width, .height = extent.height} : area;
-    gfx::RenderingScope scope = recorder.begin_rendering({
-        .area = region,
-        .color_attachments = color,
-        .depth_stencil_attachment = gfx::DepthStencilAttachment{.view = state.depth_view->handle(),
-                                                                .depth_store = gfx::StoreOperation::DONT_CARE,
-                                                                .clear_depth = 0.0F},
-        .debug_name = "sandbox scene",
-    });
-    scope.set_viewport({.x = static_cast<float>(region.x),
-                        .y = static_cast<float>(region.y),
-                        .width = static_cast<float>(region.width),
-                        .height = static_cast<float>(region.height)});
-    scope.set_scissor(region);
+    const auto begin_pass = [&](std::span<const gfx::ColorAttachment> attachments, gfx::LoadOperation depth_load, std::string_view name) {
+        return recorder.begin_rendering({
+            .area = region,
+            .color_attachments = attachments,
+            .depth_stencil_attachment = gfx::DepthStencilAttachment{.view = state.depth_view->handle(),
+                                                                    .depth_load = depth_load,
+                                                                    .depth_store = reads && depth_load == gfx::LoadOperation::CLEAR ? gfx::StoreOperation::STORE
+                                                                                                                                    : gfx::StoreOperation::DONT_CARE,
+                                                                    .clear_depth = 0.0F},
+            .debug_name = name,
+        });
+    };
+    const auto set_region = [&region](gfx::RenderingCommands& scope) {
+        scope.set_viewport({.x = static_cast<float>(region.x),
+                            .y = static_cast<float>(region.y),
+                            .width = static_cast<float>(region.width),
+                            .height = static_cast<float>(region.height)});
+        scope.set_scissor(region);
+    };
+    // (Two passes are timed apart when asked.)
+    const auto timed = [&](std::string_view name, const auto& work) {
+        if (reads && view.timer != nullptr)
+        {
+            const gfx::GpuProfilerScope<gfx::QueueType::GRAPHICS> time = view.timer->scope(recorder, name);
+            work();
+        }
+        else
+        {
+            work();
+        }
+    };
 
     // One instanced draw per mesh, then each surface; with the wireframe, all of them again as lines over the solids.
     const std::array<float, 16> view_projection = matrix_floats(view.view_projection);
     const gfx::Vector3 light = gfx::normalized(view.light_direction);
-    const auto draw_meshes = [&](bool wireframe) {
+    const auto draw_meshes = [&](gfx::RenderingCommands& scope, bool wireframe) {
         MeshPush push{.view_projection = view_projection,
                       .light = {light.x, light.y, light.z, view.light_strength},
                       .vertex_buffer = state.vertices->bindless_index().value(),
@@ -667,32 +738,37 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
         }
         return draws;
     };
-    if (!state.order.empty() || !state.surface_order.empty() || !state.gpu_instances.empty())
-    {
-        scope.bind_index_buffer(state.indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_32);
-        statistics.draw_calls += draw_meshes(false);
-        if (view.wireframe)
+    const auto draw_solids = [&](gfx::RenderingCommands& scope) {
+        if (!state.order.empty() || !state.surface_order.empty() || !state.gpu_instances.empty())
         {
-            statistics.wireframe_draws = draw_meshes(true);
-            statistics.draw_calls += statistics.wireframe_draws;
+            scope.bind_index_buffer(state.indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_32);
+            statistics.draw_calls += draw_meshes(scope, false);
+            if (view.wireframe)
+            {
+                statistics.wireframe_draws = draw_meshes(scope, true);
+                statistics.draw_calls += statistics.wireframe_draws;
+            }
+            statistics.instances = static_cast<std::uint32_t>(state.order.size());
+            for (const auto& [mesh_index, gpu] : state.gpu_instances)
+            {
+                statistics.instances += gpu.count;
+            }
+            statistics.surfaces = static_cast<std::uint32_t>(state.surface_order.size());
         }
-        statistics.instances = static_cast<std::uint32_t>(state.order.size());
-        for (const auto& [mesh_index, gpu] : state.gpu_instances)
-        {
-            statistics.instances += gpu.count;
-        }
-        statistics.surfaces = static_cast<std::uint32_t>(state.surface_order.size());
-    }
 
-    // What else the scene has.
-    if (view.draw_more)
-    {
-        view.draw_more(scope);
-    }
+        // What else the scene has.
+        if (view.draw_more)
+        {
+            view.draw_more(scope);
+        }
+    };
 
     // The lines over the solids.
-    if (!state.lines.vertices().empty())
-    {
+    const auto draw_lines = [&](gfx::RenderingCommands& scope) {
+        if (state.lines.vertices().empty())
+        {
+            return;
+        }
         scope.bind_pipeline(state.line_pipeline->handle());
         scope.push_constants(LinePush{.view_projection = view_projection,
                                       .line_buffer = lines.buffer_index.value(),
@@ -701,7 +777,55 @@ SceneRenderer::render(gfx::GraphicsRecorder& recorder,
         scope.draw({.vertex_count = static_cast<std::uint32_t>(state.lines.vertices().size())});
         ++statistics.draw_calls;
         statistics.lines = static_cast<std::uint32_t>(state.lines.line_count());
+    };
+    timed("solids", [&] {
+        gfx::RenderingScope<gfx::QueueType::GRAPHICS> scope = begin_pass(color, gfx::LoadOperation::CLEAR, "sandbox scene");
+        set_region(scope);
+        draw_solids(scope);
+        if (!reads)
+        {
+            draw_lines(scope);
+        }
+    });
+    if (!reads)
+    {
+        return;
     }
+
+    // Two passes: the solids' color (resolved by the first) and depth, for the shaders of the second.
+    timed("the solids read", [&] {
+        const std::array to_read{gfx::image_barrier(state.behind_color->handle(), gfx::ResourceState::COLOR_ATTACHMENT_WRITE, gfx::ResourceState::SHADER_SAMPLED_READ),
+                                 gfx::image_barrier(state.depth_image->handle(), gfx::ResourceState::DEPTH_STENCIL_ATTACHMENT_WRITE, gfx::ResourceState::SHADER_SAMPLED_READ,
+                                                    {.aspects = gfx::ImageAspect::DEPTH}),
+                                 gfx::image_barrier(state.behind_depth->handle(), gfx::ResourceState::UNDEFINED, gfx::ResourceState::COMPUTE_SHADER_STORAGE_WRITE)};
+        recorder.barrier({.image_barriers = to_read});
+        recorder.bind_pipeline(state.depth_pipeline->handle());
+        recorder.push_constants(DepthPush{.source = state.depth_view->sampled_index().value(),
+                                          .result = state.behind_depth_view->storage_index().value(),
+                                          .multisampled = 1U,
+                                          .width = extent.width,
+                                          .height = extent.height});
+        recorder.dispatch((extent.width + 7) / 8, (extent.height + 7) / 8);
+        const std::array back{gfx::image_barrier(state.behind_depth->handle(), gfx::ResourceState::COMPUTE_SHADER_STORAGE_WRITE, gfx::ResourceState::SHADER_SAMPLED_READ),
+                              gfx::image_barrier(state.depth_image->handle(), gfx::ResourceState::SHADER_SAMPLED_READ, gfx::ResourceState::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                                                 {.aspects = gfx::ImageAspect::DEPTH}),
+                              gfx::image_barrier(state.color_image->handle(), gfx::ResourceState::COLOR_ATTACHMENT_WRITE, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE)};
+        recorder.barrier({.image_barriers = back});
+    });
+
+    // The second: what is drawn over them, then the lines, resolved into the target.
+    timed("drawn over them", [&] {
+        const std::array over{gfx::ColorAttachment{.view = state.color_view->handle(),
+                                                   .load = gfx::LoadOperation::LOAD,
+                                                   .store = gfx::StoreOperation::DONT_CARE,
+                                                   .resolve_view = target,
+                                                   .resolve_mode = gfx::ResolveMode::AVERAGE}};
+        gfx::RenderingScope<gfx::QueueType::GRAPHICS> scope = begin_pass(over, gfx::LoadOperation::LOAD, "sandbox over the solids");
+        set_region(scope);
+        view.draw_over(scope,
+                       {.color = state.behind_color_view->sampled_index().value(), .depth = state.behind_depth_view->sampled_index().value(), .extent = extent});
+        draw_lines(scope);
+    });
 }
 
 void

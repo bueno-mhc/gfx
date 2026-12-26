@@ -1,0 +1,238 @@
+#version 460
+// The ripples' first pass: last frame's, moved with the window and carried by the water; how thick what is in the water is over
+// each texel (it presses on the surface: ripples start where that moves); the foam it stirs, and that fades.
+#extension GL_GOOGLE_include_directive : require
+#include "near_frame.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D results[];
+
+const uint MOST_BODIES = 64u;
+const float PRESSED = 0.10;    // m: how far the thickest body presses the surface down
+const float SEEN_DEPTH = 0.35; // m: a body this far under the surface presses a third as much
+
+const vec2 ASIDE[4] = vec2[4](vec2(-0.375, -0.125), vec2(0.125, -0.375), vec2(0.375, 0.125), vec2(-0.125, 0.375)); // texels
+
+const uint SPHERE = 0u;
+const uint CAPSULE = 1u;
+const uint CYLINDER = 2u;
+const uint BOX = 3u;
+const uint HULL = 4u;
+
+struct NearBody
+{
+    vec4 place;       // xyz: its middle, w: the radius around it
+    vec4 orientation; // quaternion
+    vec4 size;        // radius, half height, -, - or half extents; w: its kind
+    vec4 planes;      // x: a hull's first plane and 65536 times how many, y: how fast it goes up, zw: its velocity along x and z
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer NearBodyBuffer
+{
+    NearBody bodies[];
+} body_buffers[];
+layout(set = 0, binding = 3, std430) readonly buffer NearPlaneBuffer
+{
+    vec4 planes[];
+} plane_buffers[];
+
+shared uint listed[MOST_BODIES];
+shared uint listed_count;
+
+vec3 rotate_back(vec4 orientation, vec3 vector)
+{
+    const vec3 axis = -orientation.xyz;
+    return vector + 2.0 * cross(axis, cross(axis, vector) + orientation.w * vector);
+}
+
+// The part of the line origin + t direction inside a slab |coordinate| <= half.
+void clip_slab(float origin, float direction, float half_size, inout vec2 part)
+{
+    if (abs(direction) < 1.0e-6)
+    {
+        part = abs(origin) <= half_size ? part : vec2(1.0, -1.0);
+        return;
+    }
+    const float first = (-half_size - origin) / direction;
+    const float second = (half_size - origin) / direction;
+    part = vec2(max(part.x, min(first, second)), min(part.y, max(first, second)));
+}
+
+// The part inside a cylinder of any height around the y axis.
+vec2 round_part(vec3 origin, vec3 direction, float radius)
+{
+    const float a = dot(direction.xz, direction.xz);
+    const float c = dot(origin.xz, origin.xz) - radius * radius;
+    if (a < 1.0e-9)
+    {
+        return c <= 0.0 ? vec2(-1.0e6, 1.0e6) : vec2(1.0, -1.0);
+    }
+    const float b = dot(origin.xz, direction.xz);
+    const float root = b * b - a * c;
+    return root < 0.0 ? vec2(1.0, -1.0) : vec2(-b - sqrt(root), -b + sqrt(root)) / a;
+}
+
+vec2 sphere_part(vec3 origin, vec3 direction, float radius)
+{
+    const float b = dot(origin, direction);
+    const float root = b * b - dot(origin, origin) + radius * radius;
+    return root < 0.0 ? vec2(1.0e6, -1.0e6) : vec2(-b - sqrt(root), -b + sqrt(root));
+}
+
+// The heights between which a body is over a place (x and z), relative to its middle: low above high when it is not.
+vec2 heights_of(NearBody body, uint planes, vec2 at)
+{
+    const vec3 origin = rotate_back(body.orientation, vec3(at.x - body.place.x, 0.0, at.y - body.place.z));
+    const vec3 up = rotate_back(body.orientation, vec3(0.0, 1.0, 0.0));
+    const uint kind = uint(body.size.w);
+    vec2 part = vec2(-1.0e6, 1.0e6);
+    if (kind == SPHERE)
+    {
+        return sphere_part(origin, up, body.size.x);
+    }
+    if (kind == BOX)
+    {
+        clip_slab(origin.x, up.x, body.size.x, part);
+        clip_slab(origin.y, up.y, body.size.y, part);
+        clip_slab(origin.z, up.z, body.size.z, part);
+        return part;
+    }
+    if (kind == CYLINDER || kind == CAPSULE)
+    {
+        part = round_part(origin, up, body.size.x);
+        clip_slab(origin.y, up.y, body.size.y, part);
+        if (kind == CAPSULE)
+        {
+            const vec2 top = sphere_part(origin - vec3(0.0, body.size.y, 0.0), up, body.size.x);
+            const vec2 bottom = sphere_part(origin + vec3(0.0, body.size.y, 0.0), up, body.size.x);
+            part = part.x <= part.y ? part : vec2(1.0e6, -1.0e6);
+            part = vec2(min(part.x, min(top.x, bottom.x)), max(part.y, max(top.y, bottom.y)));
+        }
+        return part;
+    }
+    const uint first = uint(body.planes.x) & 0xFFFFu;
+    const uint count = uint(body.planes.x) >> 16u;
+    for (uint index = first; index < first + count; ++index)
+    {
+        const vec4 plane = plane_buffers[planes].planes[index];
+        const float along = dot(plane.xyz, up);
+        const float room = plane.w - dot(plane.xyz, origin);
+        if (abs(along) < 1.0e-6)
+        {
+            part = room >= 0.0 ? part : vec2(1.0, -1.0);
+        }
+        else if (along > 0.0)
+        {
+            part.y = min(part.y, room / along);
+        }
+        else
+        {
+            part.x = max(part.x, room / along);
+        }
+    }
+    return part;
+}
+
+// Last frame's ripples at a texel (not a whole one: interpolated through its 16 neighbors, which keeps them sharp).
+vec4 carried(vec2 texel)
+{
+    const int side = int(FRAME.window.w);
+    const vec2 whole = floor(texel);
+    const vec2 f = texel - whole;
+    if (all(lessThan(f, vec2(1.0e-3))))
+    {
+        const ivec2 at = ivec2(whole);
+        return any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, ivec2(side))) ? vec4(0.0) : texelFetch(near_textures[push.b], at, 0);
+    }
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec4 along_x = vec4(w0.x, w1.x, w2.x, w3.x);
+    const vec4 along_z = vec4(w0.y, w1.y, w2.y, w3.y);
+    vec4 sum = vec4(0.0);
+    for (int z = 0; z < 4; ++z)
+    {
+        for (int x = 0; x < 4; ++x)
+        {
+            const ivec2 at = ivec2(whole) + ivec2(x - 1, z - 1);
+            if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(side))))
+            {
+                sum += along_x[x] * along_z[z] * texelFetch(near_textures[push.b], at, 0);
+            }
+        }
+    }
+    return sum;
+}
+
+void main()
+{
+    // push: a the result, b last frame's, c the bodies (buffer | planes << 16), d the first body | count << 16, e and f how far
+    // the window moved, in texels.
+    const float side = FRAME.window.w;
+    const float texel_size = FRAME.window.z / side;
+    const uint bodies = push.c & 0xFFFFu;
+    const uint planes = push.c >> 16u;
+    const uint first_body = push.d & 0xFFFFu;
+    const uint body_count = min(push.d >> 16u, MOST_BODIES);
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        listed_count = 0u;
+    }
+    barrier();
+    const vec2 group_middle = FRAME.window.xy + (vec2(gl_WorkGroupID.xy) * 16.0 + 8.0) * texel_size;
+    if (gl_LocalInvocationIndex < body_count)
+    {
+        const vec4 place = body_buffers[bodies].bodies[first_body + gl_LocalInvocationIndex].place;
+        const vec2 apart = max(abs(place.xz - group_middle) - 8.5 * texel_size, vec2(0.0));
+        if (dot(apart, apart) < place.w * place.w)
+        {
+            listed[atomicAdd(listed_count, 1u)] = first_body + gl_LocalInvocationIndex;
+        }
+    }
+    barrier();
+
+    const vec2 at = FRAME.window.xy + (vec2(gl_GlobalInvocationID.xy) + 0.5) * texel_size;
+    const vec4 base = sample_level(FRAME.base_images.z, LINEAR_CLAMPED, base_uv(at), 0.0);
+    const vec4 shares = sample_level(FRAME.base_images.w, LINEAR_CLAMPED, base_uv(at), 0.0);
+    const float seconds = FRAME.ripples.x;
+    const vec2 flow = dot(base.zw, base.zw) > 4.0e-4 ? base.zw : vec2(0.0);
+    vec4 state = carried(vec2(gl_GlobalInvocationID.xy) + vec2(push.e, push.f) - flow * seconds / texel_size);
+
+    // The bodies over it, four places a texel.
+    float thickness = 0.0;
+    vec2 pushed = vec2(0.0);
+    vec2 plunged = vec2(0.0); // how fast up what is near the surface goes, and how much of it there is
+    for (uint entry = 0u; entry < listed_count; ++entry)
+    {
+        const NearBody body = body_buffers[bodies].bodies[listed[entry]];
+        float thick = 0.0;
+        for (int place = 0; place < 4; ++place)
+        {
+            const vec2 part = heights_of(body, planes, at + ASIDE[place] * texel_size) + body.place.y;
+            if (part.x < part.y && part.x < base.x)
+            {
+                thick += 0.25 * (min(part.y, base.x) - part.x) * exp(-max(base.x - part.y, 0.0) / SEEN_DEPTH);
+            }
+        }
+        thickness += thick;
+        pushed += min(thick * 6.0, 1.0) * body.planes.zw;
+        plunged += min(thick * 12.0, 1.0) * vec2(body.planes.y, 1.0);
+    }
+    const float pressed = PRESSED * (1.0 - exp(-thickness / PRESSED)) * shares.w;
+
+    // What goes down through the surface takes it along (up: less, it slips off).
+    if (plunged.y > 0.0)
+    {
+        const float speed = plunged.x / max(plunged.y, 1.0);
+        const float taken = clamp(speed, -3.0, 0.6) * 0.45 * exp(-thickness / 0.45);
+        state.y = mix(state.y, taken, clamp(12.0 * seconds, 0.0, 1.0) * smoothstep(0.35, 1.2, abs(speed)) * min(plunged.y, 1.0));
+    }
+
+    // Foam: what runs fast at the surface, what falls, the shore a wave runs up; it goes in a few seconds.
+    const float against = max(length(pushed - base.zw * min(thickness * 6.0, 1.0)) - 1.0, 0.0) * step(0.004, thickness);
+    const float stirred = 2.6 * max(abs(state.y) - 0.32, 0.0) + 0.42 * min(against, 1.5) + 2.5 * clamp(shares.x - 0.75, 0.0, 1.0);
+    const float foam = clamp(state.z * exp(-seconds * (0.55 + 0.9 * state.z)) + seconds * stirred, 0.0, 1.0);
+    imageStore(results[push.a], ivec2(gl_GlobalInvocationID.xy), vec4(state.xy, foam, pressed));
+}

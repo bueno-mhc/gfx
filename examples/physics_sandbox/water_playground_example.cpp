@@ -15,7 +15,8 @@
 // Usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>]
 //                             [--frames <count>] [--real-time] [--script] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 //                             [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
-//                             [--capture-frame <index>] [--fast <steps>]
+//                             [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
+//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>]
 //   --scene S      the playground (its stations, a few bodies) or the stress test (hundreds of bodies, four wave machines, posts,
 //                  a rain of things, the gate cycling by itself)
 //   --frames N     closes after N frames, one physics step per frame (the same frames on any machine)
@@ -29,6 +30,14 @@
 //   --budget M     the exit code is 1 if the water's GPU time per step, at the median, exceeds M milliseconds
 //   --validation   enables the Vulkan validation layers; the exit code is 1 if they report an error
 //   --capture F    writes the last frame (or the one --capture-frame counts from 0) to F (binary PPM)
+//   --near M       how the water is shown around the player: off, the simulation's cells as they are; shading, the same mesh with the
+//                  near water's look; visual (the default), a finely tessellated window with ripples of its own over the same simulation;
+//                  simulated, that window over a simulation whose cells are finer around the player (near_water.cppm)
+//   --refined N    with simulated: the cells there halved N times (default 2: 6.25 cm), --focus R: within R meters (default 4)
+//   --ripples on|off  the window's own ripples (default: on with visual, off with simulated)
+//   --shot S       a short scripted scene seen from close by, without panel, for captures and measurements that compare: wade, swim,
+//                  splash (things thrown in), shore (the wave machine's waves on the beach), river
+//   --size WxH     the window's size at first (default 1600x900)
 //   --fast N       with --frames or --script: N steps a frame, the frame drawn after the last (a run that does not wait for a
 //                  slow presentation)
 #include <gfx/profiler.hpp> // the profiler's macros (before the imports)
@@ -48,6 +57,7 @@ import physics_sandbox.water_renderer;
 import physics_sandbox.water_interface;
 import physics_sandbox.water_playground;
 import physics_sandbox.water_character;
+import physics_sandbox.near_water;
 
 namespace
 {
@@ -134,14 +144,46 @@ constexpr std::uint32_t FRAMES_IN_FLIGHT = 2;
 constexpr float TURN_RADIANS_PER_PIXEL = 0.005F;
 constexpr float KEY_TURN_RADIANS = 2.0F;  ///< A second, with Q and E.
 constexpr float INTERFACE_FONT_SIZE = 14.0F;
+constexpr float FIELD_OF_VIEW = 0.95F;    ///< Vertical, in radians.
+constexpr float NEAR_PLANE = 0.1F;        ///< In m.
 constexpr float THROW_SPEED = 15.0F;      ///< m/s.
 constexpr float HEAD = CHARACTER_HALF_HEIGHT + 0.1F; ///< Above the capsule's middle: where the camera looks and throws come from.
 constexpr std::uint64_t PROFILED_AFTER = 120;        ///< --profile: frames before recording,
 constexpr std::uint32_t PROFILED_FRAMES = 600;       ///< and frames recorded.
 
+/// How the water is shown around the player (--near).
+enum class NearMode : std::uint8_t
+{
+    OFF,       ///< The simulation's cells as they are (WaterRenderer).
+    SHADING,   ///< The simulation's mesh in the near water's look.
+    VISUAL,    ///< A finely tessellated window with ripples of its own, the simulation unchanged.
+    SIMULATED, ///< That window over a simulation with finer cells around the player.
+};
+
+constexpr std::array<std::string_view, 4> NEAR_MODES{"off", "shading", "visual", "simulated"};
+
+/// A short scripted scene (--shot).
+enum class Shot : std::uint8_t
+{
+    WADE,
+    SWIM,
+    SPLASH,
+    SHORE,
+    RIVER,
+};
+
+constexpr std::array<std::string_view, 5> SHOTS{"wade", "swim", "splash", "shore", "river"};
+constexpr std::uint64_t SHOT_FRAMES = 200; ///< Unless --frames asks for others.
+
 /// What the command line asks for.
 struct Options
 {
+    NearMode near_mode = NearMode::VISUAL;
+    std::uint32_t refined = 2;
+    float focus = 4.0F;
+    std::optional<bool> ripples{};
+    std::optional<Shot> shot{};
+    gfx::Extent size = INITIAL_SIZE;
     PlaygroundLayout layout = PlaygroundLayout::PLAYGROUND;
     std::optional<platform::PlatformBackendKind> backend{};
     std::optional<std::size_t> physical_device{};
@@ -163,7 +205,24 @@ struct Options
 
 constexpr std::string_view USAGE = "usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>] [--frames <count>] [--real-time] "
                                    "[--script] [--views <list>|all] [--no-panel] [--sub-steps <count>] [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] "
-                                   "[--capture <file.ppm>] [--capture-frame <index>] [--fast <steps>]";
+                                   "[--capture <file.ppm>] [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] "
+                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>]";
+
+/// The place of a name in a list, or std::nullopt after printing the names.
+template<class Enumeration, std::size_t Count>
+[[nodiscard]] auto
+named(std::string_view what,
+      std::string_view name,
+      const std::array<std::string_view, Count>& names) -> std::optional<Enumeration>
+{
+    const auto found = std::ranges::find(names, name);
+    if (found == names.end())
+    {
+        std::println(std::cerr, "unknown {} '{}' ({:n:s})", what, name, names);
+        return std::nullopt;
+    }
+    return static_cast<Enumeration>(found - names.begin());
+}
 
 /// The command line, or std::nullopt after printing what is wrong with it.
 auto
@@ -212,6 +271,51 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--fast" && has_value)
         {
             options.fast = std::max(1U, static_cast<std::uint32_t>(std::stoul(arguments[++index])));
+        }
+        else if (argument == "--near" && has_value)
+        {
+            const std::optional<NearMode> mode = named<NearMode>("near mode", arguments[++index], NEAR_MODES);
+            if (!mode)
+            {
+                return std::nullopt;
+            }
+            options.near_mode = *mode;
+        }
+        else if (argument == "--shot" && has_value)
+        {
+            options.shot = named<Shot>("shot", arguments[++index], SHOTS);
+            if (!options.shot)
+            {
+                return std::nullopt;
+            }
+        }
+        else if (argument == "--refined" && has_value)
+        {
+            options.refined = std::clamp(static_cast<std::uint32_t>(std::stoul(arguments[++index])), 1U, 3U);
+        }
+        else if (argument == "--focus" && has_value)
+        {
+            options.focus = std::clamp(std::stof(arguments[++index]), 0.0F, 20.0F);
+        }
+        else if (argument == "--size" && has_value)
+        {
+            const std::string_view size = arguments[++index];
+            const std::size_t cross = size.find('x');
+            const auto pixels = [](std::string_view text) {
+                std::uint32_t value = 0;
+                return std::from_chars(text.data(), text.data() + text.size(), value).ec == std::errc{} ? value : 0U;
+            };
+            options.size.width = pixels(size.substr(0, cross));
+            options.size.height = cross != std::string_view::npos ? pixels(size.substr(cross + 1)) : 0U;
+            if (options.size.width < 480 || options.size.height < 270)
+            {
+                std::println(std::cerr, "a window of '{}' (at least 480x270)", size);
+                return std::nullopt;
+            }
+        }
+        else if (argument == "--ripples" && has_value)
+        {
+            options.ripples = std::string_view{arguments[++index]} == "on";
         }
         else if (argument == "--budget" && has_value)
         {
@@ -285,6 +389,9 @@ struct FrameParts
 /// The state of the panel and of what drives the water.
 struct PlaygroundPanel
 {
+    NearMode near_mode = NearMode::VISUAL;
+    NearWaterSettings near_settings{};
+    std::vector<std::pair<std::string, double>> passes{}; ///< The last frame's passes on the GPU, in milliseconds.
     PlaygroundSettings settings{};
     bool shows_views = false;
     WaterDebugView views = WaterDebugView::NONE;
@@ -435,6 +542,32 @@ playground_panel(gfx::ui::UiFrame& frame,
             panel.step_once = true;
         }
         static_cast<void>(frame.slider("relief of the waves", panel.relief, 1.0F, 12.0F, "{:.1f}x"));
+    }
+    if (frame.collapsing_header("The water around you", gfx::ui::TreeNodeFlag::DEFAULT_OPEN))
+    {
+        // (The simulation's cells are chosen when the playground is made: --near simulated.)
+        static_cast<void>(frame.radio_button("the simulation's cells", panel.near_mode, NearMode::OFF));
+        static_cast<void>(frame.radio_button("the same cells, the new look", panel.near_mode, NearMode::SHADING));
+        const bool finer = water.description().finest_cell_size < 0.2F;
+        static_cast<void>(frame.radio_button(finer ? "a fine mesh over finer cells" : "a fine mesh over the same cells", panel.near_mode, finer ? NearMode::SIMULATED : NearMode::VISUAL));
+        if (panel.near_mode != NearMode::OFF)
+        {
+            static_cast<void>(frame.checkbox("ripples", panel.near_settings.ripples));
+            frame.same_line();
+            static_cast<void>(frame.checkbox("spray", panel.near_settings.spray));
+            frame.same_line();
+            static_cast<void>(frame.checkbox("caustics", panel.near_settings.caustics));
+            frame.same_line();
+            static_cast<void>(frame.checkbox("mirrored solids", panel.near_settings.mirrors));
+            static_cast<void>(frame.slider("the wind's waves", panel.near_settings.wind, 0.0F, 3.0F, "{:.2f}"));
+            static_cast<void>(frame.slider("ripples' height", panel.near_settings.ripple_height, 0.0F, 3.0F, "{:.2f}"));
+            static_cast<void>(frame.slider("foam", panel.near_settings.foam, 0.0F, 2.0F, "{:.2f}"));
+            static_cast<void>(frame.slider("pixels of a triangle", panel.near_settings.triangle_pixels, 2.0F, 40.0F, "{:.0f}"));
+        }
+        for (const auto& [name, milliseconds] : panel.passes)
+        {
+            frame.text("{:6.3f} ms  {}", milliseconds, name);
+        }
     }
     debug_views_section(frame, water, record, panel.shows_views, panel.views);
     coupling_section(frame, panel.settings.coupling, panel.time_scale);
@@ -635,6 +768,93 @@ private:
     float m_waterline_high = -100.0F;
 };
 
+// ------------------------------------------------------------------------------------------------- the shots
+
+/// A short scripted scene (--shot), the same in every mode: what the character does, where it is seen from, what is thrown.
+class PlaygroundShot
+{
+public:
+    static constexpr std::uint64_t SETTLED = 40; ///< Frames before anything moves.
+
+    explicit PlaygroundShot(Shot shot)
+        : m_shot{shot}
+    {
+    }
+
+    /// Where the character stands at first.
+    [[nodiscard]] auto start() const -> gfx::Vector3
+    {
+        const auto on_ground = [](float x, float z) { return gfx::Vector3{x, std::max(WaterPlayground::ground(x, z) + CHARACTER_HALF_HEIGHT + CHARACTER_RADIUS, POND_LEVEL - 0.6F), z}; };
+        switch (m_shot)
+        {
+            case Shot::WADE:
+                return on_ground(-6.0F, 11.5F);
+            case Shot::SWIM:
+                return on_ground(-6.0F, 2.0F);
+            case Shot::SPLASH:
+                return on_ground(-6.0F, 13.5F);
+            case Shot::SHORE:
+                return on_ground(3.0F, 17.6F);
+            case Shot::RIVER:
+                break;
+        }
+        return on_ground(-37.0F, -27.5F);
+    }
+
+    /// Before frame @p frame's step begins.
+    void control(std::uint64_t frame,
+                 WaterPlayground& playground,
+                 const WaterCharacter& character,
+                 PlaygroundPanel& panel,
+                 CharacterCommands& commands,
+                 ThirdPersonCamera& camera) const
+    {
+        commands = {};
+        const bool moving = frame >= SETTLED;
+        const auto seconds = static_cast<float>(frame - std::min(frame, SETTLED)) * STEP;
+        switch (m_shot)
+        {
+            case Shot::WADE:
+                // Along the beach, in water to the knees.
+                camera.set_angles(0.55F, -0.33F);
+                camera.set_distance(4.2F);
+                commands.move = moving ? gfx::Vector2{.x = 0.9F, .y = 0.45F} : gfx::Vector2{};
+                break;
+            case Shot::SWIM:
+                // A wide turn in deep water.
+                camera.set_angles(0.35F, -0.42F);
+                camera.set_distance(5.0F);
+                commands.move = moving ? gfx::Vector2{.x = std::cos(0.45F * seconds), .y = std::sin(0.45F * seconds) + 0.2F} : gfx::Vector2{};
+                commands.run = true;
+                break;
+            case Shot::SPLASH:
+                camera.set_angles(0.25F, -0.38F);
+                camera.set_distance(5.0F);
+                if (moving && (frame - SETTLED) % 35 == 0 && (frame - SETTLED) / 35 < 5)
+                {
+                    constexpr std::array THROWN{Throwable::CRATE, Throwable::STONE, Throwable::BEACH_BALL, Throwable::LOG, Throwable::CRATE};
+                    const std::uint64_t index = (frame - SETTLED) / 35;
+                    const gfx::Vector3 from = character.position() + gfx::Vector3{0.0F, HEAD + 0.3F, -0.6F};
+                    const gfx::Vector3 to{from.x - 1.5F + 1.1F * static_cast<float>(index), POND_LEVEL, from.z - 3.2F - 0.4F * static_cast<float>(index % 2)};
+                    static_cast<void>(playground.throw_object(THROWN[index], from, throwing_velocity(from, to, 6.5F)));
+                }
+                break;
+            case Shot::SHORE:
+                camera.set_angles(1.15F, -0.24F);
+                camera.set_distance(4.5F);
+                panel.settings.waves = true;
+                break;
+            case Shot::RIVER:
+                camera.set_angles(0.5F, -0.35F);
+                camera.set_distance(5.0F);
+                break;
+        }
+    }
+
+private:
+    Shot m_shot;
+};
+
 // ------------------------------------------------------------------------------------------------- the profile
 
 /// --profile: what the profiler recorded of the water, pass by pass on the GPU and its planning on the CPU.
@@ -711,6 +931,11 @@ run(Options options) -> int
         std::println(std::cerr, "no platform backend is available: {}", platform::platform_backend_availability(platform::PlatformBackendKind::SDL3).reason);
         return 1;
     }
+    if (options.shot)
+    {
+        options.frames = options.frames.value_or(SHOT_FRAMES);
+        options.panel = false;
+    }
     if (options.script)
     {
         options.frames = std::max(options.frames.value_or(0), (PlaygroundScript::FRAMES + options.fast - 1) / options.fast);
@@ -718,7 +943,7 @@ run(Options options) -> int
     const std::unique_ptr<platform::Platform> host = platform::create_platform(options.backend.value_or(backends.front()), {.application_name = TITLE});
     platform::WindowDescription window_description;
     window_description.title = TITLE;
-    window_description.size = INITIAL_SIZE;
+    window_description.size = options.size;
     window_description.minimum_size = gfx::Extent{.width = 480, .height = 270, .depth = 1};
     window_description.surface_api = platform::SurfaceApi::VULKAN;
     if (options.frames)
@@ -771,7 +996,7 @@ run(Options options) -> int
     // ---------------------------------------------------------------------------------- the scene
 
     const std::unique_ptr<camera::Camera> view_camera = camera::create_camera(
-        {.projection = camera::PerspectiveProjection{.vertical_field_of_view = 0.95F, .aspect_ratio = 16.0F / 9.0F, .near_plane = 0.1F, .far_plane = camera::INFINITE_FAR_PLANE},
+        {.projection = camera::PerspectiveProjection{.vertical_field_of_view = FIELD_OF_VIEW, .aspect_ratio = 16.0F / 9.0F, .near_plane = NEAR_PLANE, .far_plane = camera::INFINITE_FAR_PLANE},
          .clip = {.reversed_depth = true, .y_axis = camera::NormalizedDeviceYAxis::DOWN}});
     physics::ThreadTaskScheduler scheduler{options.threads};
     Scene scene{physics::PhysicsBackendKind::GPU_XPBD, scheduler, [&](physics::PhysicsWorldDescription description, physics::PhysicsBackendKind) {
@@ -779,18 +1004,33 @@ run(Options options) -> int
                     return gpu::create_physics_world(description, *device);
                 }};
     gpu::GpuWorldServices& services = *gpu::gpu_world_services(scene.world());
-    WaterPlayground playground{scene, options.layout};
+    const std::optional<PlaygroundShot> shot = options.shot ? std::optional{PlaygroundShot{*options.shot}} : std::nullopt;
+    WaterPlayground playground{scene, options.layout, {.refined = options.near_mode == NearMode::SIMULATED ? options.refined : 0U, .focus_radius = options.focus}};
     playground.water().set_rendering(true);
-    WaterCharacter character{scene, WaterPlayground::start()};
+    WaterCharacter character{scene, shot ? shot->start() : WaterPlayground::start()};
     playground.set_character(character.body());
     ThirdPersonCamera follower;
+    if (samples == gfx::SampleCount::ONE || !device->enabled(gfx::DeviceFeature::TESSELLATION_SHADER))
+    {
+        std::println(std::cerr, "the near water needs multisampling and tessellation shaders, which this device lacks: the simulation's cells are drawn as they are");
+        options.near_mode = NearMode::OFF;
+    }
+    NearWater near_water{*device,
+                         {.color_format = presentation.format(),
+                          .depth_format = renderer.depth_format(),
+                          .samples = samples,
+                          .frames_in_flight = FRAMES_IN_FLIGHT,
+                          .domain = playground.water().domain(),
+                          .cell_size = playground.water().description().finest_cell_size}};
     const auto nose = physics::make_shape(physics::SphereShape{.radius = 0.07F});
     const auto hat = physics::make_shape(physics::CylinderShape{.half_height = 0.05F, .radius = 0.2F});
     std::println("the {}: {} bodies, water of {:.0f} x {:.0f} m in cells of {} m to {} m", options.layout == PlaygroundLayout::STRESS ? "stress test" : "playground",
                  scene.bodies().size(), playground.water().domain().size_x, playground.water().domain().size_z, playground.water().description().finest_cell_size,
                  playground.water().description().finest_cell_size * static_cast<float>(1U << playground.water().description().coarsest_level));
 
-    PlaygroundPanel panel{.shows_views = options.views != WaterDebugView::NONE, .views = options.views, .shown = options.panel};
+    PlaygroundPanel panel{.near_mode = options.near_mode,
+                          .near_settings = {.ripples = options.ripples.value_or(options.near_mode != NearMode::SIMULATED)},
+                          .shows_views = options.views != WaterDebugView::NONE, .views = options.views, .shown = options.panel};
     if (options.layout == PlaygroundLayout::STRESS)
     {
         panel.settings.discharge = FLOOD_DISCHARGE;
@@ -832,7 +1072,8 @@ run(Options options) -> int
     std::vector<float> drawing_milliseconds;
     FrameParts parts{};
     FrameParts waited{};
-    gfx::GpuProfiler drawing_timer{*device, FRAMES_IN_FLIGHT, 4};
+    gfx::GpuProfiler drawing_timer{*device, FRAMES_IN_FLIGHT, 16};
+    std::vector<std::pair<std::string, std::vector<float>>> pass_milliseconds; // (in the order they run)
     const auto since = [](std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     };
@@ -882,7 +1123,21 @@ run(Options options) -> int
             if (drawn != nullptr)
             {
                 drawing_milliseconds.push_back(static_cast<float>(parts.drawing));
+                for (const gfx::GpuTiming& pass : drawing_timer.timings().subspan(1))
+                {
+                    auto found = std::ranges::find(pass_milliseconds, pass.name, &std::pair<std::string, std::vector<float>>::first);
+                    if (found == pass_milliseconds.end())
+                    {
+                        found = pass_milliseconds.insert(pass_milliseconds.end(), {std::string{pass.name}, {}});
+                    }
+                    found->second.push_back(static_cast<float>(pass.milliseconds));
+                }
             }
+        }
+        panel.passes.clear();
+        for (const gfx::GpuTiming& pass : drawing_timer.timings())
+        {
+            panel.passes.emplace_back(pass.name, pass.milliseconds);
         }
         const double advanced = options.frames && !options.real_time ? static_cast<double>(STEP) : frame_seconds;
         time += advanced;
@@ -963,6 +1218,10 @@ run(Options options) -> int
                 script->observe(frame_index, scene, playground, character, panel);
                 script->control(frame_index, playground, character, panel, commands, follower);
             }
+            if (shot)
+            {
+                shot->control(frame_index, playground, character, panel, commands, follower);
+            }
             if (panel.respawn)
             {
                 character.put(WaterPlayground::start());
@@ -982,6 +1241,7 @@ run(Options options) -> int
                 last_thrown = playground.throw_object(panel.chosen, hand, throwing + gfx::Vector3{character.velocity().x, 0.0F, character.velocity().z});
             }
             playground.update(panel.settings);
+            playground.focus_on(character.position());
             water.set_debug_enabled(panel.shows_views);
             water.set_debug_view(every_view() & ~panel.views, false);
             water.set_debug_view(panel.views, true);
@@ -1041,7 +1301,7 @@ run(Options options) -> int
         gfx::physics::DebugLines& lines = renderer.lines();
         gfx::Vector3 point = hand;
         gfx::Vector3 velocity = throwing;
-        for (int segment = 0; segment < 60 && point.y > -4.0F; ++segment)
+        for (int segment = 0; segment < 60 && point.y > -4.0F && !shot; ++segment)
         {
             const gfx::Vector3 next = point + velocity * 0.04F + gfx::Vector3{0.0F, -0.5F * 9.81F * 0.0016F, 0.0F};
             velocity.y -= 9.81F * 0.04F;
@@ -1052,7 +1312,10 @@ run(Options options) -> int
                 break;
             }
         }
-        lines.add_cross(aimed, 0.3F, {.red = 255, .green = 80, .blue = 60, .alpha = 255});
+        if (!shot)
+        {
+            lines.add_cross(aimed, 0.3F, {.red = 255, .green = 80, .blue = 60, .alpha = 255});
+        }
         const std::span<const physics::DebugLineVertex> water_lines = debug_lines.vertices();
         for (std::size_t index = 0; index + 1 < water_lines.size(); index += 2)
         {
@@ -1064,6 +1327,7 @@ run(Options options) -> int
         {
             playground_panel(ui_frame, scene, playground, character, record, frame_seconds, parts, physical_device.properties().name, last_thrown, panel);
         }
+        if (!shot)
         {
             // The cross in the screen's middle the throws aim at.
             const gfx::Vector2 middle{.x = 0.5F * ui_frame.display_size().x, .y = 0.5F * ui_frame.display_size().y};
@@ -1091,17 +1355,47 @@ run(Options options) -> int
             ui_renderer.prepare(recorder_commands, ui_data);
             const camera::Camera& eye = *view_camera;
             const gfx::Matrix4 view_projection = eye.view_projection();
-            const SceneView view{.view_projection = view_projection,
-                                 .background = {0.42F, 0.58F, 0.74F, 1.0F},
-                                 .draw_more = [&](gfx::RenderingCommands& pass) {
-                                     water_renderer.draw(pass, shown, debug,
-                                                         {.view_projection = view_projection,
-                                                          .eye = eye.position(),
-                                                          .seconds = static_cast<float>(time),
-                                                          .relief = panel.relief,
-                                                          .surface = panel.surface,
-                                                          .curtains = panel.curtains});
-                                 }};
+            const auto draw_simulated = [&](gfx::RenderingCommands& pass, bool surface) {
+                water_renderer.draw(pass, shown, debug,
+                                    {.view_projection = view_projection,
+                                     .eye = eye.position(),
+                                     .seconds = static_cast<float>(time),
+                                     .relief = panel.relief,
+                                     .surface = surface,
+                                     .curtains = panel.curtains});
+            };
+            SceneView view{.view_projection = view_projection, .background = {0.42F, 0.58F, 0.74F, 1.0F}};
+            // (A heatmap covers the simulation's cells: they are drawn as they are.)
+            const bool near = panel.near_mode != NearMode::OFF && panel.surface && debug.heatmap == WaterDebugView::NONE && shown.tile_count > 0;
+            if (near)
+            {
+                NearWaterSettings near_settings = panel.near_settings;
+                const std::vector<gpu::WaterBodyState> bodies_in_water = water.bodies();
+                near_settings.window = panel.near_mode != NearMode::SHADING;
+                near_settings.relief = panel.relief;
+                near_water.prepare(recorder_commands, frame_number, shown, scene,
+                                   {.view_projection = view_projection,
+                                    .inverse_view_projection = eye.inverse_view_projection(),
+                                    .eye = eye.position(),
+                                    .forward = eye.forward(),
+                                    .near_plane = NEAR_PLANE,
+                                    .pixels_per_meter = 0.5F * static_cast<float>(extent.height) / std::tan(0.5F * FIELD_OF_VIEW),
+                                    .player = character.position(),
+                                    .background = {view.background[0], view.background[1], view.background[2]},
+                                    .seconds = time,
+                                    .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(repeats * panel.time_scale),
+                                    .bodies = bodies_in_water},
+                                   near_settings, &drawing_timer);
+                view.timer = &drawing_timer;
+                view.draw_over = [&](gfx::RenderingCommands& pass, const SceneBehind& behind) {
+                    near_water.draw(pass, behind);
+                    draw_simulated(pass, false);
+                };
+            }
+            else
+            {
+                view.draw_more = [&](gfx::RenderingCommands& pass) { draw_simulated(pass, panel.surface); };
+            }
             renderer.render(recorder_commands, image->image.view, extent, view);
             const std::array to_interface{gfx::image_barrier(image->image.image, gfx::ResourceState::COLOR_ATTACHMENT_WRITE, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE)};
             recorder_commands.barrier({.image_barriers = to_interface});
@@ -1173,6 +1467,13 @@ run(Options options) -> int
                  frame_middle, frame_high);
     std::println("frames: their own work on the CPU {:.2f} ms (95 %: {:.2f}), waiting for the display {:.2f} ms (95 %: {:.2f}); drawn in {:.2f} ms of GPU (95 %: {:.2f})", work_middle,
                  work_high, display_middle, display_high, drawing_middle, drawing_high);
+    std::println("the water around the player: {} ({} m cells at the finest{})", NEAR_MODES[std::to_underlying(options.near_mode)], playground.water().description().finest_cell_size,
+                 options.near_mode == NearMode::OFF || options.near_mode == NearMode::SHADING ? "" : panel.near_settings.ripples ? ", ripples of its own" : ", no ripples of its own");
+    for (const auto& [name, milliseconds] : pass_milliseconds)
+    {
+        const auto [middle, high] = middle_and_high(milliseconds);
+        std::println("    {:<28} {:7.3f} ms (95 %: {:.3f})", name, middle, high);
+    }
     if (recorder != nullptr && session.is_valid())
     {
         const gfx::profiler::Trace trace = recorder->finalize_session(session);

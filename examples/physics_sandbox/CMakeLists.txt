@@ -41,9 +41,13 @@ set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_sc
 set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm water_interface.cppm)
 set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
     INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY})
-set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp)
-set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm)
-set(_gfx_shaders_gfx_water_playground ${_gfx_shaders_gfx_water_example})
+set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp near_water.cpp)
+set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm near_water.cppm)
+set(_gfx_shaders_gfx_water_playground
+    shaders/near_base.vert shaders/near_base.frag shaders/near_extend.comp shaders/near_waves.comp shaders/near_ripple_sources.comp shaders/near_ripples.comp
+    shaders/near_surface.comp shaders/near_caustics.vert shaders/near_caustics.frag shaders/near_patch.vert shaders/near_patch.tesc shaders/near_patch.tese
+    shaders/near_patch.frag shaders/near_far.vert shaders/near_far.frag shaders/near_sky.vert shaders/near_sky.frag shaders/near_spray.vert shaders/near_spray.frag
+    ${_gfx_shaders_gfx_water_example})
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     list(APPEND _gfx_sandbox_programs gfx_water_example gfx_water_playground)
 endif()
@@ -88,7 +92,7 @@ foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
     gfx_add_shaders(${_gfx_program}
         MODULE physics_sandbox.shaders
         NAMESPACE physics_sandbox::shaders
-        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag ${_gfx_shaders_${_gfx_program}})
+        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag shaders/scene_depth.comp ${_gfx_shaders_${_gfx_program}})
 
     # The UI's font: an atlas built here from a fetched OFL font (Noto Sans), embedded into the module physics_sandbox.font.
     gfx_add_ui_atlas(${_gfx_program}

@@ -1,0 +1,81 @@
+#version 460
+// The near water's surface: the simulation's, smooth through its corners (a cubic B-spline: no facets, no edges in what it
+// mirrors), and the ripples on it. Heights for the mesh; slopes, foam and the slopes' square for the pixels.
+#extension GL_GOOGLE_include_directive : require
+#include "near_frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D heights[];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D details[];
+
+// What the ripples show: the surface's own height, without the hollow under what floats in it.
+float shown(ivec2 at)
+{
+    const vec4 state = texelFetch(near_textures[push.c], clamp(at, ivec2(0), ivec2(int(FRAME.window.w) - 1)), 0);
+    return state.x + state.w;
+}
+
+void main()
+{
+    // push: a the heights, b the slopes and foam, c the ripples (0xFFFFFFFF: none).
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    const float texel_size = FRAME.window.z / FRAME.window.w;
+    const vec2 at = FRAME.window.xy + (vec2(texel) + 0.5) * texel_size;
+
+    // The B-spline over the 4 x 4 corners around, and its slope.
+    const vec2 place = (at - FRAME.base.xy) / FRAME.base.z;
+    const vec2 whole = floor(place);
+    const vec2 f = place - whole;
+    const vec2 g = 1.0 - f;
+    const vec2 w0 = g * g * g / 6.0;
+    const vec2 w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    const vec2 w2 = (4.0 - 6.0 * g * g + 3.0 * g * g * g) / 6.0;
+    const vec2 w3 = f * f * f / 6.0;
+    const vec2 d0 = -0.5 * g * g;
+    const vec2 d1 = 1.5 * f * f - 2.0 * f;
+    const vec2 d2 = 2.0 * g - 1.5 * g * g;
+    const vec2 d3 = 0.5 * f * f;
+    const vec4 x_weights = vec4(w0.x, w1.x, w2.x, w3.x);
+    const vec4 z_weights = vec4(w0.y, w1.y, w2.y, w3.y);
+    const vec4 x_slopes = vec4(d0.x, d1.x, d2.x, d3.x);
+    const vec4 z_slopes = vec4(d0.y, d1.y, d2.y, d3.y);
+    float smooth_height = 0.0;
+    vec2 smooth_slope = vec2(0.0);
+    float inner[4];
+    const ivec2 last = ivec2(int(FRAME.base.w) - 1);
+    for (int z = 0; z < 4; ++z)
+    {
+        for (int x = 0; x < 4; ++x)
+        {
+            const ivec2 corner = clamp(ivec2(whole) + ivec2(x - 1, z - 1), ivec2(0), last);
+            const float height = texelFetch(near_textures[FRAME.base_images.z], corner, 0).x;
+            smooth_height += x_weights[x] * z_weights[z] * height;
+            smooth_slope += vec2(x_slopes[x] * z_weights[z], x_weights[x] * z_slopes[z]) * height;
+            if ((x == 1 || x == 2) && (z == 1 || z == 2))
+            {
+                inner[(z - 1) * 2 + x - 1] = texelFetch(near_textures[FRAME.base_images.x], corner, 0).x;
+            }
+        }
+    }
+    smooth_slope /= FRAME.base.z;
+
+    // At the window's edge, the surface as the far mesh has it: straight between the simulation's corners, its shore too.
+    const float straight = mix(mix(inner[0], inner[1], f.x), mix(inner[2], inner[3], f.x), f.y);
+    const float share = inside_window(at, 2.0);
+    float height = mix(straight, smooth_height, share);
+    vec2 slope = smooth_slope;
+    float foam = 0.0;
+    if (push.c != 0xFFFFFFFFu)
+    {
+        const float scale = share * FRAME.ripples.y;
+        const vec2 rising = vec2(shown(texel + ivec2(1, 0)) - shown(texel - ivec2(1, 0)), shown(texel + ivec2(0, 1)) - shown(texel - ivec2(0, 1))) * 0.25
+                            + vec2(shown(texel + ivec2(1, 1)) - shown(texel + ivec2(-1, 1)) + shown(texel + ivec2(1, -1)) - shown(texel + ivec2(-1, -1)),
+                                   shown(texel + ivec2(1, 1)) - shown(texel + ivec2(1, -1)) + shown(texel + ivec2(-1, 1)) - shown(texel + ivec2(-1, -1))) * 0.125;
+        height += scale * shown(texel);
+        slope += scale * rising / texel_size;
+        foam = texelFetch(near_textures[push.c], texel, 0).z * share;
+    }
+    imageStore(heights[push.a], texel, vec4(height));
+    imageStore(details[push.b], texel, vec4(slope, foam, dot(slope, slope)));
+}

@@ -139,6 +139,16 @@ struct WaterCoupling
     constexpr bool operator==(const WaterCoupling&) const = default;
 };
 
+/// @brief A place whose water has finer cells while it is named (Water::set_focuses()): where a player is, a camera looks.
+struct WaterFocus
+{
+    WaterPoint center{};     ///< Its middle.
+    float radius = 5.0F;     ///< In m: the tiles that hold water within it are refined.
+    std::uint32_t level = 0; ///< Their level (or finer).
+
+    constexpr bool operator==(const WaterFocus&) const = default;
+};
+
 /// @brief What create_water() makes.
 struct WaterDescription
 {
@@ -432,6 +442,13 @@ public:
 
     /// @brief What the bodies and the water do to each other, as last asked for.
     [[nodiscard]] auto coupling() const -> WaterCoupling;
+
+    /// @brief Names the places whose water has finer cells from the next step on, instead of those named before (none: the water's
+    ///        own rules only). Tiles split at once where a focus comes, and are joined WaterDescription::coarsen_delay after it
+    ///        left. Every update of the water is as short as its finest cells ask, whatever their number: cells half as large
+    ///        around a player take twice the updates everywhere.
+    /// @throws PhysicsError for a place that is not finite, a radius that is negative or not finite, a level above the coarsest.
+    void set_focuses(std::span<const WaterFocus> focuses);
 
     /// @brief The last completed step's figures.
     [[nodiscard]] auto statistics() const -> WaterStatistics;

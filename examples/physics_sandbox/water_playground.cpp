@@ -266,9 +266,11 @@ WaterPlayground::river() noexcept -> WaterPoint
 }
 
 WaterPlayground::WaterPlayground(Scene& scene,
-                                 PlaygroundLayout layout)
+                                 PlaygroundLayout layout,
+                                 const PlaygroundWater& finer)
     : m_scene{&scene}
     , m_layout{layout}
+    , m_finer{finer}
 {
     m_throwables = {make_shape(SphereShape{.radius = 0.35F}),
                     make_shape(BoxShape{.half_extents = {0.3F, 0.3F, 0.3F}}),
@@ -411,18 +413,24 @@ WaterPlayground::pond_region(const gpu::WaterParameters& parameters) const -> gp
 auto
 WaterPlayground::reservoir_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
 {
-    // (Of the finest cells: the gate closes their links.)
-    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters, .level = 0U};
+    // (Of cells of 25 cm: the gate closes their links.)
+    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters, .level = m_finer.refined};
 }
 
 void
 WaterPlayground::make_water()
 {
+    // (Refined, the levels of the cells of 25 cm and more keep their place: only the player's focus asks for finer ones.)
+    const std::uint32_t refined = m_finer.refined;
     m_water = gpu::create_water(m_scene->world(), {.domain = {.minimum_x = WEST, .minimum_z = NORTH, .size_x = EAST - WEST, .size_z = SOUTH - NORTH},
-                                                   .coarsest_level = 3,
+                                                   .finest_cell_size = 0.25F / static_cast<float>(1U << refined),
+                                                   .coarsest_level = 3 + refined,
+                                                   .shoreline_level = refined,
+                                                   .body_level = refined,
+                                                   .influence_cells = 8U << refined,
                                                    .obstacle_layers = ~CHARACTER_LAYER,
                                                    .coupling = m_settings.coupling,
-                                                   .maximum_tiles = 512,
+                                                   .maximum_tiles = refined == 0 ? 512U : 1024U,
                                                    .debug_name = m_layout == PlaygroundLayout::STRESS ? "stress test" : "playground"});
     m_water->set_bathymetry({.minimum_x = WEST, .minimum_z = NORTH, .spacing = SPACING, .count_x = COLUMNS, .count_z = ROWS, .heights = m_heights});
     m_river = m_water->add_region(river_region(m_settings.river));
@@ -456,6 +464,15 @@ WaterPlayground::make_water()
                        .level = std::max(river_bed(along + 0.5F * end) + 0.55F, m_settings.crest + 0.25F),
                        .velocity = {.x = 1.6F * direction.x, .z = 1.6F * direction.z}});
         along += length;
+    }
+}
+
+void
+WaterPlayground::focus_on(Vector3 at)
+{
+    if (m_finer.refined > 0)
+    {
+        m_water->set_focuses(std::array{gpu::WaterFocus{.center = {.x = at.x, .z = at.z}, .radius = m_finer.focus_radius}});
     }
 }
 

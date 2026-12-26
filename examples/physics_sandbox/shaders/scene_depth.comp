@@ -1,0 +1,30 @@
+#version 460
+// The scene's multisampled depth as an image shaders read: one sample a pixel (SceneBehind::depth, renderer.cppm).
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push
+{
+    uint source;       // bindless sampled image
+    uint result;       // bindless storage image
+    uint multisampled; // whether the source is
+    uint width;
+    uint height;
+} push;
+
+layout(set = 0, binding = 0) uniform texture2D plain_images[];
+layout(set = 0, binding = 0) uniform texture2DMS multisampled_images[];
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D results[];
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(push.width) || pixel.y >= int(push.height))
+    {
+        return;
+    }
+    const float depth = push.multisampled != 0u ? texelFetch(multisampled_images[push.source], pixel, 0).r : texelFetch(plain_images[push.source], pixel, 0).r;
+    imageStore(results[push.result], pixel, vec4(depth));
+}
