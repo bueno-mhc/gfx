@@ -18,7 +18,7 @@
 //                             [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
 //                             [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
 //                             [--focus <meters>] [--finest-radius <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river|mesh|overview] [--size <width>x<height>] [--measure-after <frames>]
-//                             [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]
+//                             [--triangles <pixels>] [--sides <count>] [--mesh hidden|drawn|alone|simulated]
 //   --scene S      the playground (its stations, a few bodies) or the stress test (hundreds of bodies, four wave machines, posts,
 //                  a rain of things, the gate cycling by itself)
 //   --frames N     closes after N frames, one physics step per frame (the same frames on any machine)
@@ -47,7 +47,8 @@
 //   --measure-after N  the frames and steps before those whose times are kept (default 120; 40 with --shot)
 //   --mesh M       shows the water's triangles as lines (key M): drawn, over the water, colored by how finely the GPU cut them;
 //                  alone, without the water; simulated, the simulation's cells over the water
-//   --triangles P  the window's triangles have edges of about P pixels (NearWaterSettings::triangle_pixels)
+//   --triangles P  the window's triangles have edges of about P pixels (NearWaterSettings::triangle_pixels), --sides N: but at least N a
+//                  meter beside the player whatever the camera shows, half as many each time the distance doubles (sides_a_meter)
 //   --size WxH     the window's size at first (default 1600x900)
 //   --fast N       with --frames or --script: N steps a frame, the frame drawn after the last (a run that does not wait for a
 //                  slow presentation)
@@ -207,6 +208,7 @@ struct Options
     gfx::Extent size = INITIAL_SIZE;
     std::optional<std::uint64_t> measure_after{};
     std::optional<float> triangle_pixels{};
+    std::optional<float> sides_a_meter{};
     NearMesh mesh = NearMesh::HIDDEN;
     PlaygroundLayout layout = PlaygroundLayout::PLAYGROUND;
     std::optional<platform::PlatformBackendKind> backend{};
@@ -231,7 +233,7 @@ struct Options
 constexpr std::string_view USAGE = "usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>] [--frames <count>] [--real-time] "
                                    "[--script] [--views <list>|all] [--no-panel] [--sub-steps <count>] [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] "
                                    "[--capture <file.ppm>] [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] [--finest-radius <meters>] "
-                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river|mesh|overview] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]";
+                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river|mesh|overview] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>] [--sides <count>] [--mesh hidden|drawn|alone|simulated]";
 
 /// The place of a name in a list, or std::nullopt after printing the names.
 template<class Enumeration, std::size_t Count>
@@ -338,6 +340,10 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--triangles" && has_value)
         {
             options.triangle_pixels = std::stof(arguments[++index]);
+        }
+        else if (argument == "--sides" && has_value)
+        {
+            options.sides_a_meter = std::clamp(std::stof(arguments[++index]), 0.0F, 32.0F);
         }
         else if (argument == "--measure-after" && has_value)
         {
@@ -1147,7 +1153,8 @@ run(Options options) -> int
     PlaygroundPanel panel{.near_mode = options.near_mode,
                           .near_settings = {.ripples = options.ripples.value_or(options.near_mode != NearMode::SIMULATED),
                                             .mesh = options.mesh,
-                                            .triangle_pixels = options.triangle_pixels.value_or(NearWaterSettings{}.triangle_pixels)},
+                                            .triangle_pixels = options.triangle_pixels.value_or(NearWaterSettings{}.triangle_pixels),
+                                            .sides_a_meter = options.sides_a_meter.value_or(NearWaterSettings{}.sides_a_meter)},
                           .shows_views = options.views != WaterDebugView::NONE, .views = options.views, .shown = options.panel};
     if (options.layout == PlaygroundLayout::STRESS)
     {

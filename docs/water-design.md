@@ -1470,8 +1470,8 @@ flowchart TB
    show the 25 cm facets again in every reflection. Under the ground beside the water the surface goes on (`near_extend.comp`), so the
    shore is where the drawn ground cuts it, at the texels' size, not a staircase of cells.
 3. **The GPU cuts the mesh** (tessellation shaders on patches of 1 m): an edge as many times as it is long on the screen
-   (`triangle_pixels`), and at least by its distance to the player whatever the camera shows (`sides_a_meter`: 32 edges a meter beside them, half as
-   many each time the distance doubles, never larger than the simulation's 25 cm), never finer than the texels; an edge's cut depends on the edge alone, so its two patches agree; patches off the screen
+   (`triangle_pixels`), and at least by its distance to the player whatever the camera shows (`sides_a_meter`: 16 edges a meter beside them, half as
+   many each time the distance doubles, never larger than the simulation's 25 cm; 32 drew 12 % slower on the software driver, 16 no slower than none), never finer than the texels; an edge's cut depends on the edge alone, so its two patches agree; patches off the screen
    are dropped. The slopes that shade come from the texels, so the triangles only carry the outline and the parallax: 10 pixels an
    edge look as 6 do (0.8 % of the pixels differ by more than 8 of 255) and draw 19 % faster on the software driver.
 4. **Ripples of its own** (approach A's motion). Shallow water has one speed for every wave, `sqrt(g h)`: a body running through it leaves a

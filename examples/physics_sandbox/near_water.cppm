@@ -59,8 +59,8 @@ struct NearWaterSettings
     NearMesh mesh = NearMesh::HIDDEN;
     bool hold_cutting = false;    ///< Keeps the window cut for the view it was last cut for, to look at the cut from elsewhere.
     float triangle_pixels = 10.0F; ///< The length on the screen the tessellation gives a triangle's edge (6 looks the same, 16 hardly less),
-    float sides_a_meter = 32.0F;   ///< but at least this many edges a meter within a meter of the player, half as many each time the
-                                   ///< distance to them doubles, down to the simulation's cells (0: by the screen alone).
+    float sides_a_meter = 16.0F;   ///< but at least this many edges a meter within a meter of the player, half as many each time the
+                                   ///< distance to them doubles, down to the simulation's cells (0: by the screen alone; 32: 12 % more to draw).
 
     bool operator==(const NearWaterSettings&) const = default;
 };
