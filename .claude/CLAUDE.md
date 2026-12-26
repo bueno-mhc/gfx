@@ -2638,8 +2638,8 @@ Original hard requirements (from the user's initial specification):
   texels of 1/32 m, w² = g k, 9 × 9 kernel, bodies press with their shapes; only seen) → near_surface (cubic B-spline + ripples) →
   near_caustics → tessellated patches of 1 m (near_patch.*, `triangle_pixels` 10) + near_far (the other tiles, same look) + near_spray).
   **Library**: `Water::set_focuses(span<const WaterFocus{center, radius, level}>)` (tiles holding water there split a level a step, joined
-  coarsen_delay after). `--refined N`, `--focus R`, `--ripples on|off`, `--shot wade|swim|splash|shore|river` (short scenes from close by),
-  `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
+  coarsen_delay after). `--refined N`, `--focus R`, `--ripples on|off`, `--shot wade|swim|splash|shore|river|mesh` (short scenes from close by),
+  `--mesh drawn|alone|simulated` (key M: the triangles as lines, colored by their cuts; key T holds the cut), `--capture-every N`, `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
   player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.Focuses…  × 2.
   Built and measured in a Linux container on a software Vulkan driver (llvmpipe): **no RTX 5060 figures yet**. Gotchas: the llvmpipe
   timestamps of single graphics passes do not hold their rasterization (compare whole frames); `texture()` after a `discard` has no

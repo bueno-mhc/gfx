@@ -2240,8 +2240,10 @@ on their length, stirred by what moves in the water; only to be seen) and the wi
 lit by the light those waves gather, what stands beside it mirrored, foam and spray. `--near` chooses how: `visual` (that, the default),
 `simulated` (the simulation's cells are finer around the player instead, down to 6 cm: `Water::set_focuses()`, `--refined <halvings>`,
 `--focus <m>`, `--ripples on` to add the window's own), `shading` (that look on the simulation's own mesh) or `off` (as it was); the panel's
-section "The water around you" switches each effect. `--shot wade|swim|splash|shore|river` plays a short scene from close by, the same in
-every way, and `compare_near_water.py` plays them all in every way and writes what each costs on your machine, with a picture of each
+section "The water around you" switches each effect. **Key M shows the triangles** (`--mesh drawn|alone|simulated`): the window's, colored by how many times
+the GPU cut each meter — blue 2, cyan 4, green 8, yellow 16, red 32 —, and the simulation's cells in orange (pink where they are finer);
+key T holds the cut, to turn the camera and look at it from elsewhere. `--shot wade|swim|splash|shore|river|mesh` plays a short scene
+from close by, the same in every way (`mesh`: the cut from close by, then held and seen from above), and `compare_near_water.py` plays them all in every way and writes what each costs on your machine, with a picture of each and of its triangles
 (launch configurations "gfx: Water around the player (Release, no debugger)" and "gfx: Water around the player, compared (pictures and
 costs)"; what was found: [PERFORMANCE.md §13.2](docs/PERFORMANCE.md)). CTest: `WaterPlayground.SimulatedNear`, `WaterPlayground.ShadedNear`.
 

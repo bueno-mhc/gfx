@@ -1484,6 +1484,10 @@ flowchart TB
    runs up a shore or is stirred, in bubbles' threads that the current carries; drops thrown up by what falls in, flying by their age alone.
 6. **`Water::set_focuses()`** (approach B, the library): places with a radius and a level; the tiles that hold water there are split, a level a step,
    and joined after they are left. Finer cells take more than their number: every update is as short as the finest cell asks.
-7. **One step a frame is compared**, water and drawing together: approach B moves the cost from the drawing to the physics.
+7. **The mesh can be seen** (asked by the user: `NearWaterSettings::mesh`, key M, `--mesh`): the same patches, cut by the same shaders, once more as lines
+   (`near_mesh_window.frag`), each colored by its cuts a side, patches' borders white; the simulation's triangles beside them
+   (`near_mesh_far.frag`), or everywhere. `hold_cutting` (key T) keeps the view the patches are cut and dropped for while the camera
+   goes elsewhere: what is missing behind the held camera is what the GPU never draws. The debug launch configuration starts with it.
+8. **One step a frame is compared**, water and drawing together: approach B moves the cost from the drawing to the physics.
 
 The figures, the pictures' verdict and what remains to be measured on the RTX 5060 are in [PERFORMANCE.md §13.2](PERFORMANCE.md).

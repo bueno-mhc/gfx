@@ -384,12 +384,13 @@
             // river; it throws things of eight densities (1-8 to choose, F or a click to throw) that float as deep as their
             // density says or sink; the reservoir's gate (G), the wave machine (B) and a flood (L) on keys; the panel shows what
             // the water does to the character and to what it threw (lift, drag, added mass, how deep), every debug view (V) and
-            // the coupling's settings.
+            // the coupling's settings. The water's triangles are drawn over it (waterMesh; M changes that while it runs): blue to
+            // red where the GPU cuts them coarse to fine; T holds the cut, to look at it from elsewhere.
             "name": "gfx: Water playground (third person)",
             "type": "cppdbg",
             "request": "launch",
             "program": "${workspaceFolder}/build/debug/examples/physics_sandbox/gfx_water_playground.exe",
-            "args": ["--backend", "${input:platformBackend}", "--validation"],
+            "args": ["--near", "${input:nearWater}", "--mesh", "${input:waterMesh}", "--backend", "${input:platformBackend}", "--validation"],
             "cwd": "${workspaceFolder}/build/debug",
             "environment": [
                 { "name": "VK_ADD_LAYER_PATH", "value": "${workspaceFolder}/build/debug/vulkan-validation-layer" },
@@ -425,7 +426,7 @@
             "type": "node-terminal",
             "request": "launch",
             "cwd": "${workspaceFolder}/build/release",
-            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_water_playground.exe' --near ${input:nearWater} --backend ${input:platformBackend}; exit $LASTEXITCODE",
+            "command": "& '${workspaceFolder}/build/release/examples/physics_sandbox/gfx_water_playground.exe' --near ${input:nearWater} --mesh ${input:waterMesh} --backend ${input:platformBackend}; exit $LASTEXITCODE",
             "preLaunchTask": "gfx: Build Release (water playground)"
         },
         {
@@ -710,6 +711,13 @@
             "description": "How the water around the player is shown",
             "options": ["visual", "simulated", "shading", "off"],
             "default": "visual"
+        },
+        {
+            "id": "waterMesh",
+            "type": "pickString",
+            "description": "The water's triangles as lines (M changes it while it runs, T holds how they are cut): over the water, alone, the simulation's cells, or hidden",
+            "options": ["drawn", "alone", "simulated", "hidden"],
+            "default": "drawn"
         },
         {
             "id": "platformBackend",

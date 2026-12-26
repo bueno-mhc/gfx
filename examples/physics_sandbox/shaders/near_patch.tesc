@@ -15,7 +15,7 @@ float height_at(vec2 at)
 
 float cuts(vec3 first, vec3 second)
 {
-    const float away = max(distance(0.5 * (first + second), FRAME.eye.xyz) - 0.25 * distance(first, second), 0.3);
+    const float away = max(distance(0.5 * (first + second), FRAME.cut_eye.xyz) - 0.25 * distance(first, second), 0.3);
     const float finest = distance(first.xz, second.xz) * FRAME.window.w / FRAME.window.z;
     return clamp(distance(first, second) * FRAME.target.z / away / FRAME.target.w, 1.0, min(finest, 64.0));
 }
@@ -27,7 +27,7 @@ bool is_seen(vec2 low, vec2 high, float lowest, float highest)
     int behind = 0;
     for (int index = 0; index < 8; ++index)
     {
-        const vec4 clip = FRAME.view_projection * vec4((index & 1) != 0 ? high.x : low.x, (index & 2) != 0 ? highest : lowest, (index & 4) != 0 ? high.y : low.y, 1.0);
+        const vec4 clip = FRAME.cut_projection * vec4((index & 1) != 0 ? high.x : low.x, (index & 2) != 0 ? highest : lowest, (index & 4) != 0 ? high.y : low.y, 1.0);
         out_of += ivec4(clip.x < -clip.w, clip.x > clip.w, clip.y < -clip.w, clip.y > clip.w);
         behind += clip.w <= 0.0 ? 1 : 0;
     }

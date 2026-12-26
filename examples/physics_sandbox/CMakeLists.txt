@@ -17,7 +17,8 @@
 #                        [--device <index>] [--threads <count>] [--frames <count>] [--fast <steps>] [--real-time] [--script]
 #                        [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
 #                        [--capture-frame <index>] [--near off|shading|visual|simulated] [--refined <halvings>] [--ripples on|off]
-#                        [--shot wade|swim|splash|shore|river] [--size <width>x<height>]
+#                        [--shot wade|swim|splash|shore|river|mesh] [--mesh hidden|drawn|alone|simulated]
+#                        [--size <width>x<height>]
 #     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled; the
 #     ways to show the water around the player: near_water.cppm, compared by compare_near_water.py)
 
@@ -49,6 +50,7 @@ set(_gfx_shaders_gfx_water_playground
     shaders/near_base.vert shaders/near_base.frag shaders/near_extend.comp shaders/near_waves.comp shaders/near_ripple_sources.comp shaders/near_ripples.comp
     shaders/near_surface.comp shaders/near_caustics.vert shaders/near_caustics.frag shaders/near_patch.vert shaders/near_patch.tesc shaders/near_patch.tese
     shaders/near_patch.frag shaders/near_far.vert shaders/near_far.frag shaders/near_sky.vert shaders/near_sky.frag shaders/near_spray.vert shaders/near_spray.frag
+    shaders/near_mesh_window.frag shaders/near_mesh_far.frag
     ${_gfx_shaders_gfx_water_example})
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     list(APPEND _gfx_sandbox_programs gfx_water_example gfx_water_playground)

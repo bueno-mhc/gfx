@@ -1,12 +1,12 @@
 """The ways the water playground shows the water around the player, side by side: pictures and what each costs on this machine.
 
 Plays the same short scenes (gfx_water_playground --shot) once per way and round, one after another, then writes to --output:
-a picture of each (PNG), the program's own output of each run, and comparison.md: per scene, the water's GPU time a step, the
+a picture of each (PNG) and one of its triangles (unless --no-mesh), the program's own output of each run, and comparison.md: per scene, the water's GPU time a step, the
 drawing's GPU time a frame, their sum, and the drawing's passes, as medians of the rounds' medians.
 
     python examples/physics_sandbox/compare_near_water.py [--build] [--program <gfx_water_playground>] [--output near_water_comparison]
         [--ways off,shading,visual,simulated-1,simulated-2,both-1] [--shots wade,swim,splash,shore,river] [--rounds 3]
-        [--size 1920x1080] [--frames <count>] [--device <index>]
+        [--size 1920x1080] [--frames <count>] [--device <index>] [--no-mesh]
 
 --build builds the profile preset's playground first (its CMake and compilers are those of the preset). The ways:
     off          the simulation's cells as they are, in the look the playground had
@@ -116,7 +116,11 @@ def report(runs: dict[tuple[str, str], list[Run]], shots: list[str], ways: list[
             for name in names:
                 values = [[run.passes[name] for run in runs[shot, way] if name in run.passes] for way in measured]
                 lines.append(f"| {name} | " + " | ".join(f"{median(value):.3f}" if value else "" for value in values) + " |")
-        lines += [""] + [text for way in measured for text in (f"{way}:", "", f"![{shot}, {way}]({shot}_{way}.png)", "")]
+        for way in measured:
+            lines += ["", f"{way}:", "", f"![{shot}, {way}]({shot}_{way}.png)"]
+            if (options.output / f"{shot}_{way}_mesh.png").is_file():
+                lines += ["", f"![{shot}, {way}, its triangles]({shot}_{way}_mesh.png)"]
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -132,6 +136,7 @@ def main() -> int:
     parser.add_argument("--frames", type=int, help="frames of a run (default: as many as the shot takes)")
     parser.add_argument("--measure-after", type=int, default=40)
     parser.add_argument("--device", type=int, help="the physical device's index (default: the program's choice)")
+    parser.add_argument("--no-mesh", action="store_true", help="no pictures of the triangles (a run more for each scene and way, not measured)")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds a run may take")
     options = parser.parse_args()
     if options.build:
@@ -177,6 +182,21 @@ def main() -> int:
                 print(f"{name}, round {turn + 1}: water {run.water:.2f} ms a step, drawing {run.drawn:.2f} ms a frame", flush=True)
     if not runs:
         return 1
+
+    # The triangles: the window's as the GPU cuts them, and for approach B the simulation's cells.
+    for shot, way in [] if options.no_mesh else runs:
+        picture = (options.output / f"{shot}_{way}_mesh.ppm").resolve()
+        command = [str(program), "--shot", shot, *commands[way], "--mesh", "simulated" if way.startswith("simulated") else "drawn", "--size", options.size, "--capture", str(picture)]
+        command += ["--frames", str(options.frames)] if options.frames is not None else []
+        command += ["--device", str(options.device)] if options.device is not None else []
+        try:
+            subprocess.run(command, cwd=options.output, capture_output=True, timeout=options.timeout, check=True)
+            write_png(picture, picture.with_suffix(".png"))
+            picture.unlink()
+            print(f"{shot}_{way}: its triangles", flush=True)
+        except (subprocess.SubprocessError, OSError) as problem:
+            failures += 1
+            print(f"{shot}_{way}: no picture of its triangles ({problem})", flush=True)
     target = options.output / "comparison.md"
     target.write_text(report(runs, shots, ways, options), encoding="utf-8")
     print(f"written: {target.resolve()}")

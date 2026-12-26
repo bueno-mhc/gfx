@@ -9,15 +9,16 @@
 // Keys: W A S D move (along the camera), Shift runs, Space jumps (swims up while held in the water), C dives, F or the left mouse
 // button throws the chosen thing at the cross in the screen's middle (the arc shows where it lands), 1-8 choose it, G opens and
 // closes the reservoir's gate, B starts and stops the wave machine, L starts and ends a flood of the river, K puts the character
-// back on the beach, V turns the debug views on and off, H hides and shows the panel, P pauses, N takes a single step while
+// back on the beach, V turns the debug views on and off, M shows the water's triangles (over it, alone, or the simulation's
+// cells), T holds how the GPU cut them to look at it from elsewhere, H hides and shows the panel, P pauses, N takes a single step while
 // paused, Escape quits. Mouse: right drag turns the camera (Q and E too), the wheel brings it closer or farther.
 //
 // Usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>]
 //                             [--frames <count>] [--real-time] [--script] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 //                             [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
-//                             [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
-//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>] [--measure-after <frames>]
-//                             [--triangles <pixels>]
+//                             [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
+//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river|mesh] [--size <width>x<height>] [--measure-after <frames>]
+//                             [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]
 //   --scene S      the playground (its stations, a few bodies) or the stress test (hundreds of bodies, four wave machines, posts,
 //                  a rain of things, the gate cycling by itself)
 //   --frames N     closes after N frames, one physics step per frame (the same frames on any machine)
@@ -30,7 +31,8 @@
 //   --trace F      with --profile: also writes those frames to F as a Chrome trace
 //   --budget M     the exit code is 1 if the water's GPU time per step, at the median, exceeds M milliseconds
 //   --validation   enables the Vulkan validation layers; the exit code is 1 if they report an error
-//   --capture F    writes the last frame (or the one --capture-frame counts from 0) to F (binary PPM)
+//   --capture F    writes the last frame (or the one --capture-frame counts from 0) to F (binary PPM); with --capture-every N, one
+//                  frame of N to F with its number before the extension (the pictures of a film)
 //   --near M       how the water is shown around the player: off, the simulation's cells as they are; shading, the same mesh with the
 //                  near water's look; visual (the default, but for the stress test: off), a finely tessellated window with ripples of
 //                  its own over the same simulation; simulated, that window over a simulation whose cells are finer around the player
@@ -38,8 +40,11 @@
 //   --refined N    with simulated: the cells there halved N times (default 2: 6.25 cm), --focus R: within R meters (default 4)
 //   --ripples on|off  the window's own ripples (default: on with visual, off with simulated)
 //   --shot S       a short scripted scene seen from close by, without panel, for captures and measurements that compare: wade, swim,
-//                  splash (things thrown in), shore (the wave machine's waves on the beach), river
+//                  splash (things thrown in), shore (the wave machine's waves on the beach), river, mesh (the window's triangles
+//                  as the wading camera has them cut, held and looked at from above)
 //   --measure-after N  the frames and steps before those whose times are kept (default 120; 40 with --shot)
+//   --mesh M       shows the water's triangles as lines (key M): drawn, over the water, colored by how finely the GPU cut them;
+//                  alone, without the water; simulated, the simulation's cells over the water
 //   --triangles P  the window's triangles have edges of about P pixels (NearWaterSettings::triangle_pixels)
 //   --size WxH     the window's size at first (default 1600x900)
 //   --fast N       with --frames or --script: N steps a frame, the frame drawn after the last (a run that does not wait for a
@@ -102,6 +107,8 @@ constexpr auto INPUT = platform::make_input_schema(
                       platform::action("flood"),
                       platform::action("respawn"),
                       platform::action("views"),
+                      platform::action("mesh"),
+                      platform::action("hold_cutting"),
                       platform::action("panel"),
                       platform::action("pause"),
                       platform::action("step"),
@@ -131,6 +138,8 @@ constexpr auto INPUT = platform::make_input_schema(
                       platform::bind("flood"_action, platform::Key::L),
                       platform::bind("respawn"_action, platform::Key::K),
                       platform::bind("views"_action, platform::Key::V),
+                      platform::bind("mesh"_action, platform::Key::M),
+                      platform::bind("hold_cutting"_action, platform::Key::T),
                       platform::bind("panel"_action, platform::Key::H),
                       platform::bind("pause"_action, platform::Key::P),
                       platform::bind("step"_action, platform::Key::N),
@@ -166,6 +175,9 @@ enum class NearMode : std::uint8_t
 
 constexpr std::array<std::string_view, 4> NEAR_MODES{"off", "shading", "visual", "simulated"};
 
+/// The names of NearMesh.
+constexpr std::array<std::string_view, 4> NEAR_MESHES{"hidden", "drawn", "alone", "simulated"};
+
 /// A short scripted scene (--shot).
 enum class Shot : std::uint8_t
 {
@@ -174,9 +186,10 @@ enum class Shot : std::uint8_t
     SPLASH,
     SHORE,
     RIVER,
+    MESH,
 };
 
-constexpr std::array<std::string_view, 5> SHOTS{"wade", "swim", "splash", "shore", "river"};
+constexpr std::array<std::string_view, 6> SHOTS{"wade", "swim", "splash", "shore", "river", "mesh"};
 
 /// What the command line asks for.
 struct Options
@@ -190,6 +203,7 @@ struct Options
     gfx::Extent size = INITIAL_SIZE;
     std::optional<std::uint64_t> measure_after{};
     std::optional<float> triangle_pixels{};
+    NearMesh mesh = NearMesh::HIDDEN;
     PlaygroundLayout layout = PlaygroundLayout::PLAYGROUND;
     std::optional<platform::PlatformBackendKind> backend{};
     std::optional<std::size_t> physical_device{};
@@ -206,13 +220,14 @@ struct Options
     bool validation = false;
     std::optional<std::string> capture{};
     std::optional<std::uint64_t> capture_frame{};
+    std::optional<std::uint64_t> capture_every{};
     std::uint32_t fast = 1;
 };
 
 constexpr std::string_view USAGE = "usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>] [--frames <count>] [--real-time] "
                                    "[--script] [--views <list>|all] [--no-panel] [--sub-steps <count>] [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] "
-                                   "[--capture <file.ppm>] [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] "
-                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>]";
+                                   "[--capture <file.ppm>] [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] "
+                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river|mesh] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]";
 
 /// The place of a name in a list, or std::nullopt after printing the names.
 template<class Enumeration, std::size_t Count>
@@ -286,6 +301,15 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
                 return std::nullopt;
             }
             options.near_asked = mode;
+        }
+        else if (argument == "--mesh" && has_value)
+        {
+            const std::optional<NearMesh> mesh = named<NearMesh>("mesh", arguments[++index], NEAR_MESHES);
+            if (!mesh)
+            {
+                return std::nullopt;
+            }
+            options.mesh = *mesh;
         }
         else if (argument == "--shot" && has_value)
         {
@@ -363,6 +387,10 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--capture" && has_value)
         {
             options.capture = arguments[++index];
+        }
+        else if (argument == "--capture-every" && has_value)
+        {
+            options.capture_every = std::max<std::uint64_t>(std::stoull(arguments[++index]), 1);
         }
         else if (argument == "--capture-frame" && has_value)
         {
@@ -564,6 +592,20 @@ playground_panel(gfx::ui::UiFrame& frame,
         static_cast<void>(frame.radio_button("the same cells, the new look", panel.near_mode, NearMode::SHADING));
         const bool finer = water.description().finest_cell_size < 0.2F;
         static_cast<void>(frame.radio_button(finer ? "a fine mesh over finer cells" : "a fine mesh over the same cells", panel.near_mode, finer ? NearMode::SIMULATED : NearMode::VISUAL));
+        // Its triangles, to see what the GPU cuts.
+        frame.text_unformatted("mesh (M):");
+        for (std::size_t index = 0; index < NEAR_MESHES.size(); ++index)
+        {
+            frame.same_line();
+            static_cast<void>(frame.radio_button(NEAR_MESHES[index], panel.near_settings.mesh, static_cast<NearMesh>(index)));
+        }
+        if (panel.near_settings.mesh != NearMesh::HIDDEN)
+        {
+            static_cast<void>(frame.checkbox("hold the cutting (T)", panel.near_settings.hold_cutting));
+            frame.item_tooltip("the window stays cut for the view it had: turn the camera, or go back with the wheel, to look at it");
+            frame.text_unformatted("cuts a meter: blue 2, cyan 4, green 8, yellow 16, red 32; white: patches;");
+            frame.text_unformatted("orange: the simulation's cells of 25 cm (darker: larger, pink: finer)");
+        }
         if (panel.near_mode != NearMode::OFF)
         {
             static_cast<void>(frame.checkbox("ripples", panel.near_settings.ripples));
@@ -590,6 +632,7 @@ playground_panel(gfx::ui::UiFrame& frame,
         frame.text_unformatted("W A S D: move   Shift: run   Space: jump, swim up   C: dive");
         frame.text_unformatted("right drag, Q E: turn the camera   wheel: closer, farther");
         frame.text_unformatted("F, left click: throw   1-8: what   G: gate   B: waves   L: flood");
+        frame.text_unformatted("M: the water's mesh   T: hold how it is cut");
         frame.text_unformatted("K: back to the beach   V: views   H: panel   P: pause   N: step   Esc: quit");
     }
     frame.end_window();
@@ -789,6 +832,7 @@ class PlaygroundShot
 {
 public:
     static constexpr std::uint64_t SETTLED = 40; ///< Frames before anything moves.
+    static constexpr std::uint64_t HELD_AFTER = 130; ///< MESH: frames before the cutting is held.
 
     /// The frames a shot takes, unless --frames asks for others: the last shows what it is about.
     [[nodiscard]] static constexpr auto frames(Shot shot) -> std::uint64_t
@@ -799,6 +843,8 @@ public:
                 return 480; // (the machine's waves reach the beach)
             case Shot::SPLASH:
                 return 160;
+            case Shot::MESH:
+                return HELD_AFTER + 160; // (the camera backs away, then stays)
             case Shot::WADE:
             case Shot::SWIM:
             case Shot::RIVER:
@@ -819,6 +865,7 @@ public:
         switch (m_shot)
         {
             case Shot::WADE:
+            case Shot::MESH:
                 return on_ground(-6.0F, 11.5F);
             case Shot::SWIM:
                 return on_ground(-6.0F, 2.0F);
@@ -879,6 +926,21 @@ public:
                 camera.set_angles(0.5F, -0.35F);
                 camera.set_distance(5.0F);
                 break;
+            case Shot::MESH:
+            {
+                // The camera comes closer behind the wading character (the window's triangles are cut finer and finer); then the
+                // cutting is held, and the camera rises and backs away to look at it.
+                const bool held = frame >= HELD_AFTER;
+                const float closer = std::clamp(static_cast<float>(frame) / static_cast<float>(HELD_AFTER - 10), 0.0F, 1.0F);
+                const float away = std::clamp((static_cast<float>(frame) - static_cast<float>(HELD_AFTER)) / 90.0F, 0.0F, 1.0F);
+                const float rise = away * away * (3.0F - 2.0F * away);
+                camera.set_angles(0.55F, held ? std::lerp(-0.30F, -0.90F, rise) : std::lerp(-0.42F, -0.30F, closer));
+                camera.set_distance(held ? std::lerp(3.2F, 15.0F, rise) : std::lerp(11.0F, 3.2F, closer));
+                commands.move = moving && !held ? gfx::Vector2{.x = 0.9F, .y = 0.45F} : gfx::Vector2{};
+                panel.near_settings.hold_cutting = held;
+                panel.near_settings.mesh = panel.near_settings.mesh == NearMesh::HIDDEN ? NearMesh::DRAWN : panel.near_settings.mesh;
+                break;
+            }
         }
     }
 
@@ -1064,6 +1126,7 @@ run(Options options) -> int
 
     PlaygroundPanel panel{.near_mode = options.near_mode,
                           .near_settings = {.ripples = options.ripples.value_or(options.near_mode != NearMode::SIMULATED),
+                                            .mesh = options.mesh,
                                             .triangle_pixels = options.triangle_pixels.value_or(NearWaterSettings{}.triangle_pixels)},
                           .shows_views = options.views != WaterDebugView::NONE, .views = options.views, .shown = options.panel};
     if (options.layout == PlaygroundLayout::STRESS)
@@ -1191,6 +1254,11 @@ run(Options options) -> int
             commands.dive = frame.is_action_pressed("dive"_action);
             follower.turn({.x = static_cast<float>(advanced) * KEY_TURN_RADIANS * frame.get_action_value("turn_keys"_action), .y = 0.0F});
             panel.shows_views ^= frame.was_action_just_pressed("views"_action);
+            if (frame.was_action_just_pressed("mesh"_action))
+            {
+                panel.near_settings.mesh = static_cast<NearMesh>((std::to_underlying(panel.near_settings.mesh) + 1) % NEAR_MESHES.size());
+            }
+            panel.near_settings.hold_cutting ^= frame.was_action_just_pressed("hold_cutting"_action);
             panel.shown ^= frame.was_action_just_pressed("panel"_action);
             panel.paused ^= frame.was_action_just_pressed("pause"_action);
             panel.step_once |= panel.paused && frame.was_action_just_pressed("step"_action);
@@ -1379,7 +1447,8 @@ run(Options options) -> int
         const gfx::ui::UiDrawData& ui_data = ui.draw_data();
 
         // The scene's pass with the water in it, the UI's over it, the hand-over to presentation.
-        const bool capture_now = options.capture_frame ? presented == *options.capture_frame : options.frames && presented + 1 == *options.frames;
+        const bool capture_now = options.capture_every   ? presented % *options.capture_every == 0
+                                 : options.capture_frame ? presented == *options.capture_frame : options.frames && presented + 1 == *options.frames;
         std::unique_ptr<gfx::Buffer> readback{};
         gfx::CommandBuffer& commands_buffer = command_pools.command_buffer();
         {
@@ -1404,25 +1473,25 @@ run(Options options) -> int
             SceneView view{.view_projection = view_projection, .background = {0.42F, 0.58F, 0.74F, 1.0F}};
             // (A heatmap covers the simulation's cells: they are drawn as they are.)
             const bool near = panel.near_mode != NearMode::OFF && panel.surface && debug.heatmap == WaterDebugView::NONE && shown.tile_count > 0;
+            const bool shows_cells = !near && panel.near_settings.mesh != NearMesh::HIDDEN && shown.tile_count > 0;
+            const std::vector<gpu::WaterBodyState> bodies_in_water = water.bodies();
+            const NearWaterView near_view{.view_projection = view_projection,
+                                          .inverse_view_projection = eye.inverse_view_projection(),
+                                          .eye = eye.position(),
+                                          .forward = eye.forward(),
+                                          .near_plane = NEAR_PLANE,
+                                          .pixels_per_meter = 0.5F * static_cast<float>(extent.height) / std::tan(0.5F * FIELD_OF_VIEW),
+                                          .player = character.position(),
+                                          .background = {view.background[0], view.background[1], view.background[2]},
+                                          .seconds = time,
+                                          .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(static_cast<float>(repeats) * panel.time_scale),
+                                          .bodies = bodies_in_water};
             if (near)
             {
                 NearWaterSettings near_settings = panel.near_settings;
-                const std::vector<gpu::WaterBodyState> bodies_in_water = water.bodies();
                 near_settings.window = panel.near_mode != NearMode::SHADING;
                 near_settings.relief = panel.relief;
-                near_water.prepare(recorder_commands, frame_number, shown, scene,
-                                   {.view_projection = view_projection,
-                                    .inverse_view_projection = eye.inverse_view_projection(),
-                                    .eye = eye.position(),
-                                    .forward = eye.forward(),
-                                    .near_plane = NEAR_PLANE,
-                                    .pixels_per_meter = 0.5F * static_cast<float>(extent.height) / std::tan(0.5F * FIELD_OF_VIEW),
-                                    .player = character.position(),
-                                    .background = {view.background[0], view.background[1], view.background[2]},
-                                    .seconds = time,
-                                    .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(static_cast<float>(repeats) * panel.time_scale),
-                                    .bodies = bodies_in_water},
-                                   near_settings, &drawing_timer);
+                near_water.prepare(recorder_commands, frame_number, shown, scene, near_view, near_settings, &drawing_timer);
                 view.timer = &drawing_timer;
                 view.draw_over = [&](gfx::RenderingCommands& pass, const SceneBehind& behind) {
                     near_water.draw(pass, behind);
@@ -1431,7 +1500,21 @@ run(Options options) -> int
             }
             else
             {
-                view.draw_more = [&](gfx::RenderingCommands& pass) { draw_simulated(pass, panel.surface); };
+                if (shows_cells)
+                {
+                    // (The old look's mesh: the simulation's own.)
+                    NearWaterSettings mesh_only = panel.near_settings;
+                    mesh_only.window = false;
+                    mesh_only.spray = false;
+                    near_water.prepare(recorder_commands, frame_number, shown, scene, near_view, mesh_only);
+                }
+                view.draw_more = [&](gfx::RenderingCommands& pass) {
+                    draw_simulated(pass, panel.surface && (!shows_cells || panel.near_settings.mesh != NearMesh::ALONE));
+                    if (shows_cells)
+                    {
+                        near_water.draw_mesh(pass, extent);
+                    }
+                };
             }
             renderer.render(recorder_commands, image->image.view, extent, view);
             const std::array to_interface{gfx::image_barrier(image->image.image, gfx::ResourceState::COLOR_ATTACHMENT_WRITE, gfx::ResourceState::COLOR_ATTACHMENT_READ_WRITE)};
@@ -1479,9 +1562,14 @@ run(Options options) -> int
         {
             device->wait_idle();
             readback->invalidate_mapped_range();
-            write_capture(*options.capture, readback->mapped_elements<std::uint32_t>(), extent,
+            std::filesystem::path file = *options.capture;
+            if (options.capture_every)
+            {
+                file.replace_filename(std::format("{}_{:05}{}", file.stem().string(), presented - 1, file.extension().string()));
+            }
+            write_capture(file.string(), readback->mapped_elements<std::uint32_t>(), extent,
                           presentation.format() == gfx::Format::B8G8R8A8_SRGB || presentation.format() == gfx::Format::B8G8R8A8_UNORM);
-            std::println("captured frame {} into {}", presented - 1, *options.capture);
+            std::println("captured frame {} into {}", presented - 1, file.string());
         }
     }
 

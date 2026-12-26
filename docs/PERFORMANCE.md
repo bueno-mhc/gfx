@@ -1027,3 +1027,59 @@ timestamps the frame's rendering stretched. The GPU world's whole step (6 ms) is
 build\profile\examples\physics_sandbox\gfx_water_playground.exe --scene stress --profile --trace water_stress_trace.json --budget 2
 build\release\examples\physics_sandbox\gfx_water_playground.exe --script
 ```
+
+### 13.2 The water around the player: two ways compared (2026-12-26)
+
+The playground draws the water around its player finer than the simulation's 25 cm cells in two ways ([water-design.md §E](water-design.md),
+"Follow-up after W8 (2026-12-26)"): **approach A** (`--near visual`) tessellates a window of 16 m for the eye alone and gives it ripples of
+its own; **approach B** (`--near simulated`) makes the simulation's cells finer around the player and draws the same window over them.
+
+> **These times are not a graphics card's.** They were taken in a Linux container without one, on Mesa's software driver (llvmpipe, 4
+> threads): they rank the ways and tell where the work goes, not what a frame costs on the RTX 5060. The counts beside them (tiles,
+> updates, cells) are the same on every device. One round each: runs whose simulation is the same work differ by up to 13 %.
+
+1280 × 720, one step of 1/60 s a frame, 80 frames, medians after the first 40:
+
+| wading in the pond | water, ms a step | drawing, ms a frame | together | finest cell | tiles | updates a substep | cells updated a step |
+|---|---|---|---|---|---|---|---|
+| `off`: as it was | 33.6 | 92.9 | 126.5 | 25 cm | 81 | 1 | 0.27 M |
+| `shading`: the new look, the old mesh | 31.3 | 209.2 | 240.5 | 25 cm | 81 | 1 | 0.27 M |
+| **`visual`: approach A** | **29.8** | 396.7 | 426.5 | 25 cm | 81 | 1 | **0.27 M** |
+| `simulated`, halved once: approach B | 52.6 | 374.2 | 426.8 | 12.5 cm | 93 | 2 | 0.64 M |
+| `simulated`, halved twice: approach B | 93.6 | 391.8 | 485.4 | 6.25 cm | 132 | 2 | 0.91 M |
+| halved once + the window's ripples | 54.5 | 387.8 | 442.3 | 12.5 cm | 93 | 2 | 0.64 M |
+
+| crossing the river | water, ms a step | drawing, ms a frame | together | tiles | updates a substep | cells updated a step |
+|---|---|---|---|---|---|---|
+| `off` | 29.8 | 53.0 | 82.8 | 81 | 1 | 0.27 M |
+| `shading` | 29.0 | 130.9 | 159.9 | 81 | 1 | 0.27 M |
+| **`visual`** | **30.4** | 304.9 | 335.3 | 81 | 1 | **0.27 M** |
+| `simulated`, halved once | 33.0 | 282.6 | 315.6 | 90 | 1 | 0.30 M |
+| `simulated`, halved twice | 64.8 | 301.9 | 366.8 | 126 | 2 | 0.89 M |
+| halved once + the window's ripples | 32.6 | 319.9 | 352.6 | 90 | 1 | 0.30 M |
+
+**What it says.**
+
+- **Drawing costs the same in both**, within 6–8 %: the window, its reflections, caustics and foam are one code. Approach A's own share is its
+  ripples (19–24 ms of about 400 here, a compute pass of 512 × 512 texels whatever the screen's size).
+- **Approach B pays in the physics, by steps**: finer cells ask for shorter updates, and those are the whole water's. Halved once, the pond
+  needs 2 updates a substep instead of 1 (2.4 times the cells updated), the calm river does not (1.1 times); halved twice, both do
+  (3.3 to 3.4 times). On the RTX 5060 the flow's passes took 0.10 ms for 0.20 M cells updated (§13): the extra 0.37–0.64 M would be **about
+  0.2–0.3 ms a step** — an estimate, without the bodies' passes, to be replaced by a measurement.
+- **Approach A leaves the physics alone**: the same tiles, updates and figures as `off`, to the last digit printed.
+- **Together, on this driver**, A and B halved once are even in the pond, and B is 6 % cheaper in the calm river, where its cells ask for no more
+  updates; halved twice B costs 9 to 14 % more than A. A graphics card weighs drawing and physics otherwise: measure it there.
+- **The look**: A shows what 25 cm cells cannot hold — a wake that opens behind the player, rings of a few centimeters, foam that follows them.
+  B's fronts are cleaner and sparser: shallow water has one speed for all lengths, so finer cells sharpen a front but never make a wake;
+  in return the bodies feel them. A shows more and costs the physics nothing, so it is the default; `--near simulated --refined 1 --ripples on` has both.
+
+**Tuned while measuring** (approach A, wading): triangles of 10 pixels instead of 6 draw 19 % faster (326 → 264 ms at 960 × 540) and change 0.8 % of the
+pixels by more than 8 of 255; 16 pixels save 8 % more. With that, mirrors that march the screen in clip space and fewer rays far away, a frame
+fell from 614 to 397 ms at 1280 × 720.
+
+**On your machine**: this plays every scene in every way three times and writes `near_water_comparison/comparison.md`, with a picture of each and of
+its triangles.
+
+```powershell
+python examples\physics_sandbox\compare_near_water.py --build
+```

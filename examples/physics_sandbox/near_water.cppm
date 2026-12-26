@@ -35,6 +35,15 @@ struct NearWaterDescription
     float texel_size = 0.03125F;                           ///< each so many meters (a whole share of the cell): 16 m by default.
 };
 
+/// Its triangles, shown as lines to see what is drawn and how the GPU cuts it.
+enum class NearMesh : std::uint8_t
+{
+    HIDDEN,
+    DRAWN,     ///< Over the water: the window's, colored by how finely they are cut, and the simulation's tiles beyond it.
+    ALONE,     ///< The same without the water.
+    SIMULATED, ///< Over the water: the simulation's cells, two triangles each, inside the window too.
+};
+
 /// How it looks, and what it costs.
 struct NearWaterSettings
 {
@@ -47,6 +56,8 @@ struct NearWaterSettings
     float ripple_height = 1.0F;   ///< Scales the ripples shown.
     float foam = 1.0F;            ///< And the foam.
     float relief = 1.0F;          ///< How many times steeper the surface is shaded than it is.
+    NearMesh mesh = NearMesh::HIDDEN;
+    bool hold_cutting = false;    ///< Keeps the window cut for the view it was last cut for, to look at the cut from elsewhere.
     float triangle_pixels = 10.0F; ///< The length on the screen the tessellation gives a triangle's edge (6 looks the same, 16 hardly less).
 
     bool operator==(const NearWaterSettings&) const = default;
@@ -109,6 +120,12 @@ public:
     /// @brief Draws the sky, the window and the tiles beyond it over the finished solids (SceneView::draw_over), after prepare().
     void draw(gfx::RenderingCommands& commands,
               const SceneBehind& behind);
+
+    /// @brief Draws only the lines of NearWaterSettings::mesh, over a water another renderer drew in a pass of the same formats, after
+    ///        prepare() with NearWaterSettings::window off.
+    /// @param extent The target's size.
+    void draw_mesh(gfx::RenderingCommands& commands,
+                   gfx::Extent extent);
 
     [[nodiscard]] auto statistics() const noexcept -> const NearWaterStatistics&;
 

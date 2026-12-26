@@ -57,9 +57,11 @@ struct NearFrame
     std::array<std::uint32_t, 4> near_images{};
     std::array<std::uint32_t, 4> behind{};
     std::array<std::uint32_t, 4> samplers{};
+    std::array<float, 16> cut_projection{};
+    std::array<float, 4> cut_eye{};
     std::array<std::array<float, 4>, WAVES> wind{};
 };
-static_assert(sizeof(NearFrame) == 128 + 14 * 16 + WAVES * 16);
+static_assert(sizeof(NearFrame) == 128 + 14 * 16 + 80 + WAVES * 16);
 
 /// A piece of a body that presses on the ripples (near_ripple_sources.comp).
 struct NearBody
@@ -290,6 +292,11 @@ struct NearWater::State
     std::unique_ptr<gfx::GraphicsPipeline> far_pipeline{};
     std::unique_ptr<gfx::GraphicsPipeline> sky_pipeline{};
     std::unique_ptr<gfx::GraphicsPipeline> spray_pipeline{};
+    std::unique_ptr<gfx::GraphicsPipeline> window_mesh_pipeline{};
+    std::unique_ptr<gfx::GraphicsPipeline> far_mesh_pipeline{};
+    NearMesh mesh = NearMesh::HIDDEN; ///< This frame's.
+    gfx::Vector3 cut_forward{.z = -1.0F}; ///< The way the view the window is cut for looks.
+    bool was_cut = false;                 ///< Whether there is one yet.
 
     std::array<WindWave, WAVES> wind = make_wind();
     NearFrame frame{};
@@ -343,6 +350,7 @@ struct NearWater::State
     }
 
     void draw_base(gfx::GraphicsRecorder& recorder);
+    void draw_lines(gfx::RenderingCommands& commands);
     void throw_drops(const Scene& scene,
                      const NearWaterView& view);
     void follow_bodies(const Scene& scene,
@@ -475,6 +483,32 @@ NearWater::NearWater(gfx::Device& device,
                                                                       .depth_stencil = TESTED,
                                                                       .color_blend = over,
                                                                       .debug_name = "near water: spray"}});
+
+    // The triangles as lines, a little toward the eye (reversed depth) so that they win over themselves filled.
+    constexpr gfx::RasterizationState LINES{.polygon_mode = gfx::PolygonMode::LINE,
+                                            .cull_mode = gfx::CullMode::NONE,
+                                            .depth_bias = true,
+                                            .depth_bias_constant = 2.0F,
+                                            .depth_bias_slope = 1.0F};
+    state.window_mesh_pipeline = device.create_graphics_pipeline({.vertex_shader = module(shaders::near_patch_vert),
+                                                                  .fragment_shader = module(shaders::near_mesh_window_frag),
+                                                                  .tessellation_control_shader = module(shaders::near_patch_tesc),
+                                                                  .tessellation_evaluation_shader = module(shaders::near_patch_tese),
+                                                                  .color_formats = formats,
+                                                                  .depth_format = description.depth_format,
+                                                                  .samples = description.samples,
+                                                                  .state = {.topology = gfx::PrimitiveTopology::PATCH_LIST,
+                                                                            .rasterization = LINES,
+                                                                            .depth_stencil = TESTED,
+                                                                            .color_blend = over,
+                                                                            .patch_control_points = 4,
+                                                                            .debug_name = "near water: the window's mesh"}});
+    state.far_mesh_pipeline = device.create_graphics_pipeline({.vertex_shader = module(shaders::near_far_vert),
+                                                               .fragment_shader = module(shaders::near_mesh_far_frag),
+                                                               .color_formats = formats,
+                                                               .depth_format = description.depth_format,
+                                                               .samples = description.samples,
+                                                               .state = {.rasterization = LINES, .depth_stencil = TESTED, .color_blend = over, .debug_name = "near water: the tiles' mesh"}});
 }
 
 NearWater::~NearWater() = default;
@@ -697,11 +731,16 @@ NearWater::prepare(gfx::GraphicsRecorder& recorder,
     // on the same places of the world).
     const float snap = std::max(SNAP, description.cell_size);
     const float ahead = 0.16F * state.window_size;
-    const float flat = std::max(std::hypot(view.forward.x, view.forward.z), 1.0e-3F);
+    const bool held = settings.hold_cutting && state.was_cut;
+    state.cut_forward = held ? state.cut_forward : view.forward;
+    state.was_cut = true;
+    state.mesh = settings.mesh;
+    const gfx::Vector3 forward = state.cut_forward;
+    const float flat = std::max(std::hypot(forward.x, forward.z), 1.0e-3F);
     const auto low_corner = [&](float middle, float domain_low) {
         return domain_low + std::floor((middle - 0.5F * state.window_size - domain_low) / snap + 0.5F) * snap;
     };
-    const std::array low{low_corner(view.player.x + ahead * view.forward.x / flat, description.domain.minimum_x), low_corner(view.player.z + ahead * view.forward.z / flat, description.domain.minimum_z)};
+    const std::array low{low_corner(view.player.x + ahead * forward.x / flat, description.domain.minimum_x), low_corner(view.player.z + ahead * forward.z / flat, description.domain.minimum_z)};
 
     // The frame, for the shaders.
     NearFrame& frame = state.frame;
@@ -714,6 +753,11 @@ NearWater::prepare(gfx::GraphicsRecorder& recorder,
     frame.view_projection = std::bit_cast<std::array<float, 16>>(view.view_projection);
     frame.world_from_clip = std::bit_cast<std::array<float, 16>>(view.inverse_view_projection);
     frame.eye = {view.eye.x, view.eye.y, view.eye.z, static_cast<float>(std::fmod(view.seconds, 3600.0))};
+    if (!held)
+    {
+        frame.cut_projection = frame.view_projection;
+        frame.cut_eye = frame.eye;
+    }
     frame.light = {light.x, light.y, light.z, view.light_strength};
     frame.refracted = {-light.x / beside * sine, -std::sqrt(1.0F - sine * sine), -light.z / beside * sine, view.near_plane};
     frame.window = {low[0], low[1], state.window_size, static_cast<float>(description.texels)};
@@ -845,6 +889,11 @@ NearWater::draw(gfx::RenderingCommands& commands,
     commands.bind_pipeline(state.sky_pipeline->handle());
     commands.push_constants(constants);
     commands.draw({.vertex_count = 3});
+    if (state.mesh == NearMesh::ALONE)
+    {
+        state.draw_lines(commands);
+        return;
+    }
     if (state.window_drawn)
     {
         constants.a = state.patches;
@@ -871,6 +920,52 @@ NearWater::draw(gfx::RenderingCommands& commands,
         commands.push_constants(constants);
         commands.draw({.vertex_count = 4, .instance_count = DROPS * state.statistics.splashes});
     }
+    state.draw_lines(commands);
+}
+
+void
+NearWater::State::draw_lines(gfx::RenderingCommands& commands)
+{
+    if (mesh == NearMesh::HIDDEN)
+    {
+        return;
+    }
+    NearPush constants = push();
+    constants.b = mesh == NearMesh::ALONE ? 1U : 0U;
+    const bool window = window_drawn && mesh != NearMesh::SIMULATED;
+    if (shown.tile_count > 0)
+    {
+        NearPush tiles = constants;
+        tiles.a = shown.tiles.index;
+        tiles.c = window ? 1U : 0U;
+        tiles.d = constants.b;
+        tiles.e = window_drawn && mesh == NearMesh::SIMULATED ? 0.12F : 0.0F; // (m: about the highest of the wind's waves)
+        tiles.b = shown.vertices.index;
+        commands.bind_pipeline(far_mesh_pipeline->handle());
+        commands.bind_index_buffer(indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_16);
+        commands.push_constants(tiles);
+        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gpu::water_grid_indices().size()), .instance_count = shown.tile_count});
+    }
+    if (window)
+    {
+        constants.a = patches;
+        commands.bind_pipeline(window_mesh_pipeline->handle());
+        commands.push_constants(constants);
+        commands.draw({.vertex_count = 4 * patches * patches});
+    }
+}
+
+void
+NearWater::draw_mesh(gfx::RenderingCommands& commands,
+                     gfx::Extent extent)
+{
+    State& state = *m_state;
+    state.frame.target[0] = static_cast<float>(extent.width);
+    state.frame.target[1] = static_cast<float>(extent.height);
+    state.frame.behind[0] = 0;
+    state.frame.behind[1] = 0;
+    state.write_frame();
+    state.draw_lines(commands);
 }
 
 auto

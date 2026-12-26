@@ -6,6 +6,7 @@
 layout(quads, fractional_even_spacing, ccw) in;
 layout(location = 0) in vec2 patch_corner[];
 layout(location = 0) out vec3 world_position;
+layout(location = 1) out float cuts_a_side; // (for near_mesh_window.frag)
 
 void main()
 {
@@ -15,5 +16,6 @@ void main()
     const float height = sample_level(FRAME.near_images.x, LINEAR_CLAMPED, window_uv(at), 0.0).x
                          + share * wind_at_level(at, wind_scale(base.x - base.y), 1.0).height;
     world_position = vec3(at.x, height, at.y);
+    cuts_a_side = max(gl_TessLevelInner[0], gl_TessLevelInner[1]);
     gl_Position = FRAME.view_projection * vec4(world_position, 1.0);
 }
