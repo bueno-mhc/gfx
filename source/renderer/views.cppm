@@ -58,6 +58,9 @@ struct ViewDescription
     Vector3 background{.x = 0.18F, .y = 0.22F, .z = 0.3F}; ///< Radiance where nothing is drawn (linear).
     float exposure = 1.0F;                     ///< Exposure before tonemapping (SHADED): exposure_from_ev100() for physical light units.
     float geometry_pixel_error = DEFAULT_GEOMETRY_PIXEL_ERROR; ///< Virtualized geometry: the error (pixels) its levels of detail may show.
+    AmbientOcclusionMethod ambient_occlusion = AmbientOcclusionMethod::NONE; ///< How the ambient light is occluded.
+    float ambient_occlusion_radius = DEFAULT_AMBIENT_OCCLUSION_RADIUS;       ///< Meters within which ambient occlusion looks for occluders.
+    ReflectionMethod reflections = ReflectionMethod::ENVIRONMENT;            ///< Where specular reflections come from.
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -157,6 +160,10 @@ struct ViewOutputs
                                                      ///< layout; invalid when nothing selected clusters).
     render_graph::GraphBuffer geometry_lists{};      ///< Virtualized geometry: the indirect draws (RENDERER_GEOMETRY_LIST_HEADER_WORDS),
                                                      ///< then the clusters each list drew (candidate indices; a list's capacity each).
+    render_graph::GraphTexture ambient_occlusion{};  ///< Screen-space ambient occlusion as the shading read it, R32_SFLOAT (invalid: none).
+    render_graph::GraphTexture ambient_occlusion_horizons{}; ///< Its horizons' pass before the blur, R32_SFLOAT (invalid: none).
+    render_graph::GraphTexture reflections{};        ///< Screen-space reflections: radiance and confidence, RENDERER_COLOR_FORMAT (invalid: none).
+    render_graph::GraphTexture nearest_depth{};      ///< The nearest depth per region the reflections traced, every level (invalid: none).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).

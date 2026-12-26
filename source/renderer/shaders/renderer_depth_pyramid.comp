@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 // A level of a view's hierarchical depth. Mode 0: level 0 from the depth buffer (a copy). Mode 1: level k from level k − 1, each
 // texel the minimum (reversed depth: the farthest) of the texels it covers: columns 2x and 2x + 1, and 2x + 2 too for the last
-// column when the level above has an odd width (Vulkan's mip sizes round down); rows alike.
+// column when the level above has an odd width (Vulkan's mip sizes round down); rows alike. Mode 2: the maximum (the nearest),
+// for screen-space reflections.
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -36,13 +37,15 @@ void main()
     {
         const uint last_x = (texel.x == push.width - 1u && (push.source_width & 1u) != 0u) ? 2u : 1u;
         const uint last_y = (texel.y == push.height - 1u && (push.source_height & 1u) != 0u) ? 2u : 1u;
-        farthest = 3.402823466e38;
+        const bool nearest = push.mode == 2u;
+        farthest = nearest ? -3.402823466e38 : 3.402823466e38;
         for (uint dy = 0u; dy <= last_y; ++dy)
         {
             for (uint dx = 0u; dx <= last_x; ++dx)
             {
                 const uvec2 source = min(texel * 2u + uvec2(dx, dy), uvec2(push.source_width - 1u, push.source_height - 1u));
-                farthest = min(farthest, texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], ivec2(source), 0).r);
+                const float value = texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], ivec2(source), 0).r;
+                farthest = nearest ? max(farthest, value) : min(farthest, value);
             }
         }
     }

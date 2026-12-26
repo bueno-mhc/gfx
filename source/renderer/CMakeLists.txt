@@ -56,6 +56,7 @@ target_sources(gfx_renderer
             environment.cppm
             shadowing.cppm
             runtime_textures.cppm
+        screen_space.cppm
             scene.cppm
             views.cppm
             renderer.cppm
@@ -66,6 +67,7 @@ target_sources(gfx_renderer
         scene.cpp
         shadowing.cpp
         runtime_textures.cpp
+        screen_space.cpp
         views.cpp)
 
 target_compile_features(gfx_renderer PUBLIC cxx_std_23)
@@ -117,7 +119,9 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_output.comp
         shaders/renderer_atmosphere.comp
         shaders/renderer_environment.comp
-        shaders/renderer_irradiance.comp)
+        shaders/renderer_irradiance.comp
+        shaders/renderer_ambient_occlusion.comp
+        shaders/renderer_reflections.comp)
 
 set(GFX_RENDERER_FORBIDDEN_DEPENDENCIES
     gfx_profiler gfx_profiler_graphics gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools

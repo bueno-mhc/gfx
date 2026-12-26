@@ -34,11 +34,14 @@ view_at(Vector3 eye,
         WorldPoint origin = {},
         Vector3 target = TARGET) -> ViewDescription
 {
+    // The screen-space effects' debug views show them: those views turn them on.
     return {.camera = test_camera(eye, target, static_cast<float>(extent.width) / static_cast<float>(extent.height)),
             .camera_origin = origin,
             .extent = extent,
             .debug_view = debug_view,
             .culling = culling,
+            .ambient_occlusion = debug_view == DebugView::AMBIENT_OCCLUSION ? AmbientOcclusionMethod::SCREEN_SPACE : AmbientOcclusionMethod::NONE,
+            .reflections = debug_view == DebugView::SCREEN_SPACE_REFLECTIONS ? ReflectionMethod::SCREEN_SPACE : ReflectionMethod::ENVIRONMENT,
             .debug_name = "test view"};
 }
 

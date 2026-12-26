@@ -22,5 +22,6 @@ export import :atmosphere;
 export import :environment;
 export import :shadowing;
 export import :runtime_textures;
+export import :screen_space;
 export import :scene;
 export import :views;

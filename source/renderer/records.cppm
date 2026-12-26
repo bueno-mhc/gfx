@@ -188,7 +188,10 @@ struct GpuView
     std::uint32_t virtual_texture_table = NO_TEXTURE; ///< Storage index of the virtual textures' page table (NO_TEXTURE: none).
     std::uint32_t virtual_texture_sets = NO_TEXTURE;  ///< Storage index of the virtual textures' UDIM set table (NO_TEXTURE: none).
     std::uint32_t runtime_virtual_texture_table = NO_TEXTURE; ///< Storage index of the runtime virtual textures' page table (NO_TEXTURE: none).
-    std::array<std::uint32_t, 21> reserved{};         ///< Unused (0).
+    std::array<float, 3> camera_right{};              ///< The camera's unit right axis (the screen's +x).
+    float ambient_occlusion_radius = 0.0F;            ///< Meters within which ambient occlusion looks for occluders.
+    std::array<float, 3> camera_down{};               ///< The camera's unit downward axis (the screen's +y).
+    std::array<std::uint32_t, 14> reserved{};         ///< Unused (0).
 };
 
 /// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
@@ -460,6 +463,9 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "virtual_texture_sets", .offset = 420, .description = "storage index of the virtual textures' UDIM set table (NO_TEXTURE: none)"},
     GpuRecordField{.name = "runtime_virtual_texture_table", .offset = 424,
                    .description = "storage index of the runtime virtual textures' page table (NO_TEXTURE: none)"},
+    GpuRecordField{.name = "camera_right", .type = GpuFieldType::FLOAT_3, .offset = 428, .description = "the camera's right axis (screen +x)"},
+    GpuRecordField{.name = "ambient_occlusion_radius", .type = GpuFieldType::FLOAT, .offset = 440, .description = "ambient occlusion's radius (m)"},
+    GpuRecordField{.name = "camera_down", .type = GpuFieldType::FLOAT_3, .offset = 444, .description = "the camera's downward axis (screen +y)"},
 };
 
 inline constexpr std::array ATMOSPHERE_FIELDS{
@@ -691,7 +697,10 @@ static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offseto
                                        MemberOffset{"reflection_probes", offsetof(GpuView, reflection_probes)},
                                        MemberOffset{"virtual_texture_table", offsetof(GpuView, virtual_texture_table)},
                                        MemberOffset{"virtual_texture_sets", offsetof(GpuView, virtual_texture_sets)},
-                                       MemberOffset{"runtime_virtual_texture_table", offsetof(GpuView, runtime_virtual_texture_table)}}));
+                                       MemberOffset{"runtime_virtual_texture_table", offsetof(GpuView, runtime_virtual_texture_table)},
+                                       MemberOffset{"camera_right", offsetof(GpuView, camera_right)},
+                                       MemberOffset{"ambient_occlusion_radius", offsetof(GpuView, ambient_occlusion_radius)},
+                                       MemberOffset{"camera_down", offsetof(GpuView, camera_down)}}));
 static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offsetof(GpuAtmosphere, bottom_radius)},
                                              MemberOffset{"top_radius", offsetof(GpuAtmosphere, top_radius)},
                                              MemberOffset{"rayleigh_scale_height", offsetof(GpuAtmosphere, rayleigh_scale_height)},

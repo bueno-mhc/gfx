@@ -96,21 +96,45 @@ struct ShadePush
     std::uint32_t dfg{0};
     std::uint32_t color{0};
     std::uint32_t tile_count{0};
-    std::uint32_t atmosphere_word{0};
     std::uint32_t transmittance{0};
     std::uint32_t sky_view{0};
     std::uint32_t aerial_perspective{0};
     std::uint32_t irradiance{0};
     std::uint32_t environment{0};
-    std::uint32_t probe_word{0};
     std::uint32_t probes{0};
-    std::uint32_t shadow_word{0};
     std::uint32_t shadow_map{0};
     std::uint32_t shadow_sampler{0};
     std::uint32_t virtual_pages{0};
     std::uint32_t candidates{0};
+    std::uint32_t ambient_occlusion{NO_TEXTURE};
+    std::uint32_t reflections{NO_TEXTURE};
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
+
+struct AmbientOcclusionPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t depth{0};
+    std::uint32_t normal{0};
+    std::uint32_t source{0};
+    std::uint32_t target{0};
+    std::uint32_t mode{0};
+};
+
+struct ReflectionPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t depth{0};
+    std::uint32_t normal{0};
+    std::uint32_t nearest{0};
+    std::uint32_t levels{0};
+    std::uint32_t history{0};
+    std::uint32_t history_valid{0};
+    std::uint32_t sampler_index{0};
+    std::uint32_t target{0};
+};
 
 struct VirtualMarkPush
 {
@@ -529,6 +553,7 @@ struct ViewGeometry
     GraphTexture emissive{};
     GraphTexture specular{};
     GraphTexture color{};
+    GraphTexture previous_color{}; // last frame's shaded color (screen-space reflections with a history; else invalid)
     GraphTexture sky_view{};
     GraphTexture aerial_perspective{};
     GraphBuffer tiles{};
@@ -567,6 +592,10 @@ enum class ViewName : std::uint8_t
     SOFTWARE_DEPTHS,
     SOFTWARE_PAYLOADS,
     SOFTWARE_MERGE,
+    AMBIENT_OCCLUSION,
+    AMBIENT_OCCLUSION_BLUR,
+    REFLECTIONS,
+    COLOR_HISTORY,
     COUNT,
 };
 
@@ -582,6 +611,7 @@ struct Renderer::State : private HandleIssuer
         std::string name{};
         std::array<std::string, std::to_underlying(ViewName::COUNT)> names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> pyramid_names{};
+        std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> nearest_names{};
         bool has_previous{false};
         WorldPoint previous_camera{};
         Quaternion previous_orientation{};
@@ -617,6 +647,8 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> atmosphere{};
     std::unique_ptr<ComputePipeline> environment{};
     std::unique_ptr<ComputePipeline> irradiance{};
+    std::unique_ptr<ComputePipeline> occlusion_pipeline{};
+    std::unique_ptr<ComputePipeline> reflection_pipeline{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     // Virtualized geometry: the source selecting the clusters, their culling and visibility pipelines.
     VirtualGeometrySource* geometry_source{nullptr};
@@ -633,6 +665,7 @@ struct Renderer::State : private HandleIssuer
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> shadow_pipelines{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> shadow_geometry_pipelines{};
     std::unique_ptr<Sampler> shadow_sampler{};
+    std::unique_ptr<Sampler> linear_sampler{};
     // The view whose clusters of virtualized geometry cast this frame's shadows (the first view: its cut), when it has any.
     GraphBuffer shadow_clusters{};
     GpuShadow shadow_constants{};
@@ -803,7 +836,8 @@ struct Renderer::State : private HandleIssuer
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
             "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map",
             "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
-            "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge"};
+            "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
+            "ambient occlusion", "ambient occlusion blur", "reflections", "color history"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -811,12 +845,15 @@ struct Renderer::State : private HandleIssuer
         for (std::uint32_t level = 0; level < MAXIMUM_HIERARCHICAL_DEPTH_LEVELS; ++level)
         {
             slot.pyramid_names[level] = std::format("{}: depth pyramid {}", slot.name, level);
+            slot.nearest_names[level] = std::format("{}: nearest depth {}", slot.name, level);
         }
         // The history's key names the slot: two views never share one.
         slot.names[std::to_underlying(ViewName::HISTORY)] =
             std::format("gfx::renderer view {} ({}) visibility bits", static_cast<std::size_t>(&slot - views.data()), slot.name);
         slot.names[std::to_underlying(ViewName::PYRAMID_HISTORY)] =
             std::format("gfx::renderer view {} ({}) depth pyramid", static_cast<std::size_t>(&slot - views.data()), slot.name);
+        slot.names[std::to_underlying(ViewName::COLOR_HISTORY)] =
+            std::format("gfx::renderer view {} ({}) color", static_cast<std::size_t>(&slot - views.data()), slot.name);
     }
 
     static auto check_view(const ViewDescription& description,
@@ -833,6 +870,13 @@ struct Renderer::State : private HandleIssuer
                                 std::format("view '{}' is {} × {}: larger than the renderer's hierarchical depth holds", description.debug_name,
                                             description.extent.width, description.extent.height),
                                 "use views at most 32768 texels on a side");
+        }
+        if (description.ambient_occlusion != AmbientOcclusionMethod::NONE &&
+            !(std::isfinite(description.ambient_occlusion_radius) && description.ambient_occlusion_radius > 0.0F))
+        {
+            throw_invalid_usage(RendererSubsystem::VIEWS, operation,
+                                std::format("view '{}' asks for ambient occlusion within {} m", description.debug_name, description.ambient_occlusion_radius),
+                                "give ambient_occlusion_radius a positive, finite number of meters");
         }
     }
 
@@ -881,6 +925,11 @@ struct Renderer::State : private HandleIssuer
         constants.near_plane = near_plane;
         const Vector3 forward = normalized(gfx::rotate(view.camera.orientation, Vector3{.z = -1.0F}));
         constants.camera_forward = {forward.x, forward.y, forward.z};
+        const Vector3 right = normalized(gfx::rotate(view.camera.orientation, Vector3{.x = 1.0F}));
+        const Vector3 down = normalized(gfx::rotate(view.camera.orientation, Vector3{.y = -1.0F}));
+        constants.camera_right = {right.x, right.y, right.z};
+        constants.camera_down = {down.x, down.y, down.z};
+        constants.ambient_occlusion_radius = view.ambient_occlusion_radius;
         // Cluster slices: logarithmic in view depth from the near plane (at least 1 cm) to RENDERER_CLUSTER_FAR.
         const auto cluster_near = static_cast<float>(std::max(static_cast<double>(near_plane), 0.01));
         const auto cluster_far = static_cast<float>(std::max(RENDERER_CLUSTER_FAR, static_cast<double>(cluster_near) * 2.0));
@@ -2072,28 +2121,35 @@ struct Renderer::State : private HandleIssuer
                 .debug_name = "renderer: depth pyramid"};
     }
 
-    /// The hierarchical depth of @p depth into @p target (a history's this frame's version; invalid: a new texture).
+    /// The hierarchical depth of @p depth into @p target (a history's this frame's version; invalid: a new texture): the farthest depth
+    /// of each region, or with @p nearest the nearest (screen-space reflections).
     auto depth_pyramid_passes(RenderGraph& graph,
                               ViewSlot& slot,
                               GraphTexture depth,
-                              GraphTexture target = {}) -> GraphTexture
+                              GraphTexture target = {},
+                              bool nearest = false) -> GraphTexture
     {
         struct Level
         {
             GraphTexture source{};
             GraphTexture destination{};
             std::uint32_t level{0};
+            std::uint32_t reduction{1};
         };
         const Extent extent = slot.description.extent;
         const std::uint32_t levels = hierarchical_depth_levels(extent.width, extent.height);
-        GraphTexture pyramid = target.is_valid() ? target : graph.create_texture(pyramid_description(extent));
+        GraphTextureDescription pyramid_texture = pyramid_description(extent);
+        pyramid_texture.debug_name = nearest ? "renderer: nearest depth" : pyramid_texture.debug_name;
+        GraphTexture pyramid = target.is_valid() ? target : graph.create_texture(pyramid_texture);
+        const std::uint32_t reduction = nearest ? 2U : 1U;
         for (std::uint32_t level = 0; level < levels; ++level)
         {
             const Level& made = graph.add_compute_pass<Level>(
-                slot.pyramid_names[level],
+                nearest ? slot.nearest_names[level] : slot.pyramid_names[level],
                 [&](PassBuilder& pass, Level& data)
                 {
                     data.level = level;
+                    data.reduction = reduction;
                     data.source = level == 0 ? depth : pyramid;
                     pass.read(data.source, ResourceState::COMPUTE_SHADER_SAMPLED_READ, level == 0 ? TextureRange::mip(0) : TextureRange::mip(level - 1));
                     data.destination = pass.write(pyramid, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, TextureRange::mip(level));
@@ -2114,7 +2170,7 @@ struct Renderer::State : private HandleIssuer
                                                              .source_height = source_height,
                                                              .width = width,
                                                              .height = height,
-                                                             .mode = data.level == 0 ? 0U : 1U});
+                                                             .mode = data.level == 0 ? 0U : data.reduction});
                     recorder.dispatch(groups(width, RENDERER_IMAGE_WORKGROUP), groups(height, RENDERER_IMAGE_WORKGROUP));
                 });
             pyramid = made.destination;
@@ -3216,6 +3272,14 @@ struct Renderer::State : private HandleIssuer
             std::uint32_t height{0};
             std::uint32_t tile_count{0};
         };
+        // Screen-space reflections read last frame's shaded color: the view's color is then a history.
+        History<GraphTexture> color_history{};
+        const bool screen_reflections = view.reflections == ReflectionMethod::SCREEN_SPACE && !slot.capture && !slot.shadow;
+        if (screen_reflections)
+        {
+            color_history = graph.history_texture(slot.names[std::to_underlying(ViewName::COLOR_HISTORY)],
+                                                  {.format = RENDERER_COLOR_FORMAT, .size = size, .debug_name = "renderer: color"});
+        }
         const bool writes_feedback = texture_frame.feedback && !slot.capture && !slot.shadow;
         const GraphBuffer feedback = writes_feedback ? texture_source->feedback(graph) : GraphBuffer{};
         const bool writes_runtime_feedback = runtime_textures != nullptr && runtime_textures->frame().feedback.is_valid() && !slot.capture && !slot.shadow;
@@ -3272,7 +3336,8 @@ struct Renderer::State : private HandleIssuer
                 }
                 const auto target = [&](Format format, std::string_view name)
                 { return pass.write(pass.create_texture({.format = format, .size = size, .debug_name = name}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE); };
-                data.color = target(RENDERER_COLOR_FORMAT, "renderer: color");
+                data.color = screen_reflections ? pass.write(color_history.current, ResourceState::COMPUTE_SHADER_STORAGE_WRITE)
+                                                : target(RENDERER_COLOR_FORMAT, "renderer: color");
                 data.normal = target(RENDERER_NORMAL_FORMAT, "renderer: normal");
                 data.base_color = target(RENDERER_BASE_COLOR_FORMAT, "renderer: base color");
                 data.emissive = target(RENDERER_EMISSIVE_FORMAT, "renderer: emissive");
@@ -3325,6 +3390,7 @@ struct Renderer::State : private HandleIssuer
                                      .emissive = resolved.emissive,
                                      .specular = resolved.specular,
                                      .color = resolved.color,
+                                     .previous_color = screen_reflections && color_history.previous_valid ? color_history.previous : GraphTexture{},
                                      .sky_view = sky_view,
                                      .aerial_perspective = aerial_perspective,
                                      .tiles = resolved.tiles,
@@ -3352,6 +3418,117 @@ struct Renderer::State : private HandleIssuer
         const GraphTexture pyramid = geometry.pyramid;
         const GraphBuffer current_bits = geometry.current_bits;
 
+        // Screen-space ambient occlusion: the horizons, then the blur over the pattern's 4 × 4 turns.
+        GraphTexture ambient_occlusion{};
+        GraphTexture ambient_occlusion_horizons{};
+        if (view.ambient_occlusion == AmbientOcclusionMethod::SCREEN_SPACE)
+        {
+            struct Occlusion
+            {
+                GraphBuffer constants{};
+                GraphTexture depth{};
+                GraphTexture normal{};
+                GraphTexture source{};
+                GraphTexture target{};
+                std::uint32_t view_word{0};
+                std::uint32_t mode{0};
+            };
+            for (std::uint32_t mode = 0; mode < 2; ++mode)
+            {
+                const Occlusion& made = graph.add_compute_pass<Occlusion>(
+                    slot.names[std::to_underlying(mode == 0 ? ViewName::AMBIENT_OCCLUSION : ViewName::AMBIENT_OCCLUSION_BLUR)],
+                    [&](PassBuilder& pass, Occlusion& data)
+                    {
+                        data.constants = inputs.constants;
+                        data.view_word = view_word;
+                        data.mode = mode;
+                        pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        data.depth = geometry.depth;
+                        data.normal = geometry.normal;
+                        pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        pass.read(geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        if (mode == 1)
+                        {
+                            data.source = ambient_occlusion_horizons;
+                            pass.read(ambient_occlusion_horizons, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        }
+                        data.target = pass.write(pass.create_texture({.format = Format::R32_SFLOAT,
+                                                                      .size = size,
+                                                                      .debug_name = mode == 0 ? "renderer: ambient occlusion horizons"
+                                                                                              : "renderer: ambient occlusion"}),
+                                                 ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    },
+                    [this, extent](const Occlusion& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        recorder.bind_pipeline(occlusion_pipeline->handle());
+                        recorder.push_constants(AmbientOcclusionPush{.constants = context.storage_index(data.constants).value(),
+                                                                     .view_word = data.view_word,
+                                                                     .depth = context.sampled_index(data.depth).value(),
+                                                                     .normal = context.sampled_index(data.normal).value(),
+                                                                     .source = data.source.is_valid() ? context.sampled_index(data.source).value() : 0U,
+                                                                     .target = context.storage_index(data.target).value(),
+                                                                     .mode = data.mode});
+                        recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
+                    });
+                (mode == 0 ? ambient_occlusion_horizons : ambient_occlusion) = made.target;
+            }
+        }
+
+        // Screen-space reflections: the nearest depths' hierarchy, then the trace against last frame's color.
+        GraphTexture reflections_found{};
+        GraphTexture nearest_depth{};
+        if (view.reflections == ReflectionMethod::SCREEN_SPACE && !slot.capture)
+        {
+            nearest_depth = depth_pyramid_passes(graph, slot, geometry.depth, {}, true);
+            struct Reflections
+            {
+                GraphBuffer constants{};
+                GraphTexture depth{};
+                GraphTexture normal{};
+                GraphTexture nearest{};
+                GraphTexture history{};
+                GraphTexture target{};
+                std::uint32_t view_word{0};
+            };
+            const Reflections& traced = graph.add_compute_pass<Reflections>(
+                slot.names[std::to_underlying(ViewName::REFLECTIONS)],
+                [&](PassBuilder& pass, Reflections& data)
+                {
+                    data.constants = inputs.constants;
+                    data.view_word = view_word;
+                    pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    data.depth = geometry.depth;
+                    data.normal = geometry.normal;
+                    data.nearest = nearest_depth;
+                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(nearest_depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                    if (geometry.previous_color.is_valid())
+                    {
+                        data.history = geometry.previous_color;
+                        pass.read(geometry.previous_color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    data.target = pass.write(pass.create_texture({.format = RENDERER_COLOR_FORMAT, .size = size, .debug_name = "renderer: reflections"}),
+                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                },
+                [this, extent](const Reflections& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(reflection_pipeline->handle());
+                    recorder.push_constants(ReflectionPush{.constants = context.storage_index(data.constants).value(),
+                                                           .view_word = data.view_word,
+                                                           .depth = context.sampled_index(data.depth).value(),
+                                                           .normal = context.sampled_index(data.normal).value(),
+                                                           .nearest = context.sampled_index(data.nearest, TextureRange::all()).value(),
+                                                           .levels = hierarchical_depth_levels(extent.width, extent.height),
+                                                           .history = data.history.is_valid() ? context.sampled_index(data.history).value() : 0U,
+                                                           .history_valid = data.history.is_valid() ? 1U : 0U,
+                                                           .sampler_index = linear_sampler->bindless_index().value(),
+                                                           .target = context.storage_index(data.target).value()});
+                    recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            reflections_found = traced.target;
+        }
+
         // Shade: one indirect dispatch per shading model over its tiles (background, unlit, metallic-roughness).
         struct Shade
         {
@@ -3367,6 +3544,8 @@ struct Renderer::State : private HandleIssuer
             GraphTexture color{};
             GraphTexture sky_view{};
             GraphTexture aerial_perspective{};
+            GraphTexture ambient_occlusion{};
+            GraphTexture reflections{};
             GraphBuffer candidates{};
             std::uint32_t view_word{0};
             std::uint32_t tile_count{0};
@@ -3428,6 +3607,16 @@ struct Renderer::State : private HandleIssuer
                 {
                     pass.read(inputs.virtual_pages, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 }
+                if (ambient_occlusion.is_valid())
+                {
+                    data.ambient_occlusion = ambient_occlusion;
+                    pass.read(ambient_occlusion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
+                if (reflections_found.is_valid())
+                {
+                    data.reflections = reflections_found;
+                    pass.read(reflections_found, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
                 data.color = pass.read_write(geometry.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
@@ -3450,19 +3639,18 @@ struct Renderer::State : private HandleIssuer
                                      .dfg = context.sampled_index(data.inputs.dfg).value(),
                                      .color = context.storage_index(data.color).value(),
                                      .tile_count = data.tile_count,
-                                     .atmosphere_word = atmosphere_word(),
                                      .transmittance = sky.physical ? context.sampled_index(sky.transmittance).value() : 0U,
                                      .sky_view = data.sky_view.is_valid() ? context.sampled_index(data.sky_view).value() : 0U,
                                      .aerial_perspective = data.aerial_perspective.is_valid() ? context.sampled_index(data.aerial_perspective).value() : 0U,
                                      .irradiance = sky.enabled ? context.storage_index(sky.irradiance).value() : 0U,
                                      .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
-                                     .probe_word = probe_word(),
                                      .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
-                                     .shadow_word = shadow_word(),
                                      .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
                                      .shadow_sampler = shadow_sampler->bindless_index().value(),
                                      .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U,
-                                     .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U};
+                                     .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
+                                     .ambient_occlusion = data.ambient_occlusion.is_valid() ? context.sampled_index(data.ambient_occlusion).value() : NO_TEXTURE,
+                                     .reflections = data.reflections.is_valid() ? context.sampled_index(data.reflections).value() : NO_TEXTURE};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -3563,7 +3751,11 @@ struct Renderer::State : private HandleIssuer
                                    .sky_view = sky_view,
                                    .aerial_perspective = aerial_perspective,
                                    .geometry_candidates = geometry.geometry_candidates,
-                                   .geometry_lists = geometry.geometry_lists};
+                                   .geometry_lists = geometry.geometry_lists,
+                                   .ambient_occlusion = ambient_occlusion,
+                                   .ambient_occlusion_horizons = ambient_occlusion_horizons,
+                                   .reflections = reflections_found,
+                                   .nearest_depth = nearest_depth};
         slot.declared = true;
 
         // This frame's camera is the next frame's previous.
@@ -3638,13 +3830,16 @@ Renderer::Renderer(Device& device,
     state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");
     state.environment = compute(shaders::renderer_environment_comp, "renderer: environment");
     state.irradiance = compute(shaders::renderer_irradiance_comp, "renderer: irradiance");
+    state.occlusion_pipeline = compute(shaders::renderer_ambient_occlusion_comp, "renderer: ambient occlusion");
+    state.reflection_pipeline = compute(shaders::renderer_reflections_comp, "renderer: reflections");
     // The shading pipelines: one per shading model, the model a specialization constant (no divergent branch on it).
     const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
     static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
                                                                                        "renderer: shade (standard)"};
     for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
     {
-        const std::array constants{specialization_constant(0, model)};
+        const std::array constants{specialization_constant(0, model), specialization_constant(1, state.atmosphere_word()),
+                                   specialization_constant(2, state.probe_word()), specialization_constant(3, state.shadow_word())};
         state.shade[model] = device.create_compute_pipeline({.shader = shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
     }
     // The visibility pipelines, one per draw list: back faces culled or not, alpha tested or not; the same for the clusters of
@@ -3783,6 +3978,13 @@ Renderer::Renderer(Device& device,
                                                   .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
                                                   .compare_operation = CompareOperation::GREATER_OR_EQUAL,
                                                   .debug_name = "renderer: shadow comparison"});
+    state.linear_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
+                                                  .minification_filter = Filter::LINEAR,
+                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .debug_name = "renderer: linear clamped"});
 
     // The GPU scene's buffers.
     const SceneDescription& scene = description.scene;

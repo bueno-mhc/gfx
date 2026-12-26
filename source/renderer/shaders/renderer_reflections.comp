@@ -1,0 +1,204 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Screen-space reflections of one view: for each pixel smooth enough (roughness below RENDERER_SSR_ROUGHNESS_END), the mirror
+// direction of the camera's ray about the pixel's normal, traced across the screen in (u, v, depth) — a line, the projection of a
+// line — through the hierarchy of the view's *nearest* depths (reversed depth: each cell holds the largest value of the texels it
+// covers): a cell the ray stays in front of is crossed whole and the next one looked at a level coarser, else the trace goes a
+// level finer, from where the ray leaves its pixel's own texel (a ray keeps its direction along its surface, away from the camera:
+// the only texel of its own plane it could meet is its own) until level 0's texel is reached behind its surface (a hit) or the ray
+// leaves the screen, turns toward the camera in
+// front of everything, or uses its RENDERER_SSR_ITERATIONS. A hit behind its surface by more than RENDERER_SSR_THICKNESS meters (and
+// RENDERER_SSR_THICKNESS_SLOPE of its distance) passed behind a thin object: no hit. The hit's radiance is last frame's shaded color where the hit
+// point was then on the screen; its confidence fades with roughness, near the screen's edges and where the history is missing.
+// Writes (radiance, confidence) — the shading replaces the environment's specular by it in proportion.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint depth;     // sampled
+    uint normal;    // sampled (normal and roughness)
+    uint nearest;   // sampled, every level: the nearest depths
+    uint levels;    // levels of `nearest`
+    uint history;   // sampled: last frame's shaded color (when history_valid)
+    uint history_valid;
+    uint sampler_index; // linear, clamped
+    uint target;    // storage rgba16f
+} push;
+
+uint view_uint(uint word)
+{
+    return load_word(push.constants, push.view_word + word);
+}
+
+vec3 view_vector3(uint word)
+{
+    return load_vector3(push.constants, push.view_word + word);
+}
+
+vec3 depth_position(vec2 uv, float depth)
+{
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    const vec4 point = inverse_view_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return point.xyz / point.w;
+}
+
+float nearest_depth(uint level, ivec2 cell)
+{
+    return texelFetch(gfx_sampled_images[nonuniformEXT(push.nearest)], cell, int(level)).r;
+}
+
+ivec2 level_size(uint level)
+{
+    return textureSize(gfx_sampled_images[nonuniformEXT(push.nearest)], int(level));
+}
+
+// The ray's parameter where it leaves `cell` of a level `size` texels across, going along `direction` (uv) from `origin` (uv).
+float cell_exit(vec2 origin, vec2 direction, ivec2 cell, vec2 size)
+{
+    const vec2 low = vec2(cell) / size;
+    const vec2 high = vec2(cell + 1) / size;
+    const vec2 boundary = vec2(direction.x >= 0.0 ? high.x : low.x, direction.y >= 0.0 ? high.y : low.y);
+    const vec2 t = (boundary - origin) / max(abs(direction), vec2(1.0e-12)) * sign(direction + vec2(1.0e-30));
+    return min(direction.x == 0.0 ? 3.0e38 : t.x, direction.y == 0.0 ? 3.0e38 : t.y);
+}
+
+// Traces from `start` (u, v, depth) along `ray` (its change per unit of t) for t in (0, t_end]: the parameter of the hit, or −1.
+// The trace starts where the ray leaves the pixel's own texel.
+float trace(vec3 start, vec3 ray, float t_end, vec2 size)
+{
+    const float step_out = 1.0e-5 / max(length(ray.xy), 1.0e-12);
+    float t = cell_exit(start.xy, ray.xy, clamp(ivec2(floor(start.xy * size)), ivec2(0), ivec2(size) - 1), size) + step_out;
+    int level = 0;
+    const int top = int(push.levels) - 1;
+    for (uint iteration = 0u; iteration < RENDERER_SSR_ITERATIONS; ++iteration)
+    {
+        if (t > t_end)
+        {
+            return -1.0;
+        }
+        const vec3 point = start + ray * t;
+        const vec2 cells = vec2(level_size(uint(level)));
+        const ivec2 cell = clamp(ivec2(floor(point.xy * cells)), ivec2(0), ivec2(cells) - 1);
+        const float surface = nearest_depth(uint(level), cell);
+        const float exit = cell_exit(start.xy, ray.xy, cell, cells) + step_out;
+        // Where the ray's depth crosses the cell's nearest depth (reversed: the ray is in front while its depth is larger).
+        float crossing = 3.0e38;
+        if (point.z < surface)
+        {
+            crossing = t; // already behind the cell's nearest surface
+        }
+        else if (ray.z < 0.0)
+        {
+            crossing = (surface - start.z) / ray.z;
+        }
+        if (crossing >= exit)
+        {
+            // In front through the whole cell: cross it, look coarser.
+            t = exit;
+            level = min(level + 1, top);
+        }
+        else
+        {
+            t = max(t, crossing);
+            if (level == 0)
+            {
+                return t;
+            }
+            --level;
+        }
+    }
+    return -1.0;
+}
+
+void main()
+{
+    const uvec2 size_u = uvec2(view_uint(GFX_RENDERER_VIEW_WIDTH_WORD), view_uint(GFX_RENDERER_VIEW_HEIGHT_WORD));
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= size_u.x || pixel.y >= size_u.y)
+    {
+        return;
+    }
+    const vec2 size = vec2(size_u);
+    vec4 result = vec4(0.0);
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(pixel), 0).r;
+    const vec4 normal_roughness = texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0);
+    const float roughness_fade = 1.0 - smoothstep(RENDERER_SSR_ROUGHNESS_START, RENDERER_SSR_ROUGHNESS_END, normal_roughness.w);
+    if (depth > 0.0 && roughness_fade > 0.0 && push.history_valid != 0u)
+    {
+        const vec2 uv = (vec2(pixel) + 0.5) / size;
+        const vec3 position = depth_position(uv, depth);
+        const vec3 camera = view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+        const bool orthographic = (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_ORTHOGRAPHIC) != 0u;
+        const vec3 incoming = orthographic ? view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD) : normalize(position - camera);
+        const vec3 normal = normalize(normal_roughness.xyz);
+        const vec3 direction = reflect(incoming, normal);
+
+        // The ray's end: far enough to cross the screen, kept in front of the near plane.
+        const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+        const vec3 forward = view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD);
+        const float near_plane = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_NEAR_PLANE_WORD);
+        const float ahead = dot(position - camera, forward);
+        float length_world = RENDERER_SSR_MAXIMUM_DISTANCE;
+        const float toward = dot(direction, forward);
+        if (!orthographic && toward < 0.0)
+        {
+            length_world = min(length_world, (ahead - near_plane * 1.01) / -toward);
+        }
+        const vec4 clip_start = view_projection * vec4(position, 1.0);
+        const vec4 clip_end = view_projection * vec4(position + direction * length_world, 1.0);
+        const vec3 start = vec3(clip_start.xy / clip_start.w * 0.5 + 0.5, clip_start.z / clip_start.w);
+        const vec3 end = vec3(clip_end.xy / clip_end.w * 0.5 + 0.5, clip_end.z / clip_end.w);
+        const vec3 ray = end - start;
+        // Stop where the ray leaves the screen.
+        float t_end = 1.0;
+        for (uint axis = 0u; axis < 2u; ++axis)
+        {
+            if (ray[axis] > 0.0)
+            {
+                t_end = min(t_end, (1.0 - start[axis]) / ray[axis]);
+            }
+            else if (ray[axis] < 0.0)
+            {
+                t_end = min(t_end, -start[axis] / ray[axis]);
+            }
+        }
+        const float t = trace(start, ray, t_end, size);
+        if (t >= 0.0)
+        {
+            const vec3 hit = start + ray * t;
+            const ivec2 hit_pixel = clamp(ivec2(floor(hit.xy * size)), ivec2(0), ivec2(size_u) - 1);
+            const float hit_depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], hit_pixel, 0).r;
+            if (hit_depth > 0.0)
+            {
+                // The ray's point and the surface's along the same pixel: a hit behind a thin object is no hit.
+                const vec3 surface = depth_position((vec2(hit_pixel) + 0.5) / size, hit_depth);
+                const vec3 ray_point = depth_position((vec2(hit_pixel) + 0.5) / size, hit.z);
+                const float behind = length(ray_point - camera) - length(surface - camera);
+                const float thickness = RENDERER_SSR_THICKNESS + RENDERER_SSR_THICKNESS_SLOPE * length(surface - camera);
+                if (behind <= thickness)
+                {
+                    // Last frame's place of the hit point.
+                    const mat4 previous = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_PREVIOUS_VIEW_PROJECTION_0_WORD);
+                    const vec4 clip = previous * vec4(surface, 1.0);
+                    const vec2 previous_uv = clip.xy / clip.w * 0.5 + 0.5;
+                    if (clip.w > 0.0 && all(greaterThanEqual(previous_uv, vec2(0.0))) && all(lessThanEqual(previous_uv, vec2(1.0))))
+                    {
+                        const vec2 edge = min(previous_uv, 1.0 - previous_uv);
+                        const float edge_fade = clamp(min(edge.x, edge.y) / RENDERER_SSR_EDGE_FADE, 0.0, 1.0);
+                        const vec3 radiance = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.history)],
+                                                                   gfx_samplers[nonuniformEXT(push.sampler_index)]),
+                                                         previous_uv, 0.0).rgb;
+                        result = vec4(radiance, roughness_fade * edge_fade);
+                    }
+                }
+            }
+        }
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.target)], ivec2(pixel), result);
+}

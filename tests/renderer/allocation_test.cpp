@@ -141,7 +141,7 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
 {
     // The sky's sun moves every frame (the atmosphere's tables and the environment are made again each frame) and the camera with
     // it, casting four cascades of shadows; the probe is captured again every fourth frame (six capture views, their store, levels
-    // and prefilter in those frames).
+    // and prefilter in those frames); the view's ambient occlusion and reflections are screen space (the color a history).
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
@@ -163,7 +163,9 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
         return ViewDescription{.camera = test_camera({.x = 2.0F * std::sin(0.1F * f), .y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
                                .extent = EXTENT,
                                .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
-                               .exposure = exposure_from_ev100(14.0F)};
+                               .exposure = exposure_from_ev100(14.0F),
+                               .ambient_occlusion = AmbientOcclusionMethod::SCREEN_SPACE,
+                               .reflections = ReflectionMethod::SCREEN_SPACE};
     };
     const ViewHandle view = renderer.add_view(view_at(0));
     ViewReader reader{*m_device, EXTENT, 256};

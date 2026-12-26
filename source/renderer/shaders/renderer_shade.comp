@@ -10,7 +10,9 @@
 // shadowed light's term is multiplied by its visibility: the cascade whose sphere holds the point (fading into the next) — or the
 // virtual shadow map's level whose texels match the pixel's footprint, read through its page table (a coarser level where a page
 // has no physical page) —, a grid of hardware comparisons over the filter's radius, and a contact shadow marched toward the light
-// through the view's depth. The SHADING_MODEL, LIGHT_COUNT, environment and shadow debug views are written here too.
+// through the view's depth. Screen-space ambient occlusion multiplies the materials' occlusion; screen-space reflections replace the
+// environment's specular radiance (or the ambient light's) by their confidence. The SHADING_MODEL, LIGHT_COUNT, environment, shadow,
+// ambient occlusion and reflections debug views are written here too.
 #include "gfx/renderer/scene.glsl"
 #include "gfx/renderer/shading.glsl"
 #include "gfx/renderer/atmosphere.glsl"
@@ -19,6 +21,9 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint SHADING_MODEL = 0u;
+layout(constant_id = 1) const uint ATMOSPHERE_WORD = 0u; // the sky's record in the constants
+layout(constant_id = 2) const uint PROBE_WORD = 0u;      // the reflection probes' records in the constants
+layout(constant_id = 3) const uint SHADOW_WORD = 0u;     // the shadows' record in the constants (its cascades follow it)
 
 layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
 layout(set = 0, binding = 0) uniform texture3D gfx_sampled_volumes[];
@@ -42,20 +47,31 @@ layout(push_constant) uniform Push
     uint dfg;         // sampled
     uint color;       // storage rgba16f
     uint tile_count;
-    uint atmosphere_word;     // the sky's record in the constants
     uint transmittance;       // sampled (physical skies)
     uint sky_view;            // sampled (physical skies)
     uint aerial_perspective;  // sampled volume (aerial perspective)
     uint irradiance;          // storage: RENDERER_IRRADIANCE_WORDS words (skies)
     uint environment;         // sampled array: the sky's prefiltered cube (skies)
-    uint probe_word;          // the reflection probes' records in the constants
     uint probes;              // sampled array: the probes' prefiltered cubes
-    uint shadow_word;         // the shadows' record in the constants (its cascades follow it)
     uint shadow_map;          // sampled array: a depth layer per cascade (cascades); sampled: the physical pool (virtual)
     uint shadow_sampler;      // a comparison sampler (GREATER_OR_EQUAL: 1 where the point is at least as near the light)
     uint virtual_pages;       // the virtual shadow map's page table (virtual)
     uint candidates;          // the selection's clusters of virtualized geometry (valid when some were drawn)
+    uint ambient_occlusion;   // sampled r32f: screen-space ambient occlusion (NO_TEXTURE: none)
+    uint reflections;         // sampled rgba16f: screen-space reflections' radiance and confidence (NO_TEXTURE: none)
 } push;
+
+// The screen-space ambient occlusion at `pixel` (1: none).
+float screen_occlusion(uvec2 pixel)
+{
+    return push.ambient_occlusion == NO_TEXTURE ? 1.0 : texelFetch(gfx_sampled_images[nonuniformEXT(push.ambient_occlusion)], ivec2(pixel), 0).r;
+}
+
+// The screen-space reflection at `pixel`: radiance and confidence (0: none).
+vec4 screen_reflection(uvec2 pixel)
+{
+    return push.reflections == NO_TEXTURE ? vec4(0.0) : texelFetch(gfx_sampled_images[nonuniformEXT(push.reflections)], ivec2(pixel), 0);
+}
 
 #define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
 
@@ -133,7 +149,7 @@ struct CascadeSphere
 
 uint cascade_word(uint cascade)
 {
-    return push.shadow_word + RENDERER_SHADOW_WORDS + cascade * RENDERER_SHADOW_CASCADE_WORDS;
+    return SHADOW_WORD + RENDERER_SHADOW_WORDS + cascade * RENDERER_SHADOW_CASCADE_WORDS;
 }
 
 CascadeSphere load_cascade_sphere(uint cascade)
@@ -234,7 +250,7 @@ bool virtual_tap(GfxRendererVirtualShadowLevel level, uint level_index, vec2 tap
 // page has no physical page.
 float virtual_level_visibility(GfxRendererShadow shadow, GfxRendererVirtualShadow virtual_shadow, uint level_index, vec3 position, vec3 normal)
 {
-    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, SHADOW_WORD, level_index);
     const vec3 biased = virtual_biased(shadow, level, position, normal);
     const vec2 texel = virtual_texel(virtual_shadow, level, biased);
     const float depth = virtual_depth(shadow.light_direction, level, biased);
@@ -265,7 +281,7 @@ uint virtual_pixel_level(GfxRendererShadow shadow, GfxRendererVirtualShadow virt
     const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(pixel), 0).r;
     const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
     const float footprint = virtual_footprint(inverse_view_projection, pixel, size, depth, position);
-    return virtual_level(push.constants, push.shadow_word, virtual_shadow, position, footprint, virtual_margin(shadow));
+    return virtual_level(push.constants, SHADOW_WORD, virtual_shadow, position, footprint, virtual_margin(shadow));
 }
 
 // The share of the shadowed light reaching pixel `pixel` from the virtual shadow map, and the level read (NO_CASCADE: none, lit):
@@ -273,7 +289,7 @@ uint virtual_pixel_level(GfxRendererShadow shadow, GfxRendererVirtualShadow virt
 float virtual_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position, vec3 normal, out uint level_read)
 {
     level_read = NO_CASCADE;
-    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, SHADOW_WORD);
     const uint level = virtual_pixel_level(shadow, virtual_shadow, pixel, size, position);
     if (level == NO_VIRTUAL_LEVEL)
     {
@@ -479,7 +495,7 @@ vec3 reflected_environment(vec3 position, vec3 ray, float roughness, out vec3 pr
     const uint probe_slots = view_uint(GFX_RENDERER_VIEW_REFLECTION_PROBES_WORD);
     for (uint slot = 0u; slot < probe_slots && remaining > 0.0; ++slot)
     {
-        const GfxRendererReflectionProbe probe = gfx_load_renderer_reflection_probe(push.constants, push.probe_word + slot * RENDERER_REFLECTION_PROBE_WORDS);
+        const GfxRendererReflectionProbe probe = gfx_load_renderer_reflection_probe(push.constants, PROBE_WORD + slot * RENDERER_REFLECTION_PROBE_WORDS);
         if ((probe.flags & GPU_PROBE_CAPTURED) == 0u)
         {
             continue;
@@ -534,12 +550,13 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     {
         // The environment: diffuse from the irradiance, specular from the probes and the sky; ambient occlusion and Lagarde's
         // specular occlusion.
-        atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+        atmosphere = gfx_load_renderer_atmosphere(push.constants, ATMOSPHERE_WORD);
         physical = (atmosphere.flags & GPU_SKY_ATMOSPHERE) != 0u;
-        const float occlusion = emissive_occlusion.a;
+        const float occlusion = emissive_occlusion.a * screen_occlusion(pixel);
         const vec3 irradiance = max(harmonics_irradiance(push.irradiance, 0u, normal), vec3(0.0)) / RENDERER_PI;
         vec3 probes_seen;
-        const vec3 reflected = reflected_environment(position, reflect(-view, normal), surface.roughness, probes_seen);
+        const vec4 screen = screen_reflection(pixel);
+        const vec3 reflected = mix(reflected_environment(position, reflect(-view, normal), surface.roughness, probes_seen), screen.rgb, screen.a);
         const float specular_occlusion = clamp(pow(n_dot_v + occlusion, exp2(-16.0 * lobes.alpha - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
         radiance = (lobes.diffuse_color * irradiance * occlusion + lobes.specular_albedo * reflected * specular_occlusion) * atmosphere.environment_intensity;
         const uint debug_view = view_uint(GFX_RENDERER_VIEW_DEBUG_VIEW_WORD);
@@ -551,13 +568,16 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     }
     else
     {
-        // Ambient (uniform radiance from every direction: the directional albedo), occluded.
-        radiance = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (lobes.diffuse_color + lobes.specular_albedo) * emissive_occlusion.a;
+        // Ambient (uniform radiance from every direction: the directional albedo), occluded; its specular part replaced by the
+        // screen-space reflection by its confidence.
+        const vec3 ambient = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (emissive_occlusion.a * screen_occlusion(pixel));
+        const vec4 screen = screen_reflection(pixel);
+        radiance = ambient * lobes.diffuse_color + lobes.specular_albedo * mix(ambient, screen.rgb, screen.a);
         g_environment_view = vec3(0.0);
     }
 
     // The shadowed light (its shadows' record names it).
-    const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
+    const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, SHADOW_WORD);
     const uint shadowed = (shadow.flags & GPU_SHADOW_ENABLED) != 0u ? shadow.light : NO_LIGHT;
 
     // Directional lights, then the cluster's lights, in slot order.
@@ -595,7 +615,7 @@ vec3 background(uvec2 pixel, uvec2 size)
     {
         return view_vector3(GFX_RENDERER_VIEW_BACKGROUND_WORD);
     }
-    const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+    const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, ATMOSPHERE_WORD);
     if ((atmosphere.flags & GPU_SKY_ATMOSPHERE) == 0u)
     {
         return atmosphere.constant_environment;
@@ -664,7 +684,7 @@ void main()
         color = vec3(0.0);
         if (SHADING_MODEL != SHADING_MODEL_BACKGROUND)
         {
-            const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
+            const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, SHADOW_WORD);
             uint cascade = NO_CASCADE;
             float visibility = 1.0;
             const vec3 position = pixel_position(pixel, size);
@@ -683,8 +703,8 @@ void main()
                 vec3 page_color = vec3(0.5);
                 if ((shadow.flags & GPU_SHADOW_VIRTUAL) != 0u && cascade != NO_CASCADE)
                 {
-                    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, push.shadow_word);
-                    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, cascade);
+                    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, SHADOW_WORD);
+                    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, SHADOW_WORD, cascade);
                     vec2 coordinates;
                     uint flags;
                     const vec2 tap = virtual_texel(virtual_shadow, level, virtual_biased(shadow, level, position, normal));
@@ -700,6 +720,23 @@ void main()
             else
             {
                 color = debug_view == DEBUG_VIEW_SHADOW_FACTOR ? vec3(visibility) : tint * (0.3 + 0.7 * visibility);
+            }
+        }
+    }
+    else if (debug_view == DEBUG_VIEW_AMBIENT_OCCLUSION || debug_view == DEBUG_VIEW_SCREEN_SPACE_REFLECTIONS)
+    {
+        // The screen-space ambient occlusion (white: unoccluded or none), or the screen-space reflections' confidence (white: a hit
+        // used whole; black: none). Not their radiance: they read last frame's color, which in a debug view is that view's picture.
+        color = vec3(0.0);
+        if (SHADING_MODEL != SHADING_MODEL_BACKGROUND)
+        {
+            if (debug_view == DEBUG_VIEW_AMBIENT_OCCLUSION)
+            {
+                color = vec3(screen_occlusion(pixel));
+            }
+            else
+            {
+                color = vec3(screen_reflection(pixel).a);
             }
         }
     }
@@ -723,7 +760,7 @@ void main()
         const uint flags = view_uint(GFX_RENDERER_VIEW_FLAGS_WORD);
         if ((flags & GPU_VIEW_SKY) != 0u && (flags & GPU_VIEW_CAPTURE) == 0u)
         {
-            const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, push.atmosphere_word);
+            const GfxRendererAtmosphere atmosphere = gfx_load_renderer_atmosphere(push.constants, ATMOSPHERE_WORD);
             if ((atmosphere.flags & GPU_SKY_AERIAL_PERSPECTIVE) != 0u)
             {
                 const vec3 position = pixel_position(pixel, size);

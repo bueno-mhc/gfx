@@ -1,0 +1,195 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Ground-truth ambient occlusion (Jimenez et al. 2016) of one view. Mode 0, the horizons: for each pixel, RENDERER_AO_SLICES slices
+// of the hemisphere around the direction to the camera, each turned by the pixel's place in a 4 × 4 pattern; on each side of a slice
+// the highest horizon among RENDERER_AO_STEPS positions read from the depth (a quadratic spread over the radius's projection, the
+// samples beyond 0.6 of the radius fading toward the tangent plane, those not above it by RENDERER_TANGENT_PLANE_TOLERANCE skipped); the cosine-weighted visibility between the two horizons of the
+// normal projected onto the slice, weighted by the projected normal's length; their mean. Mode 1, the blur: the mean over the 4 × 4
+// pixels holding every turn of the pattern (offsets −2 to +1), of the pixels on the pixel's plane within 2 % of its distance. The
+// CPU reference in gfx.renderer:screen_space (ambient_occlusion_horizons(), ambient_occlusion_blur()) follows it operation by
+// operation.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/shading.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, r32f) uniform image2D gfx_storage_images_r32f[];
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint depth;   // sampled
+    uint normal;  // sampled (the G-buffer's normal and roughness)
+    uint source;  // sampled r32f (mode 1: the horizons' result)
+    uint target;  // storage r32f
+    uint mode;    // 0 the horizons, 1 the blur
+} push;
+
+uint view_uint(uint word)
+{
+    return load_word(push.constants, push.view_word + word);
+}
+
+vec3 view_vector3(uint word)
+{
+    return load_vector3(push.constants, push.view_word + word);
+}
+
+float pixel_depth(ivec2 pixel)
+{
+    return texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], pixel, 0).r;
+}
+
+// The position (relative to the frame's origin) of pixel `pixel` at depth `depth`.
+vec3 depth_position(ivec2 pixel, float depth, vec2 size)
+{
+    const vec2 device = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    const vec4 point = inverse_view_projection * vec4(device, depth, 1.0);
+    return point.xyz / point.w;
+}
+
+// The 4 × 4 pattern's turn of a slice (sixteenths) and of the steps (sixteenths), by the pixel's place.
+const uint SLICE_PATTERN[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+const uint STEP_PATTERN[16] = uint[16](5u, 12u, 3u, 10u, 0u, 9u, 14u, 7u, 11u, 2u, 6u, 13u, 8u, 15u, 4u, 1u);
+
+float horizons(ivec2 pixel, vec2 size)
+{
+    const float depth = pixel_depth(pixel);
+    if (depth <= 0.0)
+    {
+        return 1.0; // nothing drawn
+    }
+    const vec3 position = depth_position(pixel, depth, size);
+    const vec3 camera = view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+    const bool orthographic = (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_ORTHOGRAPHIC) != 0u;
+    const vec3 view = orthographic ? -view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD) : normalize(camera - position);
+    const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], pixel, 0).xyz);
+    const vec3 right = view_vector3(GFX_RENDERER_VIEW_CAMERA_RIGHT_WORD);
+    const vec3 down = view_vector3(GFX_RENDERER_VIEW_CAMERA_DOWN_WORD);
+    const float radius = load_float(push.constants, push.view_word + GFX_RENDERER_VIEW_AMBIENT_OCCLUSION_RADIUS_WORD);
+
+    // The radius's length on the screen at the pixel (pixels).
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+    const vec4 center = view_projection * vec4(position, 1.0);
+    const vec4 aside = view_projection * vec4(position + right * radius, 1.0);
+    const float radius_pixels = abs(aside.x / aside.w - center.x / center.w) * 0.5 * size.x;
+    if (!(radius_pixels >= 1.0))
+    {
+        return 1.0;
+    }
+
+    const uint pattern = uint(pixel.x & 3) + 4u * uint(pixel.y & 3);
+    const float slice_turn = float(SLICE_PATTERN[pattern]) / 16.0;
+    const float step_turn = float(STEP_PATTERN[pattern]) / 16.0;
+    const vec2 center_pixel = vec2(pixel) + 0.5;
+    float visibility = 0.0;
+    for (uint slice = 0u; slice < RENDERER_AO_SLICES; ++slice)
+    {
+        const float angle = RENDERER_PI * (float(slice) + slice_turn) / float(RENDERER_AO_SLICES);
+        const vec2 direction = vec2(cos(angle), sin(angle)); // on the screen, +y down
+        const vec3 along = right * direction.x + down * direction.y;
+        const vec3 ortho = along - view * dot(along, view);
+        const vec3 axis = normalize(cross(ortho, view));
+        const vec3 projected = normal - axis * dot(normal, axis);
+        const float projected_length = length(projected);
+        if (!(projected_length > 1.0e-6))
+        {
+            continue;
+        }
+        const float cosine_normal = clamp(dot(projected, view) / projected_length, -1.0, 1.0);
+        const float normal_angle = (dot(projected, ortho) < 0.0 ? -1.0 : 1.0) * acos(cosine_normal);
+
+        // The horizons' cosines, from the tangent plane's: + side toward `along`, − side away from it.
+        float lowest[2] = float[2](-sin(normal_angle), sin(normal_angle));
+        float highest[2] = float[2](lowest[0], lowest[1]);
+        for (uint side = 0u; side < 2u; ++side)
+        {
+            const float side_sign = side == 0u ? 1.0 : -1.0;
+            for (uint step_index = 0u; step_index < RENDERER_AO_STEPS; ++step_index)
+            {
+                const float t = (float(step_index) + step_turn) / float(RENDERER_AO_STEPS);
+                const float distance_pixels = 1.0 + (radius_pixels - 1.0) * (t * t);
+                const ivec2 sample_pixel = ivec2(floor(center_pixel + side_sign * direction * distance_pixels));
+                if (sample_pixel.x < 0 || sample_pixel.y < 0 || float(sample_pixel.x) >= size.x || float(sample_pixel.y) >= size.y)
+                {
+                    break;
+                }
+                const float sample_depth = pixel_depth(sample_pixel);
+                if (sample_depth <= 0.0)
+                {
+                    continue;
+                }
+                const vec3 delta = depth_position(sample_pixel, sample_depth, size) - position;
+                const float sample_distance = length(delta);
+                if (!(sample_distance > 1.0e-6) || dot(delta, normal) <= RENDERER_TANGENT_PLANE_TOLERANCE * sample_distance)
+                {
+                    continue; // in or below the tangent plane: occludes nothing
+                }
+                const float weight = clamp((radius - sample_distance) / (0.4 * radius), 0.0, 1.0);
+                const float cosine = mix(lowest[side], dot(delta, view) / sample_distance, weight);
+                highest[side] = max(highest[side], cosine);
+            }
+        }
+        const float h_plus = acos(clamp(highest[0], -1.0, 1.0));
+        const float h_minus = acos(clamp(highest[1], -1.0, 1.0));
+        const float h1 = normal_angle + max(-h_minus - normal_angle, -0.5 * RENDERER_PI);
+        const float h2 = normal_angle + min(h_plus - normal_angle, 0.5 * RENDERER_PI);
+        const float sine_n = sin(normal_angle);
+        const float cosine_n = cos(normal_angle);
+        const float part = 0.25 * (-cos(2.0 * h1 - normal_angle) + cosine_n + 2.0 * h1 * sine_n) +
+                           0.25 * (-cos(2.0 * h2 - normal_angle) + cosine_n + 2.0 * h2 * sine_n);
+        visibility += projected_length * part;
+    }
+    return clamp(visibility / float(RENDERER_AO_SLICES), 0.0, 1.0);
+}
+
+float blur(ivec2 pixel, vec2 size)
+{
+    const float depth = pixel_depth(pixel);
+    if (depth <= 0.0)
+    {
+        return 1.0;
+    }
+    const vec3 position = depth_position(pixel, depth, size);
+    const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], pixel, 0).xyz);
+    const float tolerance = 0.02 * length(view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD) - position);
+    float total = 0.0;
+    float weights = 0.0;
+    for (int y = -2; y <= 1; ++y)
+    {
+        for (int x = -2; x <= 1; ++x)
+        {
+            const ivec2 neighbor = pixel + ivec2(x, y);
+            if (neighbor.x < 0 || neighbor.y < 0 || float(neighbor.x) >= size.x || float(neighbor.y) >= size.y)
+            {
+                continue;
+            }
+            const float neighbor_depth = pixel_depth(neighbor);
+            if (neighbor_depth <= 0.0)
+            {
+                continue;
+            }
+            const vec3 offset = depth_position(neighbor, neighbor_depth, size) - position;
+            if (abs(dot(offset, normal)) <= tolerance)
+            {
+                total += texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], neighbor, 0).r;
+                weights += 1.0;
+            }
+        }
+    }
+    return weights > 0.0 ? total / weights : 1.0;
+}
+
+void main()
+{
+    const vec2 size = vec2(view_uint(GFX_RENDERER_VIEW_WIDTH_WORD), view_uint(GFX_RENDERER_VIEW_HEIGHT_WORD));
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (float(pixel.x) >= size.x || float(pixel.y) >= size.y)
+    {
+        return;
+    }
+    const float value = push.mode == 0u ? horizons(pixel, size) : blur(pixel, size);
+    imageStore(gfx_storage_images_r32f[nonuniformEXT(push.target)], pixel, vec4(value));
+}

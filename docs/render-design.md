@@ -1655,3 +1655,76 @@ reflections (hits shaded by their material's base color, the sun and the sky's i
 shadow-map method when a view does not ask for rays. R10d: probe GI (DDGI-style volumes: irradiance and visibility octahedra per probe,
 probe rays through the tracer, hysteresis) and a progressive reference path tracer (both tracers); tests: a white furnace converging to
 the environment, the path tracer against the real-time image of a simple scene.
+
+#### R10a as built (2026-12-26)
+
+**What a view asks for.** `ViewDescription::ambient_occlusion` (`AmbientOcclusionMethod::NONE` by default, `SCREEN_SPACE`),
+`ambient_occlusion_radius` (meters, `DEFAULT_AMBIENT_OCCLUSION_RADIUS` 1) and `reflections` (`ReflectionMethod::ENVIRONMENT` by default,
+`SCREEN_SPACE`). `ViewOutputs` gains `ambient_occlusion` (blurred), `ambient_occlusion_horizons`, `reflections` and `nearest_depth`.
+Debug views `AMBIENT_OCCLUSION` and `SCREEN_SPACE_REFLECTIONS`. `GpuView` gains `camera_right`, `camera_down` and
+`ambient_occlusion_radius` (14 words reserved left).
+
+**Ambient occlusion** (`renderer_ambient_occlusion.comp`, two passes after the view's resolve and before its shading). Mode 0, the
+horizons: RENDERER_AO_SLICES (4) slices turned by the pixel's place in a 4 × 4 pattern, RENDERER_AO_STEPS (8) steps a side spread
+quadratically over the radius's projection on the screen, the samples beyond 0.6 of the radius fading toward the tangent plane;
+Jimenez's cosine-weighted visibility between the two horizons of the normal projected onto the slice, weighted by the projected
+normal's length. Mode 1, the blur: the mean over the 4 × 4 pixels holding every turn of the pattern, of those on the pixel's plane
+within 2 % of its distance. The shading multiplies the ambient term by it — the sky's diffuse and specular (with the material's
+occlusion, as before) and the uniform ambient's both. `gfx.renderer:screen_space` (`ambient_occlusion_horizons()`,
+`ambient_occlusion_blur()`) is its CPU port operation by operation: the GPU matches it to the bit or within 1e-4 on both GPUs.
+
+**Screen-space reflections** (`renderer_reflections.comp` after a *nearest*-depth pyramid — `renderer_depth_pyramid.comp` mode 2,
+the largest reversed depth of each cell). The mirror direction is traced in (u, v, depth) through the hierarchy: a cell the ray stays
+in front of is crossed and the next looked at a level coarser, else a level finer, until level 0 is reached behind its surface, the
+ray leaves the screen or RENDERER_SSR_ITERATIONS (96) are used. A hit more than RENDERER_SSR_THICKNESS (0.25 m) plus a twentieth of its
+distance behind its surface (RENDERER_SSR_THICKNESS_SLOPE) passed behind a thin object. The radiance is last frame's shaded color where the hit point was then; the
+confidence is 1 − smoothstep(RENDERER_SSR_ROUGHNESS_START 0.25, _END 0.5, roughness) times the fade over RENDERER_SSR_EDGE_FADE (5 %)
+of last frame's screen edges, and 0 without a last frame. The view's color is then a history (`ViewName::COLOR_HISTORY`, key
+"gfx::renderer view N (name) color": the resolve writes this frame's into it); the shading mixes the environment's specular toward the
+reflection by its confidence. Push constants: the shade's three word offsets (atmosphere, probe, shadow) moved to specialization
+constants 1–3, leaving room for the two new images within 128 bytes.
+
+**A point in the tangent plane occludes nothing (decision, found by the tests).** The occlusion reads its samples at pixel centers,
+beside the screen line its slice stands for: a coplanar neighbor then gives an oblique open plane a raised horizon (0.88 visibility
+where 1 is right — XeGTAO names the artifact; its fix is a denoiser). Options: (a) bilinear depth at the exact positions (exact on
+planes, 4 reads a sample, edges blended); (b) a coarser tolerance on the horizons; (c) **skip samples not above the pixel's tangent
+plane by RENDERER_TANGENT_PLANE_TOLERANCE (sine 0.02)** — physically exact: such a point is outside the hemisphere. Taken: (c). Result:
+the open plane ≥ 0.95 at 60°, the ground beyond 2.5 m of a box 0.9975 (was 0.98). **The trace starts where the ray leaves its pixel's
+own texel**: it started half a texel along the screen's longer axis, which along the shorter one stayed in the pixel's texel, met its
+own depth, and every reflection came back as the floor's own color. The same plane test at the trace's level-0 hits was tried and
+removed: the mutations showed either fix alone keeps every reflection right — a reflected ray keeps its direction along its surface,
+away from the camera, so the only texel of its own plane it could meet is its own.
+
+**The debug view of the reflections shows their confidence (deviation from the plan's "what they found").** They read last frame's
+color, which in a debug view is that view's own picture: a view showing the reflected radiance would show a feedback loop (it stayed
+black). The confidence shows where hits are found and how much of them is used.
+
+**Tests** (`tests/renderer/screen_space_gpu_test.cpp`, both GPUs, validation on): the horizons and the blur against the CPU port on
+read-back depth and normals of the test scene (mean difference 0.00000, 100 % within 0.02, blur within 6e-8), and the view's
+`camera_right` / `camera_down` moving a point right and down on its screen (the slices' world directions: the port reads them too); an
+open plane head-on
+≥ 1 − 1e-5, at 60° ≥ 0.95; the ground within 15 cm of a 2 m box below 0.8 (0.614), beyond 2.5 m above 0.97 (0.9975), and the frame with
+ambient occlusion equal to the frame without it times the occlusion pixel for pixel (within 9.5e-4: the colors' half floats); at
+512 × 320 (the lowest points of a box's reflection 160 texels below what they reflect: more than a texel-by-texel trace reaches in its
+96 iterations), a metal floor (a mirror half and a roughness-0.375 half) under three unlit boxes and a thin bar floating in front, the
+camera moving 50 cm before the read frame: every floor pixel's mirrored ray cast on the CPU, the box it meets seen by both frames'
+cameras or nothing — 20 959 of 20 967 hits within 0.01 of the box's color with the confidence the G-buffer's roughness and the hit's
+place last frame give (7809 on the rough half, 1412 faded by the screen's edge; a pixel's share of the edge band allowed, the shader
+fading by its hit texel's center; the 8 others at a box's silhouette, where the hit is checked against the pixel beyond the edge),
+40 480 of 40 480 misses at 0 (7585 crossing the bar's picture, far behind it), the first frame at 0, the floor showing 0.979 to 1.000
+of the reflection times its confidence. Rays passing behind another box's picture within 1.25 × the trace's thickness are left out
+(the CPU marches each whose screen path crosses a picture): the screen cannot tell them from hits — the thickness heuristic's known
+limit.
+
+**Mutations (R10a).** 20 written (scratchpad r10a_mutate.py, r10a_mutate2.py): the occlusion's tangent-plane skip (shader, CPU port),
+its falloff, its projected-normal weighting, its slice pattern, its radius on the screen, the blur's plane test, the shading's use of
+it, the slices' screen y in the view's constants; the trace's start, the thin-object check, the reprojection into last frame's
+picture, the edge and roughness fades, the hierarchy (never coarser), the nearest-depth pyramid (farthest kept), tracing without a last
+frame, the shading's use of the reflections; the trace's level-0 plane test (removed, see above). The first run left five: the slices'
+screen y (the CPU port reads the same constants: the test now checks them against the view's projection), where the trace starts and
+the level-0 plane test (each alone fixes the self-hits: the plane test removed), the thin-object check (no ray passed behind anything:
+the floating bar), the hierarchy (every ray short enough for 96 level-0 steps at 256 × 160: 512 × 320). After the changes 18 of 19
+caught; the one left is the hemisphere clamp of the horizons, equivalent in exact arithmetic (a horizon starts at the tangent plane and
+only rises) and kept as Jimenez's formula has it. `RendererTest.EveryDebugView…` gains the two
+debug views (each turns its effect on; references written on the RTX 5060). The sky allocation test's view turns both effects on (0
+allocations).

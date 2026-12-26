@@ -73,6 +73,8 @@ enum class DebugView : std::uint8_t
     SHADOW_PAGES,       ///< Virtual shadow maps: a color per virtual page each pixel reads (red: drawn this frame; gray: none).
     GEOMETRY_CLUSTERS,  ///< Virtualized geometry: a color per cluster (traditional meshes: a color per instance, darker).
     GEOMETRY_LEVELS,    ///< Virtualized geometry: a color per level of detail drawn, green (finest) to red (coarsest); traditional meshes gray.
+    AMBIENT_OCCLUSION,  ///< The screen-space ambient occlusion each pixel's ambient light is multiplied by, gray (white: unoccluded or none).
+    SCREEN_SPACE_REFLECTIONS, ///< The screen-space reflections' confidence (white: a hit used whole; black: none; ReflectionMethod::SCREEN_SPACE).
 };
 
 /// @brief How the shadowed light's shadows are drawn (render-design.md A28).
@@ -81,6 +83,20 @@ enum class ShadowMethod : std::uint8_t
     CASCADES, ///< Cascaded shadow maps around slices of the first view's frustum, drawn again every frame.
     VIRTUAL,  ///< Virtual shadow maps: a clipmap of 16384² virtual texels a level, in pages drawn when a view needs them, kept while
               ///< nothing moves over them (a moved instance draws again only the pages under its old and new places).
+};
+
+/// @brief How a view's ambient light is occluded (render-design.md A29).
+enum class AmbientOcclusionMethod : std::uint8_t
+{
+    NONE,         ///< The materials' occlusion maps alone.
+    SCREEN_SPACE, ///< Ground-truth ambient occlusion from the view's depth and normals (Jimenez et al. 2016), times the materials'.
+};
+
+/// @brief Where a view's specular reflections of its surroundings come from (render-design.md A29).
+enum class ReflectionMethod : std::uint8_t
+{
+    ENVIRONMENT,  ///< The reflection probes and the sky (or the ambient light) alone.
+    SCREEN_SPACE, ///< Last frame's picture where a ray traced across the screen meets it, faded into the environment's elsewhere.
 };
 
 /// @brief The index of a virtual shadow map counter (VirtualShadowCounter order) in its counters.
@@ -707,6 +723,43 @@ inline constexpr std::uint32_t RENDERER_CONTACT_SHADOW_STEPS = 16;
 /// @brief Depth of the surfaces a contact shadow's ray may pass behind before it counts as blocked (times the step length).
 inline constexpr float RENDERER_CONTACT_SHADOW_THICKNESS = 4.0F;
 
+/// @brief Slices of the hemisphere ground-truth ambient occlusion integrates per pixel (each turned by the pixel's place in a 4 × 4
+///        pattern, which the blur's 4 × 4 mean then covers).
+inline constexpr std::uint32_t RENDERER_AO_SLICES = 4;
+
+/// @brief Positions on each side of an ambient occlusion slice where its horizon is searched (spread quadratically over the radius).
+inline constexpr std::uint32_t RENDERER_AO_STEPS = 8;
+
+/// @brief Default radius (meters) within which ambient occlusion looks for occluders.
+inline constexpr float DEFAULT_AMBIENT_OCCLUSION_RADIUS = 1.0F;
+
+/// @brief Iterations of a screen-space reflection's hierarchical trace.
+inline constexpr std::uint32_t RENDERER_SSR_ITERATIONS = 96;
+
+/// @brief Perceptual roughness from which screen-space reflections fade out.
+inline constexpr float RENDERER_SSR_ROUGHNESS_START = 0.25F;
+
+/// @brief Perceptual roughness at which screen-space reflections are gone (the environment's alone).
+inline constexpr float RENDERER_SSR_ROUGHNESS_END = 0.5F;
+
+/// @brief Meters a screen-space reflection's ray may pass behind a surface and still hit it (plus RENDERER_SSR_THICKNESS_SLOPE of
+///        the surface's distance): behind more, it passed behind a thin object.
+inline constexpr float RENDERER_SSR_THICKNESS = 0.25F;
+
+/// @brief Share of a surface's distance a screen-space reflection's ray may pass behind it besides RENDERER_SSR_THICKNESS.
+inline constexpr float RENDERER_SSR_THICKNESS_SLOPE = 0.05F;
+
+/// @brief Share of the screen near its edges over which screen-space reflections fade out.
+inline constexpr float RENDERER_SSR_EDGE_FADE = 0.05F;
+
+/// @brief Meters a screen-space reflection's ray is projected over (it stops at the screen's edges first).
+inline constexpr float RENDERER_SSR_MAXIMUM_DISTANCE = 1000.0F;
+
+/// @brief Sine of the elevation above a pixel's tangent plane below which ambient occlusion takes a sample to lie in that plane:
+///        such a point occludes nothing of the pixel's hemisphere. A sample read at a neighboring pixel's center lies beside the
+///        slice it stands for, which raises the horizon a coplanar neighbor makes; this keeps a flat surface unoccluded.
+inline constexpr float RENDERER_TANGENT_PLANE_TOLERANCE = 0.02F;
+
 /// @brief Slope-scaled depth bias of the shadow maps' casters, in the depth's largest slope across a texel (pushed away from the
 /// light: a surface lit at a grazing angle compares its own texels' depth across the filter without shadowing itself).
 inline constexpr float RENDERER_SHADOW_SLOPE_BIAS = 2.0F;
@@ -887,6 +940,8 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::SHADOW_PAGES, "SHADOW_PAGES"},
         EnumeratorName{renderer::DebugView::GEOMETRY_CLUSTERS, "GEOMETRY_CLUSTERS"},
         EnumeratorName{renderer::DebugView::GEOMETRY_LEVELS, "GEOMETRY_LEVELS"},
+        EnumeratorName{renderer::DebugView::AMBIENT_OCCLUSION, "AMBIENT_OCCLUSION"},
+        EnumeratorName{renderer::DebugView::SCREEN_SPACE_REFLECTIONS, "SCREEN_SPACE_REFLECTIONS"},
     };
 };
 
@@ -897,6 +952,26 @@ struct EnumerationTraits<renderer::ShadowMethod>
     static constexpr std::array NAMES{
         EnumeratorName{renderer::ShadowMethod::CASCADES, "CASCADES"},
         EnumeratorName{renderer::ShadowMethod::VIRTUAL, "VIRTUAL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::AmbientOcclusionMethod>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::AmbientOcclusionMethod::NONE, "NONE"},
+        EnumeratorName{renderer::AmbientOcclusionMethod::SCREEN_SPACE, "SCREEN_SPACE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ReflectionMethod>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ReflectionMethod::ENVIRONMENT, "ENVIRONMENT"},
+        EnumeratorName{renderer::ReflectionMethod::SCREEN_SPACE, "SCREEN_SPACE"},
     };
 };
 
@@ -1051,5 +1126,7 @@ static_assert(verify<renderer::TextureCoordinates>(), "EnumerationTraits<Texture
 static_assert(verify<renderer::TextureSlot>(), "EnumerationTraits<TextureSlot>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::GeometryTarget>(), "EnumerationTraits<GeometryTarget>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::AmbientOcclusionMethod>(), "EnumerationTraits<AmbientOcclusionMethod>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::ReflectionMethod>(), "EnumerationTraits<ReflectionMethod>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification
