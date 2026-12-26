@@ -167,8 +167,8 @@ struct GpuView
     float near_plane = 0.0F;                          ///< Distance of the near plane.
     std::array<float, 3> camera_forward{};            ///< The unit direction the camera looks along.
     float cluster_scale = 0.0F;                       ///< Slices per unit of log(distance): slice = log(depth / cluster_near) × it.
-    std::uint32_t width = 0;                          ///< Width of the view's images.
-    std::uint32_t height = 0;                         ///< Height of the view's images.
+    std::uint32_t width = 0;                          ///< Width of the view's render extent (its images' corner the passes work in).
+    std::uint32_t height = 0;                         ///< Height of the view's render extent.
     std::uint32_t hierarchical_depth_levels = 0;      ///< Levels of the hierarchical depth.
     std::uint32_t debug_view = 0;                     ///< DebugView.
     std::array<float, 3> ambient{};                   ///< Uniform ambient radiance (linear; until R6's sky).
@@ -191,7 +191,9 @@ struct GpuView
     std::array<float, 3> camera_right{};              ///< The camera's unit right axis (the screen's +x).
     float ambient_occlusion_radius = 0.0F;            ///< Meters within which ambient occlusion looks for occluders.
     std::array<float, 3> camera_down{};               ///< The camera's unit downward axis (the screen's +y).
-    std::array<std::uint32_t, 14> reserved{};         ///< Unused (0).
+    float jitter_x = 0.0F;                            ///< This frame's jitter (render pixels): pixel centers sample the unjittered place
+    float jitter_y = 0.0F;                            ///< (pixel + 0.5) − jitter (temporal anti-aliasing; else 0).
+    std::array<std::uint32_t, 12> reserved{};         ///< Unused (0).
 };
 
 /// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
@@ -463,8 +465,8 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "near_plane", .type = GpuFieldType::FLOAT, .offset = 300, .description = "near plane distance"},
     GpuRecordField{.name = "camera_forward", .type = GpuFieldType::FLOAT_3, .offset = 304, .description = "unit viewing direction"},
     GpuRecordField{.name = "cluster_scale", .type = GpuFieldType::FLOAT, .offset = 316, .description = "slices per unit of log(depth)"},
-    GpuRecordField{.name = "width", .offset = 320, .description = "image width"},
-    GpuRecordField{.name = "height", .offset = 324, .description = "image height"},
+    GpuRecordField{.name = "width", .offset = 320, .description = "render extent's width (the images' corner the passes work in)"},
+    GpuRecordField{.name = "height", .offset = 324, .description = "render extent's height"},
     GpuRecordField{.name = "hierarchical_depth_levels", .offset = 328, .description = "levels of the hierarchical depth"},
     GpuRecordField{.name = "debug_view", .offset = 332, .description = "DebugView"},
     GpuRecordField{.name = "ambient", .type = GpuFieldType::FLOAT_3, .offset = 336, .description = "uniform ambient radiance"},
@@ -488,6 +490,8 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "camera_right", .type = GpuFieldType::FLOAT_3, .offset = 428, .description = "the camera's right axis (screen +x)"},
     GpuRecordField{.name = "ambient_occlusion_radius", .type = GpuFieldType::FLOAT, .offset = 440, .description = "ambient occlusion's radius (m)"},
     GpuRecordField{.name = "camera_down", .type = GpuFieldType::FLOAT_3, .offset = 444, .description = "the camera's downward axis (screen +y)"},
+    GpuRecordField{.name = "jitter_x", .type = GpuFieldType::FLOAT, .offset = 456, .description = "this frame's jitter in render pixels (x)"},
+    GpuRecordField{.name = "jitter_y", .type = GpuFieldType::FLOAT, .offset = 460, .description = "this frame's jitter in render pixels (y)"},
 };
 
 inline constexpr std::array ATMOSPHERE_FIELDS{
@@ -742,7 +746,8 @@ static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offseto
                                        MemberOffset{"runtime_virtual_texture_table", offsetof(GpuView, runtime_virtual_texture_table)},
                                        MemberOffset{"camera_right", offsetof(GpuView, camera_right)},
                                        MemberOffset{"ambient_occlusion_radius", offsetof(GpuView, ambient_occlusion_radius)},
-                                       MemberOffset{"camera_down", offsetof(GpuView, camera_down)}}));
+                                       MemberOffset{"camera_down", offsetof(GpuView, camera_down)},
+                                       MemberOffset{"jitter_x", offsetof(GpuView, jitter_x)}, MemberOffset{"jitter_y", offsetof(GpuView, jitter_y)}}));
 static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offsetof(GpuAtmosphere, bottom_radius)},
                                              MemberOffset{"top_radius", offsetof(GpuAtmosphere, top_radius)},
                                              MemberOffset{"rayleigh_scale_height", offsetof(GpuAtmosphere, rayleigh_scale_height)},

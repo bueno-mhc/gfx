@@ -29,6 +29,8 @@ layout(push_constant) uniform Push
     uint history_valid;
     uint sampler_index; // linear, clamped
     uint target;    // storage rgba16f
+    uint history_width;  // last frame's render extent: the part of `history` it wrote
+    uint history_height;
 } push;
 
 uint view_uint(uint word)
@@ -53,9 +55,11 @@ float nearest_depth(uint level, ivec2 cell)
     return texelFetch(gfx_sampled_images[nonuniformEXT(push.nearest)], cell, int(level)).r;
 }
 
+// Level `level`'s texels within the render extent (the image may be larger: render-design.md A13).
 ivec2 level_size(uint level)
 {
-    return textureSize(gfx_sampled_images[nonuniformEXT(push.nearest)], int(level));
+    const uvec2 size = uvec2(view_uint(GFX_RENDERER_VIEW_WIDTH_WORD), view_uint(GFX_RENDERER_VIEW_HEIGHT_WORD));
+    return ivec2(max(size >> level, uvec2(1u)));
 }
 
 // The ray's parameter where it leaves `cell` of a level `size` texels across, going along `direction` (uv) from `origin` (uv).
@@ -191,9 +195,13 @@ void main()
                     {
                         const vec2 edge = min(previous_uv, 1.0 - previous_uv);
                         const float edge_fade = clamp(min(edge.x, edge.y) / RENDERER_SSR_EDGE_FADE, 0.0, 1.0);
+                        // Within last frame's render extent (half a texel in: the bilinear tap never reads beyond it).
+                        const vec2 history_size = vec2(push.history_width, push.history_height);
+                        const vec2 history_texel = clamp(previous_uv * history_size, vec2(0.5), history_size - 0.5);
+                        const vec2 history_image = vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.history)], 0));
                         const vec3 radiance = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.history)],
                                                                    gfx_samplers[nonuniformEXT(push.sampler_index)]),
-                                                         previous_uv, 0.0).rgb;
+                                                         history_texel / history_image, 0.0).rgb;
                         result = vec4(radiance, roughness_fade * edge_fade);
                     }
                 }

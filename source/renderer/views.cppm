@@ -62,6 +62,14 @@ struct ViewDescription
     float ambient_occlusion_radius = DEFAULT_AMBIENT_OCCLUSION_RADIUS;       ///< Meters within which ambient occlusion looks for occluders.
     ReflectionMethod reflections = ReflectionMethod::ENVIRONMENT;            ///< Where specular reflections come from.
     ShadowSource shadows = ShadowSource::MAPS;                               ///< Where the shadowed light's shadows come from.
+    AntiAliasingMethod anti_aliasing = AntiAliasingMethod::NONE;             ///< How edges are anti-aliased and the render extent brought
+                                                                             ///< to the extent.
+    float render_scale = 1.0F;                                               ///< Dynamic resolution, in (0, 1]: the view renders at
+                                                                             ///< max(1, round(extent × render_scale)) (render_extent())
+                                                                             ///< in its images' corner, its output at its extent (upscaled
+                                                                             ///< by temporal anti-aliasing, else bilinearly). It may
+                                                                             ///< change every frame: the images keep the view's extent,
+                                                                             ///< so nothing compiles or is allocated.
     bool path_tracing = false;                                               ///< The reference path tracer draws the view (render-design.md
                                                                              ///< R10d; with a tracer): its color is the mean of a path a
                                                                              ///< pixel a frame since the camera, the scene or the sky last
@@ -142,7 +150,9 @@ public:
     virtual void finish_frame(render_graph::RenderGraph& graph) = 0;
 };
 
-/// @brief What a view's passes produced this frame, on the frame's graph.
+/// @brief What a view's passes produced this frame, on the frame's graph. Every screen image has the view's extent; below a render scale
+///        of 1, those made at the render extent (all but output and temporal) hold the frame in their corner of render_extent texels
+///        and leave the rest as it was (render-design.md A13: a render scale changes no image, no plan and no allocation).
 struct ViewOutputs
 {
     render_graph::GraphTexture output{};             ///< Display-referred color, RENDERER_OUTPUT_FORMAT (sRGB-encoded values).
@@ -179,6 +189,11 @@ struct ViewOutputs
     render_graph::GraphTexture probe_distance{};     ///< Their distance atlas (mean distance, mean squared distance).
     render_graph::GraphTexture path_accumulation{};  ///< The path tracer's sums (radiance, samples), R32G32B32A32_SFLOAT (invalid: no path tracing).
     std::uint32_t path_samples = 0;                  ///< Paths a pixel the color averages (0: no path tracing).
+    render_graph::GraphTexture motion{};             ///< Motion vectors (render pixels: this frame's unjittered place minus last frame's),
+                                                     ///< RENDERER_MOTION_FORMAT, the render extent.
+    render_graph::GraphTexture temporal{};           ///< Temporal anti-aliasing's output (the view's extent), RENDERER_TEMPORAL_FORMAT
+                                                     ///< (invalid without it).
+    Extent render_extent{};                          ///< The extent the view rendered at (the G-buffer's, the color's).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).
@@ -204,6 +219,48 @@ struct ViewCounters
     std::uint32_t geometry_triangles = 0;        ///< Triangles of the clusters drawn.
     std::uint32_t geometry_software = 0;         ///< Of the clusters drawn, those the software rasterizer drew.
 };
+
+/// @brief The radical inverse of @p index in base @p base (the Halton sequence's @p index-th element, in [0, 1)).
+[[nodiscard]] constexpr auto halton(std::uint32_t index,
+                                    std::uint32_t base) noexcept -> double
+{
+    double result = 0.0;
+    double fraction = 1.0;
+    while (index > 0)
+    {
+        fraction /= base;
+        result += fraction * (index % base);
+        index /= base;
+    }
+    return result;
+}
+
+/// @brief The jitter phases a view at render scale @p render_scale cycles through: RENDERER_JITTER_PHASES / scale², rounded, at most
+///        RENDERER_MAXIMUM_JITTER_PHASES.
+[[nodiscard]] constexpr auto jitter_phases(float render_scale) noexcept -> std::uint32_t
+{
+    const double phases = static_cast<double>(RENDERER_JITTER_PHASES) / (static_cast<double>(render_scale) * render_scale);
+    return phases >= RENDERER_MAXIMUM_JITTER_PHASES ? RENDERER_MAXIMUM_JITTER_PHASES : std::max<std::uint32_t>(static_cast<std::uint32_t>(phases + 0.5), 1);
+}
+
+/// @brief Frame @p frame's jitter (render pixels, each in (−0.5, 0.5)) of a temporally anti-aliased view at render scale
+///        @p render_scale: Halton (2, 3) from index 1, cycling through jitter_phases() phases. Its pixel centers sample the unjittered
+///        place (pixel + 0.5) − jitter.
+[[nodiscard]] constexpr auto temporal_jitter(std::uint64_t frame,
+                                             float render_scale) noexcept -> std::array<float, 2>
+{
+    const auto index = static_cast<std::uint32_t>(frame % jitter_phases(render_scale)) + 1;
+    return {static_cast<float>(halton(index, 2) - 0.5), static_cast<float>(halton(index, 3) - 0.5)};
+}
+
+/// @brief The extent a view of extent @p extent renders at with render scale @p render_scale: each side rounded, at least 1.
+[[nodiscard]] constexpr auto render_extent(Extent extent,
+                                           float render_scale) noexcept -> Extent
+{
+    const auto scaled = [render_scale](std::uint32_t side)
+    { return std::max<std::uint32_t>(static_cast<std::uint32_t>(static_cast<double>(side) * render_scale + 0.5), 1); };
+    return {.width = scaled(extent.width), .height = scaled(extent.height), .depth = 1};
+}
 
 /// @brief The exposure that maps a scene metered at @p ev100 (exposure value at ISO 100) to the output (Lagarde: 1 / (1.2 × 2^EV)).
 [[nodiscard]] inline auto

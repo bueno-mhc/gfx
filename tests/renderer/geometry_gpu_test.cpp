@@ -600,6 +600,7 @@ protected:
     struct Drawn
     {
         std::array<std::vector<std::byte>, VIEWS.size()> outputs{};
+        std::array<std::vector<std::uint32_t>, VIEWS.size()> visibility{};
         ViewCounters counters{};
         RendererStatistics statistics{};
     };
@@ -624,10 +625,20 @@ protected:
     }
 
     /// The scene drawn by a renderer of @p description until every page its views want is resident (a few frames in a row); with
-    /// @p path, the camera first walks it, a frame a point, settled at its first.
+    /// @p path, the camera first walks it, a frame a point, settled at its first. The views have @p extent (the aspect ratio of
+    /// EXTENT) and @p render_scale.
     auto draw_settled(const RendererDescription& description,
-                      std::span<const Vector3> path = {}) -> Drawn
+                      std::span<const Vector3> path = {},
+                      Extent extent = EXTENT,
+                      float render_scale = 1.0F) -> Drawn
     {
+        const auto view_of = [&](Vector3 eye, Vector3 target, DebugView debug_view)
+        {
+            ViewDescription view = camera_view(eye, target, CullingMode::FRUSTUM_AND_OCCLUSION, debug_view);
+            view.extent = extent;
+            view.render_scale = render_scale;
+            return view;
+        };
         Renderer renderer{*m_device, description};
         renderer.set_virtual_geometry_source(m_source.get());
         TestScene scene{};
@@ -659,11 +670,11 @@ protected:
         std::vector<std::pair<ViewHandle, ViewReader*>> reads;
         for (const DebugView debug_view : VIEWS)
         {
-            views.push_back(renderer.add_view(camera_view(path.empty() ? eye : path.front(), target, CullingMode::FRUSTUM_AND_OCCLUSION, debug_view)));
-            readers.push_back(std::make_unique<ViewReader>(*m_device, EXTENT, 256));
+            views.push_back(renderer.add_view(view_of(path.empty() ? eye : path.front(), target, debug_view)));
+            readers.push_back(std::make_unique<ViewReader>(*m_device, extent, 256));
             reads.emplace_back(views.back(), readers.back().get());
         }
-        RenderGraph graph{*m_device, {.frames_in_flight = 2, .reference_extent = EXTENT, .debug_name = "test graph"}};
+        RenderGraph graph{*m_device, {.frames_in_flight = 2, .reference_extent = extent, .debug_name = "test graph"}};
         std::uint64_t ran = 0;
         const auto settle = [&]
         {
@@ -683,20 +694,22 @@ protected:
             {
                 for (std::size_t view = 0; view < VIEWS.size(); ++view)
                 {
-                    renderer.update_view(views[view], camera_view(point, target, CullingMode::FRUSTUM_AND_OCCLUSION, VIEWS[view]));
+                    renderer.update_view(views[view], view_of(point, target, VIEWS[view]));
                 }
                 ran = frame(graph, renderer, reads);
             }
             for (std::size_t view = 0; view < VIEWS.size(); ++view)
             {
-                renderer.update_view(views[view], camera_view(eye, target, CullingMode::FRUSTUM_AND_OCCLUSION, VIEWS[view]));
+                renderer.update_view(views[view], view_of(eye, target, VIEWS[view]));
             }
         }
         settle();
         Drawn drawn{.statistics = renderer.statistics()};
         for (std::size_t view = 0; view < VIEWS.size(); ++view)
         {
-            drawn.outputs[view] = readers[view]->read(ran).output;
+            ViewReadback readback = readers[view]->read(ran);
+            drawn.outputs[view] = std::move(readback.output);
+            drawn.visibility[view] = std::move(readback.visibility);
         }
         drawn.counters = renderer.counters(views[0], ran).value_or(ViewCounters{});
         return drawn;
@@ -880,6 +893,43 @@ TEST_P(GeometryRendererTest, EdgesThroughPixelCentersFollowTheHardwaresFillRule)
             EXPECT_EQ(triangle_differs, 0U);
             EXPECT_EQ(differing_pixels(hardware.views[view].output, software.views[view].output, 0), 0U) << "the clusters' colors";
         }
+    }
+}
+
+TEST_P(RasterizationTest, AtARenderScaleTheCornerHoldsWhatASmallerViewDraws)
+{
+    // Dynamic resolution (render-design.md R11a): views of 240 × 135 at render scale 0.6 render the pixel grid views of 144 × 81 render
+    // (the same projection): with the software rasterizer drawing the small clusters (its buffer sized for the view's extent and laid
+    // out by the render extent, its merge confined to the render extent) and the clusters' levels chosen in render pixels, the
+    // visibility of the corner is the smaller views' to the bit.
+    constexpr Extent SMALL{.width = 144, .height = 81, .depth = 1};
+    RendererDescription software = description();
+    software.software_rasterization_pixels = 64;
+    software.wide_software_rasterization = false;
+    const Drawn scaled = draw_settled(software, {}, EXTENT, 0.6F);
+    const Drawn small = draw_settled(software, {}, SMALL, 1.0F);
+    EXPECT_GT(scaled.counters.geometry_software, 0U);
+    EXPECT_EQ(scaled.counters.geometry_software, small.counters.geometry_software);
+    for (std::size_t view = 0; view < VIEWS.size(); ++view)
+    {
+        std::uint32_t differing = 0;
+        std::uint32_t covered = 0;
+        for (std::uint32_t y = 0; y < SMALL.height; ++y)
+        {
+            for (std::uint32_t x = 0; x < SMALL.width; ++x)
+            {
+                const std::size_t corner = (std::size_t{y} * EXTENT.width + x) * 2;
+                const std::size_t whole = (std::size_t{y} * SMALL.width + x) * 2;
+                differing += scaled.visibility[view][corner] != small.visibility[view][whole] ||
+                                     scaled.visibility[view][corner + 1] != small.visibility[view][whole + 1]
+                                 ? 1U
+                                 : 0U;
+                covered += small.visibility[view][whole] != 0 ? 1U : 0U;
+            }
+        }
+        std::println("{}: {} of the corner's pixels differ ({} covered)", to_string(VIEWS[view]), differing, covered);
+        EXPECT_EQ(differing, 0U) << to_string(VIEWS[view]);
+        EXPECT_GT(covered, SMALL.width * SMALL.height / 4);
     }
 }
 

@@ -237,6 +237,8 @@ struct ReflectionPush
     std::uint32_t history_valid{0};
     std::uint32_t sampler_index{0};
     std::uint32_t target{0};
+    std::uint32_t history_width{0};  // last frame's render extent: the part of `history` it wrote
+    std::uint32_t history_height{0};
 };
 
 struct VirtualMarkPush
@@ -548,6 +550,7 @@ struct ResolvePush
     std::uint32_t candidates{0};
     std::uint32_t feedback{NO_TEXTURE};
     std::uint32_t runtime_feedback{NO_TEXTURE};
+    std::uint32_t motion{0};
 };
 
 struct OutputPush
@@ -558,7 +561,30 @@ struct OutputPush
     std::uint32_t height{0};
     float exposure{1.0F};
     std::uint32_t tonemap{0};
+    std::uint32_t color_width{0};  // the color's extent (the render extent, or the extent after temporal upscaling)
+    std::uint32_t color_height{0};
+    std::uint32_t linear_sampler{0};
+    std::uint32_t bilinear{0};     // a smaller color: 0 nearest (debug views), 1 bilinear
 };
+
+// renderer_temporal.comp's push constants.
+struct TemporalPush
+{
+    std::uint32_t color{0};
+    std::uint32_t depth{0};
+    std::uint32_t motion{0};
+    std::uint32_t history{0};
+    std::uint32_t output_image{0};
+    std::uint32_t linear_sampler{0};
+    std::uint32_t render_width{0};
+    std::uint32_t render_height{0};
+    std::uint32_t output_width{0};
+    std::uint32_t output_height{0};
+    float jitter_x{0.0F};
+    float jitter_y{0.0F};
+    std::uint32_t history_valid{0};
+};
+static_assert(sizeof(TemporalPush) <= 128, "push constants are at most 128 bytes");
 
 constexpr std::uint32_t CULL_SINGLE = 0;
 constexpr std::uint32_t CULL_FIRST_PHASE = 1;
@@ -656,6 +682,7 @@ struct ViewGeometry
     GraphTexture base_color{};
     GraphTexture emissive{};
     GraphTexture specular{};
+    GraphTexture motion{};         // motion vectors (render pixels: this frame's unjittered place minus last frame's)
     GraphTexture color{};
     GraphTexture previous_color{}; // last frame's shaded color (screen-space reflections with a history; else invalid)
     GraphTexture sky_view{};
@@ -704,6 +731,8 @@ enum class ViewName : std::uint8_t
     TRACED_SHADOWS_BLUR,
     PATH,
     PATH_HISTORY,
+    TEMPORAL,
+    TEMPORAL_HISTORY,
     COUNT,
 };
 
@@ -721,6 +750,8 @@ struct Renderer::State : private HandleIssuer
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> pyramid_names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> nearest_names{};
         bool has_previous{false};
+        Extent render_extent{.width = 1, .height = 1, .depth = 1};          // this frame's (the extent × the render scale)
+        Extent previous_render_extent{.width = 0, .height = 0, .depth = 1}; // last frame's (0: none)
         WorldPoint previous_camera{};
         Quaternion previous_orientation{};
         camera::CameraProjection previous_projection{camera::PerspectiveProjection{}};
@@ -752,6 +783,7 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> depth_pyramid{};
     std::unique_ptr<ComputePipeline> resolve{};
     std::unique_ptr<ComputePipeline> output{};
+    std::unique_ptr<ComputePipeline> temporal{};
     std::unique_ptr<ComputePipeline> lights_cull{};
     std::unique_ptr<ComputePipeline> dfg{};
     std::array<std::unique_ptr<ComputePipeline>, RENDERER_SHADING_MODELS> shade{};
@@ -1247,7 +1279,7 @@ struct Renderer::State : private HandleIssuer
             "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
             "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur", "path tracing",
-            "path accumulation"};
+            "path accumulation", "temporal anti-aliasing", "temporal history"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1264,6 +1296,8 @@ struct Renderer::State : private HandleIssuer
             std::format("gfx::renderer view {} ({}) depth pyramid", static_cast<std::size_t>(&slot - views.data()), slot.name);
         slot.names[std::to_underlying(ViewName::COLOR_HISTORY)] =
             std::format("gfx::renderer view {} ({}) color", static_cast<std::size_t>(&slot - views.data()), slot.name);
+        slot.names[std::to_underlying(ViewName::TEMPORAL_HISTORY)] =
+            std::format("gfx::renderer view {} ({}) temporal", static_cast<std::size_t>(&slot - views.data()), slot.name);
     }
 
     static auto check_view(const ViewDescription& description,
@@ -1273,6 +1307,12 @@ struct Renderer::State : private HandleIssuer
         {
             throw_invalid_usage(RendererSubsystem::VIEWS, operation, std::format("view '{}' has a zero extent", description.debug_name),
                                 "give the view a width and a height of at least 1");
+        }
+        if (!(std::isfinite(description.render_scale) && description.render_scale > 0.0F && description.render_scale <= 1.0F))
+        {
+            throw_invalid_usage(RendererSubsystem::VIEWS, operation,
+                                std::format("view '{}' asks for a render scale of {}", description.debug_name, description.render_scale),
+                                "give render_scale a number in (0, 1]: the view renders at its extent times it");
         }
         if (hierarchical_depth_levels(description.extent.width, description.extent.height) > MAXIMUM_HIERARCHICAL_DEPTH_LEVELS)
         {
@@ -1313,7 +1353,17 @@ struct Renderer::State : private HandleIssuer
         const ViewDescription& view = slot.description;
         const WorldPoint world = camera_world(view);
         const camera::CameraDescription current = relative_camera(world, view.camera.orientation, view.camera.projection);
-        const Matrix4 view_projection = camera::view_projection_matrix(current);
+        const Extent extent = slot.render_extent;
+        // Temporal anti-aliasing shifts the samples: clip x, y + jitter × 2 / extent × w moves every point by the jitter (in render pixels),
+        // so a pixel center samples the unjittered place (pixel + 0.5) − jitter. Path-traced, capture and shadow views do not jitter.
+        const bool jitters = view.anti_aliasing == AntiAliasingMethod::TEMPORAL && !view.path_tracing && !slot.capture && !slot.shadow;
+        const std::array<float, 2> jitter = jitters ? temporal_jitter(frame, view.render_scale) : std::array<float, 2>{0.0F, 0.0F};
+        Matrix4 jitter_matrix{};
+        jitter_matrix.columns[3] = Vector4{.x = 2.0F * jitter[0] / static_cast<float>(extent.width),
+                                           .y = 2.0F * jitter[1] / static_cast<float>(extent.height),
+                                           .z = 0.0F,
+                                           .w = 1.0F};
+        const Matrix4 view_projection = jitter_matrix * camera::view_projection_matrix(current);
         const camera::CameraDescription previous = slot.has_previous
                                                        ? relative_camera(slot.previous_camera, slot.previous_orientation, slot.previous_projection)
                                                        : current;
@@ -1346,9 +1396,11 @@ struct Renderer::State : private HandleIssuer
         constants.cluster_near = cluster_near;
         constants.cluster_far = cluster_far;
         constants.cluster_scale = static_cast<float>(RENDERER_CLUSTER_SLICES / std::log(static_cast<double>(cluster_far) / cluster_near));
-        constants.width = view.extent.width;
-        constants.height = view.extent.height;
-        constants.hierarchical_depth_levels = hierarchical_depth_levels(view.extent.width, view.extent.height);
+        constants.width = extent.width;
+        constants.height = extent.height;
+        constants.jitter_x = jitter[0];
+        constants.jitter_y = jitter[1];
+        constants.hierarchical_depth_levels = hierarchical_depth_levels(extent.width, extent.height);
         constants.debug_view = std::to_underlying(view.debug_view);
         constants.ambient = {view.ambient.x, view.ambient.y, view.ambient.z};
         constants.background = {view.background.x, view.background.y, view.background.z};
@@ -1358,8 +1410,8 @@ struct Renderer::State : private HandleIssuer
         constants.culling = std::to_underlying(view.culling);
         constants.instance_slots = instance_slots;
         constants.light_slots = light_slots;
-        constants.tile_columns = (view.extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
-        constants.tile_rows = (view.extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
+        constants.tile_columns = (extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
+        constants.tile_rows = (extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP;
         if (scene.sky().enabled)
         {
             constants.flags |= GPU_VIEW_SKY;
@@ -2103,9 +2155,11 @@ struct Renderer::State : private HandleIssuer
             std::optional<GeometryDraws> geometry{};
             std::uint32_t counter{0};
             std::uint32_t view_word{0};
+            Extent area{};
         };
-        const Extent extent = slot.description.extent;
-        const TextureSize size = TextureSize::absolute(extent.width, extent.height);
+        // Images at the view's extent (render-design.md A13: a render scale changes no image); rasterized within the render extent.
+        const Extent extent = slot.render_extent;
+        const TextureSize size = TextureSize::absolute(slot.description.extent.width, slot.description.extent.height);
         const std::string_view name = slot.names[std::to_underlying(keep ? ViewName::VISIBILITY_SECOND : ViewName::VISIBILITY)];
         const auto view_word = static_cast<std::uint32_t>(static_cast<std::size_t>(&slot - views.data()) * RENDERER_VIEW_WORDS);
         const Visibility& made = graph.add_raster_pass<Visibility>(
@@ -2115,6 +2169,7 @@ struct Renderer::State : private HandleIssuer
                 data.inputs = inputs;
                 data.counter = first_counter;
                 data.view_word = view_word;
+                data.area = extent;
                 data.draws = draws;
                 data.counters = counters;
                 pass.read(draws, ResourceState::INDIRECT_ARGUMENT);
@@ -2154,6 +2209,7 @@ struct Renderer::State : private HandleIssuer
             },
             [this](const Visibility& data, PassContext& context, RenderingCommands& commands)
             {
+                set_render_area(commands, data.area);
                 if (instance_slots == 0)
                 {
                     return;
@@ -2277,8 +2333,8 @@ struct Renderer::State : private HandleIssuer
             .view_word = view_word,
             .instance_slots = instance_slots,
             .capacity = capacity,
-            .view_height = view.extent.height,
-            .lod_scale = cotangent * static_cast<float>(view.extent.height) * 0.5F / std::max(view.geometry_pixel_error, 1.0e-3F),
+            .view_height = slot.render_extent.height,
+            .lod_scale = cotangent * static_cast<float>(slot.render_extent.height) * 0.5F / std::max(view.geometry_pixel_error, 1.0e-3F),
             .near_distance = std::max(slot.constants.near_plane, 1.0e-3F),
             .frame = graph.frame(),
             .name = slot.name};
@@ -2331,18 +2387,21 @@ struct Renderer::State : private HandleIssuer
         const std::uint32_t width = slot.constants.width;
         const std::uint32_t height = slot.constants.height;
 
-        // The view's raster buffer: two words a pixel of its extent, then a word a tile; made when the extent changes (in steady
-        // frames, never), cleared once, then kept zero by the merge, which clears what it reads.
-        const Extent extent = slot.description.extent;
+        // The view's raster buffer: two words a pixel, then a word a tile; made when the extent changes (in steady frames, never),
+        // cleared once, then kept zero by the merge, which clears what it reads. Sized for the view's extent, laid out by the render
+        // extent: as the buffer is zero after every frame, the layout may change from a frame to the next (a new render scale) without a
+        // new buffer or a clear.
+        const Extent extent = slot.render_extent;
         const std::uint32_t tiles_across = (extent.width + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE;
-        const std::uint32_t tile_count = tiles_across * ((extent.height + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE);
         const std::uint32_t marks = extent.width * extent.height * 2;
-        if (!slot.software_raster || slot.software_raster_extent.width != extent.width || slot.software_raster_extent.height != extent.height)
+        const Extent full = slot.description.extent;
+        const std::uint32_t full_tiles = ((full.width + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE) * ((full.height + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE);
+        if (!slot.software_raster || slot.software_raster_extent.width != full.width || slot.software_raster_extent.height != full.height)
         {
-            slot.software_raster = device.create_buffer({.size = (std::uint64_t{marks} + tile_count) * 4,
+            slot.software_raster = device.create_buffer({.size = (std::uint64_t{full.width} * full.height * 2 + full_tiles) * 4,
                                                          .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
                                                          .debug_name = "renderer: software raster"});
-            slot.software_raster_extent = extent;
+            slot.software_raster_extent = full;
             slot.software_raster_clean = false;
         }
         ImportedBuffer imported = ImportedBuffer::of(*slot.software_raster);
@@ -2364,7 +2423,7 @@ struct Renderer::State : private HandleIssuer
             [&](PassBuilder& pass, Tiles& data)
             {
                 data.clear = clear;
-                data.tiles = pass.write(pass.create_buffer({.size = (std::uint64_t{tile_count} + 4) * 4, .debug_name = "renderer: software rasterizer tiles"}),
+                data.tiles = pass.write(pass.create_buffer({.size = (std::uint64_t{full_tiles} + 4) * 4, .debug_name = "renderer: software rasterizer tiles"}),
                                         ResourceState::TRANSFER_DESTINATION);
                 data.raster = clear ? pass.write(raster, ResourceState::TRANSFER_DESTINATION) : GraphBuffer{};
             },
@@ -2442,12 +2501,14 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer tiles{};
             VisibilityTargets targets{};
             GeometryMergePush push{};
+            Extent area{};
         };
         const Merge& merged = graph.add_raster_pass<Merge>(
             slot.names[std::to_underlying(ViewName::SOFTWARE_MERGE)],
             [&](PassBuilder& pass, Merge& data)
             {
                 data.push = {.width = width, .height = height, .marks = marks, .tiles_across = tiles_across};
+                data.area = extent;
                 data.raster = pass.read_write(raster, ResourceState::SHADER_STORAGE_READ_WRITE);
                 data.tiles = tiles;
                 pass.read(tiles, ResourceState::SHADER_STORAGE_READ);
@@ -2457,6 +2518,7 @@ struct Renderer::State : private HandleIssuer
             },
             [this](const Merge& data, PassContext& context, RenderingCommands& commands)
             {
+                set_render_area(commands, data.area);
                 GeometryMergePush push = data.push;
                 push.raster = context.storage_index(data.raster).value();
                 push.tiles = context.storage_index(data.tiles).value();
@@ -2557,7 +2619,19 @@ struct Renderer::State : private HandleIssuer
         return made.geometry;
     }
 
-    /// The hierarchical depth of @p depth: level 0 a copy, each next level the minimum of the texels it covers.
+    /// Sets @p commands' viewport and scissor to @p area at the attachments' corner (a view's render extent).
+    static void set_render_area(RenderingCommands& commands,
+                                Extent area)
+    {
+        commands.set_viewport({.x = 0.0F,
+                               .y = 0.0F,
+                               .width = static_cast<float>(area.width),
+                               .height = static_cast<float>(area.height),
+                               .minimum_depth = 0.0F,
+                               .maximum_depth = 1.0F});
+        commands.set_scissor({.x = 0, .y = 0, .width = area.width, .height = area.height});
+    }
+
     /// The hierarchical depth of a view of @p extent.
     static auto pyramid_description(Extent extent) -> GraphTextureDescription
     {
@@ -2581,10 +2655,13 @@ struct Renderer::State : private HandleIssuer
             GraphTexture destination{};
             std::uint32_t level{0};
             std::uint32_t reduction{1};
+            Extent area{}; // the render extent (level 0's)
         };
-        const Extent extent = slot.description.extent;
-        const std::uint32_t levels = hierarchical_depth_levels(extent.width, extent.height);
-        GraphTextureDescription pyramid_texture = pyramid_description(extent);
+        // Every level of the image (the view's extent's), each within the render extent's (levels past the render extent's last are its
+        // 1 × 1 farthest depth again): readers read the whole image.
+        const Extent extent = slot.render_extent;
+        const std::uint32_t levels = hierarchical_depth_levels(slot.description.extent.width, slot.description.extent.height);
+        GraphTextureDescription pyramid_texture = pyramid_description(slot.description.extent);
         pyramid_texture.debug_name = nearest ? "renderer: nearest depth" : pyramid_texture.debug_name;
         GraphTexture pyramid = target.is_valid() ? target : graph.create_texture(pyramid_texture);
         const std::uint32_t reduction = nearest ? 2U : 1U;
@@ -2596,6 +2673,7 @@ struct Renderer::State : private HandleIssuer
                 {
                     data.level = level;
                     data.reduction = reduction;
+                    data.area = extent;
                     data.source = level == 0 ? depth : pyramid;
                     pass.read(data.source, ResourceState::COMPUTE_SHADER_SAMPLED_READ, level == 0 ? TextureRange::mip(0) : TextureRange::mip(level - 1));
                     data.destination = pass.write(pyramid, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, TextureRange::mip(level));
@@ -2603,12 +2681,10 @@ struct Renderer::State : private HandleIssuer
                 [this](const Level& data, PassContext& context, ComputeRecorder& recorder)
                 {
                     const std::uint32_t source_level = data.level == 0 ? 0 : data.level - 1;
-                    const Extent source = context.extent(data.source);
-                    const std::uint32_t source_width = std::max(source.width >> source_level, 1U);
-                    const std::uint32_t source_height = std::max(source.height >> source_level, 1U);
-                    const Extent destination = context.extent(data.destination);
-                    const std::uint32_t width = std::max(destination.width >> data.level, 1U);
-                    const std::uint32_t height = std::max(destination.height >> data.level, 1U);
+                    const std::uint32_t source_width = std::max(data.area.width >> source_level, 1U);
+                    const std::uint32_t source_height = std::max(data.area.height >> source_level, 1U);
+                    const std::uint32_t width = std::max(data.area.width >> data.level, 1U);
+                    const std::uint32_t height = std::max(data.area.height >> data.level, 1U);
                     recorder.bind_pipeline(depth_pyramid->handle());
                     recorder.push_constants(DepthPyramidPush{.source = context.sampled_index(data.source, TextureRange::mip(source_level)).value(),
                                                              .destination = context.storage_index(data.destination, data.level).value(),
@@ -3151,8 +3227,8 @@ struct Renderer::State : private HandleIssuer
                     data.depth = slot.geometry.depth;
                     data.normal = slot.geometry.normal;
                     data.view_word = slot.geometry.view_word;
-                    data.width = slot.description.extent.width;
-                    data.height = slot.description.extent.height;
+                    data.width = slot.render_extent.width;
+                    data.height = slot.render_extent.height;
                     pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                     pass.read(slot.geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                     pass.read(slot.geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
@@ -3491,8 +3567,9 @@ struct Renderer::State : private HandleIssuer
                                const FrameInputs& inputs)
     {
         const ViewDescription& view = slot.description;
-        const Extent extent = view.extent;
-        const TextureSize size = TextureSize::absolute(extent.width, extent.height);
+        slot.render_extent = render_extent(view.extent, view.render_scale);
+        const Extent extent = slot.render_extent;
+        const TextureSize size = TextureSize::absolute(view.extent.width, view.extent.height);
         const bool occlusion = view.culling == CullingMode::FRUSTUM_AND_OCCLUSION;
         const auto view_index = static_cast<std::size_t>(&slot - views.data());
 
@@ -3516,8 +3593,11 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer tiles{};
         };
         const std::uint32_t bit_word_count = occlusion ? bit_words() : 0U;
+        // Each list holds the render extent's tiles; the buffer the view extent's (a render scale changes no declaration).
         const std::uint32_t tile_count = slot.constants.tile_columns * slot.constants.tile_rows;
-        const std::uint64_t tile_bytes = (std::uint64_t{RENDERER_TILE_HEADER_WORDS} + std::uint64_t{RENDERER_SHADING_MODELS} * tile_count) * 4;
+        const std::uint64_t full_tiles = std::uint64_t{(view.extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP} *
+                                         ((view.extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP);
+        const std::uint64_t tile_bytes = (std::uint64_t{RENDERER_TILE_HEADER_WORDS} + std::uint64_t{RENDERER_SHADING_MODELS} * full_tiles) * 4;
         const Prepare& prepared = graph.add_compute_pass<Prepare>(
             slot.names[std::to_underlying(ViewName::PREPARE)],
             [&](PassBuilder& pass, Prepare& data)
@@ -3664,10 +3744,12 @@ struct Renderer::State : private HandleIssuer
         {
             if (occlusion)
             {
-                pyramid_history = graph.history_texture(slot.names[std::to_underlying(ViewName::PYRAMID_HISTORY)], pyramid_description(extent));
+                pyramid_history = graph.history_texture(slot.names[std::to_underlying(ViewName::PYRAMID_HISTORY)], pyramid_description(view.extent));
             }
             geometry = declare_geometry_selection(graph, slot, inputs, lit.counters);
-            const bool previous_pyramid = pyramid_history.previous_valid && (slot.constants.flags & GPU_VIEW_HISTORY_VALID) != 0;
+            // Last frame's pyramid is laid out by last frame's render extent: used only when it is this frame's.
+            const bool previous_pyramid = pyramid_history.previous_valid && (slot.constants.flags & GPU_VIEW_HISTORY_VALID) != 0 &&
+                                          slot.previous_render_extent.width == extent.width && slot.previous_render_extent.height == extent.height;
             geometry = geometry_cull_pass(graph, slot, inputs, GEOMETRY_CULL_FIRST, geometry, previous_pyramid ? pyramid_history.previous : GraphTexture{});
             first_counters = geometry.counters;
         }
@@ -3723,6 +3805,7 @@ struct Renderer::State : private HandleIssuer
             GraphTexture base_color{};
             GraphTexture emissive{};
             GraphTexture specular{};
+            GraphTexture motion{};
             GraphBuffer candidates{};
             GraphBuffer feedback{};
             GraphBuffer runtime_feedback{};
@@ -3801,6 +3884,7 @@ struct Renderer::State : private HandleIssuer
                 data.base_color = target(RENDERER_BASE_COLOR_FORMAT, "renderer: base color");
                 data.emissive = target(RENDERER_EMISSIVE_FORMAT, "renderer: emissive");
                 data.specular = target(RENDERER_SPECULAR_FORMAT, "renderer: specular");
+                data.motion = target(RENDERER_MOTION_FORMAT, "renderer: motion");
             },
             [this](const Resolve& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -3827,7 +3911,8 @@ struct Renderer::State : private HandleIssuer
                                                     .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
                                                     .feedback = data.feedback.is_valid() ? context.storage_index(data.feedback).value() : NO_TEXTURE,
                                                     .runtime_feedback = data.runtime_feedback.is_valid() ? context.storage_index(data.runtime_feedback).value()
-                                                                                                         : NO_TEXTURE});
+                                                                                                         : NO_TEXTURE,
+                                                    .motion = context.storage_index(data.motion).value()});
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
             });
         if (writes_feedback)
@@ -3848,6 +3933,7 @@ struct Renderer::State : private HandleIssuer
                                      .base_color = resolved.base_color,
                                      .emissive = resolved.emissive,
                                      .specular = resolved.specular,
+                                     .motion = resolved.motion,
                                      .color = resolved.color,
                                      .previous_color = screen_reflections && color_history.previous_valid ? color_history.previous : GraphTexture{},
                                      .sky_view = sky_view,
@@ -3908,7 +3994,7 @@ struct Renderer::State : private HandleIssuer
             std::uint32_t mode{0};
         };
         const ViewGeometry& geometry = slot.geometry;
-        const Extent extent = slot.description.extent;
+        const Extent extent = slot.render_extent;
         const Traced& traced = graph.add_compute_pass<Traced>(
             slot.names[std::to_underlying(name)],
             [&](PassBuilder& pass, Traced& data)
@@ -3950,7 +4036,9 @@ struct Renderer::State : private HandleIssuer
                         pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                     }
                 }
-                data.target = pass.write(pass.create_texture({.format = format, .size = TextureSize::absolute(extent.width, extent.height), .debug_name = debug_name}),
+                data.target = pass.write(pass.create_texture({.format = format,
+                                                              .size = TextureSize::absolute(slot.description.extent.width, slot.description.extent.height),
+                                                              .debug_name = debug_name}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             },
             [this, extent](const Traced& data, PassContext& context, ComputeRecorder& recorder)
@@ -4206,7 +4294,7 @@ struct Renderer::State : private HandleIssuer
             std::uint32_t view_word{0};
         };
         const ViewGeometry& geometry = slot.geometry;
-        const Extent extent = slot.description.extent;
+        const Extent extent = slot.render_extent;
         const Blur& blurred = graph.add_compute_pass<Blur>(
             slot.names[std::to_underlying(name)],
             [&](PassBuilder& pass, Blur& data)
@@ -4220,7 +4308,9 @@ struct Renderer::State : private HandleIssuer
                 pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 pass.read(geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 pass.read(source, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                data.target = pass.write(pass.create_texture({.format = Format::R32_SFLOAT, .size = TextureSize::absolute(extent.width, extent.height), .debug_name = debug_name}),
+                data.target = pass.write(pass.create_texture({.format = Format::R32_SFLOAT,
+                                                              .size = TextureSize::absolute(slot.description.extent.width, slot.description.extent.height),
+                                                              .debug_name = debug_name}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             },
             [this, extent](const Blur& data, PassContext& context, ComputeRecorder& recorder)
@@ -4244,8 +4334,8 @@ struct Renderer::State : private HandleIssuer
     {
         const ViewGeometry& geometry = slot.geometry;
         const ViewDescription& view = slot.description;
-        const Extent extent = view.extent;
-        const TextureSize size = TextureSize::absolute(extent.width, extent.height);
+        const Extent extent = slot.render_extent;
+        const TextureSize size = TextureSize::absolute(view.extent.width, view.extent.height);
         const std::uint32_t view_word = geometry.view_word;
         const std::uint32_t tile_count = geometry.tile_count;
         const GraphTexture sky_view = geometry.sky_view;
@@ -4369,7 +4459,7 @@ struct Renderer::State : private HandleIssuer
                     data.target = pass.write(pass.create_texture({.format = RENDERER_COLOR_FORMAT, .size = size, .debug_name = "renderer: reflections"}),
                                              ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 },
-                [this, extent](const Reflections& data, PassContext& context, ComputeRecorder& recorder)
+                [this, extent, history_extent = slot.previous_render_extent](const Reflections& data, PassContext& context, ComputeRecorder& recorder)
                 {
                     recorder.bind_pipeline(reflection_pipeline->handle());
                     recorder.push_constants(ReflectionPush{.constants = context.storage_index(data.constants).value(),
@@ -4381,7 +4471,9 @@ struct Renderer::State : private HandleIssuer
                                                            .history = data.history.is_valid() ? context.sampled_index(data.history).value() : 0U,
                                                            .history_valid = data.history.is_valid() ? 1U : 0U,
                                                            .sampler_index = linear_sampler->bindless_index().value(),
-                                                           .target = context.storage_index(data.target).value()});
+                                                           .target = context.storage_index(data.target).value(),
+                                                           .history_width = history_extent.width,
+                                                           .history_height = history_extent.height});
                     recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
                 });
             reflections_found = traced.target;
@@ -4665,31 +4757,96 @@ struct Renderer::State : private HandleIssuer
             return;
         }
 
-        // Output: exposure, tonemapping and sRGB encoding.
+        // Temporal anti-aliasing and upscaling (render-design.md R11a): the shaded color (render extent) and last frame's output (the
+        // view's extent) into this frame's output. Path-traced views accumulate instead; debug views show the render extent's values.
+        const Extent output_extent = view.extent;
+        const TextureSize output_size = size;
+        GraphTexture temporal_output{};
+        if (view.anti_aliasing == AntiAliasingMethod::TEMPORAL && !view.path_tracing && view.debug_view == DebugView::SHADED)
+        {
+            const History<GraphTexture> history = graph.history_texture(slot.names[std::to_underlying(ViewName::TEMPORAL_HISTORY)],
+                                                                        {.format = RENDERER_TEMPORAL_FORMAT, .size = output_size,
+                                                                         .debug_name = "renderer: temporal"});
+            struct Temporal
+            {
+                GraphTexture color{};
+                GraphTexture depth{};
+                GraphTexture motion{};
+                GraphTexture history{};
+                GraphTexture output{};
+                TemporalPush push{};
+            };
+            const Temporal& blended = graph.add_compute_pass<Temporal>(
+                slot.names[std::to_underlying(ViewName::TEMPORAL)],
+                [&](PassBuilder& pass, Temporal& data)
+                {
+                    data.color = color;
+                    data.depth = geometry.depth;
+                    data.motion = geometry.motion;
+                    pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    if (history.previous_valid)
+                    {
+                        data.history = history.previous;
+                        pass.read(history.previous, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    data.output = pass.write(history.current, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = {.render_width = extent.width,
+                                 .render_height = extent.height,
+                                 .output_width = output_extent.width,
+                                 .output_height = output_extent.height,
+                                 .jitter_x = slot.constants.jitter_x,
+                                 .jitter_y = slot.constants.jitter_y,
+                                 .history_valid = history.previous_valid ? 1U : 0U};
+                },
+                [this](const Temporal& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    TemporalPush push = data.push;
+                    push.color = context.sampled_index(data.color).value();
+                    push.depth = context.sampled_index(data.depth).value();
+                    push.motion = context.sampled_index(data.motion).value();
+                    push.history = data.history.is_valid() ? context.sampled_index(data.history).value() : push.color;
+                    push.output_image = context.storage_index(data.output).value();
+                    push.linear_sampler = linear_sampler->bindless_index().value();
+                    recorder.bind_pipeline(temporal->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.output_width, RENDERER_IMAGE_WORKGROUP), groups(push.output_height, RENDERER_IMAGE_WORKGROUP));
+                });
+            temporal_output = blended.output;
+        }
+
+        // Output: exposure, tonemapping and sRGB encoding, at the view's extent (the temporal output, else the color upsampled).
         struct Output
         {
             GraphTexture color{};
             GraphTexture output{};
             OutputPush push{};
         };
+        const GraphTexture shown = temporal_output.is_valid() ? temporal_output : color;
+        const Extent shown_extent = temporal_output.is_valid() ? output_extent : extent;
         const Output& outputted = graph.add_compute_pass<Output>(
             slot.names[std::to_underlying(ViewName::OUTPUT)],
             [&](PassBuilder& pass, Output& data)
             {
-                data.color = color;
-                pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                data.output = pass.write(pass.create_texture({.format = RENDERER_OUTPUT_FORMAT, .size = size, .debug_name = "renderer: output"}),
+                data.color = shown;
+                pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                data.output = pass.write(pass.create_texture({.format = RENDERER_OUTPUT_FORMAT, .size = output_size, .debug_name = "renderer: output"}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
-                data.push = {.width = extent.width,
-                             .height = extent.height,
+                data.push = {.width = output_extent.width,
+                             .height = output_extent.height,
                              .exposure = view.exposure,
-                             .tonemap = view.debug_view == DebugView::SHADED ? 1U : 0U};
+                             .tonemap = view.debug_view == DebugView::SHADED ? 1U : 0U,
+                             .color_width = shown_extent.width,
+                             .color_height = shown_extent.height,
+                             .bilinear = view.debug_view == DebugView::SHADED ? 1U : 0U};
             },
             [this](const Output& data, PassContext& context, ComputeRecorder& recorder)
             {
                 OutputPush push = data.push;
                 push.color = context.sampled_index(data.color).value();
                 push.output_image = context.storage_index(data.output).value();
+                push.linear_sampler = linear_sampler->bindless_index().value();
                 recorder.bind_pipeline(output->handle());
                 recorder.push_constants(push);
                 recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
@@ -4749,10 +4906,14 @@ struct Renderer::State : private HandleIssuer
                                    .probe_irradiance = probe_irradiance,
                                    .probe_distance = probe_distance,
                                    .path_accumulation = path_accumulation,
-                                   .path_samples = path_samples};
+                                   .path_samples = path_samples,
+                                   .motion = geometry.motion,
+                                   .temporal = temporal_output,
+                                   .render_extent = extent};
         slot.declared = true;
 
-        // This frame's camera is the next frame's previous.
+        // This frame's camera and render extent are the next frame's previous.
+        slot.previous_render_extent = extent;
         slot.previous_camera = camera_world(view);
         slot.previous_orientation = view.camera.orientation;
         slot.previous_projection = view.camera.projection;
@@ -4825,6 +4986,7 @@ Renderer::Renderer(Device& device,
     state.depth_pyramid = compute(shaders::renderer_depth_pyramid_comp, "renderer: depth pyramid");
     state.resolve = compute(shaders::renderer_resolve_comp, "renderer: resolve");
     state.output = compute(shaders::renderer_output_comp, "renderer: output");
+    state.temporal = compute(shaders::renderer_temporal_comp, "renderer: temporal anti-aliasing");
     state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
     state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
     state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");
@@ -5337,6 +5499,13 @@ Renderer::declare(RenderGraph& graph)
 {
     State& state = *m_state;
     const std::uint64_t frame = graph.frame();
+    if (graph.render_scale() != 1.0F)
+    {
+        throw_invalid_usage(RendererSubsystem::VIEWS, "Renderer::declare",
+                            std::format("the graph's render scale is {}: the renderer's passes size their work by each view's render extent",
+                                        graph.render_scale()),
+                            "leave the graph's render scale at 1 and give each view a ViewDescription::render_scale instead");
+    }
 
     // The frame's origin: the first live view's camera snapped to the grid; moving it uploads every instance again.
     const std::span<State::ViewSlot> user_views = std::span{state.views}.first(state.description.maximum_views);

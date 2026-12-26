@@ -114,6 +114,14 @@ enum class ShadowSource : std::uint8_t
                 ///< the maps where the renderer traces no rays.
 };
 
+/// @brief How a view's edges are anti-aliased and its render extent brought to its extent (render-design.md A30, R11a).
+enum class AntiAliasingMethod : std::uint8_t
+{
+    NONE,     ///< One sample a pixel at its center; a render extent smaller than the extent is upsampled bilinearly (nearest for debug views).
+    TEMPORAL, ///< Temporal anti-aliasing and upscaling: each frame's samples shifted by a Halton (2, 3) jitter, blended with last frame's
+              ///< output reprojected by the motion vectors (SHADED only; path-traced views accumulate instead).
+};
+
 /// @brief The index of a virtual shadow map counter (VirtualShadowCounter order) in its counters.
 enum class VirtualShadowCounter : std::uint8_t
 {
@@ -614,6 +622,36 @@ inline constexpr Format RENDERER_DFG_FORMAT = Format::R16G16B16A16_SFLOAT;
 
 /// @brief The display-referred output (sRGB-encoded values).
 inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
+
+/// @brief Format of a view's motion vectors: x and y in render pixels (this frame's unjittered place minus last frame's), z and w 0.
+inline constexpr Format RENDERER_MOTION_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief Format of a view's temporal output (its extent; the next frame's history).
+inline constexpr Format RENDERER_TEMPORAL_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The current frame's share of temporal anti-aliasing's blend where a sample lies on the output pixel (less where the nearest
+///        sample is farther: an upscaled output takes more history between samples).
+inline constexpr float RENDERER_TEMPORAL_BLEND = 0.1F;
+
+/// @brief The current frame's share of temporal anti-aliasing's blend (at a sample on the output pixel) where last frame's output is
+///        read halfway between its texels: every such read blurs it a little, and repeated every frame the blur adds up, so a history
+///        read between texels is kept for fewer frames (Jimenez's filmic SMAA T2x); read at a texel's center (still, or moving whole
+///        pixels) it is exact and the share is RENDERER_TEMPORAL_BLEND, in between it is interpolated.
+inline constexpr float RENDERER_TEMPORAL_RESAMPLED_BLEND = 0.4F;
+
+/// @brief Standard deviation, in output pixels, of the Gaussian temporal anti-aliasing weighs this frame's samples by (their distance
+///        to the output pixel's center): near a pixel's box, so a converged picture approaches the supersampled one (wider blurs it).
+inline constexpr float RENDERER_TEMPORAL_FILTER_DEVIATION = 0.4F;
+
+/// @brief Standard deviations of the neighborhood's colors (YCoCg) the history is clipped to (A30's neighborhood clipping).
+inline constexpr float RENDERER_TEMPORAL_CLIP_GAMMA = 1.25F;
+
+/// @brief Jitter phases at a render scale of 1 (Halton 2, 3); a scale s takes RENDERER_JITTER_PHASES / s² of them, at most
+///        RENDERER_MAXIMUM_JITTER_PHASES (every output pixel sees samples near it).
+inline constexpr std::uint32_t RENDERER_JITTER_PHASES = 8;
+
+/// @brief The most jitter phases a view cycles through.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_JITTER_PHASES = 64;
 
 /// @brief Words of the atmosphere's record (GpuAtmosphere), after the views' constants.
 inline constexpr std::uint32_t RENDERER_ATMOSPHERE_WORDS = 64;
@@ -1125,6 +1163,16 @@ struct EnumerationTraits<renderer::ReflectionMethod>
 };
 
 template<>
+struct EnumerationTraits<renderer::AntiAliasingMethod>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::AntiAliasingMethod::NONE, "NONE"},
+        EnumeratorName{renderer::AntiAliasingMethod::TEMPORAL, "TEMPORAL"},
+    };
+};
+
+template<>
 struct EnumerationTraits<renderer::ShadowSource>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1289,6 +1337,7 @@ static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAME
 static_assert(verify<renderer::TraceMethod>(), "EnumerationTraits<TraceMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::AmbientOcclusionMethod>(), "EnumerationTraits<AmbientOcclusionMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ReflectionMethod>(), "EnumerationTraits<ReflectionMethod>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::AntiAliasingMethod>(), "EnumerationTraits<AntiAliasingMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ShadowSource>(), "EnumerationTraits<ShadowSource>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification

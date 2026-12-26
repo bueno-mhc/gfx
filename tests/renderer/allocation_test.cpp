@@ -139,6 +139,53 @@ TEST_P(RendererAllocationTest, SteadyFramesAllocateNothing)
     EXPECT_GT(counters_read, COUNTED_FRAMES / 2);
 }
 
+TEST_P(RendererAllocationTest, TemporalFramesWhoseRenderScaleChangesEveryFrameAllocateNothing)
+{
+    // Dynamic resolution (render-design.md R11a): a temporally anti-aliased view with screen-space effects whose render scale changes
+    // every frame, beside one at a constant half scale. The images keep the views' extents; only the work's area changes.
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    Renderer renderer{*m_device, renderer_description()};
+    TestScene scene{};
+    scene.build(renderer.scene());
+    constexpr std::array<float, 7> SCALES{1.0F, 0.71F, 0.5F, 0.83F, 0.6F, 0.95F, 0.55F};
+    const auto view_at = [](std::uint32_t frame, float scale)
+    {
+        const auto f = static_cast<float>(frame);
+        return ViewDescription{.camera = test_camera({.x = 2.0F * std::sin(0.1F * f), .y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
+                               .extent = EXTENT,
+                               .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
+                               .ambient_occlusion = AmbientOcclusionMethod::SCREEN_SPACE,
+                               .reflections = ReflectionMethod::SCREEN_SPACE,
+                               .anti_aliasing = AntiAliasingMethod::TEMPORAL,
+                               .render_scale = scale};
+    };
+    const ViewHandle changing = renderer.add_view(view_at(0, SCALES[0]));
+    const ViewHandle half = renderer.add_view(view_at(0, 0.5F));
+    ViewReader changing_reader{*m_device, EXTENT, 256};
+    const std::array reads{std::pair{changing, &changing_reader}};
+    FrameRunner runner{*m_device, EXTENT};
+    std::uint64_t counted = 0;
+    for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= WARM_UP_FRAMES;
+        g_allocations.store(0);
+        g_counting.store(counting);
+        renderer.update_view(changing, view_at(index, SCALES[index % SCALES.size()]));
+        renderer.update_view(half, view_at(index, 0.5F));
+        renderer.scene().set_transform(scene.mover, TestScene::mover_transform(index));
+        const std::uint64_t frame = runner.run(renderer, reads, false);
+        g_counting.store(false);
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - WARM_UP_FRAMES << ") allocated " << g_allocations.load() << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+    }
+    runner.graph().wait_idle();
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(runner.graph().statistics().history_remakes, 0U);
+}
+
 TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocateNothing)
 {
     // The sky's sun moves every frame (the atmosphere's tables and the environment are made again each frame) and the camera with

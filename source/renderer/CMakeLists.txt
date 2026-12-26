@@ -121,6 +121,7 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_resolve.comp
         shaders/renderer_shade.comp
         shaders/renderer_output.comp
+        shaders/renderer_temporal.comp
         shaders/renderer_atmosphere.comp
         shaders/renderer_environment.comp
         shaders/renderer_irradiance.comp

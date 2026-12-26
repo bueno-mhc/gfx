@@ -1,7 +1,7 @@
 # Render graph and PBR renderer — design and log
 
-Status: **R0 (design) and R1 (the graph's compiler) built 2026-12-23**; phases R2–R14 follow, each committed on branch `claude/render` and fast-forwarded into
-`main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
+Status: **R0–R10d and R11a (temporal anti-aliasing, upscaling, dynamic resolution) built** (2026-12-23 to 2026-12-26); R11b–R14 follow,
+each committed on branch `claude/render` and fast-forwarded into `main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
 log: one "as built" section per phase.
 
 The request: (1) a render graph with automatic management of GPU resources, proven by unit, randomized and GPU tests and by seven
@@ -2011,3 +2011,103 @@ GPU, about 0.4 s for 128 paths on the RTX with ray queries).
 
 **Test counts.** 2655 (+ 28); Debug 2655/2655; Release 2654/2655 (GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0
 timed out under the full run's load; 48.5 s alone).
+
+#### R11a as built (2026-12-26)
+
+**Jitter and motion vectors.** `ViewDescription::anti_aliasing` (`AntiAliasingMethod` NONE / TEMPORAL). A temporally anti-aliased view
+(not path-traced, not a capture or shadow view) shifts its samples by `temporal_jitter(frame, render_scale)`: Halton (2, 3) from index 1,
+each in (−0.5, 0.5) render pixels, cycling through `jitter_phases(scale)` = RENDERER_JITTER_PHASES (8) / scale², at most
+RENDERER_MAXIMUM_JITTER_PHASES (64) — every output pixel sees samples near it when upscaling. The jitter is a clip-space translation
+J · VP (x, y += 2j / extent · w): a pixel center samples the unjittered place (pixel + 0.5) − jitter. `GpuView::jitter_x/jitter_y` (in
+the 12 reserved words left); `previous_view_projection` stays unjittered. The resolve writes **motion vectors** (`ViewOutputs::motion`,
+RENDERER_MOTION_FORMAT RGBA16F, render pixels): the pixel's unjittered place minus where last frame's view-projection put the same point
+of the mesh at last frame's place of its instance (the interpolated local position through `previous_model`); background pixels move
+with their direction (the far point, w = 0 for an infinite far plane).
+
+**Temporal anti-aliasing and upscaling** (renderer_temporal.comp, a pass after the shading — or after the path tracer, which does not
+run it — for SHADED views; `ViewOutputs::temporal`, RENDERER_TEMPORAL_FORMAT RGBA16F at the view's extent, a history the next frame
+reads). Each output pixel reconstructs this frame's color from the 3 × 3 render pixels around it, each weighted by a Gaussian of its
+jittered sample's distance to the output pixel's center **in output pixels** (RENDERER_TEMPORAL_FILTER_DEVIATION 0.4) and by
+1 / (1 + luma); reads last frame's output with a 5-tap Catmull-Rom filter where the nearest surface of the 3 × 3 neighborhood (largest
+reversed depth) moved from; clips it toward the neighborhood's YCoCg box (mean ± RENDERER_TEMPORAL_CLIP_GAMMA 1.25 deviations); and
+blends with 1 / (1 + luma) weights, the current frame's share mix(RENDERER_TEMPORAL_BLEND 0.1, RENDERER_TEMPORAL_RESAMPLED_BLEND 0.4,
+how far between texels the history was read) × the nearest sample's Gaussian weight. With the luma weights in both places the pass
+averages T(c) = c / (1 + luma) exactly (Karis 2014: an HDR edge resolves as it looks after a tonemap; fireflies do not dominate).
+
+**Dynamic resolution** (A13 as planned, in the renderer). `ViewDescription::render_scale` ((0, 1], `render_extent(extent, scale)` =
+each side rounded, at least 1). Every screen image keeps the view's extent; the passes work in its corner of render-extent texels: the
+view's constants hold the render extent (width, height, tiles, hierarchical depth levels), raster passes confine their viewport and
+scissor to it (`set_render_area()`), the depth pyramid writes every level of the view extent's image (levels past the render extent's
+last are its 1 × 1 farthest depth again), tile lists hold the render extent's tiles in buffers sized for the view's, the software
+rasterizer's buffer is sized for the view's extent and laid out by the render extent (zero after every frame, so the layout may change
+from a frame to the next), screen-space reflections read last frame's color within last frame's render extent, the traced and path
+passes size their work from the constants, virtualized geometry chooses its levels in render pixels. Last frame's depth pyramid feeds
+the clusters' first phase only when the render extent did not change. A scale may change every frame: the plan, the images and the
+histories stay (0 compilations, 0 transient rebuilds, 0 history remakes, 0 allocations). The output pass shows the temporal output, or
+upsamples a smaller color: bilinearly within its corner, half a texel in (SHADED), to the nearest texel (debug views). The graph's own
+render scale is global (it would also shrink the shadow maps' raster passes): `Renderer::declare()` refuses one other than 1.
+
+**Decisions.** (1) Per-view scales with images at the view's extent (A13's scheme, done by the renderer), not images at the render
+extent: the first draft resized the images, which remade the render-extent histories (depth pyramid, reflections' color) and needed a
+plan per scale — a continuous dynamic-resolution controller would have allocated nearly every frame. (2) Motion in render pixels,
+unjittered, RGBA16F (its two spare channels left for R12's reactive masks). (3) The reconstruction's distances in output pixels with a
+deviation near a pixel's box: a first version measured them in render pixels with σ 0.5 — converged, the picture was that Gaussian's
+blur (error against the supersampled picture 0.0110, one sample a pixel 0.0113), and upscaling blurred by an output pixel (worse than
+bilinear). (4) Karis' luma weights kept (a half-covered white edge converges to 1/3 in linear light, 1/2 in T): the tests compare in T.
+(5) The current share grows where the history is read between its texels (Jimenez's filmic SMAA T2x), not with the motion's length:
+measured on bars moving 0.5 / 1.0 / 1.3 pixels a frame, a resampled history blurs (half a pixel a frame is the worst case), a history
+read at its texels' centers does not, whatever the speed (whole-pixel motion: 0.70 of one sample's error). A motion-length rule (0.1 →
+0.25 over 2 pixels) was tried first: 1.3 px 0.0095. (6) Debug views are never temporally filtered (their values stay the render extent's).
+
+**Deviations.** No reactive or transparency masks (R12: transparency writes them), no FXAA (A30: optional), no sharpening, no texture
+level-of-detail bias toward the output resolution when upscaling (textures keep the render resolution's levels; R14 can add it), no
+motion of skinned vertices (R13's animation bridge gives previous positions).
+
+**Tests.** temporal_gpu_test.cpp (gfx_renderer_gpu_tests, 12 × 2 GPUs, validation + synchronization validation; both GPUs give the same
+numbers): `MotionVectorsAreTheScreenMotionOfWhatEachPixelShows` (a moving camera and cube, jittered: 24 576 vectors up to 2.72 px within
+0.002 px of the CPU's, from each pixel's depth or direction; still and unjittered: below 0.002); `TemporalAntiAliasingConvergesToward…`
+(edges at many angles against a 4 × 4 supersampled view of the same frame, through T: 0.00206 against one sample's 0.00563 (0.37); a
+frame to the next it changes 0.00026, its jittered samples 0.01074); `MovingObjectsKeepTheirEdgesAndLeaveNoTrail` (bars at 0 / 0.5 /
+1.0 / 1.3 pixels a frame: 0.43 / 1.03 / 0.70 / 0.97 of one sample's error, bounds 0.5 / 1.15 / 0.75 / 1.1; the brightest of ~88 000 black
+pixels 0.00001); `UpscalingFromHalfTheResolutionBeatsBilinearUpsampling` (0.00652 against bilinear's 0.01387: 0.47, bound 0.6); `OutputsUpsampleASmaller
+RenderExtent` (shaded bilinear within 0.82 of a step of the CPU's — the GPU's weights have 8 bits —, debug view nearest within 0.55);
+`RenderScalesChangeEveryFrameWithoutCompilingOrMakingImages` (40 frames among five scales with occlusion culling, GTAO and SSR: 0
+compilations, slot builds, history remakes; held at 0.62 it converges to a constant 0.62's picture, 0.0005 on average);
+`ARenderScaleRendersInTheCornerWhatASmallerViewRendersWhole` (96 × 64 at 0.5 against 48 × 32 at 1 with screen-space effects, with the
+software tracer's ray-traced shadows/occlusion/reflections, and path traced: depths and colors identical to the bit on both GPUs, 89 % of the corner covered);
+`PathTracedViewsAccumulateInsteadOfJittering`; refusals; `TheJitterSequenceCoversThePixel`; `UpscaledTemporalPictureAgainstItsReference`
+(temporal_upscaled.png, 2/3 scale); `TheTemporalPassesAreMeasured`. `RendererAllocationTest.TemporalFramesWhoseRenderScaleChangesEvery
+FrameAllocateNothing` (two views, one changing scale every frame: 0 allocations, 0 history remakes). `RasterizationTest.AtARenderScaleTheCornerHoldsWhatASmallerViewDraws` (gfx_renderer_geometry_gpu_tests: virtualized
+geometry with the software rasterizer, 240 × 135 at 0.6 against 144 × 81: the visibility of the corner identical, clusters drawn in
+software the same count). `RendererShaderTest.TheIncludeDefinesTheLibrarysConstants` now also checks the 19 float constants the
+shaders read (the temporal ones included). The renderer's earlier tests pass unchanged (default views: no jitter, scale 1).
+
+**Mutations** (scratchpad r11a_mutate.py, r11a_mutate2.py): 26 — caught 24: jitter left out, its sign flipped in the reconstruction,
+motion vectors zero, last frame's model left out, the background's motion zero, motion without the jitter's correction, history ignored,
+history not clipped, the center pixel's motion instead of the nearest surface's, no larger share where the history is resampled,
+pyramid levels of the render extent, the output's bilinear tap not kept in the corner, its coordinates normalized by the render extent,
+reflections reading last frame's color over the whole image, the reflections' hierarchy sized by its image, tile buffers sized by the
+render extent, path-traced views jittered, the graph's render scale accepted, render scales outside (0, 1] accepted, the upscaled output
+read at the render extent; after the first round: the visibility pass and the software merge at the full attachment's viewport and
+clusters' levels chosen at the view's extent (by the virtualized-geometry corner test, added for them), the reconstruction measured in
+render pixels (0.68 of bilinear: the bound tightened from 0.75 to 0.6); equivalent for its test 1: a wrong viewport inside
+`set_render_area()` (the 48 × 32 view at scale 1 it is compared with gets the same viewport; removing the call — caught — is the fault
+that matters); not observable by design 1: the traced and path passes' sizes from their images instead of the constants (they would
+only trace pixels outside the corner, which nothing reads).
+
+**Measurements** (TheTemporalPassesAreMeasured, Release, no validation, 1920 × 1080, the test scene with GTAO and screen-space
+reflections, 20 frames after 12):
+
+| Configuration | Intel UHD: frame | Intel UHD: temporal pass | RTX 5060: frame | RTX 5060: temporal pass |
+|---|---|---|---|---|
+| one sample a pixel | 53.7 ms | — | 6.27 ms | — |
+| temporal anti-aliasing | 57.6 ms | 3.53 ms | 6.55 ms | 0.26 ms |
+| temporal upscaling from 2/3 | 27.0 ms | 3.47 ms | 2.86 ms | 0.23 ms |
+| temporal upscaling from 1/2 | 16.6 ms | 3.44 ms | 1.66 ms | 0.22 ms |
+
+The temporal pass costs its output's pixels whatever the scale; the rest of the frame scales with the render extent's pixels (GTAO
+21.2 → 5.0 ms and the resolve 15.8 → 3.9 ms on the Intel GPU at half the resolution).
+
+**Test counts.** 2683 (+ 28); Debug 2683/2683; Release 2682/2683 (GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0 failed
+under the full run's load; 10.5 s alone, passing).
+

@@ -1,7 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // A view's output: the shaded color exposed and tonemapped (ACES, Narkowicz's fit) — debug views as they are — then encoded with
-// the sRGB transfer function into a UNORM image.
+// the sRGB transfer function into a UNORM image. A color smaller than the output (a render scale below 1 without temporal upscaling)
+// is upsampled: bilinearly (SHADED) or to the nearest texel (debug views: their values are not blended).
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -16,6 +17,10 @@ layout(push_constant) uniform Push
     uint height;
     float exposure;
     uint tonemap;
+    uint color_width;    // the color's extent
+    uint color_height;
+    uint linear_sampler;
+    uint bilinear;       // a smaller color: 0 nearest, 1 bilinear
 } push;
 
 vec3 aces(vec3 x)
@@ -37,7 +42,26 @@ void main()
     {
         return;
     }
-    vec3 color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(pixel), 0).rgb;
+    vec3 color;
+    if (push.color_width == push.width && push.color_height == push.height)
+    {
+        color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(pixel), 0).rgb;
+    }
+    else if (push.bilinear == 0u)
+    {
+        const uvec2 source = min(uvec2((vec2(pixel) + 0.5) * vec2(push.color_width, push.color_height) / vec2(push.width, push.height)),
+                                 uvec2(push.color_width, push.color_height) - 1u);
+        color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(source), 0).rgb;
+    }
+    else
+    {
+        // The color's valid part is its corner of color_width × color_height texels (the image is the view's extent): the place in it,
+        // half a texel in at its edges.
+        const vec2 color_size = vec2(push.color_width, push.color_height);
+        const vec2 texel = clamp((vec2(pixel) + 0.5) / vec2(push.width, push.height) * color_size, vec2(0.5), color_size - 0.5);
+        const vec2 uv = texel / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.color)], 0));
+        color = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.color)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), uv, 0.0).rgb;
+    }
     color = push.tonemap != 0u ? aces(color * push.exposure) : clamp(color, 0.0, 1.0);
     imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(encode_srgb(color), 1.0));
 }

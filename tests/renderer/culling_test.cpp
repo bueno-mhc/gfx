@@ -249,6 +249,33 @@ TEST(RendererShaderTest, TheIncludeDefinesTheLibrarysConstants)
     expect("NO_IES_PROFILE", NO_IES_PROFILE);
     expect("GPU_VIEW_ORTHOGRAPHIC", GPU_VIEW_ORTHOGRAPHIC);
 
+    // The tuning constants the shaders read as floats: written to the float's value (parsed back, the same float).
+    const auto expect_float = [&defines](std::string_view name, float value)
+    {
+        const auto found = defines.find(std::string{name});
+        ASSERT_NE(found, defines.end()) << name;
+        EXPECT_EQ(static_cast<float>(std::stod(found->second)), value) << name << " = " << found->second;
+    };
+    expect_float("RENDERER_CONTACT_SHADOW_THICKNESS", RENDERER_CONTACT_SHADOW_THICKNESS);
+    expect_float("RENDERER_SSR_ROUGHNESS_START", RENDERER_SSR_ROUGHNESS_START);
+    expect_float("RENDERER_SSR_ROUGHNESS_END", RENDERER_SSR_ROUGHNESS_END);
+    expect_float("RENDERER_SSR_THICKNESS", RENDERER_SSR_THICKNESS);
+    expect_float("RENDERER_SSR_THICKNESS_SLOPE", RENDERER_SSR_THICKNESS_SLOPE);
+    expect_float("RENDERER_SSR_EDGE_FADE", RENDERER_SSR_EDGE_FADE);
+    expect_float("RENDERER_SSR_MAXIMUM_DISTANCE", RENDERER_SSR_MAXIMUM_DISTANCE);
+    expect_float("RENDERER_PROBE_DISTANCE_EXPONENT", RENDERER_PROBE_DISTANCE_EXPONENT);
+    expect_float("RENDERER_PROBE_BACKFACE_FRACTION", RENDERER_PROBE_BACKFACE_FRACTION);
+    expect_float("RENDERER_TEMPORAL_BLEND", RENDERER_TEMPORAL_BLEND);
+    expect_float("RENDERER_TEMPORAL_CLIP_GAMMA", RENDERER_TEMPORAL_CLIP_GAMMA);
+    expect_float("RENDERER_TEMPORAL_FILTER_DEVIATION", RENDERER_TEMPORAL_FILTER_DEVIATION);
+    expect_float("RENDERER_TEMPORAL_RESAMPLED_BLEND", RENDERER_TEMPORAL_RESAMPLED_BLEND);
+    expect_float("RENDERER_PROBE_MISS", RENDERER_PROBE_MISS);
+    expect_float("RENDERER_RAY_OFFSET", RENDERER_RAY_OFFSET);
+    expect_float("RENDERER_RAY_OFFSET_SLOPE", RENDERER_RAY_OFFSET_SLOPE);
+    expect_float("RENDERER_TANGENT_PLANE_TOLERANCE", RENDERER_TANGENT_PLANE_TOLERANCE);
+    expect_float("RENDERER_BVH_ROBUST_SCALE", RENDERER_BVH_ROBUST_SCALE);
+    expect_float("RENDERER_NEAR_W", RENDERER_NEAR_W);
+
     // Every field of every record: its word as described (the descriptions mirror the C++ structures: static_asserted).
     for (const GpuRecordLayout& record : records::ALL)
     {

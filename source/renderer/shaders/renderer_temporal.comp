@@ -1,0 +1,173 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Temporal anti-aliasing and upscaling (render-design.md R11a; A30): each pixel of the output (the view's extent) blends this frame's
+// samples (the view's render extent, each rendered at its pixel center shifted by the frame's jitter) with last frame's output
+// reprojected by the motion vectors. This frame's color at the output pixel is a Gaussian reconstruction of the 3 × 3 render pixels
+// around it, each weighted by the distance from its jittered sample to the output pixel (in output pixels, standard deviation
+// RENDERER_TEMPORAL_FILTER_DEVIATION) and by 1 / (1 + luma): with those weights here and in the blend, the shader averages
+// T(c) = c / (1 + luma) exactly (Karis: an HDR edge resolves as it looks after a tonemap, fireflies do not dominate); the history is read with a Catmull-Rom filter (nine bilinear taps reduced to five) at the place the
+// motion of the nearest surface in the 3 × 3 neighborhood names, then clipped toward the neighborhood's mean inside its YCoCg box
+// (mean ± RENDERER_TEMPORAL_CLIP_GAMMA standard deviations: what the scene no longer shows there is rejected). The current frame's share
+// is RENDERER_TEMPORAL_BLEND (up to RENDERER_TEMPORAL_RESAMPLED_BLEND where the history is read between its texels) times the weight
+// of its nearest sample (an
+// output pixel far from every sample takes more history when upscaling); everything is current where the history is not valid or
+// reprojects outside the view.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint color;          // sampled: this frame's shaded color (render extent)
+    uint depth;          // sampled: reversed depth (render extent)
+    uint motion;         // sampled rgba16f: motion in render pixels (this frame's unjittered place minus last frame's)
+    uint history;        // sampled: last frame's output (output extent)
+    uint output_image;   // storage rgba16f: this frame's output (output extent)
+    uint linear_sampler;
+    uint render_width;
+    uint render_height;
+    uint output_width;
+    uint output_height;
+    float jitter_x;      // this frame's jitter in render pixels
+    float jitter_y;
+    uint history_valid;  // 0: the history holds nothing usable
+} push;
+
+float luma(vec3 color)
+{
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 to_ycocg(vec3 rgb)
+{
+    return vec3(0.25 * rgb.r + 0.5 * rgb.g + 0.25 * rgb.b, 0.5 * rgb.r - 0.5 * rgb.b, -0.25 * rgb.r + 0.5 * rgb.g - 0.25 * rgb.b);
+}
+
+vec3 from_ycocg(vec3 ycocg)
+{
+    return vec3(ycocg.x + ycocg.y - ycocg.z, ycocg.x + ycocg.z, ycocg.x - ycocg.y - ycocg.z);
+}
+
+vec3 fetch_color(ivec2 pixel)
+{
+    const ivec2 clamped = clamp(pixel, ivec2(0), ivec2(push.render_width, push.render_height) - 1);
+    return max(texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], clamped, 0).rgb, vec3(0.0));
+}
+
+// One bilinear tap of last frame's output.
+vec3 history_tap(vec2 uv)
+{
+    return textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.history)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), uv, 0.0).rgb;
+}
+
+// Last frame's output at `uv` with a Catmull-Rom filter: the 4 × 4 texels around it through five bilinear taps (the corners' weights,
+// small, left out and the rest renormalized), negative lobes clamped away afterwards.
+vec3 sample_history(vec2 uv)
+{
+    const vec2 size = vec2(push.output_width, push.output_height);
+    const vec2 position = uv * size;
+    const vec2 center = floor(position - 0.5) + 0.5;
+    const vec2 f = position - center;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2;
+    const vec2 offset12 = w2 / w12;
+    const vec2 uv0 = (center - 1.0) / size;
+    const vec2 uv3 = (center + 2.0) / size;
+    const vec2 uv12 = (center + offset12) / size;
+    vec3 sum = history_tap(vec2(uv12.x, uv0.y)) * (w12.x * w0.y);
+    sum += history_tap(vec2(uv0.x, uv12.y)) * (w0.x * w12.y);
+    sum += history_tap(vec2(uv12.x, uv12.y)) * (w12.x * w12.y);
+    sum += history_tap(vec2(uv3.x, uv12.y)) * (w3.x * w12.y);
+    sum += history_tap(vec2(uv12.x, uv3.y)) * (w12.x * w3.y);
+    const float total = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(sum / total, vec3(0.0));
+}
+
+// Clips `history` toward the box's center along the line between them (YCoCg).
+vec3 clip_to_box(vec3 history, vec3 minimum, vec3 maximum)
+{
+    const vec3 center = 0.5 * (maximum + minimum);
+    const vec3 extent = 0.5 * (maximum - minimum) + 1.0e-5;
+    const vec3 offset = history - center;
+    const vec3 units = abs(offset / extent);
+    const float largest = max(units.x, max(units.y, units.z));
+    return largest > 1.0 ? center + offset / largest : history;
+}
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= push.output_width || pixel.y >= push.output_height)
+    {
+        return;
+    }
+    const vec2 render_size = vec2(push.render_width, push.render_height);
+    const vec2 output_per_render = vec2(push.output_width, push.output_height) / render_size;
+    // The output pixel's center in render pixels (unjittered).
+    const vec2 place = (vec2(pixel) + 0.5) / output_per_render;
+    const float sharpness = 0.5 / (RENDERER_TEMPORAL_FILTER_DEVIATION * RENDERER_TEMPORAL_FILTER_DEVIATION);
+    const ivec2 center = ivec2(floor(place));
+    const vec2 jitter = vec2(push.jitter_x, push.jitter_y);
+
+    // This frame: the reconstruction, the neighborhood's moments and the nearest surface's motion.
+    vec3 reconstructed = vec3(0.0);
+    float total = 0.0;
+    float nearest_weight = 0.0;
+    vec3 first_moment = vec3(0.0);
+    vec3 second_moment = vec3(0.0);
+    float nearest_depth = -1.0;
+    ivec2 nearest_pixel = center;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            const ivec2 neighbor = center + ivec2(x, y);
+            const vec3 color = fetch_color(neighbor);
+            // The sample's distance to the output pixel's center, in output pixels.
+            const vec2 delta = (vec2(neighbor) + 0.5 - jitter - place) * output_per_render;
+            const float closeness = exp(-sharpness * dot(delta, delta));
+            const float weight = closeness / (1.0 + luma(color));
+            reconstructed += weight * color;
+            total += weight;
+            nearest_weight = max(nearest_weight, closeness);
+            const vec3 ycocg = to_ycocg(color);
+            first_moment += ycocg;
+            second_moment += ycocg * ycocg;
+            const ivec2 clamped = clamp(neighbor, ivec2(0), ivec2(render_size) - 1);
+            const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], clamped, 0).r;
+            if (depth > nearest_depth)
+            {
+                nearest_depth = depth;
+                nearest_pixel = clamped;
+            }
+        }
+    }
+    const vec3 current = reconstructed / max(total, 1.0e-6);
+    const vec3 mean = first_moment / 9.0;
+    const vec3 deviation = sqrt(max(second_moment / 9.0 - mean * mean, vec3(0.0)));
+    const vec3 box_minimum = mean - RENDERER_TEMPORAL_CLIP_GAMMA * deviation;
+    const vec3 box_maximum = mean + RENDERER_TEMPORAL_CLIP_GAMMA * deviation;
+
+    // Last frame's output where the nearest surface was.
+    const vec2 motion = texelFetch(gfx_sampled_images[nonuniformEXT(push.motion)], nearest_pixel, 0).xy;
+    const vec2 previous_uv = (place - motion) / render_size;
+    vec3 result = current;
+    if (push.history_valid != 0u && all(greaterThanEqual(previous_uv, vec2(0.0))) && all(lessThanEqual(previous_uv, vec2(1.0))))
+    {
+        const vec3 history = from_ycocg(clip_to_box(to_ycocg(sample_history(previous_uv)), box_minimum, box_maximum));
+        // Blended with 1 / (1 + luma) weights (as the reconstruction), the current frame's share by its nearest sample, and larger the
+        // farther from a texel's center the history was read (each read between texels blurs it).
+        const vec2 between = fract(previous_uv * vec2(push.output_width, push.output_height) - 0.5);
+        const float resampled = 2.0 * max(min(between.x, 1.0 - between.x), min(between.y, 1.0 - between.y));
+        const float share = mix(RENDERER_TEMPORAL_BLEND, RENDERER_TEMPORAL_RESAMPLED_BLEND, resampled) * nearest_weight;
+        const float current_weight = share / (1.0 + luma(current));
+        const float history_weight = (1.0 - share) / (1.0 + luma(history));
+        result = (current * current_weight + history * history_weight) / (current_weight + history_weight);
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(result, 1.0));
+}

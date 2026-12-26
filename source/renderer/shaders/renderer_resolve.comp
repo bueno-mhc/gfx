@@ -40,6 +40,7 @@ layout(push_constant) uniform Push
     uint candidates;     // the selection's clusters of virtualized geometry (valid when some were drawn)
     uint feedback;       // the frame's streaming feedback buffer (virtual textures' tiles; NO_TEXTURE: none)
     uint runtime_feedback; // the runtime virtual textures' feedback buffer (NO_TEXTURE: none)
+    uint motion;         // storage rgba16f: motion vectors (render pixels)
 } push;
 
 shared uint g_models;
@@ -115,6 +116,22 @@ Barycentrics barycentrics(vec4 p0, vec4 p1, vec4 p2, vec2 point, vec2 pixel_step
     return result;
 }
 
+// The motion of the point at homogeneous position `point` (this frame's space, w 0 for a direction) seen at `pixel`: this frame's
+// unjittered place, (pixel + 0.5) − jitter, minus where last frame's view-projection (unjittered) put `previous_point`, in render pixels.
+vec2 pixel_motion(uvec2 pixel, vec4 previous_point, uint width, uint height)
+{
+    const mat4 previous_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_PREVIOUS_VIEW_PROJECTION_0_WORD);
+    const vec4 previous_clip = previous_view_projection * previous_point;
+    if (previous_clip.w <= 0.0)
+    {
+        return vec2(0.0);
+    }
+    const vec2 size = vec2(width, height);
+    const vec2 previous_pixel = (previous_clip.xy / previous_clip.w * 0.5 + 0.5) * size;
+    const vec2 jitter = vec2(view_float(GFX_RENDERER_VIEW_JITTER_X_WORD), view_float(GFX_RENDERER_VIEW_JITTER_Y_WORD));
+    return vec2(pixel) + 0.5 - jitter - previous_pixel;
+}
+
 // Resolves pixel `pixel` (inside the view): writes its G-buffer and, for debug views made of it, its color. Returns its shading model.
 uint resolve_pixel(uvec2 pixel, uint width, uint height)
 {
@@ -133,6 +150,12 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
         imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.base_color)], ivec2(pixel), vec4(0.0));
         imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.emissive)], ivec2(pixel), vec4(0.0));
         imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.specular)], ivec2(pixel), vec4(0.0));
+        // The background moves with the camera's rotation: the pixel's direction (its point on the far plane, or at infinity) through
+        // last frame's view-projection.
+        const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+        const vec2 far_point = (vec2(pixel) + 0.5) / vec2(width, height) * 2.0 - 1.0;
+        const vec4 direction = inverse_view_projection * vec4(far_point, 0.0, 1.0);
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.motion)], ivec2(pixel), vec4(pixel_motion(pixel, direction, width, height), 0.0, 0.0));
         if (gbuffer_view)
         {
             store_color(pixel, vec3(0.0));
@@ -215,6 +238,13 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
 
     // Interpolated attributes and their changes one pixel across and down.
     const vec3 position = world[0] * lambda.x + world[1] * lambda.y + world[2] * lambda.z;
+    // Motion: the same point of the mesh where last frame's model put it.
+    {
+        const Model previous_model = Model(instance.previous_model_0, instance.previous_model_1, instance.previous_model_2);
+        const vec3 local = locals[0] * lambda.x + locals[1] * lambda.y + locals[2] * lambda.z;
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.motion)], ivec2(pixel),
+                   vec4(pixel_motion(pixel, vec4(apply_model(previous_model, local), 1.0), width, height), 0.0, 0.0));
+    }
     const vec3 local_normal = normals[0] * lambda.x + normals[1] * lambda.y + normals[2] * lambda.z;
     vec3 normal = normalize(apply_model_to_normal(model, local_normal));
     const vec3 normal_x = normalize(apply_model_to_normal(model, local_normal + normals[0] * weights.ddx.x + normals[1] * weights.ddx.y + normals[2] * weights.ddx.z));

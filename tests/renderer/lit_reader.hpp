@@ -279,6 +279,22 @@ public:
         return values;
     }
 
+    [[nodiscard]] auto words() const -> std::vector<std::uint32_t>
+    {
+        m_buffer->invalidate_mapped_range();
+        const std::span<const std::byte> bytes = m_buffer->mapped_memory();
+        std::vector<std::uint32_t> values(bytes.size() / 4);
+        std::memcpy(values.data(), bytes.data(), values.size() * 4);
+        return values;
+    }
+
+    [[nodiscard]] auto bytes() const -> std::vector<std::byte>
+    {
+        m_buffer->invalidate_mapped_range();
+        const std::span<const std::byte> bytes = m_buffer->mapped_memory();
+        return {bytes.begin(), bytes.end()};
+    }
+
 private:
     Extent m_extent{};
     std::unique_ptr<Buffer> m_buffer{};

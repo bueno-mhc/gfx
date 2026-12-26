@@ -185,7 +185,9 @@ vec3 hit_radiance(TraceHit hit, vec3 origin, vec3 direction)
 void main()
 {
     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 size = textureSize(gfx_sampled_images[nonuniformEXT(push.depth)], 0);
+    // The render extent (the images may be larger: render-design.md A13).
+    const ivec2 size = ivec2(load_word(push.constants, push.view_word + GFX_RENDERER_VIEW_WIDTH_WORD),
+                             load_word(push.constants, push.view_word + GFX_RENDERER_VIEW_HEIGHT_WORD));
     if (pixel.x >= size.x || pixel.y >= size.y)
     {
         return;
