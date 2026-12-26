@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Probe volumes with the software tracer (every GPU; probe rays, their update and the atlases' clear): renderer_probes.glsl.
+#include "renderer_probes.glsl"

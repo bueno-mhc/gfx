@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The reference path tracer with ray queries (devices with DeviceFeature::RAY_QUERY): renderer_path.glsl.
+#define RENDERER_HARDWARE_RAYS
+#include "renderer_path.glsl"

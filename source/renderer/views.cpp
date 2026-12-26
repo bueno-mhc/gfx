@@ -109,8 +109,78 @@ struct ShadePush
     std::uint32_t ambient_occlusion{NO_TEXTURE};
     std::uint32_t reflections{NO_TEXTURE};
     std::uint32_t shadow_rays{NO_TEXTURE};
+    std::uint32_t probe_irradiance{NO_TEXTURE};
+    std::uint32_t probe_distance{NO_TEXTURE};
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
+
+// renderer_probes.glsl's push constants (render-design.md R10d).
+struct ProbePush
+{
+    std::uint32_t constants{0};
+    std::uint32_t volume_word{0};
+    std::uint32_t volume_count{0};
+    std::uint32_t probe_count{0};
+    std::uint32_t rays{0};
+    std::uint32_t ray_buffer{0};
+    std::uint32_t mode{0};
+    std::uint32_t scene{0};
+    std::uint32_t pool{0};
+    std::uint32_t vertices{0};
+    std::uint32_t indices{0};
+    std::uint32_t structure{0};
+    std::uint32_t instances{0};
+    std::uint32_t materials{0};
+    std::uint32_t meshes{0};
+    std::uint32_t lights{0};
+    std::uint32_t ies_tables{0};
+    std::uint32_t irradiance{0};
+    std::uint32_t distance{0};
+    std::uint32_t linear_sampler{0};
+    std::uint32_t environment{NO_TEXTURE};
+    std::uint32_t transmittance{0};
+    std::uint32_t light_count{0};
+    std::uint32_t atmosphere_word{NO_TEXTURE};
+    std::uint32_t first_probe{0};
+    std::uint32_t sky_irradiance{NO_TEXTURE};
+    float origin_height{0.0F};
+};
+static_assert(sizeof(ProbePush) <= 128, "push constants are at most 128 bytes");
+
+// renderer_probes.glsl's modes.
+constexpr std::uint32_t PROBE_RAYS_MODE = 0;
+constexpr std::uint32_t PROBE_UPDATE_MODE = 1;
+constexpr std::uint32_t PROBE_CLEAR_MODE = 2;
+constexpr std::uint32_t PROBE_WORKGROUP = 64;
+constexpr std::uint32_t MAXIMUM_WORKGROUPS = 65535; // a dispatch's workgroups along x everywhere (Intel's limit)
+
+// renderer_path.glsl's push constants.
+struct PathPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t previous{0};
+    std::uint32_t accumulation{0};
+    std::uint32_t color{0};
+    std::uint32_t sample_index{0};
+    std::uint32_t scene{0};
+    std::uint32_t pool{0};
+    std::uint32_t vertices{0};
+    std::uint32_t indices{0};
+    std::uint32_t structure{0};
+    std::uint32_t instances{0};
+    std::uint32_t materials{0};
+    std::uint32_t meshes{0};
+    std::uint32_t lights{0};
+    std::uint32_t light_count{0};
+    std::uint32_t ies_tables{0};
+    std::uint32_t dfg{0};
+    std::uint32_t environment{NO_TEXTURE};
+    std::uint32_t atmosphere_word{NO_TEXTURE};
+    std::uint32_t transmittance{0};
+    float origin_height{0.0F};
+};
+static_assert(sizeof(PathPush) <= 128, "push constants are at most 128 bytes");
 
 // renderer_traced.glsl's push constants.
 struct TracedPush
@@ -632,6 +702,8 @@ enum class ViewName : std::uint8_t
     COLOR_HISTORY,
     TRACED_SHADOWS,
     TRACED_SHADOWS_BLUR,
+    PATH,
+    PATH_HISTORY,
     COUNT,
 };
 
@@ -665,6 +737,9 @@ struct Renderer::State : private HandleIssuer
         std::unique_ptr<Buffer> software_raster{};
         Extent software_raster_extent{};
         bool software_raster_clean{false};
+        // The path tracer: samples the accumulation holds after this frame, and what the view saw when they started.
+        std::uint32_t path_samples{0};
+        GpuView path_view{};
     };
 
     Device& device;
@@ -686,6 +761,18 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> occlusion_pipeline{};
     std::unique_ptr<ComputePipeline> reflection_pipeline{};
     std::unique_ptr<ComputePipeline> traced_pipeline{}; // ray-traced effects (render-design.md R10c; none without a tracer)
+    std::unique_ptr<ComputePipeline> probe_pipeline{};  // probe volumes (render-design.md R10d; none without a tracer)
+    std::unique_ptr<ComputePipeline> path_pipeline{};   // the reference path tracer (none without a tracer)
+    // The probe volumes' atlases (kept across frames; cleared on their first frame), the frame's records and atlases after its update.
+    std::unique_ptr<Image> probe_irradiance_atlas{};
+    std::unique_ptr<Image> probe_distance_atlas{};
+    bool probe_atlases_written{false};
+    std::vector<GpuProbeVolume> volume_constants{};
+    GraphTexture probe_irradiance{};
+    GraphTexture probe_distance{};
+    // Whether what the path tracer sees changed this frame (records, geometry, the sky): accumulations start again.
+    bool scene_changed{true};
+    GpuAtmosphere path_atmosphere{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     // Virtualized geometry: the source selecting the clusters, their culling and visibility pipelines.
     VirtualGeometrySource* geometry_source{nullptr};
@@ -1128,11 +1215,17 @@ struct Renderer::State : private HandleIssuer
         return shadow_word() + RENDERER_SHADOW_WORDS + RENDERER_MAXIMUM_CASCADES * RENDERER_SHADOW_CASCADE_WORDS;
     }
 
+    /// The first word of the probe volumes' records (after the virtual shadow map's block).
+    [[nodiscard]] auto volume_word() const noexcept -> std::uint32_t
+    {
+        return virtual_word() + RENDERER_VIRTUAL_SHADOW_WORDS + RENDERER_MAXIMUM_VIRTUAL_LEVELS * RENDERER_VIRTUAL_LEVEL_WORDS +
+               RENDERER_VIRTUAL_INVALIDATIONS * 4;
+    }
+
     /// The bytes of the frame's constants.
     [[nodiscard]] auto constant_bytes() const noexcept -> std::uint64_t
     {
-        return (std::uint64_t{virtual_word()} + RENDERER_VIRTUAL_SHADOW_WORDS + std::uint64_t{RENDERER_MAXIMUM_VIRTUAL_LEVELS} * RENDERER_VIRTUAL_LEVEL_WORDS +
-                std::uint64_t{RENDERER_VIRTUAL_INVALIDATIONS} * 4) * 4;
+        return (std::uint64_t{volume_word()} + std::uint64_t{description.scene.maximum_probe_volumes} * RENDERER_PROBE_VOLUME_WORDS) * 4;
     }
 
     /// The camera of @p description from the planet's center, in kilometers (the planet's surface at the world's y = 0).
@@ -1153,7 +1246,8 @@ struct Renderer::State : private HandleIssuer
             "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map",
             "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
-            "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur"};
+            "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur", "path tracing",
+            "path accumulation"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1379,6 +1473,7 @@ struct Renderer::State : private HandleIssuer
                     std::memcpy(virtual_records + sizeof(GpuVirtualShadow) + virtual_level_constants.size() * sizeof(GpuVirtualShadowLevel),
                                 virtual_invalidations.data(), virtual_invalidations.size() * sizeof(std::array<float, 4>));
                 }
+                std::memcpy(constants.data() + std::size_t{volume_word()} * 4, volume_constants.data(), volume_constants.size() * sizeof(GpuProbeVolume));
                 if (uploads.bytes != 0)
                 {
                     std::memcpy(context.mapped_memory(data.uploads).data(), record_staging.data(), uploads.bytes);
@@ -3898,6 +3993,200 @@ struct Renderer::State : private HandleIssuer
         return traced.target;
     }
 
+    /// The probe volumes' passes (render-design.md R10d): their atlases imported (cleared on their first frame), every probe's rays
+    /// (their hits lit by last frame's atlases: light bounces once more each frame), then each probe's texels blended in; the shading
+    /// of every view reads what the update left (probe_irradiance, probe_distance).
+    void declare_probe_volumes(RenderGraph& graph,
+                               const FrameInputs& inputs)
+    {
+        probe_irradiance = {};
+        probe_distance = {};
+        statistics.probes_updated = 0;
+        statistics.probe_atlases_cleared = false;
+        const std::uint32_t probes = scene.probe_count();
+        if (probe_pipeline == nullptr || probe_irradiance_atlas == nullptr || probes == 0)
+        {
+            return;
+        }
+        const auto import_atlas = [&graph, this](Image& image)
+        {
+            ImportedTexture imported = ImportedTexture::of(image);
+            imported.initial_state = probe_atlases_written ? ResourceState::SHADER_SAMPLED_READ : ResourceState::UNDEFINED;
+            imported.final_state = ResourceState::SHADER_SAMPLED_READ;
+            return graph.import_texture(imported);
+        };
+        GraphTexture irradiance_texture = import_atlas(*probe_irradiance_atlas);
+        GraphTexture distance_texture = import_atlas(*probe_distance_atlas);
+        if (!probe_atlases_written)
+        {
+            // Their first frame: zeroed (the rays and the shading then read finite values everywhere).
+            struct Clear
+            {
+                GraphTexture irradiance{};
+                GraphTexture distance{};
+                std::uint32_t texels{0};
+            };
+            const Clear& cleared = graph.add_compute_pass<Clear>(
+                "renderer: probe atlases cleared",
+                [&](PassBuilder& pass, Clear& data)
+                {
+                    data.irradiance = pass.write(irradiance_texture, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.distance = pass.write(distance_texture, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.texels = probe_distance_atlas->extent().width * probe_distance_atlas->extent().height;
+                },
+                [this](const Clear& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(probe_pipeline->handle());
+                    recorder.push_constants(ProbePush{.mode = PROBE_CLEAR_MODE,
+                                                      .irradiance = context.storage_index(data.irradiance).value(),
+                                                      .distance = context.storage_index(data.distance).value()});
+                    const std::uint32_t workgroups = groups(data.texels, PROBE_WORKGROUP);
+                    const std::uint32_t across = std::min(workgroups, MAXIMUM_WORKGROUPS);
+                    recorder.dispatch(across, groups(workgroups, across), 1);
+                });
+            irradiance_texture = cleared.irradiance;
+            distance_texture = cleared.distance;
+            probe_atlases_written = true;
+            statistics.probe_atlases_cleared = true;
+        }
+
+        // Every probe's rays.
+        struct Rays
+        {
+            FrameInputs inputs{};
+            TraceInputs trace{};
+            GraphTexture irradiance{};
+            GraphTexture distance{};
+            GraphBuffer rays{};
+            std::uint32_t probes{0};
+            std::uint32_t light_count{0};
+        };
+        const std::uint64_t ray_bytes = std::uint64_t{description.scene.maximum_probes} * description.probe_rays * 16;
+        const Rays& traced = graph.add_compute_pass<Rays>(
+            "renderer: probe rays",
+            [&](PassBuilder& pass, Rays& data)
+            {
+                data.inputs = inputs;
+                data.trace = trace;
+                data.probes = probes;
+                data.light_count = light_slots;
+                data.irradiance = irradiance_texture;
+                data.distance = distance_texture;
+                pass.read(irradiance_texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                pass.read(distance_texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                for (const GraphBuffer buffer : {inputs.constants, inputs.vertices, inputs.indices, inputs.instances, inputs.materials, inputs.meshes, inputs.lights,
+                                                 inputs.ies_tables})
+                {
+                    pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                if (trace.method == TraceMethod::HARDWARE)
+                {
+                    pass.read(trace.structure, ResourceState::ACCELERATION_STRUCTURE_READ);
+                }
+                else
+                {
+                    pass.read(trace.scene, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(trace.pool, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                if (inputs.sky.enabled)
+                {
+                    pass.read(inputs.sky.irradiance, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.sky.specular, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                }
+                if (inputs.sky.physical)
+                {
+                    pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
+                data.rays = pass.write(pass.create_buffer({.size = ray_bytes, .debug_name = "renderer: probe rays"}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this](const Rays& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                const FrameInputs& frame = data.inputs;
+                ProbePush push{.constants = context.storage_index(frame.constants).value(),
+                               .volume_word = volume_word(),
+                               .volume_count = scene.probe_volume_slots(),
+                               .probe_count = data.probes,
+                               .rays = description.probe_rays,
+                               .ray_buffer = context.storage_index(data.rays).value(),
+                               .mode = PROBE_RAYS_MODE,
+                               .vertices = context.storage_index(frame.vertices).value(),
+                               .indices = context.storage_index(frame.indices).value(),
+                               .instances = context.storage_index(frame.instances).value(),
+                               .materials = context.storage_index(frame.materials).value(),
+                               .meshes = context.storage_index(frame.meshes).value(),
+                               .lights = context.storage_index(frame.lights).value(),
+                               .ies_tables = context.storage_index(frame.ies_tables).value(),
+                               .irradiance = context.sampled_index(data.irradiance).value(),
+                               .distance = context.sampled_index(data.distance).value(),
+                               .linear_sampler = linear_sampler->bindless_index().value(),
+                               .environment = frame.sky.enabled ? context.sampled_index(frame.sky.specular, TextureRange::all()).value() : NO_TEXTURE,
+                               .transmittance = frame.sky.physical ? context.sampled_index(frame.sky.transmittance).value() : 0U,
+                               .light_count = data.light_count,
+                               .atmosphere_word = frame.sky.enabled ? atmosphere_word() : NO_TEXTURE,
+                               .sky_irradiance = frame.sky.enabled ? context.storage_index(frame.sky.irradiance).value() : NO_TEXTURE,
+                               .origin_height = static_cast<float>(origin.y)};
+                if (data.trace.method == TraceMethod::HARDWARE)
+                {
+                    push.structure = data.trace.structure_index.value();
+                }
+                else
+                {
+                    push.scene = context.storage_index(data.trace.scene).value();
+                    push.pool = context.storage_index(data.trace.pool).value();
+                }
+                recorder.bind_pipeline(probe_pipeline->handle());
+                recorder.push_constants(push);
+                // A row of at most MAXIMUM_WORKGROUPS workgroups, as many rows as needed (the shader numbers the rays row after row).
+                const std::uint32_t workgroups = groups(data.probes * description.probe_rays, PROBE_WORKGROUP);
+                const std::uint32_t across = std::min(workgroups, MAXIMUM_WORKGROUPS);
+                recorder.dispatch(across, groups(workgroups, across), 1);
+            });
+
+        // Each probe's texels: a workgroup a probe.
+        struct Update
+        {
+            GraphBuffer constants{};
+            GraphBuffer rays{};
+            GraphTexture irradiance{};
+            GraphTexture distance{};
+            std::uint32_t probes{0};
+        };
+        const Update& updated = graph.add_compute_pass<Update>(
+            "renderer: probe update",
+            [&](PassBuilder& pass, Update& data)
+            {
+                data.constants = inputs.constants;
+                data.probes = probes;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.rays = traced.rays;
+                pass.read(traced.rays, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.irradiance = pass.read_write(irradiance_texture, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.distance = pass.read_write(distance_texture, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            },
+            [this](const Update& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(probe_pipeline->handle());
+                for (std::uint32_t first = 0; first < data.probes; first += MAXIMUM_WORKGROUPS)
+                {
+                    recorder.push_constants(ProbePush{.constants = context.storage_index(data.constants).value(),
+                                                      .volume_word = volume_word(),
+                                                      .volume_count = scene.probe_volume_slots(),
+                                                      .probe_count = data.probes,
+                                                      .rays = description.probe_rays,
+                                                      .ray_buffer = context.storage_index(data.rays).value(),
+                                                      .mode = PROBE_UPDATE_MODE,
+                                                      .irradiance = context.storage_index(data.irradiance).value(),
+                                                      .distance = context.storage_index(data.distance).value(),
+                                                      .first_probe = first});
+                    recorder.dispatch(std::min(data.probes - first, MAXIMUM_WORKGROUPS), 1, 1);
+                }
+            });
+        probe_irradiance = updated.irradiance;
+        probe_distance = updated.distance;
+        statistics.probes_updated = probes;
+        scene.mark_probe_volumes_updated();
+    }
+
     // The ambient occlusion blur (renderer_ambient_occlusion.comp mode 1) of `source` over view `slot`: the mean over each pixel's
     // 4 × 4 block on its plane.
     auto declare_blur_pass(RenderGraph& graph,
@@ -4116,6 +4405,8 @@ struct Renderer::State : private HandleIssuer
             GraphTexture ambient_occlusion{};
             GraphTexture reflections{};
             GraphTexture shadow_rays{};
+            GraphTexture probe_irradiance{};
+            GraphTexture probe_distance{};
             GraphBuffer candidates{};
             std::uint32_t view_word{0};
             std::uint32_t tile_count{0};
@@ -4192,6 +4483,13 @@ struct Renderer::State : private HandleIssuer
                     data.shadow_rays = traced_shadows;
                     pass.read(traced_shadows, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 }
+                if (probe_irradiance.is_valid())
+                {
+                    data.probe_irradiance = probe_irradiance;
+                    data.probe_distance = probe_distance;
+                    pass.read(probe_irradiance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(probe_distance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
                 data.color = pass.read_write(geometry.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
@@ -4226,7 +4524,9 @@ struct Renderer::State : private HandleIssuer
                                      .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
                                      .ambient_occlusion = data.ambient_occlusion.is_valid() ? context.sampled_index(data.ambient_occlusion).value() : NO_TEXTURE,
                                      .reflections = data.reflections.is_valid() ? context.sampled_index(data.reflections).value() : NO_TEXTURE,
-                                     .shadow_rays = data.shadow_rays.is_valid() ? context.sampled_index(data.shadow_rays).value() : NO_TEXTURE};
+                                     .shadow_rays = data.shadow_rays.is_valid() ? context.sampled_index(data.shadow_rays).value() : NO_TEXTURE,
+                                     .probe_irradiance = data.probe_irradiance.is_valid() ? context.sampled_index(data.probe_irradiance).value() : NO_TEXTURE,
+                                     .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -4234,6 +4534,118 @@ struct Renderer::State : private HandleIssuer
                     recorder.dispatch_indirect(context.buffer(data.tiles), std::uint64_t{model} * 3 * 4);
                 }
             });
+
+        // The reference path tracer (render-design.md R10d): a path a pixel a frame, their running mean replacing the shaded color.
+        GraphTexture color = shaded.color;
+        GraphTexture path_accumulation{};
+        std::uint32_t path_samples = 0;
+        if (view.path_tracing && traces_rays(slot))
+        {
+            const History<GraphTexture> history = graph.history_texture(slot.names[std::to_underlying(ViewName::PATH_HISTORY)],
+                                                                        {.format = Format::R32G32B32A32_SFLOAT, .size = size, .debug_name = "renderer: path accumulation"});
+            // The accumulation starts again when what the view sees changed: its constants (the camera, the extent, the debug view — not the
+            // frame number, last frame's matrices or the history flag), the scene's records or geometry, or the sky.
+            GpuView seen = slot.constants;
+            seen.frame = 0;
+            seen.previous_view_projection = {};
+            seen.flags &= ~GPU_VIEW_HISTORY_VALID;
+            const bool same = history.previous_valid && slot.path_samples > 0 && !scene_changed && std::memcmp(&seen, &slot.path_view, sizeof(GpuView)) == 0;
+            slot.path_view = seen;
+            slot.path_samples = same ? slot.path_samples + 1 : 1;
+            struct Path
+            {
+                FrameInputs inputs{};
+                TraceInputs trace{};
+                GraphTexture previous{};
+                GraphTexture accumulation{};
+                GraphTexture color{};
+                std::uint32_t view_word{0};
+                std::uint32_t sample_index{0};
+                std::uint32_t light_count{0};
+            };
+            const Path& traced = graph.add_compute_pass<Path>(
+                slot.names[std::to_underlying(ViewName::PATH)],
+                [&](PassBuilder& pass, Path& data)
+                {
+                    data.inputs = inputs;
+                    data.trace = trace;
+                    data.view_word = view_word;
+                    data.sample_index = slot.path_samples - 1;
+                    data.light_count = slot.constants.light_slots;
+                    for (const GraphBuffer buffer : {inputs.constants, inputs.vertices, inputs.indices, inputs.instances, inputs.materials, inputs.meshes,
+                                                     inputs.lights, inputs.ies_tables})
+                    {
+                        pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    if (trace.method == TraceMethod::HARDWARE)
+                    {
+                        pass.read(trace.structure, ResourceState::ACCELERATION_STRUCTURE_READ);
+                    }
+                    else
+                    {
+                        pass.read(trace.scene, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        pass.read(trace.pool, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    if (inputs.sky.enabled)
+                    {
+                        pass.read(inputs.sky.specular, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                    }
+                    if (inputs.sky.physical)
+                    {
+                        pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    if (data.sample_index > 0)
+                    {
+                        data.previous = history.previous;
+                        pass.read(history.previous, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    data.accumulation = pass.write(history.current, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.color = pass.read_write(shaded.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                },
+                [this, extent](const Path& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    const FrameInputs& frame = data.inputs;
+                    PathPush push{.constants = context.storage_index(frame.constants).value(),
+                                  .view_word = data.view_word,
+                                  .previous = data.previous.is_valid() ? context.sampled_index(data.previous).value() : 0U,
+                                  .accumulation = context.storage_index(data.accumulation).value(),
+                                  .color = context.storage_index(data.color).value(),
+                                  .sample_index = data.sample_index,
+                                  .vertices = context.storage_index(frame.vertices).value(),
+                                  .indices = context.storage_index(frame.indices).value(),
+                                  .instances = context.storage_index(frame.instances).value(),
+                                  .materials = context.storage_index(frame.materials).value(),
+                                  .meshes = context.storage_index(frame.meshes).value(),
+                                  .lights = context.storage_index(frame.lights).value(),
+                                  .light_count = data.light_count,
+                                  .ies_tables = context.storage_index(frame.ies_tables).value(),
+                                  .dfg = context.sampled_index(frame.dfg).value(),
+                                  .environment = frame.sky.enabled ? context.sampled_index(frame.sky.specular, TextureRange::all()).value() : NO_TEXTURE,
+                                  .atmosphere_word = frame.sky.enabled ? atmosphere_word() : NO_TEXTURE,
+                                  .transmittance = frame.sky.physical ? context.sampled_index(frame.sky.transmittance).value() : 0U,
+                                  .origin_height = static_cast<float>(origin.y)};
+                    if (data.trace.method == TraceMethod::HARDWARE)
+                    {
+                        push.structure = data.trace.structure_index.value();
+                    }
+                    else
+                    {
+                        push.scene = context.storage_index(data.trace.scene).value();
+                        push.pool = context.storage_index(data.trace.pool).value();
+                    }
+                    recorder.bind_pipeline(path_pipeline->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            color = traced.color;
+            path_accumulation = traced.accumulation;
+            path_samples = slot.path_samples;
+        }
+        else
+        {
+            slot.path_samples = 0;
+        }
 
         if (slot.capture)
         {
@@ -4264,8 +4676,8 @@ struct Renderer::State : private HandleIssuer
             slot.names[std::to_underlying(ViewName::OUTPUT)],
             [&](PassBuilder& pass, Output& data)
             {
-                data.color = shaded.color;
-                pass.read(shaded.color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                data.color = color;
+                pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 data.output = pass.write(pass.create_texture({.format = RENDERER_OUTPUT_FORMAT, .size = size, .debug_name = "renderer: output"}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 data.push = {.width = extent.width,
@@ -4311,7 +4723,7 @@ struct Renderer::State : private HandleIssuer
         slot.readback_frames[readback_index] = graph.frame();
 
         slot.outputs = ViewOutputs{.output = outputted.output,
-                                   .color = shaded.color,
+                                   .color = color,
                                    .visibility = geometry.visibility,
                                    .depth = geometry.depth,
                                    .hierarchical_depth = pyramid,
@@ -4333,7 +4745,11 @@ struct Renderer::State : private HandleIssuer
                                    .reflections = reflections_found,
                                    .nearest_depth = nearest_depth,
                                    .traced_shadows = traced_shadows,
-                                   .traced_shadow_rays = traced_shadows == traced_shadow_rays ? GraphTexture{} : traced_shadow_rays};
+                                   .traced_shadow_rays = traced_shadows == traced_shadow_rays ? GraphTexture{} : traced_shadow_rays,
+                                   .probe_irradiance = probe_irradiance,
+                                   .probe_distance = probe_distance,
+                                   .path_accumulation = path_accumulation,
+                                   .path_samples = path_samples};
         slot.declared = true;
 
         // This frame's camera is the next frame's previous.
@@ -4375,6 +4791,12 @@ Renderer::Renderer(Device& device,
                             "maximum_views and frames_in_flight must be at least 1, the upload budgets at least 1 KiB",
                             "keep the RendererDescription defaults or give positive values");
     }
+    if (description.probe_rays == 0 || description.probe_rays > RENDERER_MAXIMUM_PROBE_RAYS)
+    {
+        throw_invalid_usage(RendererSubsystem::DEVICE, OPERATION,
+                            std::format("probe_rays must be in [1, {}] (given {})", RENDERER_MAXIMUM_PROBE_RAYS, description.probe_rays),
+                            "keep the RendererDescription default, or give at most RENDERER_MAXIMUM_PROBE_RAYS rays a probe");
+    }
     if (description.maximum_geometry_candidates == 0 || description.maximum_geometry_candidates >= (1U << 30U) || description.cluster_triangles == 0 ||
         description.cluster_triangles > RENDERER_MAXIMUM_CLUSTER_TRIANGLES)
     {
@@ -4410,14 +4832,27 @@ Renderer::Renderer(Device& device,
     state.irradiance = compute(shaders::renderer_irradiance_comp, "renderer: irradiance");
     state.occlusion_pipeline = compute(shaders::renderer_ambient_occlusion_comp, "renderer: ambient occlusion");
     state.reflection_pipeline = compute(shaders::renderer_reflections_comp, "renderer: reflections");
-    // The shading pipelines: one per shading model, the model a specialization constant (no divergent branch on it).
+    // The shading pipelines: one per shading model, the model a specialization constant (no divergent branch on it), and the constants'
+    // places and the linear sampler (the probe atlases) as more.
+    state.linear_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
+                                                  .minification_filter = Filter::LINEAR,
+                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .debug_name = "renderer: linear clamped"});
     const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
     static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
                                                                                        "renderer: shade (standard)"};
     for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
     {
-        const std::array constants{specialization_constant(0, model), specialization_constant(1, state.atmosphere_word()),
-                                   specialization_constant(2, state.probe_word()), specialization_constant(3, state.shadow_word())};
+        const std::array constants{specialization_constant(0, model),
+                                   specialization_constant(1, state.atmosphere_word()),
+                                   specialization_constant(2, state.probe_word()),
+                                   specialization_constant(3, state.shadow_word()),
+                                   specialization_constant(4, state.volume_word()),
+                                   specialization_constant(5, std::max(description.scene.maximum_probe_volumes, 1U)),
+                                   specialization_constant(6, state.linear_sampler->bindless_index().value())};
         state.shade[model] = device.create_compute_pipeline({.shader = shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
     }
     // The visibility pipelines, one per draw list: back faces culled or not, alpha tested or not; the same for the clusters of
@@ -4556,13 +4991,6 @@ Renderer::Renderer(Device& device,
                                                   .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
                                                   .compare_operation = CompareOperation::GREATER_OR_EQUAL,
                                                   .debug_name = "renderer: shadow comparison"});
-    state.linear_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
-                                                  .minification_filter = Filter::LINEAR,
-                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
-                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .debug_name = "renderer: linear clamped"});
 
     // The GPU scene's buffers.
     const SceneDescription& scene = description.scene;
@@ -4578,6 +5006,24 @@ Renderer::Renderer(Device& device,
     {
         state.traced_pipeline = compute(state.tracing == TraceMethod::HARDWARE ? shaders::renderer_traced_rays_comp : shaders::renderer_traced_comp,
                                         "renderer: traced effects");
+        // Probe volumes (render-design.md R10d): the passes and the atlases, a block a probe (kept across frames).
+        state.probe_pipeline = compute(state.tracing == TraceMethod::HARDWARE ? shaders::renderer_probes_rays_comp : shaders::renderer_probes_comp,
+                                       "renderer: probe volumes");
+        state.path_pipeline = compute(state.tracing == TraceMethod::HARDWARE ? shaders::renderer_path_rays_comp : shaders::renderer_path_comp,
+                                      "renderer: path tracer");
+        if (scene.maximum_probes != 0 && scene.maximum_probe_volumes != 0)
+        {
+            const auto atlas = [&device, &scene](std::uint32_t block, std::string_view name)
+            {
+                const std::array<std::uint32_t, 2> texels = probe_atlas_extent(scene.maximum_probes, block);
+                return device.create_image({.format = Format::R16G16B16A16_SFLOAT,
+                                            .extent = {.width = texels[0], .height = texels[1], .depth = 1},
+                                            .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE,
+                                            .debug_name = name});
+            };
+            state.probe_irradiance_atlas = atlas(RENDERER_PROBE_IRRADIANCE_TEXELS, "renderer: probe irradiance");
+            state.probe_distance_atlas = atlas(RENDERER_PROBE_DISTANCE_TEXELS, "renderer: probe distances");
+        }
     }
     const bool hardware_rays = state.tracing == TraceMethod::HARDWARE;
     constexpr BufferUsage BUILD_INPUT = BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT | BufferUsage::SHADER_DEVICE_ADDRESS;
@@ -4667,6 +5113,7 @@ Renderer::Renderer(Device& device,
     state.views.resize(description.maximum_views + CAPTURE_FACES + RENDERER_MAXIMUM_CASCADES);
     state.view_constants.resize(description.maximum_views + CAPTURE_FACES + RENDERER_MAXIMUM_CASCADES);
     state.probe_constants.resize(scene.maximum_reflection_probes);
+    state.volume_constants.resize(scene.maximum_probe_volumes);
     // The capture views (a reflection probe's six faces), after the application's.
     static constexpr std::array<std::string_view, CAPTURE_FACES> FACE_NAMES{"probe capture +X", "probe capture -X", "probe capture +Y",
                                                                             "probe capture -Y", "probe capture +Z", "probe capture -Z"};
@@ -4960,6 +5407,16 @@ Renderer::declare(RenderGraph& graph)
     {
         state.probe_constants[probe] = state.scene.reflection_probe_record(probe, state.origin);
     }
+    // The probe volumes' records, their rays turned anew each frame.
+    const std::array<float, 4> ray_rotation = probe_ray_rotation(frame);
+    for (std::uint32_t volume = 0; volume < state.volume_constants.size(); ++volume)
+    {
+        state.volume_constants[volume] = state.scene.probe_volume_record(volume, state.origin, state.description.probe_rays, ray_rotation);
+    }
+    // What the path tracer sees changed: records, geometry or the sky (accumulations start again).
+    state.scene_changed = state.uploads.bytes != 0 || !state.copies.empty() ||
+                          std::memcmp(&state.atmosphere_constants, &state.path_atmosphere, sizeof(GpuAtmosphere)) != 0;
+    state.path_atmosphere = state.atmosphere_constants;
     const bool has_view = first_view != user_views.end();
     state.capturing = sky && has_view ? state.scene.next_reflection_probe_capture() : std::nullopt;
     if (state.capturing)
@@ -5016,6 +5473,8 @@ Renderer::declare(RenderGraph& graph)
     {
         state.virtual_written = false; // the scene's changes are not followed meanwhile: the next virtual shadow map starts again
     }
+    // The probe volumes, lit by the shadowed light the shadows' record names, before any view's shading reads them.
+    state.declare_probe_volumes(graph, inputs);
     for (State::ViewSlot& slot : user_views)
     {
         if (slot.live)

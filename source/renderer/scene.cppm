@@ -181,6 +181,8 @@ struct SceneDescription
     std::uint32_t maximum_lights = DEFAULT_MAXIMUM_LIGHTS;       ///< Lights at once.
     std::uint32_t maximum_ies_profiles = DEFAULT_MAXIMUM_IES_PROFILES; ///< Photometric profiles at once.
     std::uint32_t maximum_reflection_probes = DEFAULT_MAXIMUM_REFLECTION_PROBES; ///< Reflection probes at once.
+    std::uint32_t maximum_probe_volumes = DEFAULT_MAXIMUM_PROBE_VOLUMES; ///< Probe volumes at once.
+    std::uint32_t maximum_probes = DEFAULT_MAXIMUM_PROBES;       ///< Probes of every probe volume together.
     std::uint32_t maximum_vertices = DEFAULT_MAXIMUM_VERTICES;   ///< Vertices of every mesh together.
     std::uint32_t maximum_indices = DEFAULT_MAXIMUM_INDICES;     ///< Indices of every mesh together.
     bool trace_hierarchies = false;                              ///< Each mesh gets a bounding volume hierarchy for the software tracer
@@ -224,6 +226,8 @@ struct SceneStatistics
     std::uint32_t ies_profiles = 0;     ///< Live photometric profiles.
     std::uint32_t reflection_probes = 0; ///< Live reflection probes.
     std::uint32_t reflection_probes_captured = 0; ///< Live reflection probes holding a capture.
+    std::uint32_t probe_volumes = 0;     ///< Live probe volumes.
+    std::uint32_t probes = 0;            ///< Their probes.
     std::uint32_t vertices = 0;         ///< Vertices of the live meshes.
     std::uint32_t indices = 0;          ///< Indices of the live meshes.
     std::uint32_t dirty_records = 0;    ///< Records waiting to be uploaded.
@@ -303,6 +307,23 @@ struct ReflectionProbeDescription
     Vector3 parallax_maximum{.x = 5.0F, .y = 5.0F, .z = 5.0F};           ///< The box reflected rays are projected on: largest corner.
     float blend_distance = 1.0F;                                         ///< Its weight rises from 0 at its influence box's faces to 1 this far inside.
     float intensity = 1.0F;                                              ///< Scales its radiance.
+};
+
+/// @brief Describes a probe volume (render-design.md R10d; DDGI, Majercik et al. 2019): a grid of probes, each tracing rays every
+///        frame (with a tracer) into an octahedral map of the irradiance it receives and of the distances it sees; surfaces inside
+///        the grid take their diffuse light from the eight probes around them (light bounces once more every frame). Lights the
+///        diffuse term only (the specular term keeps the reflections').
+struct ProbeVolumeDescription
+{
+    WorldPoint origin{};                                  ///< The first probe (the grid's smallest corner).
+    Vector3 spacing{.x = 1.0F, .y = 1.0F, .z = 1.0F};     ///< Meters between neighboring probes along each axis.
+    std::array<std::uint32_t, 3> counts{8, 4, 8};         ///< Probes along each axis (2 or more each).
+    float hysteresis = DEFAULT_PROBE_HYSTERESIS;          ///< Share of a probe's last value kept each frame ([0, 1)).
+    float normal_bias = 0.1F;                             ///< Meters a surface's lookup moves along its normal (keeps light from
+                                                          ///< leaking through the surface it sits on).
+    float view_bias = 0.1F;                               ///< Meters a surface's lookup moves toward the camera.
+    float intensity = 1.0F;                               ///< Scales the irradiance it gives.
+    Vector3 environment{};                                ///< Radiance its rays see leaving the scene when the scene has no sky.
 };
 
 /// @brief Meshes, materials, instances, lights and photometric profiles (see the module's documentation).
@@ -471,6 +492,46 @@ public:
 
     /// @brief Light slots in use: the light culling covers slots [0, light_slots()).
     [[nodiscard]] auto light_slots() const noexcept -> std::uint32_t;
+
+    /// @brief Adds a probe volume (lit by the renderer's tracer; ignored without one).
+    /// @throws InvalidUsageError for counts below 2, spacing that is not finite and positive, a hysteresis outside [0, 1), a bias,
+    ///         intensity or environment that is negative or not finite, a full scene or too few probes left.
+    auto add_probe_volume(const ProbeVolumeDescription& description) -> ProbeVolumeHandle;
+
+    /// @brief Changes a probe volume (its probes start again).
+    void update_probe_volume(ProbeVolumeHandle volume,
+                             const ProbeVolumeDescription& description);
+
+    /// @brief Removes a probe volume.
+    void remove_probe_volume(ProbeVolumeHandle volume);
+
+    /// @brief A probe volume's description.
+    [[nodiscard]] auto probe_volume(ProbeVolumeHandle volume) const -> const ProbeVolumeDescription&;
+
+    /// @brief Whether @p volume names a live probe volume of this scene.
+    [[nodiscard]] auto contains(ProbeVolumeHandle volume) const noexcept -> bool;
+
+    /// @brief The slot of a probe volume (its record's place).
+    [[nodiscard]] auto slot(ProbeVolumeHandle volume) const -> std::uint32_t;
+
+    /// @brief The first probe of a probe volume among every volume's (its blocks in the renderer's atlases).
+    [[nodiscard]] auto first_probe(ProbeVolumeHandle volume) const -> std::uint32_t;
+
+    /// @brief Probe volume slots in use: the renderer covers slots [0, probe_volume_slots()).
+    [[nodiscard]] auto probe_volume_slots() const noexcept -> std::uint32_t;
+
+    /// @brief Probes up to the last live volume's last (the renderer's passes cover probes [0, probe_count())).
+    [[nodiscard]] auto probe_count() const noexcept -> std::uint32_t;
+
+    /// @brief The record of probe volume slot @p volume_slot relative to @p origin, its rays turned by @p rotation; a free slot's is
+    ///        zero. Its hysteresis is 0 until mark_probe_volume_updated() (a new or changed volume's probes start again).
+    [[nodiscard]] auto probe_volume_record(std::uint32_t volume_slot,
+                                           const WorldPoint& origin,
+                                           std::uint32_t rays,
+                                           const std::array<float, 4>& rotation) const -> GpuProbeVolume;
+
+    /// @brief The renderer updated every live volume's probes this frame (they keep their hysteresis from now on).
+    void mark_probe_volumes_updated() noexcept;
 
     /// @brief Reflection probe slots in use: the shading covers slots [0, reflection_probe_slots()).
     [[nodiscard]] auto reflection_probe_slots() const noexcept -> std::uint32_t;

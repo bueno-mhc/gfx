@@ -257,6 +257,27 @@ struct GpuReflectionProbe
     std::array<std::uint32_t, 12> reserved{}; ///< Unused (0).
 };
 
+/// @brief A probe volume's record (RENDERER_PROBE_VOLUME_WORDS words, after the virtual shadow map's block), relative to the frame's
+///        origin (render-design.md R10d).
+struct GpuProbeVolume
+{
+    std::array<float, 3> origin{};     ///< The first probe (the grid's smallest corner).
+    std::uint32_t first_probe = 0;     ///< Its first probe among every volume's (its blocks in the atlases).
+    std::array<float, 3> spacing{};    ///< Meters between neighboring probes along each axis.
+    std::uint32_t rays = 0;            ///< Rays a probe traces a frame.
+    std::uint32_t count_x = 0;         ///< Probes along x.
+    std::uint32_t count_y = 0;         ///< Probes along y.
+    std::uint32_t count_z = 0;         ///< Probes along z.
+    std::uint32_t flags = 0;           ///< GPU_PROBE_VOLUME_* bits.
+    float hysteresis = 0.0F;           ///< Share of a probe's last value kept this frame (0 on its first frame).
+    float normal_bias = 0.0F;          ///< Meters a lookup moves along the surface's normal.
+    float view_bias = 0.0F;            ///< Meters a lookup moves toward the camera.
+    float intensity = 1.0F;            ///< Scales the irradiance it gives.
+    std::array<float, 3> environment{}; ///< Radiance its rays see leaving the scene without a sky.
+    float maximum_distance = 0.0F;     ///< Distances are kept up to this (1.5 × a cell's diagonal).
+    std::array<float, 4> rotation{};   ///< This frame's ray rotation (unit quaternion x, y, z, w).
+};
+
 /// @brief The shadows' record (RENDERER_SHADOW_WORDS words, after the reflection probes' records), followed by
 ///        RENDERER_MAXIMUM_CASCADES cascade records: the shadowed directional light and how its shadows are filtered.
 struct GpuShadow
@@ -320,6 +341,7 @@ struct GpuVirtualShadowLevel
 static_assert(sizeof(GpuVertex) == RENDERER_VERTEX_WORDS * 4);
 static_assert(sizeof(GpuAtmosphere) == RENDERER_ATMOSPHERE_WORDS * 4);
 static_assert(sizeof(GpuReflectionProbe) == RENDERER_REFLECTION_PROBE_WORDS * 4);
+static_assert(sizeof(GpuProbeVolume) == RENDERER_PROBE_VOLUME_WORDS * 4);
 static_assert(sizeof(GpuShadow) == RENDERER_SHADOW_WORDS * 4);
 static_assert(sizeof(GpuShadowCascade) == RENDERER_SHADOW_CASCADE_WORDS * 4);
 static_assert(sizeof(GpuVirtualShadow) == RENDERER_VIRTUAL_SHADOW_WORDS * 4);
@@ -503,6 +525,24 @@ inline constexpr std::array REFLECTION_PROBE_FIELDS{
     GpuRecordField{.name = "parallax_maximum", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "parallax box's largest corner"},
 };
 
+inline constexpr std::array PROBE_VOLUME_FIELDS{
+    GpuRecordField{.name = "origin", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "first probe"},
+    GpuRecordField{.name = "first_probe", .offset = 12, .description = "first probe among every volume's"},
+    GpuRecordField{.name = "spacing", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "meters between probes"},
+    GpuRecordField{.name = "rays", .offset = 28, .description = "rays a probe traces"},
+    GpuRecordField{.name = "count_x", .offset = 32, .description = "probes along x"},
+    GpuRecordField{.name = "count_y", .offset = 36, .description = "probes along y"},
+    GpuRecordField{.name = "count_z", .offset = 40, .description = "probes along z"},
+    GpuRecordField{.name = "flags", .offset = 44, .description = "GPU_PROBE_VOLUME_* bits"},
+    GpuRecordField{.name = "hysteresis", .type = GpuFieldType::FLOAT, .offset = 48, .description = "share of the last value kept"},
+    GpuRecordField{.name = "normal_bias", .type = GpuFieldType::FLOAT, .offset = 52, .description = "lookup offset along the normal"},
+    GpuRecordField{.name = "view_bias", .type = GpuFieldType::FLOAT, .offset = 56, .description = "lookup offset toward the camera"},
+    GpuRecordField{.name = "intensity", .type = GpuFieldType::FLOAT, .offset = 60, .description = "irradiance scale"},
+    GpuRecordField{.name = "environment", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "radiance of rays leaving the scene"},
+    GpuRecordField{.name = "maximum_distance", .type = GpuFieldType::FLOAT, .offset = 76, .description = "distances kept up to this"},
+    GpuRecordField{.name = "rotation", .type = GpuFieldType::FLOAT_4, .offset = 80, .description = "the frame's ray rotation"},
+};
+
 inline constexpr std::array LIGHT_FIELDS{
     GpuRecordField{.name = "position", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "center"},
     GpuRecordField{.name = "range", .type = GpuFieldType::FLOAT, .offset = 12, .description = "falloff's end"},
@@ -533,6 +573,8 @@ inline constexpr GpuRecordLayout ATMOSPHERE{.name = "renderer_atmosphere", .byte
                                             .description = "The sky's record (after the views' constants)"};
 inline constexpr GpuRecordLayout REFLECTION_PROBE{.name = "renderer_reflection_probe", .bytes = sizeof(GpuReflectionProbe), .fields = REFLECTION_PROBE_FIELDS,
                                                   .description = "A reflection probe's record"};
+inline constexpr GpuRecordLayout PROBE_VOLUME{.name = "renderer_probe_volume", .bytes = sizeof(GpuProbeVolume), .fields = PROBE_VOLUME_FIELDS,
+                                              .description = "A probe volume's record"};
 
 inline constexpr std::array SHADOW_FIELDS{
     GpuRecordField{.name = "flags", .offset = 0, .description = "GPU_SHADOW_* bits"},
@@ -593,7 +635,7 @@ inline constexpr GpuRecordLayout SHADOW_CASCADE{.name = "renderer_shadow_cascade
                                                 .description = "A shadow cascade's record (after the shadows' record)"};
 
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, GEOMETRY_CLUSTER, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE,
+inline constexpr std::array ALL{VERTEX, MESH, GEOMETRY_CLUSTER, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, PROBE_VOLUME, SHADOW, SHADOW_CASCADE,
                                 VIRTUAL_SHADOW, VIRTUAL_SHADOW_LEVEL};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
@@ -721,6 +763,21 @@ static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offse
                                              MemberOffset{"flags", offsetof(GpuAtmosphere, flags)},
                                              MemberOffset{"constant_environment", offsetof(GpuAtmosphere, constant_environment)},
                                              MemberOffset{"environment_intensity", offsetof(GpuAtmosphere, environment_intensity)}}));
+static_assert(mirrors(PROBE_VOLUME, std::array{MemberOffset{"origin", offsetof(GpuProbeVolume, origin)},
+                                               MemberOffset{"first_probe", offsetof(GpuProbeVolume, first_probe)},
+                                               MemberOffset{"spacing", offsetof(GpuProbeVolume, spacing)},
+                                               MemberOffset{"rays", offsetof(GpuProbeVolume, rays)},
+                                               MemberOffset{"count_x", offsetof(GpuProbeVolume, count_x)},
+                                               MemberOffset{"count_y", offsetof(GpuProbeVolume, count_y)},
+                                               MemberOffset{"count_z", offsetof(GpuProbeVolume, count_z)},
+                                               MemberOffset{"flags", offsetof(GpuProbeVolume, flags)},
+                                               MemberOffset{"hysteresis", offsetof(GpuProbeVolume, hysteresis)},
+                                               MemberOffset{"normal_bias", offsetof(GpuProbeVolume, normal_bias)},
+                                               MemberOffset{"view_bias", offsetof(GpuProbeVolume, view_bias)},
+                                               MemberOffset{"intensity", offsetof(GpuProbeVolume, intensity)},
+                                               MemberOffset{"environment", offsetof(GpuProbeVolume, environment)},
+                                               MemberOffset{"maximum_distance", offsetof(GpuProbeVolume, maximum_distance)},
+                                               MemberOffset{"rotation", offsetof(GpuProbeVolume, rotation)}}));
 static_assert(mirrors(REFLECTION_PROBE, std::array{MemberOffset{"position", offsetof(GpuReflectionProbe, position)},
                                                    MemberOffset{"layer", offsetof(GpuReflectionProbe, layer)},
                                                    MemberOffset{"influence_minimum", offsetof(GpuReflectionProbe, influence_minimum)},

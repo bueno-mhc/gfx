@@ -18,12 +18,16 @@
 #include "gfx/renderer/atmosphere.glsl"
 #include "gfx/renderer/environment.glsl"
 #include "gfx/renderer/virtual_shadows.glsl"
+#include "gfx/renderer/probes.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint SHADING_MODEL = 0u;
 layout(constant_id = 1) const uint ATMOSPHERE_WORD = 0u; // the sky's record in the constants
 layout(constant_id = 2) const uint PROBE_WORD = 0u;      // the reflection probes' records in the constants
 layout(constant_id = 3) const uint SHADOW_WORD = 0u;     // the shadows' record in the constants (its cascades follow it)
+layout(constant_id = 4) const uint PROBE_VOLUME_WORD = 0u;  // the probe volumes' records in the constants (render-design.md R10d)
+layout(constant_id = 5) const uint PROBE_VOLUME_SLOTS = 1u; // their slots
+layout(constant_id = 6) const uint PROBE_SAMPLER = 0u;      // the renderer's linear sampler (the probe atlases)
 
 layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
 layout(set = 0, binding = 0) uniform texture3D gfx_sampled_volumes[];
@@ -60,6 +64,8 @@ layout(push_constant) uniform Push
     uint ambient_occlusion;   // sampled r32f: screen-space ambient occlusion (NO_TEXTURE: none)
     uint reflections;         // sampled rgba16f: screen-space or ray-traced reflections' radiance and confidence (NO_TEXTURE: none)
     uint shadow_rays;         // sampled r32f: the shadowed light's ray-traced visibility (NO_TEXTURE: its maps)
+    uint probe_irradiance;    // sampled: the probe volumes' irradiance atlas (NO_TEXTURE: no volumes)
+    uint probe_distance;      // sampled: their distance atlas
 } push;
 
 // The screen-space ambient occlusion at `pixel` (1: none).
@@ -548,6 +554,15 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     const float n_dot_v = max(dot(normal, view), RENDERER_MINIMUM_COSINE);
     const Lobes lobes = surface_lobes(surface, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v);
 
+    // The probe volumes' irradiance (render-design.md R10d) and how much of the surface they cover (0: none, or no volumes).
+    float probe_coverage = 0.0;
+    vec3 probe_irradiance = vec3(0.0);
+    if (push.probe_irradiance != NO_TEXTURE)
+    {
+        probe_irradiance = probe_volumes_irradiance(push.constants, PROBE_VOLUME_WORD, PROBE_VOLUME_SLOTS, push.probe_irradiance, push.probe_distance,
+                                                    PROBE_SAMPLER, position, normal, view, false, probe_coverage);
+    }
+
     vec3 radiance;
     const bool sky = has_sky();
     GfxRendererAtmosphere atmosphere;
@@ -565,9 +580,15 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
         const vec4 screen = screen_reflection(pixel);
         const vec3 reflected = mix(reflected_environment(position, reflect(-view, normal), surface.roughness, probes_seen), screen.rgb, screen.a);
         const float specular_occlusion = clamp(pow(n_dot_v + occlusion, exp2(-16.0 * lobes.alpha - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
-        radiance = (lobes.diffuse_color * irradiance * occlusion + lobes.specular_albedo * reflected * specular_occlusion) * atmosphere.environment_intensity;
+        // The volumes' irradiance where they cover the surface, the sky's beyond (both 1 and 0 leave the sky's light as it was).
+        radiance = (lobes.diffuse_color * irradiance * (1.0 - probe_coverage) * occlusion + lobes.specular_albedo * reflected * specular_occlusion) *
+                       atmosphere.environment_intensity +
+                   lobes.diffuse_color * probe_irradiance * occlusion;
         const uint debug_view = view_uint(GFX_RENDERER_VIEW_DEBUG_VIEW_WORD);
-        g_environment_view = debug_view == DEBUG_VIEW_IRRADIANCE ? irradiance : debug_view == DEBUG_VIEW_REFLECTIONS ? reflected : probes_seen;
+        g_environment_view = debug_view == DEBUG_VIEW_IRRADIANCE      ? irradiance
+                             : debug_view == DEBUG_VIEW_REFLECTIONS   ? reflected
+                             : debug_view == DEBUG_VIEW_PROBE_VOLUMES ? probe_irradiance
+                                                                      : probes_seen;
         if (physical)
         {
             planet_position = atmosphere_planet_position(planet_camera(atmosphere), view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD), position);
@@ -577,10 +598,12 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     {
         // Ambient (uniform radiance from every direction: the directional albedo), occluded; its specular part replaced by the
         // screen-space reflection by its confidence.
-        const vec3 ambient = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * (emissive_occlusion.a * screen_occlusion(pixel));
+        const float occlusion = emissive_occlusion.a * screen_occlusion(pixel);
+        const vec3 ambient = view_vector3(GFX_RENDERER_VIEW_AMBIENT_WORD) * occlusion;
         const vec4 screen = screen_reflection(pixel);
-        radiance = ambient * lobes.diffuse_color + lobes.specular_albedo * mix(ambient, screen.rgb, screen.a);
-        g_environment_view = vec3(0.0);
+        radiance = ambient * (1.0 - probe_coverage) * lobes.diffuse_color + lobes.specular_albedo * mix(ambient, screen.rgb, screen.a) +
+                   lobes.diffuse_color * probe_irradiance * occlusion;
+        g_environment_view = view_uint(GFX_RENDERER_VIEW_DEBUG_VIEW_WORD) == DEBUG_VIEW_PROBE_VOLUMES ? probe_irradiance : vec3(0.0);
     }
 
     // The shadowed light (its shadows' record names it).
@@ -748,7 +771,7 @@ void main()
         }
     }
     else if (debug_view != DEBUG_VIEW_SHADED && debug_view != DEBUG_VIEW_AERIAL_PERSPECTIVE && debug_view != DEBUG_VIEW_IRRADIANCE &&
-             debug_view != DEBUG_VIEW_REFLECTIONS && debug_view != DEBUG_VIEW_REFLECTION_PROBES)
+             debug_view != DEBUG_VIEW_REFLECTIONS && debug_view != DEBUG_VIEW_REFLECTION_PROBES && debug_view != DEBUG_VIEW_PROBE_VOLUMES)
     {
         return; // the resolve wrote this debug view
     }

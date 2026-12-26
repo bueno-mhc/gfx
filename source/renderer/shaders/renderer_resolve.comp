@@ -124,7 +124,8 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
                               debug_view != DEBUG_VIEW_AERIAL_PERSPECTIVE && debug_view != DEBUG_VIEW_IRRADIANCE && debug_view != DEBUG_VIEW_REFLECTIONS &&
                               debug_view != DEBUG_VIEW_REFLECTION_PROBES && debug_view != DEBUG_VIEW_SHADOW_CASCADES &&
                               debug_view != DEBUG_VIEW_SHADOW_FACTOR && debug_view != DEBUG_VIEW_SHADOW_PAGES &&
-                              debug_view != DEBUG_VIEW_AMBIENT_OCCLUSION && debug_view != DEBUG_VIEW_SCREEN_SPACE_REFLECTIONS;
+                              debug_view != DEBUG_VIEW_AMBIENT_OCCLUSION && debug_view != DEBUG_VIEW_SCREEN_SPACE_REFLECTIONS &&
+                              debug_view != DEBUG_VIEW_PROBE_VOLUMES;
     const uvec2 visibility = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).xy;
     if (visibility.x == 0u)
     {

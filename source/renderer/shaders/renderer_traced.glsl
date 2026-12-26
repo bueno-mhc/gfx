@@ -15,6 +15,7 @@
 #include "gfx/renderer/atmosphere.glsl"
 #include "gfx/renderer/environment.glsl"
 #include "gfx/renderer/tracing.glsl"
+#include "gfx/renderer/hit_shading.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -119,42 +120,23 @@ vec3 cosine_direction(vec3 normal, uint stratum)
 // The radiance a reflected ray brings back from its hit `hit` (along `direction` from `origin`).
 vec3 hit_radiance(TraceHit hit, vec3 origin, vec3 direction)
 {
-    const GfxRendererInstance instance = load_instance(push.instances, hit.instance);
-    const GfxRendererMaterial material = load_material(push.materials, instance.material);
-    const GfxRendererMesh mesh = load_mesh(push.meshes, hit.mesh);
-    const uint corner = mesh.first_index + hit.triangle * 3u;
-    const uvec3 vertex = mesh.first_vertex + uvec3(load_word(push.indices, corner), load_word(push.indices, corner + 1u), load_word(push.indices, corner + 2u));
-    const vec3 weights = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-    const vec2 uv = load_uv(push.vertices, vertex.x) * weights.x + load_uv(push.vertices, vertex.y) * weights.y + load_uv(push.vertices, vertex.z) * weights.z;
-
-    // The base color: an ordinary texture at its finest level (a virtual texture's slot: the factor alone).
-    const GfxRendererTextureSlot slot = load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_BASE_COLOR);
-    vec3 base_color = material.base_color.rgb;
-    if (slot.image_index != NO_TEXTURE && (slot.image_index & RENDERER_TEXTURE_VIRTUAL) == 0u && (material.world_mapped & 1u) == 0u)
+    // The hit's surface: its base color (an ordinary texture at its finest level; a virtual texture's slot: the factor alone), its
+    // geometric normal facing the ray, its place.
+    const HitSurface hit_point = hit_surface(hit, origin, direction, push.instances, push.materials, push.meshes, push.vertices, push.indices);
+    if (hit_point.unlit)
     {
-        base_color *= sample_slot(slot, uv, vec2(0.0), vec2(0.0)).rgb;
+        return hit_point.base_color;
     }
-    if (material.shading_model == SHADING_MODEL_UNLIT)
-    {
-        return base_color;
-    }
-
-    // Its geometric normal (facing the ray) in the frame's space.
-    const mat3x4 rows = mat3x4(instance.model_0, instance.model_1, instance.model_2);
-    const vec3 a = vec4(load_position(push.vertices, vertex.x), 1.0) * rows;
-    const vec3 b = vec4(load_position(push.vertices, vertex.y), 1.0) * rows;
-    const vec3 c = vec4(load_position(push.vertices, vertex.z), 1.0) * rows;
-    vec3 normal = normalize(cross(b - a, c - a));
-    normal = dot(normal, direction) > 0.0 ? -normal : normal;
-    const vec3 position = origin + direction * hit.t;
+    const vec3 normal = hit_point.normal;
+    const vec3 position = hit_point.position;
     const vec3 view = -direction;
 
     Surface surface;
-    surface.base_color = base_color;
-    surface.metallic = material.metallic;
-    surface.roughness = material.roughness;
-    surface.dielectric_f0 = material.dielectric_f0;
-    surface.dielectric_f90 = material.dielectric_f90;
+    surface.base_color = hit_point.base_color;
+    surface.metallic = hit_point.metallic;
+    surface.roughness = hit_point.roughness;
+    surface.dielectric_f0 = hit_point.dielectric_f0;
+    surface.dielectric_f90 = hit_point.dielectric_f90;
     const float n_dot_v = max(dot(normal, view), RENDERER_MINIMUM_COSINE);
     const Lobes lobes = surface_lobes(surface, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v);
 
@@ -197,7 +179,7 @@ vec3 hit_radiance(TraceHit hit, vec3 origin, vec3 direction)
         }
         radiance += light_part;
     }
-    return radiance + material.emissive;
+    return radiance + hit_point.emissive;
 }
 
 void main()

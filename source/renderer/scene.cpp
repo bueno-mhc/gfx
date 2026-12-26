@@ -316,6 +316,16 @@ struct Scene::State
         ReflectionProbeDescription description{};
     };
 
+    struct VolumeSlot
+    {
+        std::uint32_t generation{0};
+        bool live{false};
+        bool fresh{false}; // its probes start again in the next update
+        std::uint32_t first_probe{0};
+        std::uint32_t probes{0};
+        ProbeVolumeDescription description{};
+    };
+
     struct ProfileSlot
     {
         std::uint32_t generation{0};
@@ -332,6 +342,7 @@ struct Scene::State
     std::vector<LightSlot> lights{};
     std::vector<ProfileSlot> profiles{};
     std::vector<ProbeSlot> probes{};
+    std::vector<VolumeSlot> volumes{};
     SkyDescription sky{};
     SlotPool mesh_slots;
     SlotPool material_slots;
@@ -339,6 +350,8 @@ struct Scene::State
     SlotPool light_slots;
     SlotPool profile_slots;
     SlotPool probe_slots;
+    SlotPool volume_slots;
+    RangeAllocator probe_ranges;
     RangeAllocator vertex_ranges;
     RangeAllocator index_ranges;
     RangeAllocator trace_ranges;
@@ -377,6 +390,8 @@ struct Scene::State
         , light_slots{scene.maximum_lights}
         , profile_slots{scene.maximum_ies_profiles}
         , probe_slots{scene.maximum_reflection_probes}
+        , volume_slots{scene.maximum_probe_volumes}
+        , probe_ranges{scene.maximum_probes}
         , vertex_ranges{scene.maximum_vertices}
         , index_ranges{scene.maximum_indices}
         , trace_ranges{scene.trace_hierarchies ? scene.maximum_trace_words : 0U}
@@ -387,6 +402,7 @@ struct Scene::State
         lights.resize(scene.maximum_lights);
         profiles.resize(scene.maximum_ies_profiles);
         probes.resize(scene.maximum_reflection_probes);
+        volumes.resize(scene.maximum_probe_volumes);
         dirty_meshes.reserve(scene.maximum_meshes);
         dirty_materials.reserve(scene.maximum_materials);
         dirty_instances.reserve(scene.maximum_instances);
@@ -1488,6 +1504,31 @@ probe_problems(const ReflectionProbeDescription& probe) -> std::vector<std::stri
     return problems;
 }
 
+auto
+volume_problems(const ProbeVolumeDescription& volume) -> std::vector<std::string>
+{
+    std::vector<std::string> problems{};
+    if (volume.counts[0] < 2 || volume.counts[1] < 2 || volume.counts[2] < 2)
+    {
+        problems.emplace_back(std::format("its counts ({}, {}, {}) are below 2 along an axis", volume.counts[0], volume.counts[1], volume.counts[2]));
+    }
+    if (!finite(volume.spacing) || !(volume.spacing.x > 0.0F && volume.spacing.y > 0.0F && volume.spacing.z > 0.0F))
+    {
+        problems.emplace_back("its spacing must be finite and positive along every axis");
+    }
+    if (!(volume.hysteresis >= 0.0F && volume.hysteresis < 1.0F))
+    {
+        problems.emplace_back(std::format("its hysteresis {} is outside [0, 1)", volume.hysteresis));
+    }
+    const auto valid = [](float value) { return value >= 0.0F && std::isfinite(value); };
+    if (!valid(volume.normal_bias) || !valid(volume.view_bias) || !valid(volume.intensity) || !finite(volume.environment) ||
+        volume.environment.x < 0.0F || volume.environment.y < 0.0F || volume.environment.z < 0.0F)
+    {
+        problems.emplace_back("its biases, intensity and environment must be finite and not negative");
+    }
+    return problems;
+}
+
 /// Throws the problems of a refused description.
 [[noreturn]] void
 refuse(RendererSubsystem subsystem,
@@ -1799,6 +1840,171 @@ Scene::slot(ReflectionProbeHandle probe) const -> std::uint32_t
 }
 
 auto
+Scene::add_probe_volume(const ProbeVolumeDescription& description) -> ProbeVolumeHandle
+{
+    constexpr std::string_view OPERATION = "Scene::add_probe_volume";
+    State& state = *m_state;
+    const std::vector<std::string> problems = volume_problems(description);
+    if (!problems.empty())
+    {
+        refuse(RendererSubsystem::SKY, OPERATION, "the probe volume", problems, "give the volume values within the ranges ProbeVolumeDescription states");
+    }
+    const std::uint64_t probes = std::uint64_t{description.counts[0]} * description.counts[1] * description.counts[2];
+    const std::optional<std::uint32_t> first = probes <= state.description.maximum_probes
+                                                   ? state.probe_ranges.allocate(static_cast<std::uint32_t>(probes))
+                                                   : std::nullopt;
+    if (!first)
+    {
+        throw_invalid_usage(RendererSubsystem::SKY, OPERATION, std::format("the volume's {} probes do not fit the {} probes left", probes, state.description.maximum_probes),
+                            "remove volumes no longer needed, use fewer probes, or raise SceneDescription::maximum_probes");
+    }
+    const std::optional<std::uint32_t> slot = state.volume_slots.acquire();
+    if (!slot)
+    {
+        state.probe_ranges.release(*first, static_cast<std::uint32_t>(probes));
+        throw_invalid_usage(RendererSubsystem::SKY, OPERATION, std::format("the scene holds its {} probe volumes already", state.description.maximum_probe_volumes),
+                            "remove volumes no longer needed, or raise SceneDescription::maximum_probe_volumes");
+    }
+    State::VolumeSlot& volume = state.volumes[*slot];
+    volume.live = true;
+    volume.generation = next_generation(volume.generation);
+    volume.fresh = true;
+    volume.first_probe = *first;
+    volume.probes = static_cast<std::uint32_t>(probes);
+    volume.description = description;
+    return State::make<ProbeVolumeTag>(*slot, volume.generation);
+}
+
+void
+Scene::update_probe_volume(ProbeVolumeHandle volume,
+                           const ProbeVolumeDescription& description)
+{
+    constexpr std::string_view OPERATION = "Scene::update_probe_volume";
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.volumes, volume, OPERATION);
+    const std::vector<std::string> problems = volume_problems(description);
+    if (!problems.empty())
+    {
+        refuse(RendererSubsystem::SKY, OPERATION, "the probe volume", problems, "give the volume values within the ranges ProbeVolumeDescription states");
+    }
+    State::VolumeSlot& record = state.volumes[slot];
+    const std::uint64_t probes = std::uint64_t{description.counts[0]} * description.counts[1] * description.counts[2];
+    if (probes != record.probes)
+    {
+        state.probe_ranges.release(record.first_probe, record.probes);
+        const std::optional<std::uint32_t> first = probes <= state.description.maximum_probes
+                                                       ? state.probe_ranges.allocate(static_cast<std::uint32_t>(probes))
+                                                       : std::nullopt;
+        if (!first)
+        {
+            const std::optional<std::uint32_t> back = state.probe_ranges.allocate(record.probes);
+            record.first_probe = back.value_or(record.first_probe);
+            throw_invalid_usage(RendererSubsystem::SKY, OPERATION, std::format("the volume's {} probes do not fit the probes left", probes),
+                                "use fewer probes, or raise SceneDescription::maximum_probes");
+        }
+        record.first_probe = *first;
+        record.probes = static_cast<std::uint32_t>(probes);
+    }
+    record.description = description;
+    record.fresh = true;
+}
+
+void
+Scene::remove_probe_volume(ProbeVolumeHandle volume)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.volumes, volume, "Scene::remove_probe_volume");
+    State::VolumeSlot& record = state.volumes[slot];
+    record.live = false;
+    state.probe_ranges.release(record.first_probe, record.probes);
+    state.volume_slots.release(slot);
+}
+
+auto
+Scene::probe_volume(ProbeVolumeHandle volume) const -> const ProbeVolumeDescription&
+{
+    return m_state->volumes[m_state->resolve(m_state->volumes, volume, "Scene::probe_volume")].description;
+}
+
+auto
+Scene::contains(ProbeVolumeHandle volume) const noexcept -> bool
+{
+    return m_state->alive(m_state->volumes, volume);
+}
+
+auto
+Scene::slot(ProbeVolumeHandle volume) const -> std::uint32_t
+{
+    return m_state->resolve(m_state->volumes, volume, "Scene::slot");
+}
+
+auto
+Scene::first_probe(ProbeVolumeHandle volume) const -> std::uint32_t
+{
+    return m_state->volumes[m_state->resolve(m_state->volumes, volume, "Scene::first_probe")].first_probe;
+}
+
+auto
+Scene::probe_volume_slots() const noexcept -> std::uint32_t
+{
+    return m_state->volume_slots.high_water();
+}
+
+auto
+Scene::probe_count() const noexcept -> std::uint32_t
+{
+    std::uint32_t count = 0;
+    for (const State::VolumeSlot& volume : m_state->volumes)
+    {
+        count = volume.live ? std::max(count, volume.first_probe + volume.probes) : count;
+    }
+    return count;
+}
+
+auto
+Scene::probe_volume_record(std::uint32_t volume_slot,
+                           const WorldPoint& origin,
+                           std::uint32_t rays,
+                           const std::array<float, 4>& rotation) const -> GpuProbeVolume
+{
+    const State& state = *m_state;
+    GpuProbeVolume record{};
+    if (volume_slot >= state.volumes.size() || !state.volumes[volume_slot].live)
+    {
+        return record;
+    }
+    const State::VolumeSlot& volume = state.volumes[volume_slot];
+    const ProbeVolumeDescription& description = volume.description;
+    const Vector3 corner = description.origin.relative_to(origin);
+    record.origin = {corner.x, corner.y, corner.z};
+    record.first_probe = volume.first_probe;
+    record.spacing = {description.spacing.x, description.spacing.y, description.spacing.z};
+    record.rays = rays;
+    record.count_x = description.counts[0];
+    record.count_y = description.counts[1];
+    record.count_z = description.counts[2];
+    record.flags = GPU_PROBE_VOLUME_LIVE | (volume.fresh ? GPU_PROBE_VOLUME_FRESH : 0U);
+    record.hysteresis = volume.fresh ? 0.0F : description.hysteresis;
+    record.normal_bias = description.normal_bias;
+    record.view_bias = description.view_bias;
+    record.intensity = description.intensity;
+    record.environment = {description.environment.x, description.environment.y, description.environment.z};
+    record.maximum_distance = 1.5F * std::sqrt(description.spacing.x * description.spacing.x + description.spacing.y * description.spacing.y +
+                                               description.spacing.z * description.spacing.z);
+    record.rotation = rotation;
+    return record;
+}
+
+void
+Scene::mark_probe_volumes_updated() noexcept
+{
+    for (State::VolumeSlot& volume : m_state->volumes)
+    {
+        volume.fresh = false;
+    }
+}
+
+auto
 Scene::reflection_probe_slots() const noexcept -> std::uint32_t
 {
     return m_state->probe_slots.high_water();
@@ -1987,6 +2193,9 @@ Scene::statistics() const noexcept -> SceneStatistics
             .reflection_probes = state.live_probes,
             .reflection_probes_captured = static_cast<std::uint32_t>(std::ranges::count_if(state.probes, [](const State::ProbeSlot& probe)
                                                                                             { return probe.live && probe.captured; })),
+            .probe_volumes = static_cast<std::uint32_t>(std::ranges::count_if(state.volumes, [](const State::VolumeSlot& volume) { return volume.live; })),
+            .probes = static_cast<std::uint32_t>(std::ranges::fold_left(state.volumes, std::size_t{0}, [](std::size_t sum, const State::VolumeSlot& volume)
+                                                                        { return sum + (volume.live ? volume.probes : 0U); })),
             .vertices = state.used_vertices,
             .indices = state.used_indices,
             .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size() +

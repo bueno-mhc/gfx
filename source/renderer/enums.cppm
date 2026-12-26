@@ -75,6 +75,8 @@ enum class DebugView : std::uint8_t
     GEOMETRY_LEVELS,    ///< Virtualized geometry: a color per level of detail drawn, green (finest) to red (coarsest); traditional meshes gray.
     AMBIENT_OCCLUSION,  ///< The screen-space ambient occlusion each pixel's ambient light is multiplied by, gray (white: unoccluded or none).
     SCREEN_SPACE_REFLECTIONS, ///< The screen-space reflections' confidence (white: a hit used whole; black: none; ReflectionMethod::SCREEN_SPACE).
+    PROBE_VOLUMES,      ///< The probe volumes' irradiance at each pixel's normal (E / π), times the view's exposure (black where no volume
+                        ///< covers it, or without a tracer).
 };
 
 /// @brief How the shadowed light's shadows are drawn (render-design.md A28).
@@ -784,6 +786,56 @@ inline constexpr float RENDERER_SSR_EDGE_FADE = 0.05F;
 ///        reach too.
 inline constexpr float RENDERER_SSR_MAXIMUM_DISTANCE = 1000.0F;
 
+/// @brief Default probe volumes a scene holds at once (render-design.md R10d).
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_PROBE_VOLUMES = 4;
+
+/// @brief Default probes of every probe volume together (the atlases hold a block per probe).
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_PROBES = 4096;
+
+/// @brief Default rays a probe traces a frame.
+inline constexpr std::uint32_t DEFAULT_PROBE_RAYS = 128;
+
+/// @brief Most rays a probe traces a frame (the update keeps a probe's rays in shared memory).
+inline constexpr std::uint32_t RENDERER_MAXIMUM_PROBE_RAYS = 256;
+
+/// @brief Default share of a probe's last value kept each frame (its irradiance and distances).
+inline constexpr float DEFAULT_PROBE_HYSTERESIS = 0.97F;
+
+/// @brief Texels across a probe's irradiance block in its atlas (its octahedral map and a one-texel border).
+inline constexpr std::uint32_t RENDERER_PROBE_IRRADIANCE_TEXELS = 8;
+
+/// @brief Texels across a probe's distance block in its atlas (its octahedral map and a one-texel border).
+inline constexpr std::uint32_t RENDERER_PROBE_DISTANCE_TEXELS = 16;
+
+/// @brief Probes' blocks along a row of the probe atlases.
+inline constexpr std::uint32_t RENDERER_PROBE_ATLAS_COLUMNS = 64;
+
+/// @brief Exponent of the cosine weighting a ray's distance into a distance texel (sharper than the irradiance's cosine).
+inline constexpr float RENDERER_PROBE_DISTANCE_EXPONENT = 50.0F;
+
+/// @brief The share of a probe's rays that may meet back faces before the probe counts as inside geometry and lights nothing
+/// (probe classification, as RTXGI's DDGI: a probe beside a wall's back sees around its edges and would leak through them).
+inline constexpr float RENDERER_PROBE_BACKFACE_FRACTION = 0.25F;
+
+/// @brief The distance a probe's ray records when it leaves the scene (also the reach of its trace).
+inline constexpr float RENDERER_PROBE_MISS = 1.0e27F;
+
+/// @brief Words of a probe volume's record (GpuProbeVolume).
+inline constexpr std::uint32_t RENDERER_PROBE_VOLUME_WORDS = 24;
+
+/// @brief GpuProbeVolume::flags: the slot holds a volume.
+inline constexpr std::uint32_t GPU_PROBE_VOLUME_LIVE = 1U << 0U;
+
+/// @brief GpuProbeVolume::flags: the volume's first frame (its probes start again: the probes' rays leave it out of last frame's
+///        atlases, its update keeps nothing of them).
+inline constexpr std::uint32_t GPU_PROBE_VOLUME_FRESH = 1U << 1U;
+
+/// @brief Most bounces of a path the reference path tracer follows (render-design.md R10d).
+inline constexpr std::uint32_t RENDERER_PATH_BOUNCES = 8;
+
+/// @brief Bounces after which a path continues by Russian roulette.
+inline constexpr std::uint32_t RENDERER_PATH_ROULETTE_BOUNCES = 3;
+
 /// @brief Rays a pixel traces for ray-traced ambient occlusion (cosine-weighted; ray k of the pixel at place p of the 4 × 4 pattern
 ///        in stratum 16k + p of an 8 × 8 grid, so a 4 × 4 block covers each stratum once).
 inline constexpr std::uint32_t RENDERER_TRACED_OCCLUSION_RAYS = 4;
@@ -1024,6 +1076,7 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::GEOMETRY_LEVELS, "GEOMETRY_LEVELS"},
         EnumeratorName{renderer::DebugView::AMBIENT_OCCLUSION, "AMBIENT_OCCLUSION"},
         EnumeratorName{renderer::DebugView::SCREEN_SPACE_REFLECTIONS, "SCREEN_SPACE_REFLECTIONS"},
+        EnumeratorName{renderer::DebugView::PROBE_VOLUMES, "PROBE_VOLUMES"},
     };
 };
 

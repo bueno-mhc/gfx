@@ -58,6 +58,7 @@ target_sources(gfx_renderer
             runtime_textures.cppm
             screen_space.cppm
             tracing.cppm
+            probes.cppm
             scene.cppm
             views.cppm
             renderer.cppm
@@ -70,6 +71,7 @@ target_sources(gfx_renderer
         runtime_textures.cpp
         screen_space.cpp
         tracing.cpp
+        probes.cpp
         views.cpp)
 
 target_compile_features(gfx_renderer PUBLIC cxx_std_23)
@@ -125,7 +127,11 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_ambient_occlusion.comp
         shaders/renderer_reflections.comp
         shaders/renderer_traced.comp
-        shaders/renderer_traced_rays.comp)
+        shaders/renderer_traced_rays.comp
+        shaders/renderer_probes.comp
+        shaders/renderer_probes_rays.comp
+        shaders/renderer_path.comp
+        shaders/renderer_path_rays.comp)
 
 set(GFX_RENDERER_FORBIDDEN_DEPENDENCIES
     gfx_profiler gfx_profiler_graphics gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools

@@ -1907,3 +1907,107 @@ ray-query hits naming no mesh.
 
 **Test counts.** 2627 (+ 12); Debug 2626/2627 (VulkanCapture.RenderDoc timed out under the full run's load; 1.6 s alone), Release
 2626/2627 (the Intel water measurement under load, as in earlier phases; 15 s alone).
+
+#### R10d as built (2026-12-26)
+
+**Probe volumes (DDGI, Majercik et al. 2019).** `Scene::add/update/remove_probe_volume(ProbeVolumeDescription)` → `ProbeVolumeHandle`:
+a grid of `counts` probes (2 or more along each axis) from `origin` every `spacing` meters, `hysteresis` ([0, 1), default 0.97),
+`normal_bias` and `view_bias` (0.1 m), `intensity`, and the `environment` radiance rays see leaving a scene without a sky.
+`SceneDescription::maximum_probe_volumes` (4) and `maximum_probes` (4096 for every volume together: first-fit ranges, as the vertex
+pool); a change or a new volume starts its probes again (its first frame: `GPU_PROBE_VOLUME_FRESH`, hysteresis 0). Records
+`GpuProbeVolume` (24 words: origin, first probe, spacing, rays, counts, flags, hysteresis, biases, intensity, environment, maximum
+distance = 1.5 × a cell's diagonal, the frame's ray rotation) after the virtual shadow map's block of the frame's constants
+(`volume_word()`). With a tracer the renderer keeps two atlases (RGBA16F; a block per probe, 64 blocks a row): irradiance 8 × 8 texels
+(6 × 6 octahedral interior + a one-texel border) and distances 16 × 16 (mean and mean square), cleared on their first frame
+(`RendererStatistics::probe_atlases_cleared`). Each frame, before the views' shading: **probe rays** (renderer_probes.glsl mode 0,
+`RendererDescription::probe_rays`, default 128, at most RENDERER_MAXIMUM_PROBE_RAYS 256: a spherical Fibonacci set turned by
+`probe_ray_rotation(frame)`, a Shoemake quaternion of a hash of the frame number) — a hit's radiance toward the probe is its emission plus
+its diffuse albedo × (every directional light behind a shadow ray toward its center — each workgroup lists the lights that shine,
+64 slots at a time, compacted in slot order so the sums are the same bits every run — (a physical sky's sun dimmed by the air at the
+hit's height, from the frame origin's world height) + last frame's irradiance of the volumes at the hit (fresh volumes left out) + the environment's irradiance where
+they do not cover it); an unlit hit its color and emission; a back face no light and a distance shortened to −0.2 t (DDGI's: the probe
+is inside something); a miss the sky's environment (else the volume's) — then the **update** (mode 1, a workgroup per probe, its rays in
+shared memory): every texel, border texels as the interior texel they mirror (`probe_border_source()`, so the bilinear filter wraps
+across the octahedron's edges), blends the cosine-weighted mean radiance (E / π) and the cos⁵⁰-weighted distance moments into its last
+value by the hysteresis. **Classification** (as RTXGI's): the irradiance texels' alpha is the probe's state, written whole each frame
+(not blended): 0 when more than RENDERER_PROBE_BACKFACE_FRACTION (a quarter) of the frame's rays met back faces — the probe is inside
+geometry —, else 1; the interpolation multiplies each probe's weight by it, and a volume all eight of whose probes around a point are
+off gives that point nothing (the next volume or the environment lights it). The shading reads them: `probe_volumes_irradiance()` (gfx/renderer/probes.glsl) — the eight probes around the
+biased point, trilinear × the smooth backface weight ((n·d + 1)/2)² + 0.2 × the Chebyshev bound of the distance moments cubed, weights
+below 0.2 crushed; volumes in slot order, each fading over half a spacing beyond its grid, taking its share of what earlier volumes left
+(coverage). It replaces the environment's diffuse light by coverage (the sky's irradiance or the view's ambient light beyond), multiplied
+by the materials' and screen-space occlusion; the specular term stays the reflections'. A pixel no volume covers is shaded to the same
+bits as before (the expression keeps them when the coverage is 0). Debug view `PROBE_VOLUMES` (the volumes' irradiance × exposure).
+`ViewOutputs::probe_irradiance`, `probe_distance`; `RendererStatistics::probes_updated`.
+
+**The reference path tracer.** `ViewDescription::path_tracing` (with a tracer): renderer_path.glsl after the shading — a path a pixel a
+frame through a random point of the pixel (PCG, seeded by pixel and sample), up to RENDERER_PATH_BOUNCES (8) bounces, Russian roulette
+after RENDERER_PATH_ROULETTE_BOUNCES (3); at each hit its emission (unlit: its color too), next-event estimation of every light slot
+(a directional light's ray within its angular radius, a sphere light's toward a point of its sphere, evaluated by the real-time
+`light_radiance()`; a physical sky's sun dimmed by the air) behind a shadow ray, then the diffuse lobe (cosine sampling) or the specular
+lobe (GGX visible normals, Heitz 2018, weight F · G₁(l) · the energy compensation) chosen by their albedos; a miss sees the sky's
+environment (no sky: the view's background for the camera's rays, else its ambient light). Sums accumulate in a history texture
+(R32G32B32A32_SFLOAT, `ViewOutputs::path_accumulation`); the color is their mean; `ViewOutputs::path_samples`. The accumulation starts
+again when the view's constants change (camera, extent, debug view — not the frame number, last frame's matrices or the history flag), when
+the frame uploads records or geometry, or when the sky's record changes.
+
+**Decisions.** (1) Probe rays shade their hits with every directional light (a shadow ray each) — not local lights, a hit's specular lobe
+or reflections (DDGI's usual choice: diffuse inter-reflection). A first version lit them with the shadowed light only, as R10c's
+reflections: in a scene whose sun casts no shadow maps the probes held nothing and the volume replaced the view's ambient light by black
+(found by the reference pictures). (1b) Classification, not visibility alone: in the closed-room test the probes just outside a face
+see the room's corner edges within their cos⁵⁰ distance lobes, rays past the edges miss at the maximum distance, and the Chebyshev bound
+passed such probes at up to 0.87 of their weight — the room's corners read 45 % dark. DDGI's relocation (moving probes out of walls) is
+not built: probes beside thin one-sided walls, a quarter of whose rays or fewer meet the wall, can still leak around its edges. (2) Atlases sized by `maximum_probes` at construction (no reallocation; 10 MiB at
+4096 probes). (3) One rotation per frame for every volume. (4) The path tracer is a view mode, not a separate renderer: the real-time
+passes still run (its outputs keep every image) and its pass overwrites the color — simplest, and the same scene and tracer.
+(5) Accumulations reset on any record upload (a moving instance restarts every frame), not on what a path could see (exact, cheap).
+
+(6) Path hits shade with the interpolated vertex normal (through the instance's cofactor matrix, as the resolve; turned to the face
+normal's side; ray origins leave along the face normal; a sampled direction below the face ends the path): a first version used the
+face normal and drew the sphere's facets. Probe and reflection hits keep the face normal (low-frequency light).
+
+**Deviations.** No normal maps at path hits; a probe ray's albedo is the base color × (1 − metallic), without the dielectric specular's share (the shading's diffuse
+color subtracts it); masked materials opaque to every ray (R10b); the path tracer's camera rays see the environment cube, not the sky view
+(no sun disk); emissive surfaces are found by BRDF sampling only (no light sampling of emissive meshes).
+
+**Tests.** probe_test.cpp (gfx_renderer_tests, 6: octahedral round trips, borders, rays spread and turned, atlases, the scene's volumes
+and refusals); probe_gpu_test.cpp (11 × 2 GPUs, validation + synchronization validation, both tracers on the RTX):
+`FirstFrameTexelsAreTheCosineWeightedMeansOfTheirRays` — eight probes over a 2 km emissive floor, every texel of every probe against the
+CPU's means of the same rays (96 a probe) on the volume's first frame and the hysteresis' blend on the next;
+`ProbeRaysSeeEveryDirectionalLight` — the same probes over a gray floor under two suns (one with shadow maps, one without): every interior
+texel = the CPU's mean of ρ Σ Iₖ cos θₖ / π; `LightBouncesOnceMoreEveryFrameInAClosedBox` — 216 probes in and around an emissive room with
+solid walls (the outer layer inside the walls: classified off): Iₙ = mix(Le + ρIₙ₋₁, Iₙ₋₁, h) to the halves, every probe's state, the
+debug view and the shading (Le + ρIₙ; without hysteresis converging to Le / (1 − ρ) = 1.6: 1.5998); `VolumesChangeOnlyThePixelsTheyCoverAndNeedATracer` (a far volume:
+the same bits; around the scene: most pixels change; no tracer: none traced); `PathsConvergeToTheRadianceOfAClosedEmissiveBox` (the
+white furnace: Le Σρᵇ, mean within 0.5 % (0.05 %), every pixel within 10 % after 512 paths (6.4 %; after 128 paths the farthest of the
+2304 pixels reached 11.7 %: a pixel's standard error is near 2.6 % then)); `PathTracedAndRealTimeShadingAgreeOnALitPlane` (sun + the view's
+ambient light: the same bits; the base color on 8-bit steps — the real-time shading reads it from the G-buffer's 8-bit channels: 0.3
+differed by 0.65 %);
+`VisibilityKeepsProbesBehindAWallOut` (two closed rooms sharing a solid wall, walls emitting 0.8 and 0.2: the left room reads 0.8 within
+0.06 % beside the wall too); `PathTracedCurvedSurfacesShadeWithTheirInterpolatedNormals` (a sphere under a sun: path-traced and real-time
+shading within 0.22 % on average over its interior pixels); `AccumulationsStartAgainWhenTheCameraOrTheSceneChanges`; `ProbeLitAndPathTracedPicturesAgainstTheirReferences` (probe_volumes_shaded,
+probe_volumes_irradiance, path_traced); `TheProbeAndPathPassesAreMeasured`. `TracingAllocationTest` adds a volume and path traces its
+view (0 allocations).
+
+**Mutations** (scratchpad r10d_mutate.py, r10d_mutate2.py): 18 — caught 16: probes not classified, the hysteresis reversed, distances by the
+plain cosine, borders not mirrored, rays not turned, back faces counted as lit hits, only the first directional light, no bounce,
+visibility left out (by the two-room test, added for it), volumes covering everything, the ambient light kept under volumes, Russian
+roulette biased, hits not emitting, lights seen through occluders, accumulations never starting again, path hits shaded by face normals
+(by the sphere test, added for it); equivalent 1: a fresh volume blended with its old texels (its record's hysteresis is 0: the blend is
+the fresh value; `keeps` only skips the load); not observable in an exact test 1: the state left out of the interpolation (with solid
+walls visibility alone keeps enclosed probes out; the state matters where probes beside thin walls see around their edges, whose values no
+test knows exactly — the classification itself is checked by the probes' states).
+
+**Measurements** (TheProbeAndPathPassesAreMeasured, Release, no validation, 1080p, the test scene, 324 probes × 128 rays):
+
+| Pass | Intel UHD, software | RTX 5060, software | RTX 5060, ray queries |
+|---|---|---|---|
+| probe rays | 7.9–8.9 ms | 0.57–0.62 ms | 0.14 ms |
+| probe update | 2.8–3.1 ms | 0.12–0.13 ms | 0.11 ms |
+| a path a pixel (≤ 8 bounces) | 321 ms | 42.3 ms | 3.07 ms |
+
+The probes cost 0.25 ms a frame on the RTX with ray queries; the path tracer is a reference (seconds per converged picture on the Intel
+GPU, about 0.4 s for 128 paths on the RTX with ray queries).
+
+**Test counts.** 2655 (+ 28); Debug 2655/2655; Release 2654/2655 (GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0
+timed out under the full run's load; 48.5 s alone).

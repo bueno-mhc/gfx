@@ -54,6 +54,12 @@ struct ReflectionProbeTag
     static constexpr std::string_view NAME = "ReflectionProbe";
 };
 
+/// @brief Tag of ProbeVolumeHandle.
+struct ProbeVolumeTag
+{
+    static constexpr std::string_view NAME = "ProbeVolume";
+};
+
 /// @brief Tag of RuntimeTextureHandle.
 struct RuntimeTextureTag
 {
@@ -80,6 +86,7 @@ using IesProfileHandle = Handle<IesProfileTag>;
 
 /// @brief A reflection probe: the surroundings captured at a point, lighting the reflections inside a box.
 using ReflectionProbeHandle = Handle<ReflectionProbeTag>;
+using ProbeVolumeHandle = Handle<ProbeVolumeTag>;
 
 /// @brief A runtime virtual texture: tiles rendered on the GPU when views sample them (Renderer::add_runtime_texture()).
 using RuntimeTextureHandle = Handle<RuntimeTextureTag>;
@@ -88,7 +95,8 @@ using RuntimeTextureHandle = Handle<RuntimeTextureTag>;
 template<class Type>
 concept RendererHandle = std::same_as<Type, MeshHandle> || std::same_as<Type, MaterialHandle> || std::same_as<Type, InstanceHandle> ||
                          std::same_as<Type, ViewHandle> || std::same_as<Type, LightHandle> || std::same_as<Type, IesProfileHandle> ||
-                         std::same_as<Type, ReflectionProbeHandle> || std::same_as<Type, RuntimeTextureHandle>;
+                         std::same_as<Type, ReflectionProbeHandle> || std::same_as<Type, ProbeVolumeHandle> ||
+                         std::same_as<Type, RuntimeTextureHandle>;
 
 } // namespace gfx::renderer
 
@@ -101,4 +109,5 @@ template class gfx::Handle<gfx::renderer::ViewTag>;
 template class gfx::Handle<gfx::renderer::LightTag>;
 template class gfx::Handle<gfx::renderer::IesProfileTag>;
 template class gfx::Handle<gfx::renderer::ReflectionProbeTag>;
+template class gfx::Handle<gfx::renderer::ProbeVolumeTag>;
 template class gfx::Handle<gfx::renderer::RuntimeTextureTag>;

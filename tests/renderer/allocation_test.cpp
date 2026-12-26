@@ -367,17 +367,20 @@ TEST_P(TracingAllocationTest, SteadyFramesTracingAMovingInstanceAllocateNothing)
         Renderer renderer{*m_device, description};
         TestScene scene{};
         scene.build(renderer.scene());
-        // The view's shadows (a sun with an angular radius: blurred), ambient occlusion and reflections traced too (render-design.md R10c).
+        // The view's shadows (a sun with an angular radius: blurred), ambient occlusion and reflections traced too (render-design.md R10c),
+        // a probe volume around the scene, and the view path traced (R10d: started again every frame, the mover moving).
         LightDescription sun = renderer.scene().light(scene.sun);
         sun.radius = 0.02F;
         sun.shadow = {.enabled = true};
         renderer.scene().update_light(scene.sun, sun);
+        (void)renderer.scene().add_probe_volume({.origin = {.x = -6.0, .y = 0.25, .z = -10.0}, .spacing = {.x = 1.5F, .y = 1.2F, .z = 1.5F}, .counts = {9, 4, 9}});
         const ViewHandle view = renderer.add_view({.camera = test_camera({.y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
                                                    .extent = EXTENT,
                                                    .culling = CullingMode::FRUSTUM,
                                                    .ambient_occlusion = AmbientOcclusionMethod::RAY_TRACED,
                                                    .reflections = ReflectionMethod::RAY_TRACED,
-                                                   .shadows = ShadowSource::RAY_TRACED});
+                                                   .shadows = ShadowSource::RAY_TRACED,
+                                                   .path_tracing = true});
         ViewReader reader{*m_device, EXTENT, 256};
         TraceProbe probe{*m_device, method == TraceMethod::HARDWARE};
         // Rays from the camera toward the scene, through where the mover circles.
@@ -419,6 +422,8 @@ TEST_P(TracingAllocationTest, SteadyFramesTracingAMovingInstanceAllocateNothing)
         EXPECT_EQ(rebuilt, COUNTED_FRAMES) << "every frame traces the moved instance's new place";
         EXPECT_TRUE(renderer.outputs(view).traced_shadows.is_valid() && renderer.outputs(view).ambient_occlusion.is_valid() &&
                     renderer.outputs(view).reflections.is_valid());
+        EXPECT_TRUE(renderer.outputs(view).probe_irradiance.is_valid() && renderer.outputs(view).path_accumulation.is_valid());
+        EXPECT_EQ(renderer.statistics().probes_updated, 324U);
         const std::vector<GpuResult> results = probe.results();
         EXPECT_GT(std::ranges::count_if(results, [](const GpuResult& result) { return result.nearest.found; }), 128) << "the rays meet the scene";
     }

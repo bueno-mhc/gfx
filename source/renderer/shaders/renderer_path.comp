@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The reference path tracer with the software tracer (every GPU; one path a pixel a frame): renderer_path.glsl.
+#include "renderer_path.glsl"

@@ -62,6 +62,10 @@ struct ViewDescription
     float ambient_occlusion_radius = DEFAULT_AMBIENT_OCCLUSION_RADIUS;       ///< Meters within which ambient occlusion looks for occluders.
     ReflectionMethod reflections = ReflectionMethod::ENVIRONMENT;            ///< Where specular reflections come from.
     ShadowSource shadows = ShadowSource::MAPS;                               ///< Where the shadowed light's shadows come from.
+    bool path_tracing = false;                                               ///< The reference path tracer draws the view (render-design.md
+                                                                             ///< R10d; with a tracer): its color is the mean of a path a
+                                                                             ///< pixel a frame since the camera, the scene or the sky last
+                                                                             ///< changed (ViewOutputs::path_samples).
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -171,6 +175,10 @@ struct ViewOutputs
     render_graph::GraphTexture traced_shadows{};     ///< Ray-traced shadows of the shadowed light as the shading read them, R32_SFLOAT
                                                      ///< (1 unblocked; invalid: the maps or no shadowed light).
     render_graph::GraphTexture traced_shadow_rays{}; ///< The shadow rays before the blur, R32_SFLOAT (invalid: none or no blur).
+    render_graph::GraphTexture probe_irradiance{};   ///< The probe volumes' irradiance atlas as the frame's update left it (invalid: no volumes).
+    render_graph::GraphTexture probe_distance{};     ///< Their distance atlas (mean distance, mean squared distance).
+    render_graph::GraphTexture path_accumulation{};  ///< The path tracer's sums (radiance, samples), R32G32B32A32_SFLOAT (invalid: no path tracing).
+    std::uint32_t path_samples = 0;                  ///< Paths a pixel the color averages (0: no path tracing).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).
@@ -233,6 +241,8 @@ struct RendererDescription
                                                                      ///< HARDWARE needs DeviceFeature::RAY_QUERY enabled.
     std::uint64_t trace_build_scratch_bytes = DEFAULT_TRACE_BUILD_SCRATCH_BYTES; ///< The hardware tracer's bottom-level builds' scratch
                                                                      ///< a frame (a larger mesh is built alone).
+    std::uint32_t probe_rays = DEFAULT_PROBE_RAYS;                   ///< Rays a probe of a probe volume traces a frame (1 to
+                                                                     ///< RENDERER_MAXIMUM_PROBE_RAYS).
     std::string_view debug_name = "renderer";                        ///< Prefix of its objects' names.
 };
 
@@ -283,6 +293,8 @@ struct RendererStatistics
     std::uint32_t bottom_levels_waiting = 0;///< Traced meshes whose acceleration structures wait for a later frame's scratch (hardware).
     bool top_level_built = false;           ///< The frame's top-level acceleration structure was built (hardware: what is traced changed
                                             ///< since this copy was last built).
+    std::uint32_t probes_updated = 0;       ///< Probes of the probe volumes the frame traced and updated (0: none, or no tracer).
+    bool probe_atlases_cleared = false;     ///< The frame cleared the probe atlases (their first frame).
 };
 
 /// @brief What a frame's virtual shadow map did, read back from the GPU (VirtualShadowCounter order).
