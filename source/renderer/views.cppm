@@ -123,6 +123,7 @@ struct RendererStatistics
     bool environment_captured = false;      ///< The frame captured the environment (its levels, prefiltered levels and irradiance).
     bool reflection_probe_captured = false; ///< The frame captured a reflection probe (its slot: captured_reflection_probe).
     std::uint32_t captured_reflection_probe = 0; ///< The probe slot the frame captured.
+    std::uint32_t shadow_cascades = 0;      ///< Shadow cascades the frame drew (0: no light casts shadows, or no view).
 };
 
 /// @brief The renderer (see the module's documentation).
@@ -178,6 +179,12 @@ public:
 
     /// @brief The view constants @p view was given in the last declared frame (tests check the culling against them).
     [[nodiscard]] auto view_constants(ViewHandle view) const -> const GpuView&;
+
+    /// @brief The shadows' record of the last declared frame (flags 0: no light cast shadows, or no view was live).
+    [[nodiscard]] auto shadow_constants() const noexcept -> const GpuShadow&;
+
+    /// @brief The records of the last declared frame's shadow cascades (as many as the shadowed light has; empty without shadows).
+    [[nodiscard]] auto shadow_cascade_constants() const noexcept -> std::span<const GpuShadowCascade>;
 
     /// @brief What the last declared frame did.
     [[nodiscard]] auto statistics() const noexcept -> const RendererStatistics&;

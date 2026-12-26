@@ -3,7 +3,8 @@
 // A view's culling (gfx.renderer:culling is the same operations on the CPU). One invocation per instance slot. A draw goes to one of
 // RENDERER_DRAW_LISTS lists by its material (masked × 2 + double-sided), each drawn with its pipeline; the lists' counts follow the
 // counters from RENDERER_LIST_COUNTERS (the first phase's lists, then the second phase's).
-//   mode 0, single pass: live instances in the frustum (or all, CULLING_NONE) get a draw of the first phase.
+//   mode 0, single pass: live instances in the frustum (or all, CULLING_NONE) get a draw of the first phase (shadow cascades: those
+//           casting shadows).
 //   mode 1, first phase: instances visible last frame and in the frustum get a draw of the first phase.
 //   mode 2, second phase: every live instance is tested (frustum, then the hierarchical depth the first phase left); visible ones
 //           set their bit of this frame, and those not drawn by the first phase get a draw of the second phase.
@@ -163,6 +164,11 @@ void main()
     }
     const GfxRendererInstance record = load_instance(push.instances, instance);
     if ((record.flags & GPU_INSTANCE_LIVE) == 0u)
+    {
+        return;
+    }
+    // Shadow cascades leave out instances casting no shadow.
+    if ((view_uint(VIEW_FLAGS) & GPU_VIEW_SHADOW) != 0u && ((record.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_CASTS_NO_SHADOW) != 0u)
     {
         return;
     }

@@ -310,19 +310,25 @@ TEST(SceneTest, FreedGeometryIsReused)
 
 TEST(RendererDeviceTest, DevicesLackingWhatTheRendererNeedsAreRefused)
 {
-    std::vector<DeviceFeature> features{CORE_FEATURES.begin(), CORE_FEATURES.end()};
-    features.insert(features.end(), {DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, DeviceFeature::GEOMETRY_SHADER});
-    tests::FakePhysicalDevice physical{PhysicalDeviceType::DISCRETE_GPU, features};
-    tests::FakeDevice device{physical};
-    try
+    // Every feature the renderer needs but one: the error names that one.
+    const std::array needed{DeviceFeature::DEPTH_CLAMP, DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_COUNT,
+                            DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, DeviceFeature::GEOMETRY_SHADER};
+    for (const DeviceFeature missing : {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::DEPTH_CLAMP})
     {
-        const Renderer renderer{device};
-        FAIL() << "a device without DRAW_INDIRECT_COUNT was accepted";
-    }
-    catch (const BackendCapabilityError& error)
-    {
-        EXPECT_EQ(error.capability(), "DRAW_INDIRECT_COUNT");
-        EXPECT_NE(std::string_view{error.what()}.find("[gfx::renderer::DEVICE]"), std::string_view::npos) << error.what();
+        std::vector<DeviceFeature> features{CORE_FEATURES.begin(), CORE_FEATURES.end()};
+        std::ranges::copy_if(needed, std::back_inserter(features), [missing](DeviceFeature feature) { return feature != missing; });
+        tests::FakePhysicalDevice physical{PhysicalDeviceType::DISCRETE_GPU, features};
+        tests::FakeDevice device{physical};
+        try
+        {
+            const Renderer renderer{device};
+            ADD_FAILURE() << "a device without " << to_string(missing) << " was accepted";
+        }
+        catch (const BackendCapabilityError& error)
+        {
+            EXPECT_EQ(error.capability(), to_string(missing));
+            EXPECT_NE(std::string_view{error.what()}.find("[gfx::renderer::DEVICE]"), std::string_view::npos) << error.what();
+        }
     }
 }
 

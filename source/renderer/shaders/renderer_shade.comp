@@ -7,7 +7,9 @@
 // the directional albedo), every light of the pixel's cluster and every directional light (the sky's sun dimmed by the air above
 // the point), and the emission. UNLIT: the base color and the emission. Both then seen through the air (aerial perspective).
 // BACKGROUND: the sky (the sky-view table and the sun's disk, or the constant environment), else the view's background. The
-// SHADING_MODEL, LIGHT_COUNT and environment debug views are written here too.
+// shadowed light's term is multiplied by its visibility: the cascade whose sphere holds the point (fading into the next), a grid of
+// hardware comparisons over the filter's radius, and a contact shadow marched toward the light through the view's depth. The
+// SHADING_MODEL, LIGHT_COUNT, environment and shadow debug views are written here too.
 #include "gfx/renderer/scene.glsl"
 #include "gfx/renderer/shading.glsl"
 #include "gfx/renderer/atmosphere.glsl"
@@ -46,6 +48,9 @@ layout(push_constant) uniform Push
     uint environment;         // sampled array: the sky's prefiltered cube (skies)
     uint probe_word;          // the reflection probes' records in the constants
     uint probes;              // sampled array: the probes' prefiltered cubes
+    uint shadow_word;         // the shadows' record in the constants (its cascades follow it)
+    uint shadow_map;          // sampled array: a depth layer per cascade (shadows)
+    uint shadow_sampler;      // a comparison sampler (GREATER_OR_EQUAL: 1 where the point is at least as near the light)
 } push;
 
 #define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
@@ -104,6 +109,197 @@ vec3 planet_camera(GfxRendererAtmosphere atmosphere)
     const float radius = length(camera);
     const float lowest = atmosphere.bottom_radius + 0.001;
     return radius < lowest ? camera * (lowest / max(radius, 1.0e-6)) : camera;
+}
+
+// No cascade (shadow_visibility's cascade beyond the cascades).
+#define NO_CASCADE 0xFFFFFFFFu
+
+// What choosing a cascade needs of its record (the matrix is loaded for the cascade read only).
+struct CascadeSphere
+{
+    vec3 center;
+    float radius;
+    float texel_size;
+};
+
+uint cascade_word(uint cascade)
+{
+    return push.shadow_word + RENDERER_SHADOW_WORDS + cascade * RENDERER_SHADOW_CASCADE_WORDS;
+}
+
+CascadeSphere load_cascade_sphere(uint cascade)
+{
+    const uint word = cascade_word(cascade);
+    return CascadeSphere(load_vector3(push.constants, word + GFX_RENDERER_SHADOW_CASCADE_CENTER_WORD),
+                         load_float(push.constants, word + GFX_RENDERER_SHADOW_CASCADE_RADIUS_WORD),
+                         load_float(push.constants, word + GFX_RENDERER_SHADOW_CASCADE_TEXEL_SIZE_WORD));
+}
+
+// The room a cascade has for a point it is read for: its radius less the filter, a bilinear texel and a half for the
+// rasterization, and the biases.
+float cascade_room(GfxRendererShadow shadow, CascadeSphere sphere)
+{
+    return sphere.radius - (shadow.filter_radius + 1.5 + shadow.normal_bias + shadow.depth_bias) * sphere.texel_size;
+}
+
+// The share of the light reaching `position` (normal `normal`) through cascade `cascade`: the point moved along its normal and toward
+// the light by the biases (texels of the cascade), compared with the cascade's depth at a grid of RENDERER_SHADOW_FILTER_TAPS² taps
+// spanning the filter's radius, each a hardware bilinear comparison.
+float cascade_visibility(GfxRendererShadow shadow, CascadeSphere sphere, uint cascade, vec3 position, vec3 normal)
+{
+    const vec3 biased = position + normal * (shadow.normal_bias * sphere.texel_size) + shadow.light_direction * (shadow.depth_bias * sphere.texel_size);
+    const mat4 view_projection = load_matrix(push.constants, cascade_word(cascade) + GFX_RENDERER_SHADOW_CASCADE_VIEW_PROJECTION_0_WORD);
+    const vec4 clip = view_projection * vec4(biased, 1.0);
+    const vec2 uv = clip.xy * 0.5 + 0.5;
+    const float texel = 1.0 / float(shadow.resolution);
+    const uint taps = shadow.filter_radius > 0.0 ? RENDERER_SHADOW_FILTER_TAPS : 1u;
+    const float spacing = taps > 1u ? 2.0 * shadow.filter_radius / float(taps - 1u) : 0.0;
+    const vec2 first = uv - shadow.filter_radius * float(taps > 1u) * texel;
+    float lit = 0.0;
+    for (uint y = 0u; y < taps; ++y)
+    {
+        for (uint x = 0u; x < taps; ++x)
+        {
+            lit += texture(sampler2DArrayShadow(gfx_sampled_image_arrays[nonuniformEXT(push.shadow_map)], gfx_samplers[nonuniformEXT(push.shadow_sampler)]),
+                           vec4(first + vec2(float(x), float(y)) * (spacing * texel), float(cascade), clip.z));
+        }
+    }
+    return lit / float(taps * taps);
+}
+
+// The share of the shadowed light reaching `position` from its shadow maps, and the cascade read (NO_CASCADE: none holds the point,
+// lit). A point is read from the first cascade whose sphere holds it with room for the filter and the biases; within the outer
+// cascade_blend share of that room it fades into the next cascade (into light after the last).
+float shadow_visibility(GfxRendererShadow shadow, vec3 position, vec3 normal, out uint cascade_read)
+{
+    cascade_read = NO_CASCADE;
+    for (uint cascade = 0u; cascade < shadow.cascades; ++cascade)
+    {
+        const CascadeSphere sphere = load_cascade_sphere(cascade);
+        const float room = cascade_room(shadow, sphere);
+        const float distance_to_center = distance(position, sphere.center);
+        if (distance_to_center >= room)
+        {
+            continue;
+        }
+        cascade_read = cascade;
+        float visibility = cascade_visibility(shadow, sphere, cascade, position, normal);
+        const float fade_start = room * (1.0 - shadow.cascade_blend);
+        if (shadow.cascade_blend > 0.0 && distance_to_center > fade_start)
+        {
+            float next = 1.0;
+            if (cascade + 1u < shadow.cascades)
+            {
+                const CascadeSphere following = load_cascade_sphere(cascade + 1u);
+                next = distance(position, following.center) < cascade_room(shadow, following) ? cascade_visibility(shadow, following, cascade + 1u, position, normal)
+                                                                                                : visibility;
+            }
+            visibility = mix(visibility, next, (distance_to_center - fade_start) / (room - fade_start));
+        }
+        return visibility;
+    }
+    return 1.0;
+}
+
+// The view depth of the point a depth buffer texel holds, from its normalized device coordinates (x, y, depth, 1) v: the inverse
+// view-projection M folded with the camera's axis once, depth = (a · v) / (b · v) − c (a_j = forward · M_j.xyz, b_j = M_j.w).
+struct DepthReconstruction
+{
+    vec4 numerator;
+    vec4 denominator;
+    float camera_depth;
+};
+
+DepthReconstruction depth_reconstruction(vec3 camera, vec3 forward)
+{
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    vec4 numerator;
+    vec4 denominator;
+    for (int column = 0; column < 4; ++column)
+    {
+        numerator[column] = dot(forward, inverse_view_projection[column].xyz);
+        denominator[column] = inverse_view_projection[column].w;
+    }
+    return DepthReconstruction(numerator, denominator, dot(camera, forward));
+}
+
+// The view depth at the visibility buffer's pixel `texel` (the surface nearest the camera there; the background: very far).
+float surface_view_depth(DepthReconstruction reconstruction, ivec2 texel, uvec2 size)
+{
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], texel, 0).r;
+    if (depth <= 0.0)
+    {
+        return 1.0e30;
+    }
+    const vec4 device = vec4((vec2(texel) + 0.5) / vec2(size) * 2.0 - 1.0, depth, 1.0);
+    return dot(reconstruction.numerator, device) / dot(reconstruction.denominator, device) - reconstruction.camera_depth;
+}
+
+// The change of the view depth across one pixel at `pixel` (the smaller of the differences with each axis's two neighbors, a depth
+// edge on one side left out — on the image's edge, the one neighbor —; the two axes summed): how far behind its pixel's surface a
+// point drawn into that pixel may lie.
+float pixel_depth_slope(DepthReconstruction reconstruction, uvec2 pixel, uvec2 size, float center)
+{
+    const ivec2 here = ivec2(pixel);
+    const ivec2 last = ivec2(size) - 1;
+    const float left = surface_view_depth(reconstruction, ivec2(max(here.x - 1, 0), here.y), size);
+    const float right = surface_view_depth(reconstruction, ivec2(min(here.x + 1, last.x), here.y), size);
+    const float up = surface_view_depth(reconstruction, ivec2(here.x, max(here.y - 1, 0)), size);
+    const float down = surface_view_depth(reconstruction, ivec2(here.x, min(here.y + 1, last.y)), size);
+    // A neighbor beyond the image's edge (clamped onto the pixel itself) does not count.
+    const float across = min(here.x > 0 ? abs(center - left) : 1.0e30, here.x < last.x ? abs(right - center) : 1.0e30);
+    const float along = min(here.y > 0 ? abs(center - up) : 1.0e30, here.y < last.y ? abs(down - center) : 1.0e30);
+    return across + along;
+}
+
+// The contact shadow at pixel `pixel` (its point `position`): 0 when the ray toward the light, marched over contact_length in
+// RENDERER_CONTACT_SHADOW_STEPS steps through the view's depth, passes behind a surface by more than the pixel's depth slope (a
+// marched point read at its pixel's center: at grazing angles a pixel spans meters of ground) and less than that plus
+// RENDERER_CONTACT_SHADOW_THICKNESS steps; else 1.
+float contact_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position)
+{
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+    const vec3 camera = view_vector3(GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+    const vec3 forward = view_vector3(GFX_RENDERER_VIEW_CAMERA_FORWARD_WORD);
+    const DepthReconstruction reconstruction = depth_reconstruction(camera, forward);
+    const float step_length = shadow.contact_length / float(RENDERER_CONTACT_SHADOW_STEPS);
+    const float tolerance = pixel_depth_slope(reconstruction, pixel, size, dot(position - camera, forward));
+    // The march in clip space: a point along the ray is a linear combination of the start's and the step's clip coordinates.
+    const vec4 start_clip = view_projection * vec4(position, 1.0);
+    const vec4 step_clip = view_projection * vec4(shadow.light_direction * step_length, 0.0);
+    const float start_depth = dot(position - camera, forward);
+    const float step_depth = dot(shadow.light_direction, forward) * step_length;
+    for (uint step_index = 1u; step_index <= RENDERER_CONTACT_SHADOW_STEPS; ++step_index)
+    {
+        const vec4 clip = start_clip + step_clip * float(step_index);
+        if (clip.w <= 0.0)
+        {
+            break;
+        }
+        const vec2 device = clip.xy / clip.w;
+        if (abs(device.x) >= 1.0 || abs(device.y) >= 1.0)
+        {
+            break;
+        }
+        const ivec2 texel = ivec2((device * 0.5 + 0.5) * vec2(size));
+        const float behind = start_depth + step_depth * float(step_index) - surface_view_depth(reconstruction, texel, size);
+        if (behind > tolerance && behind < tolerance + RENDERER_CONTACT_SHADOW_THICKNESS * step_length)
+        {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+// The share of the shadowed light reaching pixel `pixel` (position, normal): its shadow maps' visibility times its contact shadow.
+float light_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position, vec3 normal, out uint cascade_read)
+{
+    float visibility = shadow_visibility(shadow, position, normal, cascade_read);
+    if ((shadow.flags & GPU_SHADOW_CONTACT) != 0u && visibility > 0.0 && shadow.contact_length > 0.0)
+    {
+        visibility *= contact_visibility(shadow, pixel, size, position);
+    }
+    return visibility;
 }
 
 // The transmittance of the air from planet position `position` toward the sun (0 where the planet hides it).
@@ -213,6 +409,8 @@ vec3 reflected_environment(vec3 position, vec3 ray, float roughness, out vec3 pr
 
 // What the environment debug views show of a surface (zero for the shaded view).
 vec3 g_environment_view;
+float g_shadow_visibility = 1.0;
+uint g_shadow_cascade = NO_CASCADE;
 
 // The radiance a metallic-roughness surface reflects and emits toward the camera.
 vec3 shade_standard(uvec2 pixel, uvec2 size)
@@ -267,6 +465,10 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
         g_environment_view = vec3(0.0);
     }
 
+    // The shadowed light (its shadows' record names it).
+    const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
+    const uint shadowed = (shadow.flags & GPU_SHADOW_ENABLED) != 0u ? shadow.light : NO_LIGHT;
+
     // Directional lights, then the cluster's lights, in slot order.
     const uint directional = CLUSTER_COUNT * RENDERER_CLUSTER_WORDS;
     const uint cluster = pixel_cluster(pixel, size, position);
@@ -282,6 +484,11 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
             if (physical && slot == atmosphere.sun_light)
             {
                 light_part *= sun_transmittance(atmosphere, planet_position);
+            }
+            if (slot == shadowed && (light_part.x > 0.0 || light_part.y > 0.0 || light_part.z > 0.0))
+            {
+                g_shadow_visibility = light_visibility(shadow, pixel, size, position, normal, g_shadow_cascade);
+                light_part *= g_shadow_visibility;
             }
             radiance += light_part;
         }
@@ -356,6 +563,25 @@ void main()
             const uint count = load_word(push.clusters, pixel_cluster(pixel, size, pixel_position(pixel, size)));
             const float share = float(count) / float(RENDERER_CLUSTER_LIGHTS);
             color = count == 0u ? vec3(0.0) : mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.1, 0.05), sqrt(share));
+        }
+    }
+    else if (debug_view == DEBUG_VIEW_SHADOW_CASCADES || debug_view == DEBUG_VIEW_SHADOW_FACTOR)
+    {
+        // The shadowed light's visibility (its shadow maps and contact shadow) and the cascade read, wherever a surface is.
+        color = vec3(0.0);
+        if (SHADING_MODEL != SHADING_MODEL_BACKGROUND)
+        {
+            const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
+            uint cascade = NO_CASCADE;
+            float visibility = 1.0;
+            if ((shadow.flags & GPU_SHADOW_ENABLED) != 0u)
+            {
+                const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0).xyz);
+                visibility = light_visibility(shadow, pixel, size, pixel_position(pixel, size), normal, cascade);
+            }
+            const vec3 cascade_colors[4] = vec3[4](vec3(1.0, 0.25, 0.2), vec3(0.3, 0.9, 0.3), vec3(0.25, 0.45, 1.0), vec3(1.0, 0.85, 0.2));
+            const vec3 tint = cascade == NO_CASCADE ? vec3(0.5) : cascade_colors[min(cascade, 3u)];
+            color = debug_view == DEBUG_VIEW_SHADOW_FACTOR ? vec3(visibility) : tint * (0.3 + 0.7 * visibility);
         }
     }
     else if (debug_view != DEBUG_VIEW_SHADED && debug_view != DEBUG_VIEW_AERIAL_PERSPECTIVE && debug_view != DEBUG_VIEW_IRRADIANCE &&

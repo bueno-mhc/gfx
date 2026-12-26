@@ -89,6 +89,29 @@ struct MaterialDescription
     std::array<MaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{};  ///< By TextureSlot.
 };
 
+/// @brief A directional light's shadows (render-design.md R7): cascaded shadow maps covering the first view's frustum up to
+///        @p distance — each cascade a sphere around a slice of it, seen along the light, its texels fixed in the world so that
+///        edges do not crawl when the camera moves —, filtered over @p filter_radius texels, and contact shadows marched in each
+///        view's depth toward the light (the small gaps a shadow map's bias leaves under objects). One directional light of a
+///        scene casts shadows at a time.
+struct LightShadow
+{
+    bool enabled = false;                                 ///< Whether the light casts shadows (directional lights only).
+    std::uint32_t cascades = DEFAULT_SHADOW_CASCADES;     ///< Cascades (1 to RENDERER_MAXIMUM_CASCADES).
+    std::uint32_t resolution = DEFAULT_SHADOW_RESOLUTION; ///< Texels across each cascade (64 to 8192).
+    float distance = DEFAULT_SHADOW_DISTANCE;             ///< Meters of view depth the cascades cover (beyond: lit).
+    float split_blend = DEFAULT_SHADOW_SPLIT_BLEND;       ///< Where the cascades split: 0 uniformly in depth, 1 logarithmically.
+    float depth_bias = 1.0F;                              ///< Receivers moved toward the light by this many texels of their cascade.
+    float normal_bias = 1.5F;                             ///< Receivers moved along their normal by this many texels (grazing light).
+    float filter_radius = 1.5F;                           ///< Radius of the filter softening edges (texels; 0: one bilinear comparison).
+    float cascade_blend = 0.1F;                           ///< Share of a cascade's radius over which it fades into the next (0 to 0.5).
+    bool contact_shadows = true;                          ///< Also march each pixel's ray toward the light through the view's depth.
+    float contact_length = 0.25F;                         ///< Length of that ray (meters).
+
+    /// @brief Equal members.
+    [[nodiscard]] constexpr auto operator==(const LightShadow&) const noexcept -> bool = default;
+};
+
 /// @brief Describes a light in physical units (render-design.md A26).
 struct LightDescription
 {
@@ -108,6 +131,7 @@ struct LightDescription
     float width = 0.0F;                              ///< Rectangle width (along the axis).
     float height = 0.0F;                             ///< Rectangle height.
     IesProfileHandle ies_profile{};                  ///< Point and spot lights: the profile shaping its intensity (its peak = intensity).
+    LightShadow shadow{};                            ///< Directional lights: its shadows.
 };
 
 /// @brief Describes an instance: a mesh drawn with a material.
@@ -281,7 +305,8 @@ public:
     /// @brief Removes a photometric profile. @throws InvalidUsageError while lights use it.
     void remove_ies_profile(IesProfileHandle profile);
 
-    /// @brief Adds a light. @throws InvalidUsageError for values out of their range (see LightDescription) or a full light table.
+    /// @brief Adds a light. @throws InvalidUsageError for values out of their range (see LightDescription), a second light casting
+///        shadows, or a full light table.
     auto add_light(const LightDescription& description) -> LightHandle;
 
     /// @brief Changes a light (from the next frame).
@@ -293,6 +318,9 @@ public:
 
     /// @brief A light's description.
     [[nodiscard]] auto light(LightHandle light) const -> const LightDescription&;
+
+    /// @brief The light casting shadows (a directional light with LightShadow::enabled), or a null handle.
+    [[nodiscard]] auto shadowed_light() const noexcept -> LightHandle;
 
     /// @brief Sets the sky (from the next frame). @throws InvalidUsageError for values out of their range, or a sun that is not a
     ///        live directional light.

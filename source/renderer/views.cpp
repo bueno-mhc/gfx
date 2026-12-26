@@ -104,6 +104,9 @@ struct ShadePush
     std::uint32_t environment{0};
     std::uint32_t probe_word{0};
     std::uint32_t probes{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t shadow_map{0};
+    std::uint32_t shadow_sampler{0};
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
 
@@ -260,6 +263,9 @@ static_assert(RENDERER_CLUSTER_WORDS == RENDERER_CLUSTER_LIGHTS + 1 && IES_TABLE
 static_assert(RENDERER_LIST_COUNTERS >= ENUMERATOR_COUNT<RendererCounter> && RENDERER_LIST_COUNTERS + 2 * RENDERER_DRAW_LISTS <= RENDERER_COUNTER_WORDS);
 
 /// The visibility pipelines' order: the draw list index (masked × 2 + double-sided).
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> SHADOW_LIST_NAMES{"renderer: shadow map (solid)", "renderer: shadow map (solid, double-sided)",
+                                                                             "renderer: shadow map (masked)", "renderer: shadow map (masked, double-sided)"};
+
 constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> LIST_NAMES{"renderer: visibility (solid)", "renderer: visibility (solid, double-sided)",
                                                                         "renderer: visibility (masked)", "renderer: visibility (masked, double-sided)"};
 
@@ -298,6 +304,7 @@ struct FrameInputs
     GraphBuffer lights{};
     GraphBuffer ies_tables{};
     GraphTexture dfg{};
+    GraphTexture shadow_map{}; // the shadowed light's cascades, a depth layer each (invalid: no shadows)
 };
 
 /// The names of a view's passes and images (kept: the graph copies names, but the strings are made once per view).
@@ -317,6 +324,7 @@ enum class ViewName : std::uint8_t
     HISTORY,
     SKY_VIEW,
     AERIAL_PERSPECTIVE,
+    SHADOW_MAP,
     COUNT,
 };
 
@@ -342,6 +350,7 @@ struct Renderer::State : private HandleIssuer
         ViewOutputs outputs{};
         bool declared{false};
         bool capture{false}; // a reflection probe's face: no output, no counters, no aerial perspective, no probes
+        bool shadow{false};  // a shadow cascade: culled and drawn into the shadow map's layer, nothing else
     };
 
     Device& device;
@@ -361,6 +370,10 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> environment{};
     std::unique_ptr<ComputePipeline> irradiance{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> shadow_pipelines{};
+    std::unique_ptr<Sampler> shadow_sampler{};
+    GpuShadow shadow_constants{};
+    std::array<GpuShadowCascade, RENDERER_MAXIMUM_CASCADES> cascade_constants{};
     std::unique_ptr<Buffer> vertices{};
     std::unique_ptr<Buffer> indices{};
     std::unique_ptr<Buffer> meshes{};
@@ -447,10 +460,16 @@ struct Renderer::State : private HandleIssuer
         return (description.scene.maximum_instances + 31) / 32;
     }
 
-    /// The first word of the atmosphere's record in the frame's constants (after every view's, the capture views' included).
+    /// The view slot of shadow cascade @p cascade (after the application's views and the capture views).
+    [[nodiscard]] auto cascade_slot(std::uint32_t cascade) const noexcept -> std::uint32_t
+    {
+        return description.maximum_views + CAPTURE_FACES + cascade;
+    }
+
+    /// The first word of the atmosphere's record in the frame's constants (after every view's: capture views and cascades too).
     [[nodiscard]] auto atmosphere_word() const noexcept -> std::uint32_t
     {
-        return (description.maximum_views + CAPTURE_FACES) * RENDERER_VIEW_WORDS;
+        return (description.maximum_views + CAPTURE_FACES + RENDERER_MAXIMUM_CASCADES) * RENDERER_VIEW_WORDS;
     }
 
     /// The first word of the reflection probes' records in the frame's constants.
@@ -459,10 +478,16 @@ struct Renderer::State : private HandleIssuer
         return atmosphere_word() + RENDERER_ATMOSPHERE_WORDS;
     }
 
+    /// The first word of the shadows' record in the frame's constants (its cascades' records follow it).
+    [[nodiscard]] auto shadow_word() const noexcept -> std::uint32_t
+    {
+        return probe_word() + description.scene.maximum_reflection_probes * RENDERER_REFLECTION_PROBE_WORDS;
+    }
+
     /// The bytes of the frame's constants.
     [[nodiscard]] auto constant_bytes() const noexcept -> std::uint64_t
     {
-        return (std::uint64_t{probe_word()} + std::uint64_t{description.scene.maximum_reflection_probes} * RENDERER_REFLECTION_PROBE_WORDS) * 4;
+        return (std::uint64_t{shadow_word()} + RENDERER_SHADOW_WORDS + std::uint64_t{RENDERER_MAXIMUM_CASCADES} * RENDERER_SHADOW_CASCADE_WORDS) * 4;
     }
 
     /// The camera of @p description from the planet's center, in kilometers (the planet's surface at the world's y = 0).
@@ -480,7 +505,7 @@ struct Renderer::State : private HandleIssuer
         slot.name.assign(slot.description.debug_name);
         static constexpr std::array<std::string_view, std::to_underlying(ViewName::COUNT)> SUFFIXES{
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
-            "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective"};
+            "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -665,6 +690,9 @@ struct Renderer::State : private HandleIssuer
                 std::memcpy(constants.data(), view_constants.data(), view_constants.size() * sizeof(GpuView));
                 std::memcpy(constants.data() + std::size_t{atmosphere_word()} * 4, &atmosphere_constants, sizeof(GpuAtmosphere));
                 std::memcpy(constants.data() + std::size_t{probe_word()} * 4, probe_constants.data(), probe_constants.size() * sizeof(GpuReflectionProbe));
+                std::memcpy(constants.data() + std::size_t{shadow_word()} * 4, &shadow_constants, sizeof(GpuShadow));
+                std::memcpy(constants.data() + (std::size_t{shadow_word()} + RENDERER_SHADOW_WORDS) * 4, cascade_constants.data(),
+                            cascade_constants.size() * sizeof(GpuShadowCascade));
                 if (uploads.bytes != 0)
                 {
                     std::memcpy(context.mapped_memory(data.uploads).data(), record_staging.data(), uploads.bytes);
@@ -1359,6 +1387,197 @@ struct Renderer::State : private HandleIssuer
         return pyramid;
     }
 
+    /// The shadowed light's cascades (render-design.md R7): spheres around slices of the first view's frustum, each culled and drawn
+    /// (depth only, clamped) into a layer of the shadow map the shading reads; the shadows' records for the frame's constants.
+    /// Nothing (and no record) when no light casts shadows or no view is live.
+    auto declare_shadows(RenderGraph& graph,
+                         const FrameInputs& inputs,
+                         std::optional<std::size_t> first_view) -> GraphTexture
+    {
+        shadow_constants = GpuShadow{};
+        cascade_constants.fill(GpuShadowCascade{});
+        statistics.shadow_cascades = 0;
+        const LightHandle light = scene.shadowed_light();
+        if (!light.is_valid() || !first_view)
+        {
+            return {};
+        }
+        const LightDescription& shadowed = scene.light(light);
+        const LightShadow& shadow = shadowed.shadow;
+        const ViewDescription& view = views[*first_view].description;
+
+        // The first view's slices: the depths the cascades split it at, and the smallest sphere around each slice.
+        const WorldPoint camera = camera_world(view);
+        const Vector3 forward = normalized(gfx::rotate(view.camera.orientation, Vector3{.z = -1.0F}));
+        const Vector3 right = normalized(gfx::rotate(view.camera.orientation, Vector3{.x = 1.0F}));
+        const Vector3 up = normalized(gfx::rotate(view.camera.orientation, Vector3{.y = 1.0F}));
+        double near_depth = 0.0;
+        double far_depth = 0.0;
+        double half_width = 0.0;
+        double half_height = 0.0;
+        double axis_x = 0.0;
+        double axis_y = 0.0;
+        const auto* perspective = std::get_if<camera::PerspectiveProjection>(&view.camera.projection);
+        if (perspective != nullptr)
+        {
+            near_depth = std::max(static_cast<double>(perspective->near_plane), 0.01);
+            far_depth = std::min(static_cast<double>(perspective->far_plane), static_cast<double>(shadow.distance));
+            half_height = std::tan(0.5 * static_cast<double>(perspective->vertical_field_of_view));
+            half_width = half_height * static_cast<double>(perspective->aspect_ratio);
+        }
+        else
+        {
+            const auto& orthographic = std::get<camera::OrthographicProjection>(view.camera.projection);
+            near_depth = static_cast<double>(orthographic.near_plane);
+            far_depth = std::min(static_cast<double>(orthographic.far_plane), near_depth + static_cast<double>(shadow.distance));
+            half_width = 0.5 * static_cast<double>(orthographic.right - orthographic.left);
+            half_height = 0.5 * static_cast<double>(orthographic.top - orthographic.bottom);
+            axis_x = 0.5 * static_cast<double>(orthographic.right + orthographic.left);
+            axis_y = 0.5 * static_cast<double>(orthographic.top + orthographic.bottom);
+        }
+        far_depth = std::max(far_depth, near_depth * 1.001 + 0.001);
+        const std::array<double, RENDERER_MAXIMUM_CASCADES + 1> splits = shadowing::cascade_splits(near_depth, far_depth, shadow.cascades, shadow.split_blend);
+        const shadowing::LightBasis basis = shadowing::light_basis({.x = -shadowed.direction.x, .y = -shadowed.direction.y, .z = -shadowed.direction.z});
+        // The texels the shading needs around a point it reads from a cascade (renderer_shade.comp's room: the filter, a bilinear
+        // texel and a half for the rasterization, the biases).
+        const double margin = static_cast<double>(shadow.filter_radius) + 1.5 + static_cast<double>(shadow.normal_bias) + static_cast<double>(shadow.depth_bias);
+
+        // Each cascade's record and its view's constants (culled as an orthographic view along the light, no near plane).
+        for (std::uint32_t cascade = 0; cascade < shadow.cascades; ++cascade)
+        {
+            const shadowing::SliceSphere sphere = perspective != nullptr
+                                                      ? shadowing::perspective_slice_sphere(splits[cascade], splits[cascade + 1], half_width, half_height)
+                                                      : shadowing::orthographic_slice_sphere(splits[cascade], splits[cascade + 1], half_width, half_height);
+            const WorldPoint center = camera + (forward * static_cast<float>(sphere.depth) + right * static_cast<float>(axis_x) + up * static_cast<float>(axis_y));
+            const shadowing::CascadeFit fit = shadowing::fit_cascade(center, sphere.radius, basis, shadow.resolution, margin);
+            cascade_constants[cascade] = shadowing::cascade_record(fit, basis, origin);
+            GpuView constants{};
+            constants.view_projection = cascade_constants[cascade].view_projection;
+            constants.previous_view_projection = cascade_constants[cascade].view_projection;
+            constants.planes = shadowing::cascade_planes(fit, basis, origin);
+            const GpuShadowCascade& record = cascade_constants[cascade];
+            constants.camera_position = {record.center[0] + static_cast<float>(basis.toward.x * fit.radius),
+                                         record.center[1] + static_cast<float>(basis.toward.y * fit.radius),
+                                         record.center[2] + static_cast<float>(basis.toward.z * fit.radius)};
+            constants.camera_forward = {-static_cast<float>(basis.toward.x), -static_cast<float>(basis.toward.y), -static_cast<float>(basis.toward.z)};
+            constants.width = shadow.resolution;
+            constants.height = shadow.resolution;
+            constants.flags = GPU_VIEW_SHADOW | GPU_VIEW_ORTHOGRAPHIC;
+            constants.culling = std::to_underlying(CullingMode::FRUSTUM);
+            constants.instance_slots = instance_slots;
+            constants.frame = static_cast<std::uint32_t>(graph.frame());
+            view_constants[cascade_slot(cascade)] = constants;
+        }
+        shadow_constants.flags = GPU_SHADOW_ENABLED | (shadow.contact_shadows ? GPU_SHADOW_CONTACT : 0U);
+        shadow_constants.light = light.index(handle_key());
+        shadow_constants.cascades = shadow.cascades;
+        shadow_constants.resolution = shadow.resolution;
+        shadow_constants.depth_bias = shadow.depth_bias;
+        shadow_constants.normal_bias = shadow.normal_bias;
+        shadow_constants.filter_radius = shadow.filter_radius;
+        shadow_constants.cascade_blend = shadow.cascade_blend;
+        shadow_constants.light_direction = {static_cast<float>(basis.toward.x), static_cast<float>(basis.toward.y), static_cast<float>(basis.toward.z)};
+        shadow_constants.contact_length = shadow.contact_length;
+        statistics.shadow_cascades = shadow.cascades;
+
+        // The cascades' culling counters, cleared.
+        struct Counters
+        {
+            std::array<GraphBuffer, RENDERER_MAXIMUM_CASCADES> counters{};
+            std::uint32_t cascades{0};
+        };
+        const Counters& cleared = graph.add_transfer_pass<Counters>(
+            "renderer: shadow counters",
+            [&](PassBuilder& pass, Counters& data)
+            {
+                data.cascades = shadow.cascades;
+                for (std::uint32_t cascade = 0; cascade < shadow.cascades; ++cascade)
+                {
+                    data.counters[cascade] = pass.write(pass.create_buffer({.size = COUNTER_BYTES, .debug_name = "renderer: shadow counters"}),
+                                                        ResourceState::TRANSFER_DESTINATION);
+                }
+            },
+            [](const Counters& data, PassContext& context, TransferRecorder& recorder)
+            {
+                for (std::uint32_t cascade = 0; cascade < data.cascades; ++cascade)
+                {
+                    recorder.fill_buffer(context.buffer(data.counters[cascade]), 0, COUNTER_BYTES, 0);
+                }
+            });
+
+        // Each layer: the cascade's culling, then its depth drawn (clamped: casters between the sphere and the light keep their
+        // shadow). The map has at least two layers (its views are arrays); a layer without a cascade is cleared only.
+        struct ShadowDraw
+        {
+            FrameInputs inputs{};
+            GraphBuffer draws{};
+            GraphBuffer counters{};
+            GraphTexture map{};
+            std::uint32_t view_word{0};
+        };
+        const std::uint32_t layers = std::max(shadow.cascades, 2U);
+        GraphTexture map{};
+        for (std::uint32_t layer = 0; layer < layers; ++layer)
+        {
+            ViewSlot& slot = views[cascade_slot(layer)];
+            CullResult culled{};
+            if (layer < shadow.cascades)
+            {
+                culled = cull_pass(graph, slot, inputs, CULL_SINGLE, cleared.counters[layer], {}, {}, {});
+            }
+            const ShadowDraw& drawn = graph.add_raster_pass<ShadowDraw>(
+                slot.names[std::to_underlying(ViewName::SHADOW_MAP)],
+                [&](PassBuilder& pass, ShadowDraw& data)
+                {
+                    data.inputs = inputs;
+                    data.view_word = cascade_slot(layer) * RENDERER_VIEW_WORDS;
+                    if (culled.draws.is_valid())
+                    {
+                        data.draws = culled.draws;
+                        data.counters = culled.counters;
+                        pass.read(culled.draws, ResourceState::INDIRECT_ARGUMENT);
+                        pass.read(culled.counters, ResourceState::INDIRECT_ARGUMENT);
+                        pass.read(inputs.constants, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.instances, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.vertices, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.materials, ResourceState::SHADER_STORAGE_READ);
+                        pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
+                    }
+                    const GraphTexture target = map.is_valid() ? map
+                                                               : pass.create_texture({.format = RENDERER_SHADOW_FORMAT,
+                                                                                      .size = TextureSize::absolute(shadow.resolution, shadow.resolution),
+                                                                                      .array_layer_count = layers,
+                                                                                      .debug_name = "renderer: shadow map"});
+                    data.map = pass.depth_attachment(target, Load::clear_depth(0.0F),
+                                                     TextureRange{.base_mip_level = 0, .mip_level_count = 1, .base_array_layer = layer, .array_layer_count = 1});
+                },
+                [this](const ShadowDraw& data, PassContext& context, RenderingCommands& commands)
+                {
+                    if (!data.draws.is_valid() || instance_slots == 0)
+                    {
+                        return;
+                    }
+                    commands.bind_index_buffer(context.buffer(data.inputs.indices), 0, IndexType::UNSIGNED_INTEGER_32);
+                    const VisibilityPush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                              .view_word = data.view_word,
+                                              .instances = context.storage_index(data.inputs.instances).value(),
+                                              .vertices = context.storage_index(data.inputs.vertices).value(),
+                                              .materials = context.storage_index(data.inputs.materials).value()};
+                    const std::uint64_t list_bytes = std::uint64_t{description.scene.maximum_instances} * DRAW_BYTES;
+                    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+                    {
+                        commands.bind_pipeline(shadow_pipelines[list]->handle());
+                        commands.push_constants(push);
+                        commands.draw_indexed_indirect_count(
+                            {.buffer = context.buffer(data.draws), .offset = list * list_bytes, .draw_count = instance_slots, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
+                            {.buffer = context.buffer(data.counters), .offset = std::uint64_t{RENDERER_LIST_COUNTERS + list} * 4, .maximum_draw_count = instance_slots});
+                    }
+                });
+            map = drawn.map;
+        }
+        return map;
+    }
+
     void declare_view(RenderGraph& graph,
                       ViewSlot& slot,
                       const FrameInputs& inputs)
@@ -1684,6 +1903,10 @@ struct Renderer::State : private HandleIssuer
                     pass.read(inputs.sky.specular, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                     pass.read(inputs.sky.probes, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                 }
+                if (inputs.shadow_map.is_valid())
+                {
+                    pass.read(inputs.shadow_map, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                }
                 data.color = pass.read_write(resolved.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
@@ -1713,7 +1936,10 @@ struct Renderer::State : private HandleIssuer
                                      .irradiance = sky.enabled ? context.storage_index(sky.irradiance).value() : 0U,
                                      .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
                                      .probe_word = probe_word(),
-                                     .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U};
+                                     .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
+                                     .shadow_word = shadow_word(),
+                                     .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
+                                     .shadow_sampler = shadow_sampler->bindless_index().value()};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -1830,7 +2056,8 @@ Renderer::Renderer(Device& device,
 {
     constexpr std::string_view OPERATION = "Renderer::Renderer";
     // What the passes need of the device.
-    static constexpr std::array<std::pair<DeviceFeature, std::string_view>, 4> NEEDED{
+    static constexpr std::array<std::pair<DeviceFeature, std::string_view>, 5> NEEDED{
+        std::pair{DeviceFeature::DEPTH_CLAMP, "shadow maps clamp the depth of casters between a cascade and the light"},
         std::pair{DeviceFeature::DRAW_INDIRECT_COUNT, "the culling's draws are indirect, their count read from a buffer"},
         std::pair{DeviceFeature::MULTI_DRAW_INDIRECT, "one indirect command draws every instance the culling kept"},
         std::pair{DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, "each draw record names its instance as its first instance"},
@@ -1905,6 +2132,32 @@ Renderer::Renderer(Device& device,
                        .debug_name = LIST_NAMES[list]}});
     }
 
+    // The shadow maps' pipelines, one per draw list: depth only (alpha tested for the masked lists), depth clamped and biased.
+    const ShaderModuleHandle shadow_masked = module(shaders::renderer_shadow_masked_frag);
+    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+    {
+        const bool masked = list >= 2;
+        const bool double_sided = (list & 1U) != 0;
+        state.shadow_pipelines[list] = device.create_graphics_pipeline(
+            {.vertex_shader = visibility_vertex,
+             .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+             .depth_format = RENDERER_SHADOW_FORMAT,
+             .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
+                                         .depth_clamp = true,
+                                         .depth_bias = true,
+                                         .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS}, // reversed depth: away from the light is smaller
+                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                       .debug_name = SHADOW_LIST_NAMES[list]}});
+    }
+    state.shadow_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
+                                                  .minification_filter = Filter::LINEAR,
+                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .compare_operation = CompareOperation::GREATER_OR_EQUAL,
+                                                  .debug_name = "renderer: shadow comparison"});
+
     // The GPU scene's buffers.
     const SceneDescription& scene = description.scene;
     const auto buffer = [&device](std::uint64_t size, BufferUsage usage, std::string_view name)
@@ -1960,8 +2213,8 @@ Renderer::Renderer(Device& device,
     }
 
     // CPU staging, reserved once (steady frames allocate nothing).
-    state.views.resize(description.maximum_views + CAPTURE_FACES);
-    state.view_constants.resize(description.maximum_views + CAPTURE_FACES);
+    state.views.resize(description.maximum_views + CAPTURE_FACES + RENDERER_MAXIMUM_CASCADES);
+    state.view_constants.resize(description.maximum_views + CAPTURE_FACES + RENDERER_MAXIMUM_CASCADES);
     state.probe_constants.resize(scene.maximum_reflection_probes);
     // The capture views (a reflection probe's six faces), after the application's.
     static constexpr std::array<std::string_view, CAPTURE_FACES> FACE_NAMES{"probe capture +X", "probe capture -X", "probe capture +Y",
@@ -1974,6 +2227,17 @@ Renderer::Renderer(Device& device,
                             .culling = CullingMode::FRUSTUM,
                             .exposure = 1.0F,
                             .debug_name = FACE_NAMES[face]};
+        state.name_view(slot);
+        slot.description.debug_name = slot.name;
+    }
+    // The shadow cascades' views, after the capture views.
+    static constexpr std::array<std::string_view, RENDERER_MAXIMUM_CASCADES> CASCADE_NAMES{"shadow cascade 0", "shadow cascade 1", "shadow cascade 2",
+                                                                                          "shadow cascade 3"};
+    for (std::uint32_t cascade = 0; cascade < RENDERER_MAXIMUM_CASCADES; ++cascade)
+    {
+        State::ViewSlot& slot = state.views[state.cascade_slot(cascade)];
+        slot.shadow = true;
+        slot.description = {.extent = {.width = 1, .height = 1, .depth = 1}, .culling = CullingMode::FRUSTUM, .debug_name = CASCADE_NAMES[cascade]};
         state.name_view(slot);
         slot.description.debug_name = slot.name;
     }
@@ -2134,6 +2398,8 @@ Renderer::declare(RenderGraph& graph)
         inputs.sky = state.declare_sky(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
                                                                : std::nullopt);
     }
+    inputs.shadow_map = state.declare_shadows(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
+                                                                      : std::nullopt);
     std::uint32_t declared_views = 0;
     for (State::ViewSlot& slot : user_views)
     {
@@ -2147,7 +2413,7 @@ Renderer::declare(RenderGraph& graph)
     if (state.capturing)
     {
         state.capture_sky_view = {};
-        for (State::ViewSlot& slot : std::span{state.views}.subspan(state.description.maximum_views))
+        for (State::ViewSlot& slot : std::span{state.views}.subspan(state.description.maximum_views, CAPTURE_FACES))
         {
             state.declare_view(graph, slot, inputs);
         }
@@ -2229,6 +2495,18 @@ auto
 Renderer::view_constants(ViewHandle view) const -> const GpuView&
 {
     return m_state->resolve_view(view, "Renderer::view_constants").constants;
+}
+
+auto
+Renderer::shadow_constants() const noexcept -> const GpuShadow&
+{
+    return m_state->shadow_constants;
+}
+
+auto
+Renderer::shadow_cascade_constants() const noexcept -> std::span<const GpuShadowCascade>
+{
+    return std::span{m_state->cascade_constants}.first(m_state->statistics.shadow_cascades);
 }
 
 auto

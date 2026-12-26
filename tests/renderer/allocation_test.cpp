@@ -85,7 +85,7 @@ protected:
     [[nodiscard]] auto required_features() const -> std::vector<DeviceFeature> override
     {
         return {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE,
-                DeviceFeature::GEOMETRY_SHADER};
+                DeviceFeature::GEOMETRY_SHADER, DeviceFeature::DEPTH_CLAMP};
     }
 };
 
@@ -139,7 +139,8 @@ TEST_P(RendererAllocationTest, SteadyFramesAllocateNothing)
 TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocateNothing)
 {
     // The sky's sun moves every frame (the atmosphere's tables and the environment are made again each frame) and the camera with
-    // it; the probe is captured again every fourth frame (six capture views, their store, levels and prefilter in those frames).
+    // it, casting four cascades of shadows; the probe is captured again every fourth frame (six capture views, their store, levels
+    // and prefilter in those frames).
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
@@ -152,6 +153,7 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
         LightDescription sun = renderer.scene().light(scene.sun);
         sun.direction = normalized(Vector3{.x = 0.4F, .y = -std::sin(angle), .z = -std::cos(angle)});
         sun.intensity = 100000.0F;
+        sun.shadow = {.enabled = true, .resolution = 512};
         return sun;
     };
     const auto view_at = [](std::uint32_t frame)
@@ -169,6 +171,7 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
     std::uint64_t counted = 0;
     std::uint32_t captures = 0;
     std::uint32_t environments = 0;
+    std::uint32_t shadowed = 0;
     for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
     {
         const bool counting = index >= WARM_UP_FRAMES;
@@ -187,6 +190,7 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
         {
             captures += renderer.statistics().reflection_probe_captured ? 1U : 0U;
             environments += renderer.statistics().environment_captured ? 1U : 0U;
+            shadowed += renderer.statistics().shadow_cascades == DEFAULT_SHADOW_CASCADES ? 1U : 0U;
         }
         if (counting && g_allocations.load() != 0 && counted == 0)
         {
@@ -197,6 +201,7 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
     runner.graph().wait_idle();
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(environments, COUNTED_FRAMES);
+    EXPECT_EQ(shadowed, COUNTED_FRAMES);
     EXPECT_GE(captures, COUNTED_FRAMES / 4);
 }
 

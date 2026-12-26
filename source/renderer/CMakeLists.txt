@@ -54,6 +54,7 @@ target_sources(gfx_renderer
             shading.cppm
             atmosphere.cppm
             environment.cppm
+            shadowing.cppm
             scene.cppm
             views.cppm
             renderer.cppm
@@ -62,6 +63,7 @@ target_sources(gfx_renderer
         environment.cpp
         ies.cpp
         scene.cpp
+        shadowing.cpp
         views.cpp)
 
 target_compile_features(gfx_renderer PUBLIC cxx_std_23)
@@ -91,6 +93,7 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_visibility.vert
         shaders/renderer_visibility.frag
         shaders/renderer_visibility_masked.frag
+        shaders/renderer_shadow_masked.frag
         shaders/renderer_lights.comp
         shaders/renderer_dfg.comp
         shaders/renderer_resolve.comp

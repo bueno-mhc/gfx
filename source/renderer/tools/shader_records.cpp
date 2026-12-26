@@ -73,7 +73,7 @@ records_glsl() -> std::string
     std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
                        "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
                        "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
-    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 60>{{
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 67>{{
              {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
              {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
              {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
@@ -134,6 +134,13 @@ records_glsl() -> std::string
              {"GPU_SKY_AERIAL_PERSPECTIVE", GPU_SKY_AERIAL_PERSPECTIVE},
              {"GPU_SKY_SUN_DISK", GPU_SKY_SUN_DISK},
              {"GPU_PROBE_CAPTURED", GPU_PROBE_CAPTURED},
+             {"RENDERER_MAXIMUM_CASCADES", RENDERER_MAXIMUM_CASCADES},
+             {"RENDERER_SHADOW_WORDS", RENDERER_SHADOW_WORDS},
+             {"RENDERER_SHADOW_CASCADE_WORDS", RENDERER_SHADOW_CASCADE_WORDS},
+             {"RENDERER_SHADOW_FILTER_TAPS", RENDERER_SHADOW_FILTER_TAPS},
+             {"RENDERER_CONTACT_SHADOW_STEPS", RENDERER_CONTACT_SHADOW_STEPS},
+             {"GPU_SHADOW_ENABLED", GPU_SHADOW_ENABLED},
+             {"GPU_SHADOW_CONTACT", GPU_SHADOW_CONTACT},
          }})
     {
         define(text, name, value);
@@ -144,6 +151,8 @@ records_glsl() -> std::string
     define(text, "GPU_VIEW_ORTHOGRAPHIC", GPU_VIEW_ORTHOGRAPHIC);
     define(text, "GPU_VIEW_SKY", GPU_VIEW_SKY);
     define(text, "GPU_VIEW_CAPTURE", GPU_VIEW_CAPTURE);
+    define(text, "GPU_VIEW_SHADOW", GPU_VIEW_SHADOW);
+    define(text, "RENDERER_CONTACT_SHADOW_THICKNESS", static_cast<double>(RENDERER_CONTACT_SHADOW_THICKNESS));
     define(text, "GPU_PROBE_LIVE", GPU_PROBE_LIVE);
     define(text, "RENDERER_AERIAL_PERSPECTIVE_DEPTH", RENDERER_AERIAL_PERSPECTIVE_DEPTH);
     define(text, "RENDERER_PLANET_RADIUS_OFFSET", RENDERER_PLANET_RADIUS_OFFSET);

@@ -417,6 +417,26 @@ struct Scene::State
     [[nodiscard]] auto light_record(std::uint32_t slot,
                                     const WorldPoint& origin) const -> GpuLight;
 
+    /// Refuses @p light casting shadows while a light other than slot @p self (NO_LIGHT: none) does.
+    void check_single_shadow(const LightDescription& light,
+                             std::uint32_t self,
+                             std::string_view operation) const
+    {
+        if (!light.shadow.enabled)
+        {
+            return;
+        }
+        for (std::uint32_t slot = 0; slot < lights.size(); ++slot)
+        {
+            if (slot != self && lights[slot].live && lights[slot].description.shadow.enabled)
+            {
+                throw_invalid_usage(RendererSubsystem::SHADOWS, operation,
+                                    std::format("light slot {} casts shadows already: one directional light of a scene casts shadows at a time", slot),
+                                    "turn the other light's shadows off first (update_light with LightShadow::enabled false)");
+            }
+        }
+    }
+
     /// Writes entries (slot, record words) of @p dirty into @p destination from @p word, as many as fit; the rest stay dirty.
     template<class Record, class MakeRecord, class Settled>
     auto write_table(std::span<std::uint32_t> destination,
@@ -1003,6 +1023,40 @@ checked_light(const LightDescription& description,
     {
         problems.emplace_back("a disk needs a radius above 0");
     }
+    if (light.shadow.enabled)
+    {
+        const LightShadow& shadow = light.shadow;
+        if (light.kind != LightKind::DIRECTIONAL)
+        {
+            problems.emplace_back("only directional lights cast shadows");
+        }
+        if (shadow.cascades == 0 || shadow.cascades > RENDERER_MAXIMUM_CASCADES)
+        {
+            problems.push_back(std::format("its shadows' {} cascades are not 1 to {}", shadow.cascades, RENDERER_MAXIMUM_CASCADES));
+        }
+        if (shadow.resolution < 64 || shadow.resolution > 8192)
+        {
+            problems.push_back(std::format("its shadows' resolution {} is not 64 to 8192 texels", shadow.resolution));
+        }
+        if (!(std::isfinite(shadow.distance) && shadow.distance > 0.0F) || !(shadow.split_blend >= 0.0F && shadow.split_blend <= 1.0F))
+        {
+            problems.emplace_back("its shadows' distance must be finite and above 0, their split blend 0 to 1");
+        }
+        if (std::isfinite(shadow.depth_bias) && std::isfinite(shadow.normal_bias) &&
+            4.0F * (shadow.filter_radius + shadow.depth_bias + shadow.normal_bias + 2.5F) > static_cast<float>(shadow.resolution))
+        {
+            problems.push_back(std::format("its shadows' filter radius and biases ({} texels with the rasterization's) leave less than half of "
+                                           "the {} texels across a cascade",
+                                           shadow.filter_radius + shadow.depth_bias + shadow.normal_bias + 2.5F, shadow.resolution));
+        }
+        if (!(std::isfinite(shadow.depth_bias) && shadow.depth_bias >= 0.0F) || !(std::isfinite(shadow.normal_bias) && shadow.normal_bias >= 0.0F) ||
+            !(shadow.filter_radius >= 0.0F && shadow.filter_radius <= 8.0F) || !(shadow.cascade_blend >= 0.0F && shadow.cascade_blend <= 0.5F) ||
+            !(std::isfinite(shadow.contact_length) && shadow.contact_length >= 0.0F))
+        {
+            problems.emplace_back("its shadows' biases and contact length must be finite and not negative, the filter radius 0 to 8 texels, "
+                                  "the cascade blend 0 to 0.5");
+        }
+    }
     if (light.ies_profile.is_valid())
     {
         if (light.kind != LightKind::POINT && light.kind != LightKind::SPOT)
@@ -1206,6 +1260,7 @@ Scene::add_light(const LightDescription& description) -> LightHandle
     constexpr std::string_view OPERATION = "Scene::add_light";
     State& state = *m_state;
     const LightDescription light = checked_light(description, state.alive(state.profiles, description.ies_profile), OPERATION);
+    state.check_single_shadow(light, NO_LIGHT, OPERATION);
     const std::optional<std::uint32_t> slot = state.light_slots.acquire();
     if (!slot)
     {
@@ -1233,6 +1288,7 @@ Scene::update_light(LightHandle light,
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.lights, light, "Scene::update_light");
     const LightDescription checked = checked_light(description, state.alive(state.profiles, description.ies_profile), "Scene::update_light");
+    state.check_single_shadow(checked, slot, "Scene::update_light");
     State::LightSlot& record = state.lights[slot];
     if (record.profile != NO_IES_PROFILE)
     {
@@ -1269,6 +1325,21 @@ Scene::light(LightHandle light) const -> const LightDescription&
 {
     State& state = *m_state;
     return state.lights[state.resolve(state.lights, light, "Scene::light")].description;
+}
+
+auto
+Scene::shadowed_light() const noexcept -> LightHandle
+{
+    const State& state = *m_state;
+    for (std::uint32_t slot = 0; slot < state.lights.size(); ++slot)
+    {
+        const State::LightSlot& record = state.lights[slot];
+        if (record.live && record.description.shadow.enabled)
+        {
+            return State::make<LightTag>(slot, record.generation);
+        }
+    }
+    return {};
 }
 
 void

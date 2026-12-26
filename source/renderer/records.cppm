@@ -230,9 +230,39 @@ struct GpuReflectionProbe
     std::array<std::uint32_t, 12> reserved{}; ///< Unused (0).
 };
 
+/// @brief The shadows' record (RENDERER_SHADOW_WORDS words, after the reflection probes' records), followed by
+///        RENDERER_MAXIMUM_CASCADES cascade records: the shadowed directional light and how its shadows are filtered.
+struct GpuShadow
+{
+    std::uint32_t flags = 0;                  ///< GPU_SHADOW_* bits (0: no shadows).
+    std::uint32_t light = NO_LIGHT;           ///< The shadowed light's slot.
+    std::uint32_t cascades = 0;               ///< Cascades in use.
+    std::uint32_t resolution = 0;             ///< Texels across a cascade.
+    float depth_bias = 0.0F;                  ///< Receivers moved toward the light by this many texels.
+    float normal_bias = 0.0F;                 ///< Receivers moved along their geometric normal by this many texels.
+    float filter_radius = 0.0F;               ///< The filter's radius (texels).
+    float cascade_blend = 0.0F;               ///< Fraction of a cascade's radius over which it fades into the next one.
+    std::array<float, 3> light_direction{};   ///< Unit direction toward the light (opposite its rays).
+    float contact_length = 0.0F;              ///< Contact shadows' ray length (meters).
+    std::array<std::uint32_t, 4> reserved{};  ///< Unused (0).
+};
+
+/// @brief A shadow cascade's record (RENDERER_SHADOW_CASCADE_WORDS words), relative to the frame's origin.
+struct GpuShadowCascade
+{
+    std::array<float, 16> view_projection{};  ///< To the cascade's clip space (orthographic along the light; reversed depth, [0, 1], +Y down).
+    std::array<float, 3> center{};            ///< The center of the sphere the cascade covers (a slice of the first view's frustum).
+    float radius = 0.0F;                      ///< That sphere's radius.
+    float texel_size = 0.0F;                  ///< Meters per texel.
+    float depth_scale = 0.0F;                 ///< Clip depth per meter along the light (toward the light: larger depth).
+    std::array<std::uint32_t, 10> reserved{}; ///< Unused (0).
+};
+
 static_assert(sizeof(GpuVertex) == RENDERER_VERTEX_WORDS * 4);
 static_assert(sizeof(GpuAtmosphere) == RENDERER_ATMOSPHERE_WORDS * 4);
 static_assert(sizeof(GpuReflectionProbe) == RENDERER_REFLECTION_PROBE_WORDS * 4);
+static_assert(sizeof(GpuShadow) == RENDERER_SHADOW_WORDS * 4);
+static_assert(sizeof(GpuShadowCascade) == RENDERER_SHADOW_CASCADE_WORDS * 4);
 static_assert(sizeof(GpuMesh) == RENDERER_MESH_WORDS * 4);
 static_assert(sizeof(GpuTextureSlot) == RENDERER_TEXTURE_SLOT_WORDS * 4);
 static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
@@ -411,8 +441,37 @@ inline constexpr GpuRecordLayout ATMOSPHERE{.name = "renderer_atmosphere", .byte
 inline constexpr GpuRecordLayout REFLECTION_PROBE{.name = "renderer_reflection_probe", .bytes = sizeof(GpuReflectionProbe), .fields = REFLECTION_PROBE_FIELDS,
                                                   .description = "A reflection probe's record"};
 
+inline constexpr std::array SHADOW_FIELDS{
+    GpuRecordField{.name = "flags", .offset = 0, .description = "GPU_SHADOW_* bits"},
+    GpuRecordField{.name = "light", .offset = 4, .description = "the shadowed light's slot"},
+    GpuRecordField{.name = "cascades", .offset = 8, .description = "cascades in use"},
+    GpuRecordField{.name = "resolution", .offset = 12, .description = "texels across a cascade"},
+    GpuRecordField{.name = "depth_bias", .type = GpuFieldType::FLOAT, .offset = 16, .description = "toward the light (texels)"},
+    GpuRecordField{.name = "normal_bias", .type = GpuFieldType::FLOAT, .offset = 20, .description = "along the normal (texels)"},
+    GpuRecordField{.name = "filter_radius", .type = GpuFieldType::FLOAT, .offset = 24, .description = "filter radius (texels)"},
+    GpuRecordField{.name = "cascade_blend", .type = GpuFieldType::FLOAT, .offset = 28, .description = "fade into the next cascade (share of the radius)"},
+    GpuRecordField{.name = "light_direction", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "unit direction toward the light"},
+    GpuRecordField{.name = "contact_length", .type = GpuFieldType::FLOAT, .offset = 44, .description = "contact shadows' length (m)"},
+};
+
+inline constexpr std::array SHADOW_CASCADE_FIELDS{
+    GpuRecordField{.name = "view_projection_0", .type = GpuFieldType::FLOAT_4, .offset = 0, .description = "to clip space, column 0"},
+    GpuRecordField{.name = "view_projection_1", .type = GpuFieldType::FLOAT_4, .offset = 16, .description = "column 1"},
+    GpuRecordField{.name = "view_projection_2", .type = GpuFieldType::FLOAT_4, .offset = 32, .description = "column 2"},
+    GpuRecordField{.name = "view_projection_3", .type = GpuFieldType::FLOAT_4, .offset = 48, .description = "column 3"},
+    GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 64, .description = "covered sphere's center"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 76, .description = "covered sphere's radius"},
+    GpuRecordField{.name = "texel_size", .type = GpuFieldType::FLOAT, .offset = 80, .description = "meters per texel"},
+    GpuRecordField{.name = "depth_scale", .type = GpuFieldType::FLOAT, .offset = 84, .description = "clip depth per meter toward the light"},
+};
+
+inline constexpr GpuRecordLayout SHADOW{.name = "renderer_shadow", .bytes = sizeof(GpuShadow), .fields = SHADOW_FIELDS,
+                                        .description = "The shadows' record (after the reflection probes')"};
+inline constexpr GpuRecordLayout SHADOW_CASCADE{.name = "renderer_shadow_cascade", .bytes = sizeof(GpuShadowCascade), .fields = SHADOW_CASCADE_FIELDS,
+                                                .description = "A shadow cascade's record (after the shadows' record)"};
+
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE};
+inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
 struct MemberOffset
@@ -524,6 +583,21 @@ static_assert(mirrors(REFLECTION_PROBE, std::array{MemberOffset{"position", offs
                                                    MemberOffset{"parallax_minimum", offsetof(GpuReflectionProbe, parallax_minimum)},
                                                    MemberOffset{"flags", offsetof(GpuReflectionProbe, flags)},
                                                    MemberOffset{"parallax_maximum", offsetof(GpuReflectionProbe, parallax_maximum)}}));
+static_assert(mirrors(SHADOW, std::array{MemberOffset{"flags", offsetof(GpuShadow, flags)}, MemberOffset{"light", offsetof(GpuShadow, light)},
+                                         MemberOffset{"cascades", offsetof(GpuShadow, cascades)}, MemberOffset{"resolution", offsetof(GpuShadow, resolution)},
+                                         MemberOffset{"depth_bias", offsetof(GpuShadow, depth_bias)}, MemberOffset{"normal_bias", offsetof(GpuShadow, normal_bias)},
+                                         MemberOffset{"filter_radius", offsetof(GpuShadow, filter_radius)},
+                                         MemberOffset{"cascade_blend", offsetof(GpuShadow, cascade_blend)},
+                                         MemberOffset{"light_direction", offsetof(GpuShadow, light_direction)},
+                                         MemberOffset{"contact_length", offsetof(GpuShadow, contact_length)}}));
+static_assert(mirrors(SHADOW_CASCADE, std::array{MemberOffset{"view_projection_0", offsetof(GpuShadowCascade, view_projection)},
+                                                 MemberOffset{"view_projection_1", offsetof(GpuShadowCascade, view_projection) + 16},
+                                                 MemberOffset{"view_projection_2", offsetof(GpuShadowCascade, view_projection) + 32},
+                                                 MemberOffset{"view_projection_3", offsetof(GpuShadowCascade, view_projection) + 48},
+                                                 MemberOffset{"center", offsetof(GpuShadowCascade, center)},
+                                                 MemberOffset{"radius", offsetof(GpuShadowCascade, radius)},
+                                                 MemberOffset{"texel_size", offsetof(GpuShadowCascade, texel_size)},
+                                                 MemberOffset{"depth_scale", offsetof(GpuShadowCascade, depth_scale)}}));
 static_assert(mirrors(LIGHT, std::array{MemberOffset{"position", offsetof(GpuLight, position)}, MemberOffset{"range", offsetof(GpuLight, range)},
                                         MemberOffset{"direction", offsetof(GpuLight, direction)}, MemberOffset{"kind", offsetof(GpuLight, kind)},
                                         MemberOffset{"intensity", offsetof(GpuLight, intensity)}, MemberOffset{"radius", offsetof(GpuLight, radius)},

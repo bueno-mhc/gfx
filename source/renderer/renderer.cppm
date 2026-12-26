@@ -20,5 +20,6 @@ export import :ies;
 export import :shading;
 export import :atmosphere;
 export import :environment;
+export import :shadowing;
 export import :scene;
 export import :views;

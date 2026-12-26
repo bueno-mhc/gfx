@@ -41,6 +41,7 @@ enum class RendererSubsystem : std::uint8_t
     DEVICE, ///< What the renderer needs of the device.
     LIGHTS, ///< Lights and their photometric profiles.
     SKY,    ///< The sky: the atmosphere, the sun, the environment lighting and reflection probes.
+    SHADOWS, ///< Shadows: cascaded and virtual shadow maps, contact shadows.
 };
 
 /// @brief What a view writes into its color: the shaded scene or one of the debug views.
@@ -65,6 +66,8 @@ enum class DebugView : std::uint8_t
     IRRADIANCE,         ///< The environment's irradiance at each pixel's normal divided by π, times the view's exposure (black without a sky).
     REFLECTIONS,        ///< The prefiltered environment each pixel reflects at its roughness (probes, then the sky), times the view's exposure.
     REFLECTION_PROBES,  ///< A color per reflection probe weighing on each pixel (the sky: black).
+    SHADOW_CASCADES,    ///< A color per shadow cascade each pixel reads (dark: in shadow; gray: beyond the cascades).
+    SHADOW_FACTOR,      ///< The shadowed light's visibility at each pixel, gray (white: lit), contact shadows included.
 };
 
 /// @brief How a view culls instances before drawing them.
@@ -81,6 +84,7 @@ enum class InstanceFlag : std::uint32_t
     NONE = 0,                       ///< No property.
     HIDDEN = 1U << 0,               ///< Not drawn (kept in the scene, its slot and records too).
     NO_OCCLUSION_CULLING = 1U << 1, ///< Never culled by occlusion (frustum culling still applies).
+    CASTS_NO_SHADOW = 1U << 2,      ///< Not drawn into shadow maps (it receives shadows still).
 };
 
 /// @brief The index of a view's counter (RendererCounter order) in its counters.
@@ -463,6 +467,52 @@ inline constexpr std::uint32_t GPU_PROBE_LIVE = 1U;
 /// @brief GpuReflectionProbe::flags: its cube holds a capture (else the shading skips it).
 inline constexpr std::uint32_t GPU_PROBE_CAPTURED = 2U;
 
+/// @brief Cascades a shadowed directional light has at most.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_CASCADES = 4;
+
+/// @brief Cascades of a shadowed directional light by default.
+inline constexpr std::uint32_t DEFAULT_SHADOW_CASCADES = 4;
+
+/// @brief Texels across a shadow cascade by default.
+inline constexpr std::uint32_t DEFAULT_SHADOW_RESOLUTION = 2048;
+
+/// @brief Meters from the camera the cascades cover by default.
+inline constexpr float DEFAULT_SHADOW_DISTANCE = 100.0F;
+
+/// @brief The cascades' split scheme by default: 0 uniform in depth, 1 logarithmic (Zhang's practical split scheme blends them).
+inline constexpr float DEFAULT_SHADOW_SPLIT_BLEND = 0.75F;
+
+/// @brief Words of the shadows' record (GpuShadow), followed by RENDERER_MAXIMUM_CASCADES cascade records.
+inline constexpr std::uint32_t RENDERER_SHADOW_WORDS = 16;
+
+/// @brief Words of a shadow cascade's record (GpuShadowCascade).
+inline constexpr std::uint32_t RENDERER_SHADOW_CASCADE_WORDS = 32;
+
+/// @brief Hardware-filtered taps across each axis of the shadow filter (a grid of 4 × 4 bilinear comparisons spanning the radius).
+inline constexpr std::uint32_t RENDERER_SHADOW_FILTER_TAPS = 4;
+
+/// @brief Steps of a contact shadow's march through the view's depth.
+inline constexpr std::uint32_t RENDERER_CONTACT_SHADOW_STEPS = 16;
+
+/// @brief Depth of the surfaces a contact shadow's ray may pass behind before it counts as blocked (times the step length).
+inline constexpr float RENDERER_CONTACT_SHADOW_THICKNESS = 4.0F;
+
+/// @brief Slope-scaled depth bias of the shadow maps' casters, in the depth's largest slope across a texel (pushed away from the
+/// light: a surface lit at a grazing angle compares its own texels' depth across the filter without shadowing itself).
+inline constexpr float RENDERER_SHADOW_SLOPE_BIAS = 2.0F;
+
+/// @brief Shadow maps' depth.
+inline constexpr Format RENDERER_SHADOW_FORMAT = Format::D32_SFLOAT;
+
+/// @brief GpuView::flags: a shadow cascade (depth only; no shading).
+inline constexpr std::uint32_t GPU_VIEW_SHADOW = 16U;
+
+/// @brief GpuShadow::flags: the shadowed light's shadows are drawn (the record is valid).
+inline constexpr std::uint32_t GPU_SHADOW_ENABLED = 1U;
+
+/// @brief GpuShadow::flags: contact shadows are marched in each view's depth.
+inline constexpr std::uint32_t GPU_SHADOW_CONTACT = 2U;
+
 /// @brief The atmosphere's tables (transmittance, multiple scattering, sky view) and the aerial perspective volume.
 inline constexpr Format RENDERER_ATMOSPHERE_TABLE_FORMAT = Format::R16G16B16A16_SFLOAT;
 
@@ -486,6 +536,7 @@ struct EnumerationTraits<renderer::RendererSubsystem>
         EnumeratorName{renderer::RendererSubsystem::DEVICE, "DEVICE"},
         EnumeratorName{renderer::RendererSubsystem::LIGHTS, "LIGHTS"},
         EnumeratorName{renderer::RendererSubsystem::SKY, "SKY"},
+        EnumeratorName{renderer::RendererSubsystem::SHADOWS, "SHADOWS"},
     };
 };
 
@@ -513,6 +564,8 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::IRRADIANCE, "IRRADIANCE"},
         EnumeratorName{renderer::DebugView::REFLECTIONS, "REFLECTIONS"},
         EnumeratorName{renderer::DebugView::REFLECTION_PROBES, "REFLECTION_PROBES"},
+        EnumeratorName{renderer::DebugView::SHADOW_CASCADES, "SHADOW_CASCADES"},
+        EnumeratorName{renderer::DebugView::SHADOW_FACTOR, "SHADOW_FACTOR"},
     };
 };
 
@@ -534,6 +587,7 @@ struct EnumerationTraits<renderer::InstanceFlag>
     static constexpr std::array NAMES{
         EnumeratorName{renderer::InstanceFlag::HIDDEN, "HIDDEN"},
         EnumeratorName{renderer::InstanceFlag::NO_OCCLUSION_CULLING, "NO_OCCLUSION_CULLING"},
+        EnumeratorName{renderer::InstanceFlag::CASTS_NO_SHADOW, "CASTS_NO_SHADOW"},
     };
 };
 
