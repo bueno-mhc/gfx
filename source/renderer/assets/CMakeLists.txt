@@ -11,7 +11,7 @@ target_sources(gfx_renderer_assets
         FILE_SET public_modules TYPE CXX_MODULES
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES renderer_assets.cppm
-    PRIVATE geometry_page_source.cpp)
+    PRIVATE geometry_page_source.cpp streaming_feedback.cpp texture_page_source.cpp)
 target_compile_features(gfx_renderer_assets PUBLIC cxx_std_23)
 target_link_libraries(gfx_renderer_assets
     PUBLIC gfx::renderer gfx::assets_graphics

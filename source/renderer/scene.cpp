@@ -830,14 +830,17 @@ namespace
 texture_slot(const MaterialTexture& texture) noexcept -> GpuTextureSlot
 {
     GpuTextureSlot slot{};
-    if (!texture.image.is_valid())
+    const bool is_virtual = texture.virtual_texture.texture != NO_VIRTUAL_TEXTURE;
+    if (!texture.image.is_valid() && !is_virtual)
     {
         return slot;
     }
     const TextureTransform& transform = texture.transform;
     const float cosine = std::cos(transform.rotation);
     const float sine = std::sin(transform.rotation);
-    slot.image_index = texture.image.value();
+    slot.image_index = is_virtual ? RENDERER_TEXTURE_VIRTUAL | (texture.virtual_texture.udim ? RENDERER_TEXTURE_UDIM : 0U) |
+                                        texture.virtual_texture.layer << RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT | texture.virtual_texture.texture
+                                  : texture.image.value();
     slot.sampler_index = texture.sampler.value();
     slot.transform_u = {cosine * transform.scale.x, sine * transform.scale.y, transform.offset.x};
     slot.transform_v = {-sine * transform.scale.x, cosine * transform.scale.y, transform.offset.y};
@@ -879,9 +882,21 @@ make_material_record(const MaterialDescription& description,
     for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
     {
         const MaterialTexture& texture = description.textures[slot];
-        if (texture.image.is_valid() && !texture.sampler.is_valid())
+        const VirtualTextureReference& reference = texture.virtual_texture;
+        const bool is_virtual = reference.texture != NO_VIRTUAL_TEXTURE;
+        if ((texture.image.is_valid() || is_virtual) && !texture.sampler.is_valid())
         {
             problems.push_back(std::format("the {} texture has an image but no sampler", to_string(static_cast<TextureSlot>(slot))));
+        }
+        if (is_virtual && texture.image.is_valid())
+        {
+            problems.push_back(std::format("the {} texture names both an image and a virtual texture", to_string(static_cast<TextureSlot>(slot))));
+        }
+        if (is_virtual && (reference.texture >= RENDERER_MAXIMUM_VIRTUAL_TEXTURES || reference.layer >= RENDERER_VIRTUAL_TEXTURE_LAYERS))
+        {
+            problems.push_back(std::format("the {} texture's virtual texture {} layer {} is out of range (textures below {}, layers below {})",
+                                           to_string(static_cast<TextureSlot>(slot)), reference.texture, reference.layer, RENDERER_MAXIMUM_VIRTUAL_TEXTURES,
+                                           RENDERER_VIRTUAL_TEXTURE_LAYERS));
         }
         if (!std::isfinite(texture.transform.rotation) || !std::isfinite(texture.transform.offset.x) || !std::isfinite(texture.transform.offset.y) ||
             !std::isfinite(texture.transform.scale.x) || !std::isfinite(texture.transform.scale.y))

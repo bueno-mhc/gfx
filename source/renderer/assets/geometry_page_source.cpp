@@ -36,10 +36,6 @@ constexpr std::uint32_t NODE_LISTS = 3;
 constexpr std::uint32_t LISTS = NODE_LISTS + 1;
 constexpr std::uint32_t WORKGROUP = 64;
 
-// The feedback buffers' header (VirtualTextureFeedbackReadback's layout: appended, capacity, two reserved words), then entries of
-// two words (geometry, page).
-constexpr std::uint32_t FEEDBACK_HEADER_WORDS = 4;
-
 // geometry_selection.comp's push constants.
 struct SelectionPush
 {
@@ -65,11 +61,11 @@ struct SelectionPush
     float near_distance = 0.0F;
     std::uint32_t source_list = 0;
     std::uint32_t destination_list = 0;
-    std::uint32_t feedback_reset = 0;
+    std::uint32_t unused_0 = 0;
     std::uint32_t arguments_0 = 0;
     std::uint32_t arguments_1 = 0;
     std::uint32_t arguments_2 = 0;
-    std::uint32_t feedback_capacity = 0;
+    std::uint32_t unused_1 = 0;
 };
 static_assert(sizeof(SelectionPush) <= 128, "the selection's push constants fit the bindless layout's 128 bytes");
 
@@ -120,17 +116,12 @@ struct GeometryPageSource::State
     std::unique_ptr<ComputePipeline> selection{};
     std::unique_ptr<Buffer> marks{};                      // a word per page-table word: the frame each page was last reported in
     bool marks_cleared{false};
-    std::vector<std::unique_ptr<Buffer>> feedback{};      // per read-back slot: the frame's reports
-    std::vector<std::unique_ptr<Buffer>> readbacks{};     // per read-back slot: the reports read back
-    std::vector<std::uint64_t> readback_frames{};         // the frame each slot holds (0: none)
-    std::vector<assets::GeometryFeedback> reports{};      // reports handed to the provider (reserved: no allocation)
+    std::unique_ptr<StreamingFeedback> own_feedback{};    // without a shared one
+    StreamingFeedback* feedback{nullptr};                 // the reports' buffer (own or shared)
     std::vector<Geometry> geometries{};
-    std::uint64_t last_read_frame{0};
     // This frame's imports (one each a frame, whatever the views).
     std::uint64_t imported_frame{0};
-    GraphBuffer frame_feedback{};
     GraphBuffer frame_marks{};
-    GraphBuffer frame_readback{};
     GeometryPageSourceStatistics statistics{};
 
     [[nodiscard]] auto provider() const noexcept -> assets::GeometryPageProvider&
@@ -162,19 +153,11 @@ struct GeometryPageSource::State
             return;
         }
         imported_frame = frame;
-        const std::size_t slot = frame % readbacks.size();
-        ImportedBuffer feedback_import = ImportedBuffer::of(*feedback[slot]);
-        feedback_import.initial_state = ResourceState::UNDEFINED;
-        frame_feedback = graph.import_buffer(feedback_import);
+        static_cast<void>(feedback->buffer(graph)); // imported and cleared before the frame's first selection
         ImportedBuffer marks_import = ImportedBuffer::of(*marks);
         marks_import.initial_state = marks_cleared ? ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE : ResourceState::UNDEFINED;
         marks_import.final_state = ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE;
         frame_marks = graph.import_buffer(marks_import);
-        ImportedBuffer readback_import = ImportedBuffer::of(*readbacks[slot]);
-        readback_import.initial_state = ResourceState::UNDEFINED;
-        readback_import.final_state = ResourceState::HOST_READ;
-        frame_readback = graph.import_buffer(readback_import);
-        readback_frames[slot] = frame;
         if (!marks_cleared)
         {
             // The marks start at 0 (no page reported in any frame: frames start at 1).
@@ -210,21 +193,13 @@ GeometryPageSource::GeometryPageSource(Device& device,
     state.marks = device.create_buffer({.size = std::max<std::uint64_t>(description.provider->page_table_bytes(), 4),
                                         .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
                                         .debug_name = "geometry pages: feedback marks"});
-    const std::uint32_t slots = description.frames_in_flight + 1;
-    const std::uint64_t feedback_bytes = (std::uint64_t{FEEDBACK_HEADER_WORDS} + 2 * std::uint64_t{description.feedback_capacity}) * 4;
-    for (std::uint32_t slot = 0; slot < slots; ++slot)
+    if (description.feedback == nullptr)
     {
-        state.feedback.push_back(device.create_buffer({.size = feedback_bytes,
-                                                       .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SOURCE,
-                                                       .debug_name = "geometry pages: feedback"}));
-        state.readbacks.push_back(device.create_buffer({.size = feedback_bytes,
-                                                        .usage = BufferUsage::TRANSFER_DESTINATION,
-                                                        .location = MemoryLocation::HOST_READBACK,
-                                                        .bindless = false,
-                                                        .debug_name = "geometry pages: feedback read back"}));
+        state.own_feedback = std::make_unique<StreamingFeedback>(
+            device, StreamingFeedbackDescription{.frames_in_flight = description.frames_in_flight, .capacity = description.feedback_capacity,
+                                                 .debug_name = "geometry pages: feedback"});
     }
-    state.readback_frames.assign(slots, 0);
-    state.reports.reserve(description.feedback_capacity);
+    state.feedback = description.feedback != nullptr ? description.feedback : state.own_feedback.get();
     state.geometries.reserve(64);
 }
 
@@ -381,37 +356,15 @@ GeometryPageSource::update(RenderGraph& graph)
         graph.wait_for_frame(frame - copies);
     }
 
-    // The reports of finished frames not read yet.
-    const std::uint64_t completed = graph.completed_frame();
-    state.reports.clear();
-    for (std::size_t slot = 0; slot < state.readbacks.size(); ++slot)
+    // The pages finished frames wanted (the feedback read once a frame, whichever source asks first).
+    state.feedback->collect(graph);
+    const std::span<const assets::GeometryFeedback> pages = state.feedback->geometry_pages();
+    state.statistics.feedback_pages += pages.size();
+    state.statistics.feedback_frames = state.feedback->statistics().frames;
+    state.statistics.feedback_dropped = state.feedback->statistics().dropped;
+    if (!pages.empty())
     {
-        const std::uint64_t written = state.readback_frames[slot];
-        if (written == 0 || written <= state.last_read_frame || written > completed)
-        {
-            continue;
-        }
-        Buffer& readback = *state.readbacks[slot];
-        readback.invalidate_mapped_range();
-        const std::span<const std::byte> bytes = readback.mapped_memory();
-        std::array<std::uint32_t, FEEDBACK_HEADER_WORDS> header{};
-        std::memcpy(header.data(), bytes.data(), sizeof(header));
-        const std::uint32_t appended = header[0];
-        const std::uint32_t entries = std::min({appended, header[1], state.description.feedback_capacity});
-        state.statistics.feedback_dropped += appended - entries;
-        state.statistics.feedback_pages += entries;
-        ++state.statistics.feedback_frames;
-        for (std::uint32_t entry = 0; entry < entries && state.reports.size() < state.reports.capacity(); ++entry)
-        {
-            std::array<std::uint32_t, 2> words{};
-            std::memcpy(words.data(), bytes.data() + (std::size_t{FEEDBACK_HEADER_WORDS} + 2 * std::size_t{entry}) * 4, sizeof(words));
-            state.reports.push_back({.geometry = words[0], .page = words[1]});
-        }
-    }
-    state.last_read_frame = std::max(state.last_read_frame, completed);
-    if (!state.reports.empty())
-    {
-        state.provider().submit_feedback(state.reports);
+        state.provider().submit_feedback(pages);
     }
     state.provider().update(frame);
 }
@@ -422,7 +375,6 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
 {
     State& state = *m_state;
     ++state.statistics.selections;
-    const bool first_view = state.imported_frame != graph.frame();
     state.import_frame(graph);
     const std::uint32_t table = state.sink().shader_index(state.provider().current_page_table());
     const std::uint32_t list_capacity = state.description.list_capacity;
@@ -435,16 +387,13 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
                        .capacity = selection.capacity,
                        .list_capacity = list_capacity,
                        .lod_scale = selection.lod_scale,
-                       .near_distance = selection.near_distance,
-                       .feedback_capacity = state.description.feedback_capacity};
+                       .near_distance = selection.near_distance};
 
-    // The lists: their entries and arguments, and the feedback header (the frame's first view).
+    // The lists: their entries and arguments.
     struct Clear
     {
         GraphBuffer scratch{};
         std::array<GraphBuffer, LISTS> arguments{};
-        GraphBuffer feedback{};
-        bool reset = false;
     };
     const Clear& cleared = graph.add_compute_pass<Clear>(
         PassName{"{}: {}: clear", state.name, selection.name}.view(),
@@ -456,10 +405,6 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
                 data.arguments[list] = pass.write(pass.create_buffer({.size = ARGUMENT_BYTES, .debug_name = "geometry pages: list arguments"}),
                                                   ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             }
-            data.reset = first_view;
-            // The frame's first view starts the reports (the header written); later views add to them.
-            data.feedback = first_view ? pass.write(state.frame_feedback, ResourceState::COMPUTE_SHADER_STORAGE_WRITE)
-                                       : pass.read_write(state.frame_feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
         },
         [this, base](const Clear& data, PassContext& context, ComputeRecorder& recorder)
         {
@@ -469,13 +414,10 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
             push.arguments_1 = context.storage_index(data.arguments[1]).value();
             push.arguments_2 = context.storage_index(data.arguments[2]).value();
             push.group_arguments = context.storage_index(data.arguments[NODE_LISTS]).value();
-            push.feedback = context.storage_index(data.feedback).value();
-            push.feedback_reset = data.reset ? 1U : 0U;
             recorder.bind_pipeline(m_state->selection->handle());
             recorder.push_constants(push);
             recorder.dispatch(1);
         });
-    state.frame_feedback = cleared.feedback;
 
     // The roots of every live instance of a virtualized mesh, into node list 0.
     struct Start
@@ -580,7 +522,9 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
         arguments[NODE_LISTS] = walked.groups;
     }
 
-    // The groups: their pages reported, the clusters of the cut written as candidates.
+    // The groups: their pages reported, the clusters of the cut written as candidates. The feedback as its last writer left it (other
+    // views' selections, or a TexturePageSource's resolves sharing it).
+    const GraphBuffer feedback = state.feedback->buffer(graph);
     struct Groups
     {
         GraphBuffer constants{};
@@ -608,7 +552,7 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
             pass.read(arguments[NODE_LISTS], ResourceState::INDIRECT_ARGUMENT);
             pass.read(arguments[NODE_LISTS], ResourceState::COMPUTE_SHADER_STORAGE_READ);
             data.candidates = pass.read_write(selection.candidates, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
-            data.feedback = pass.read_write(state.frame_feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            data.feedback = pass.read_write(feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             data.marks = pass.read_write(state.frame_marks, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
         },
         [this, base](const Groups& data, PassContext& context, ComputeRecorder& recorder)
@@ -627,31 +571,15 @@ GeometryPageSource::declare_selection(RenderGraph& graph,
             recorder.push_constants(push);
             recorder.dispatch_indirect(context.buffer(data.arguments), 4);
         });
-    state.frame_feedback = grouped.feedback;
+    state.feedback->wrote(graph, grouped.feedback);
     state.frame_marks = grouped.marks;
-
-    // The reports so far, into the frame's read-back buffer (each view's copy holds the views before it: the last one all).
-    struct Copy
-    {
-        GraphBuffer feedback{};
-        GraphBuffer readback{};
-    };
-    const Copy& copied = graph.add_transfer_pass<Copy>(
-        PassName{"{}: {}: feedback", state.name, selection.name}.view(),
-        [&](PassBuilder& pass, Copy& data)
-        {
-            data.feedback = state.frame_feedback;
-            pass.read(state.frame_feedback, ResourceState::TRANSFER_SOURCE);
-            data.readback = pass.write(state.frame_readback, ResourceState::TRANSFER_DESTINATION);
-        },
-        [bytes = state.feedback.front()->size()](const Copy& data, PassContext& context, TransferRecorder& recorder)
-        {
-            const std::array regions{BufferCopyRegion{.size = bytes}};
-            recorder.copy_buffer(context.buffer(data.feedback), context.buffer(data.readback), regions);
-        });
-    state.frame_feedback = copied.feedback;
-    state.frame_readback = copied.readback;
     return grouped.candidates;
+}
+
+void
+GeometryPageSource::finish_frame(RenderGraph& graph)
+{
+    m_state->feedback->declare_readback(graph);
 }
 
 auto

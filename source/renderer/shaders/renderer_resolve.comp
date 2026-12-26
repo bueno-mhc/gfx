@@ -9,6 +9,7 @@
 // dispatches count them).
 #include "gfx/renderer/scene.glsl"
 #include "gfx/renderer/shading.glsl"
+#include "gfx/renderer/virtual_texture.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -37,6 +38,7 @@ layout(push_constant) uniform Push
     uint counters;
     uint tile_count;     // tiles of the view (each list's capacity)
     uint candidates;     // the selection's clusters of virtualized geometry (valid when some were drawn)
+    uint feedback;       // the frame's streaming feedback buffer (virtual textures' tiles; NO_TEXTURE: none)
 } push;
 
 shared uint g_models;
@@ -49,6 +51,25 @@ float view_float(uint word)
 uint view_uint(uint word)
 {
     return load_word(push.constants, push.view_word + word);
+}
+
+// The slot's texel at `uv` with the screen derivatives `ddx`, `ddy`: an ordinary texture's (white when empty), or a virtual
+// texture's through the view's page table (0 without one), its wanted tile appended to the feedback on the pixel's turn.
+vec4 sample_material(GfxRendererTextureSlot slot, vec2 uv, vec2 ddx, vec2 ddy, bool feedback_turn)
+{
+    if (slot.image_index == NO_TEXTURE || (slot.image_index & RENDERER_TEXTURE_VIRTUAL) == 0u)
+    {
+        return sample_slot(slot, uv, ddx, ddy);
+    }
+    const uint table = view_uint(GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_TABLE_WORD);
+    VirtualTile wanted;
+    const vec4 texel = virtual_texture_sample_slot(table, view_uint(GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_SETS_WORD), slot.image_index, slot.sampler_index,
+                                                   slot_uv(slot, uv), slot_uv_derivative(slot, ddx), slot_uv_derivative(slot, ddy), wanted);
+    if (feedback_turn && push.feedback != NO_TEXTURE && table != NO_TEXTURE && wanted.texture < virtual_word(table, 0u))
+    {
+        virtual_texture_feedback(push.feedback, wanted);
+    }
+    return texel;
 }
 
 void store_color(uvec2 pixel, vec3 color)
@@ -199,24 +220,25 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
     normal *= facing;
 
     // The material's textures.
-    const vec4 base_texel = sample_slot(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_BASE_COLOR), uv, uv_ddx, uv_ddy);
+    const bool feedback_turn = virtual_feedback_turn(pixel, view_uint(GFX_RENDERER_VIEW_FRAME_WORD));
+    const vec4 base_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_BASE_COLOR), uv, uv_ddx, uv_ddy, feedback_turn);
     const vec4 base_color = material.base_color * base_texel;
-    const vec4 metal_rough = sample_slot(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_METALLIC_ROUGHNESS), uv, uv_ddx, uv_ddy);
+    const vec4 metal_rough = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_METALLIC_ROUGHNESS), uv, uv_ddx, uv_ddy, feedback_turn);
     const float metallic = clamp(material.metallic * metal_rough.b, 0.0, 1.0);
     const float roughness = clamp(material.roughness * metal_rough.g, 0.0, 1.0);
     const GfxRendererTextureSlot normal_slot = load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_NORMAL);
     vec3 shading_normal = normal;
     if (normal_slot.image_index != NO_TEXTURE)
     {
-        const vec3 tangent_normal = sample_slot(normal_slot, uv, uv_ddx, uv_ddy).xyz * 2.0 - 1.0;
+        const vec3 tangent_normal = sample_material(normal_slot, uv, uv_ddx, uv_ddy, feedback_turn).xyz * 2.0 - 1.0;
         const vec3 tangent = normalize(apply_model_to_vector(model, local_tangent) - normal * dot(normal, apply_model_to_vector(model, local_tangent)));
         const vec3 bitangent = cross(normal, tangent) * handedness;
         shading_normal = normalize(tangent * (tangent_normal.x * material.normal_scale) + bitangent * (tangent_normal.y * material.normal_scale) +
                                    normal * tangent_normal.z);
     }
-    const float occlusion_texel = sample_slot(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_OCCLUSION), uv, uv_ddx, uv_ddy).r;
+    const float occlusion_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_OCCLUSION), uv, uv_ddx, uv_ddy, feedback_turn).r;
     const float occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
-    const vec3 emissive = material.emissive * sample_slot(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_EMISSIVE), uv, uv_ddx, uv_ddy).rgb;
+    const vec3 emissive = material.emissive * sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_EMISSIVE), uv, uv_ddx, uv_ddy, feedback_turn).rgb;
 
     // Specular anti-aliasing from the interpolated normal's change over the pixel.
     const vec3 change_x = normal_x * facing - normal;

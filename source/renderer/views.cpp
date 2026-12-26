@@ -419,6 +419,7 @@ struct ResolvePush
     std::uint32_t counters{0};
     std::uint32_t tile_count{0};
     std::uint32_t candidates{0};
+    std::uint32_t feedback{NO_TEXTURE};
 };
 
 struct OutputPush
@@ -618,6 +619,8 @@ struct Renderer::State : private HandleIssuer
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     // Virtualized geometry: the source selecting the clusters, their culling and visibility pipelines.
     VirtualGeometrySource* geometry_source{nullptr};
+    VirtualTextureSource* texture_source{nullptr};
+    VirtualTextureFrame texture_frame{};  // this frame's (declared before the views)
     std::unique_ptr<ComputePipeline> geometry_cull{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> geometry_visibility{};
     // Mesh shading (devices with mesh shaders enabled) and the software rasterizer of small clusters (64-bit atomics where enabled).
@@ -906,6 +909,8 @@ struct Renderer::State : private HandleIssuer
         {
             constants.flags |= GPU_VIEW_CAPTURE;
         }
+        constants.virtual_texture_table = texture_frame.page_table;
+        constants.virtual_texture_sets = texture_frame.sets;
         slot.constants = constants;
     }
 
@@ -3201,11 +3206,14 @@ struct Renderer::State : private HandleIssuer
             GraphTexture emissive{};
             GraphTexture specular{};
             GraphBuffer candidates{};
+            GraphBuffer feedback{};
             std::uint32_t view_word{0};
             std::uint32_t width{0};
             std::uint32_t height{0};
             std::uint32_t tile_count{0};
         };
+        const bool writes_feedback = texture_frame.feedback && !slot.capture && !slot.shadow;
+        const GraphBuffer feedback = writes_feedback ? texture_source->feedback(graph) : GraphBuffer{};
         const Resolve& resolved = graph.add_compute_pass<Resolve>(
             slot.names[std::to_underlying(ViewName::RESOLVE)],
             [&](PassBuilder& pass, Resolve& data)
@@ -3238,6 +3246,10 @@ struct Renderer::State : private HandleIssuer
                     data.candidates = geometry.candidates;
                     pass.read(geometry.candidates, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 }
+                if (writes_feedback)
+                {
+                    data.feedback = pass.read_write(feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                }
                 const auto target = [&](Format format, std::string_view name)
                 { return pass.write(pass.create_texture({.format = format, .size = size, .debug_name = name}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE); };
                 data.color = target(RENDERER_COLOR_FORMAT, "renderer: color");
@@ -3268,9 +3280,14 @@ struct Renderer::State : private HandleIssuer
                                                     .tiles = context.storage_index(data.tiles).value(),
                                                     .counters = context.storage_index(data.counters).value(),
                                                     .tile_count = data.tile_count,
-                                                    .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U});
+                                                    .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
+                                                    .feedback = data.feedback.is_valid() ? context.storage_index(data.feedback).value() : NO_TEXTURE});
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
             });
+        if (writes_feedback)
+        {
+            texture_source->feedback_written(graph, resolved.feedback);
+        }
 
         slot.geometry = ViewGeometry{.geometry_candidates = geometry.candidates,
                                      .geometry_lists = geometry.lists,
@@ -3847,6 +3864,17 @@ Renderer::scene() const noexcept -> const Scene&
 }
 
 void
+Renderer::set_virtual_texture_source(VirtualTextureSource* source) noexcept
+{
+    m_state->texture_source = source;
+}
+
+void
+VirtualGeometrySource::finish_frame(RenderGraph& /*graph*/)
+{
+}
+
+void
 Renderer::set_virtual_geometry_source(VirtualGeometrySource* source) noexcept
 {
     m_state->geometry_source = source;
@@ -3979,7 +4007,9 @@ Renderer::declare(RenderGraph& graph)
         state.aim_capture_views(*state.capturing);
     }
 
-    // The frame's passes, the sky's, then each view's (a probe's capture views last).
+    // The frame's passes, the sky's, then each view's (a probe's capture views last). The virtual textures' page table and feedback
+    // first: the views' constants name the table, their resolves append to the feedback.
+    state.texture_frame = state.texture_source != nullptr ? state.texture_source->declare_frame(graph) : VirtualTextureFrame{};
     std::ranges::fill(state.view_constants, GpuView{});
     FrameInputs inputs = state.declare_inputs(graph);
     if (sky)
@@ -4045,6 +4075,14 @@ Renderer::declare(RenderGraph& graph)
         // Every sky image was read (so put in its final state) by this frame's shading.
         state.environment_images_written = true;
         state.probe_images_written = true;
+    }
+    if (state.geometry_source != nullptr)
+    {
+        state.geometry_source->finish_frame(graph);
+    }
+    if (state.texture_source != nullptr)
+    {
+        state.texture_source->finish_frame(graph);
     }
 
     state.statistics.frame = frame;

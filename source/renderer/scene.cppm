@@ -58,14 +58,25 @@ struct TextureTransform
     Vector2 scale{.x = 1.0F, .y = 1.0F};      ///< Applied first.
 };
 
-/// @brief A material's texture: an image and a sampler by their bindless indices (the application owns both), and the transform
-///        of the texture coordinates. Base color and emissive images must have an sRGB format (the sampler decodes them), the
-///        others a linear one.
+/// @brief A layer of a virtual texture streamed by the renderer's VirtualTextureSource (gfx::renderer_assets' TexturePageSource
+///        gives it): its index in the source's page table and the layer.
+struct VirtualTextureReference
+{
+    std::uint32_t texture = NO_VIRTUAL_TEXTURE; ///< Its index, or with `udim` the UDIM set's index in the source's set table (below
+                                                ///< RENDERER_MAXIMUM_VIRTUAL_TEXTURES; NO_VIRTUAL_TEXTURE: none).
+    std::uint32_t layer = 0;                    ///< The layer (below RENDERER_VIRTUAL_TEXTURE_LAYERS).
+    bool udim = false;                          ///< `texture` names a UDIM set (RENDERER_TEXTURE_UDIM).
+};
+
+/// @brief A material's texture: an image and a sampler by their bindless indices (the application owns both), or a virtual texture
+///        and the sampler its pools are read with (linear, clamped, no mip levels), and the transform of the texture coordinates. Base
+///        color and emissive images must have an sRGB format (the sampler decodes them), the others a linear one.
 struct MaterialTexture
 {
     SampledImageIndex image{};        ///< The image's view (invalid: no texture).
     SamplerIndex sampler{};           ///< The sampler.
     TextureTransform transform{};     ///< The texture coordinates' transform.
+    VirtualTextureReference virtual_texture{}; ///< A virtual texture instead of the image (sampled through the frame's page table).
 };
 
 /// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit and

@@ -282,6 +282,79 @@ inline constexpr std::uint32_t RENDERER_GEOMETRY_SOFTWARE_WORD = 64;
 /// @brief Clusters a view's software rasterizer draws at most (a dispatch's workgroups; past it, clusters go to the hardware).
 inline constexpr std::uint32_t RENDERER_MAXIMUM_SOFTWARE_CLUSTERS = 65535;
 
+/// @brief Virtual textures (render-design.md R9): the renderer reads the page table a VirtualTextureSource names in this layout —
+///        docs/asset-formats.md "Virtual-texture page tables" (gfx::renderer_assets checks each constant against the asset library's
+///        at compile time): a header of RENDERER_VIRTUAL_TEXTURE_TABLE_HEADER_WORDS words (0: textures, 3: first texture record, 5: mip
+///        bias), pool records, texture records, entries.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_TABLE_HEADER_WORDS = 16;
+
+/// @brief Words of a pool's record in a virtual-texture page table (0 slots across, 1 down, 3 stored tile size, 6–7 the layers'
+///        size, from RENDERER_VIRTUAL_TEXTURE_POOL_IMAGES_WORD each layer's bindless image).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_POOL_WORDS = 16;
+
+/// @brief Word of a pool's record holding its first layer's bindless image index.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_POOL_IMAGES_WORD = 8;
+
+/// @brief Words of a texture's record in a virtual-texture page table (0 width, 1 height, 2 tile size, 3 levels, 4 pool, 5 address,
+///        6 layers; from RENDERER_VIRTUAL_TEXTURE_LEVELS_WORD each level's first entry).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_RECORD_WORDS = 32;
+
+/// @brief Word of a texture's record holding its level 0's first entry.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_LEVELS_WORD = 8;
+
+/// @brief Texels of border around each tile's core in a pool slot.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_BORDER = 4;
+
+/// @brief A page-table entry mapping a slot (its level at RENDERER_VIRTUAL_PAGE_LEVEL_SHIFT, its slot below).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_PAGE_VALID = 0x80000000U;
+
+/// @brief Shift of the mapped level in a page-table entry.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_PAGE_LEVEL_SHIFT = 24;
+
+/// @brief The slot bits of a page-table entry.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_PAGE_SLOT_MASK = 0x00FFFFFFU;
+
+/// @brief A texture record's address mode repeating the texture (0: clamped).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_ADDRESS_WRAP = 1;
+
+/// @brief Words of a streaming feedback buffer before its entries (appended, capacity, two reserved), then two words an entry: a
+///        texture tile (texture | level << 16, x | y << 16) or, with RENDERER_FEEDBACK_GEOMETRY_TAG in the first word, a page of
+///        virtualized geometry (geometry | tag, page).
+inline constexpr std::uint32_t RENDERER_FEEDBACK_HEADER_WORDS = 4;
+
+/// @brief Marks a streaming feedback entry as a geometry page.
+inline constexpr std::uint32_t RENDERER_FEEDBACK_GEOMETRY_TAG = 0x80000000U;
+
+/// @brief A material texture slot's image word naming a virtual texture: this flag | layer << RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT |
+///        the texture's index (below 2^16).
+inline constexpr std::uint32_t RENDERER_TEXTURE_VIRTUAL = 0x40000000U;
+
+/// @brief Shift of the layer in a virtual texture slot's image word.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT = 16;
+
+/// @brief Layers of a virtual texture at most (the asset library's).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_TEXTURE_LAYERS = 4;
+
+/// @brief Virtual textures a page table names at most (a slot's 16 bits).
+inline constexpr std::uint32_t RENDERER_MAXIMUM_VIRTUAL_TEXTURES = 65536;
+
+/// @brief Samples an anisotropic virtual-texture lookup takes at most along its footprint's major axis.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_ANISOTROPY = 8;
+
+/// @brief Side of the square of pixels of which one writes a virtual texture's feedback each frame, in turn.
+inline constexpr std::uint32_t RENDERER_FEEDBACK_PERIOD = 8;
+
+/// @brief A virtual texture slot's image word naming a UDIM set of the source's set table (with RENDERER_TEXTURE_VIRTUAL; the low 16
+///        bits are the set's index): the integer part of the texture coordinates picks the set's cell, the rest samples its texture.
+inline constexpr std::uint32_t RENDERER_TEXTURE_UDIM = 0x20000000U;
+
+/// @brief Words of a UDIM set table's header ([0] the sets it holds records of).
+inline constexpr std::uint32_t RENDERER_UDIM_TABLE_HEADER_WORDS = 4;
+
+/// @brief Words of a UDIM set's record in its table: the word of its first cell, columns, rows, one unused (its cells' texture
+///        indices follow each other row after row; a missing cell names no texture of the page table).
+inline constexpr std::uint32_t RENDERER_UDIM_SET_WORDS = 4;
+
 /// @brief Default triangles of a virtualized mesh's ray-tracing proxy at most (gfx::renderer_assets: the finest level of its root pages
 ///        within them).
 inline constexpr std::uint32_t DEFAULT_PROXY_TRIANGLES = 4096;
@@ -393,6 +466,9 @@ inline constexpr std::uint32_t MAXIMUM_IES_KEYWORDS = 64;
 
 /// @brief Texture slots of a material (TextureSlot).
 inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 5;
+
+/// @brief A material texture naming no virtual texture (VirtualTextureReference).
+inline constexpr std::uint32_t NO_VIRTUAL_TEXTURE = 0xFFFFFFFFU;
 
 /// @brief A texture slot holding no texture (GpuMaterial).
 inline constexpr std::uint32_t NO_TEXTURE = 0xFFFFFFFFU;

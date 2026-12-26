@@ -55,6 +55,19 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
             GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
         target_include_directories(gfx_renderer_geometry_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
 
+        # Virtual textures in materials (render-design.md R9): noise textures streamed by a VirtualTextureProvider and sampled by the
+        # resolve through gfx::renderer_assets's TexturePageSource, against the CPU's filtering of their levels; one feedback buffer
+        # for textures and geometry.
+        gfx_add_test(gfx_renderer_texture_gpu_tests
+            SOURCES texture_gpu_test.cpp
+            MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}
+            MODULES ${PROJECT_SOURCE_DIR}/tests/assets/assets_test_support.cppm
+            LIBRARIES gfx::renderer_assets gfx::asset_import gfx::gfx gfx::platform
+            GPU_TESTS ^Gpu/)
+        target_compile_definitions(gfx_renderer_texture_gpu_tests PRIVATE
+            GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+        target_include_directories(gfx_renderer_texture_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+
         # Steady frames streaming and drawing virtualized geometry allocate nothing (replaces the global operator new).
         gfx_add_test(gfx_renderer_geometry_allocation_tests
             SOURCES geometry_allocation_test.cpp

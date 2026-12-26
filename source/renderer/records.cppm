@@ -184,7 +184,9 @@ struct GpuView
     std::uint32_t tile_rows = 0;                      ///< Classification tiles down.
     std::array<float, 3> planet_camera{};             ///< The camera's position from the planet's center, in kilometers (the sky).
     std::uint32_t reflection_probes = 0;              ///< Reflection probe slots the shading considers (0: none, capture views).
-    std::array<std::uint32_t, 24> reserved{};         ///< Unused (0).
+    std::uint32_t virtual_texture_table = NO_TEXTURE; ///< Storage index of the virtual textures' page table (NO_TEXTURE: none).
+    std::uint32_t virtual_texture_sets = NO_TEXTURE;  ///< Storage index of the virtual textures' UDIM set table (NO_TEXTURE: none).
+    std::array<std::uint32_t, 22> reserved{};         ///< Unused (0).
 };
 
 /// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
@@ -451,6 +453,8 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "tile_rows", .offset = 396, .description = "classification tiles down"},
     GpuRecordField{.name = "planet_camera", .type = GpuFieldType::FLOAT_3, .offset = 400, .description = "camera from the planet's center (km)"},
     GpuRecordField{.name = "reflection_probes", .offset = 412, .description = "reflection probe slots in use"},
+    GpuRecordField{.name = "virtual_texture_table", .offset = 416, .description = "storage index of the virtual textures' page table (NO_TEXTURE: none)"},
+    GpuRecordField{.name = "virtual_texture_sets", .offset = 420, .description = "storage index of the virtual textures' UDIM set table (NO_TEXTURE: none)"},
 };
 
 inline constexpr std::array ATMOSPHERE_FIELDS{
@@ -678,7 +682,9 @@ static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offseto
                                        MemberOffset{"light_slots", offsetof(GpuView, light_slots)}, MemberOffset{"cluster_near", offsetof(GpuView, cluster_near)},
                                        MemberOffset{"cluster_far", offsetof(GpuView, cluster_far)}, MemberOffset{"tile_columns", offsetof(GpuView, tile_columns)},
                                        MemberOffset{"tile_rows", offsetof(GpuView, tile_rows)}, MemberOffset{"planet_camera", offsetof(GpuView, planet_camera)},
-                                       MemberOffset{"reflection_probes", offsetof(GpuView, reflection_probes)}}));
+                                       MemberOffset{"reflection_probes", offsetof(GpuView, reflection_probes)},
+                                       MemberOffset{"virtual_texture_table", offsetof(GpuView, virtual_texture_table)},
+                                       MemberOffset{"virtual_texture_sets", offsetof(GpuView, virtual_texture_sets)}}));
 static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offsetof(GpuAtmosphere, bottom_radius)},
                                              MemberOffset{"top_radius", offsetof(GpuAtmosphere, top_radius)},
                                              MemberOffset{"rayleigh_scale_height", offsetof(GpuAtmosphere, rayleigh_scale_height)},

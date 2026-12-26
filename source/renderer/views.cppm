@@ -94,6 +94,43 @@ public:
     ///        culling); returns the candidates as its last pass left them (the version the renderer's culling reads).
     virtual auto declare_selection(render_graph::RenderGraph& graph,
                                    const VirtualGeometrySelection& selection) -> render_graph::GraphBuffer = 0;
+
+    /// @brief Called once a frame after every view's passes are declared (feedback read back, for instance). Does nothing by default.
+    virtual void finish_frame(render_graph::RenderGraph& graph);
+};
+
+/// @brief What a frame's views read and write to sample virtual textures (VirtualTextureSource::declare_frame()).
+struct VirtualTextureFrame
+{
+    std::uint32_t page_table = NO_TEXTURE; ///< Storage index of the page table the frame reads (NO_TEXTURE: none this frame).
+    std::uint32_t sets = NO_TEXTURE;       ///< Storage index of the UDIM set table the frame reads (RENDERER_UDIM_* layout; NO_TEXTURE:
+                                           ///< none).
+    bool feedback = false;                 ///< Whether the resolves append the tiles they want to the source's feedback().
+};
+
+/// @brief Streams the virtual textures materials name (VirtualTextureReference): the page table a frame samples through, in the layout
+///        of the RENDERER_VIRTUAL_* constants, whose pools' bindless images it names, and the feedback the frame writes.
+///        gfx::renderer_assets's TexturePageSource streams them from a VirtualTextureProvider. The page table and the pools are read
+///        through their bindless indices: their writes must be finished (or waited for by the frame's execution) when the frame runs.
+class VirtualTextureSource
+{
+public:
+    virtual ~VirtualTextureSource() = default;
+
+    /// @brief Declares on @p graph what the frame's views read and write (once a frame, before them).
+    virtual auto declare_frame(render_graph::RenderGraph& graph) -> VirtualTextureFrame = 0;
+
+    /// @brief The frame's feedback buffer as its last writer left it (the RENDERER_FEEDBACK_HEADER_WORDS layout: appended, capacity,
+    ///        then two words an entry); a resolve appends to it, then hands the version it left to feedback_written(). Other writers
+    ///        (a GeometryPageSource sharing the buffer) may append between resolves: ask before each.
+    virtual auto feedback(render_graph::RenderGraph& graph) -> render_graph::GraphBuffer = 0;
+
+    /// @brief The version of the frame's feedback a resolve left.
+    virtual void feedback_written(render_graph::RenderGraph& graph,
+                                  render_graph::GraphBuffer version) = 0;
+
+    /// @brief Called once a frame after every view's resolve.
+    virtual void finish_frame(render_graph::RenderGraph& graph) = 0;
 };
 
 /// @brief What a view's passes produced this frame, on the frame's graph.
@@ -252,6 +289,10 @@ public:
     /// @brief Sets what selects the clusters of virtualized meshes (nullptr: they are not drawn). The source must outlive the frames
     ///        declared with it.
     void set_virtual_geometry_source(VirtualGeometrySource* source) noexcept;
+
+    /// @brief The source streaming the virtual textures materials name (nullptr: virtual textures sample as 0). It must outlive the
+    ///        renderer or be replaced first.
+    void set_virtual_texture_source(VirtualTextureSource* source) noexcept;
 
     /// @brief Declares the frame on @p graph (between its begin_frame and execute): the scene's uploads, then every view's passes.
     ///        The scene must not change between this call and the graph's execution.

@@ -83,8 +83,23 @@ constexpr std::uint32_t COUNTED_FRAMES = 60;
 class GeometryAllocationTest : public GeometryRendererTest
 {
 protected:
-    /// Steady frames of a camera swinging around streamed toruses (casting shadows by @p shadows when set) allocate nothing.
-    void steady_frames(std::optional<ShadowMethod> shadows);
+    void release_device_objects() override
+    {
+        m_texture_source = nullptr;
+        m_textures.reset();
+        m_texture_provider.reset();
+        GeometryRendererTest::release_device_objects();
+        m_feedback.reset();
+    }
+
+    /// Steady frames of a camera swinging around streamed toruses (casting shadows by @p shadows when set; with a streamed virtual
+    /// texture, both streamed through one feedback buffer, when @p textures) allocate nothing.
+    void steady_frames(std::optional<ShadowMethod> shadows,
+                       bool textures = false);
+
+    std::unique_ptr<gfx::renderer_assets::StreamingFeedback> m_feedback{};
+    std::unique_ptr<assets::VirtualTextureProvider> m_texture_provider{};
+    std::unique_ptr<gfx::renderer_assets::TexturePageSource> m_textures{};
 };
 
 TEST_P(GeometryAllocationTest, SteadyFramesDrawingStreamedGeometryAllocateNothing)
@@ -102,19 +117,55 @@ TEST_P(GeometryAllocationTest, SteadyFramesDrawingStreamedGeometryWithVirtualSha
     steady_frames(ShadowMethod::VIRTUAL);
 }
 
+TEST_P(GeometryAllocationTest, SteadyFramesStreamingGeometryAndATextureThroughOneFeedbackAllocateNothing)
+{
+    steady_frames(std::nullopt, true);
+}
+
 void
-GeometryAllocationTest::steady_frames(std::optional<ShadowMethod> shadows)
+GeometryAllocationTest::steady_frames(std::optional<ShadowMethod> shadows,
+                                      bool textures)
 {
     std::unique_ptr<Cooked> cooked = cook(5, torus(128, 48, 1.0F, 0.35F));
     const std::array<Cooked*, 1> geometries{cooked.get()};
     const std::uint32_t pages = cooked->view.page_count();
     const std::uint32_t roots = cooked->view.root_page_count();
-    stream(geometries, roots + std::max(8U, (pages - roots) / 2));
+    if (textures)
+    {
+        m_feedback = std::make_unique<gfx::renderer_assets::StreamingFeedback>(*m_device, gfx::renderer_assets::StreamingFeedbackDescription{.frames_in_flight = 2});
+    }
+    stream(geometries, roots + std::max(8U, (pages - roots) / 2), m_feedback.get());
     m_first = cooked->handle;
 
     Renderer renderer{*m_device, description()};
     renderer.set_virtual_geometry_source(m_source.get());
-    const MaterialHandle material = renderer.scene().add_material({.base_color = {.x = 0.7F, .y = 0.6F, .z = 0.5F, .w = 1.0F}});
+    MaterialDescription material_description{.base_color = {.x = 0.7F, .y = 0.6F, .z = 0.5F, .w = 1.0F}};
+    assets::VirtualTextureView texture_view{};
+    const gfx::tests::TestVirtualTexture texture = gfx::tests::make_test_virtual_texture(9, 2048, 1024, 64, {assets::TextureFormat::R8G8B8A8_UNORM});
+    if (textures)
+    {
+        // A texture of 512 tiles at level 0 in a pool of 128 slots: the swinging camera's tiles stream in and out.
+        const std::filesystem::path path = m_scratch->path() / "textures.gfxpack";
+        gfx::tests::write_virtual_texture_pack(path, std::span{&texture, 1});
+        ASSERT_TRUE(m_filesystem.mount({.path = utf8(path), .access = assets::MountAccess::MAPPED}));
+        m_texture_provider = std::make_unique<assets::VirtualTextureProvider>(assets::VirtualTextureProviderDescription{
+            .filesystem = &m_filesystem,
+            .sink = m_sink.get(),
+            .pools = {assets::VirtualTexturePoolDescription{.tile_size = 64, .formats = {assets::TextureFormat::R8G8B8A8_UNORM}, .slots_across = 8, .slots_down = 8, .array_layers = 2}},
+            .maximum_textures = 4,
+            .page_table_entries = 4096,
+            .name = "test textures"});
+        m_textures = std::make_unique<gfx::renderer_assets::TexturePageSource>(
+            *m_device, gfx::renderer_assets::TexturePageSourceDescription{.provider = m_texture_provider.get(), .sink = m_sink.get(), .frames_in_flight = 2,
+                                                                          .feedback = m_feedback.get()});
+        texture_view = *assets::VirtualTextureView::parse(texture.head);
+        const std::expected<assets::VirtualTextureHandle, assets::AssetError> handle = m_textures->add_texture(texture_view);
+        ASSERT_TRUE(handle) << handle.error().message;
+        material_description.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = m_textures->material_texture(*handle, 0, {.scale = {.x = 6.0F, .y = 2.0F}});
+        m_texture_source = m_textures.get();
+        renderer.set_virtual_texture_source(m_textures.get());
+    }
+    const MaterialHandle material = renderer.scene().add_material(material_description);
     const MeshHandle mesh = renderer.scene().add_virtualized_mesh(m_source->mesh_description(cooked->handle, 0));
     for (std::uint32_t index = 0; index < 3; ++index)
     {
@@ -147,12 +198,14 @@ GeometryAllocationTest::steady_frames(std::optional<ShadowMethod> shadows)
     std::uint64_t counted = 0;
     std::uint64_t first_frame = 0;
     std::uint64_t uploaded_at_start = 0;
+    std::uint64_t tiles_at_start = 0;
     for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
     {
         const bool counting = index >= WARM_UP_FRAMES;
         if (index == WARM_UP_FRAMES)
         {
             uploaded_at_start = m_provider->statistics().total_uploaded;
+            tiles_at_start = textures ? m_texture_provider->statistics().total_uploaded : 0;
         }
         renderer.update_view(culled, view_at(index, CullingMode::FRUSTUM_AND_OCCLUSION));
         renderer.update_view(frustum, view_at(index, CullingMode::FRUSTUM));
@@ -171,6 +224,12 @@ GeometryAllocationTest::steady_frames(std::optional<ShadowMethod> shadows)
     EXPECT_EQ(counted, 0U);
     EXPECT_GT(m_provider->statistics().total_uploaded, uploaded_at_start) << "pages were streamed during the counted frames";
     EXPECT_GT(m_source->statistics().feedback_pages, 0U);
+    if (textures)
+    {
+        EXPECT_GT(m_texture_provider->statistics().total_uploaded, tiles_at_start) << "tiles were streamed during the counted frames";
+        EXPECT_GT(m_feedback->statistics().texture_tiles, 0U);
+        EXPECT_GT(m_feedback->statistics().geometry_pages, 0U);
+    }
     if (shadows)
     {
         EXPECT_GT(renderer.statistics().shadow_cascades + renderer.statistics().virtual_shadow_levels, 0U) << "the frames drew shadows";

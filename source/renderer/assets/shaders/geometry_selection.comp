@@ -6,7 +6,7 @@
 // divided by the largest scale), level after level, and the clusters of its cut (gfx/assets/geometry.glsl's decisions, the CPU's
 // select_geometry_clusters() operation for operation) written as the renderer's candidates. Pages whose groups are too coarse are
 // reported once a frame (the page table's marks) to the frame's feedback.
-//   mode 0, clear: the lists' counts and dispatches; with `feedback_reset`, the feedback's header (the frame's first view).
+//   mode 0, clear: the lists' counts and dispatches.
 //   mode 1, start: an invocation per instance slot: a live virtualized mesh's root node into node list 0.
 //   mode 2, nodes: an invocation per node of the source list (dispatched by its count): children holding something to draw go to
 //           the destination node list, or their groups to the group list; the stale list (read two levels before) is cleared.
@@ -46,11 +46,11 @@ layout(push_constant) uniform Push
     float near_distance;
     uint source_list;      // mode 2: the read node list (0 to 2)
     uint destination_list; // mode 1 and 2: the written node list
-    uint feedback_reset;   // mode 0: reset the feedback's header (the frame's first view)
+    uint unused_0;
     uint arguments_0;      // mode 0: the three node lists' arguments
     uint arguments_1;
     uint arguments_2;
-    uint feedback_capacity; // mode 0: entries the feedback buffer holds
+    uint unused_1;
 } push;
 
 #define GROUP_LIST 3u
@@ -131,11 +131,6 @@ void main()
             clear_arguments(push.arguments_1);
             clear_arguments(push.arguments_2);
             clear_arguments(push.group_arguments);
-            if (push.feedback_reset != 0u)
-            {
-                gfx_geometry_feedback_buffers[nonuniformEXT(push.feedback)].appended = 0u;
-                gfx_geometry_feedback_buffers[nonuniformEXT(push.feedback)].capacity = push.feedback_capacity;
-            }
         }
         return;
     }
@@ -211,7 +206,7 @@ void main()
     {
         return;
     }
-    gfx_geometry_feedback(push.feedback, push.marks, push.frame, geometry, group.page);
+    gfx_geometry_feedback(push.feedback, push.marks, push.frame, geometry, group.page, RENDERER_FEEDBACK_GEOMETRY_TAG);
     if (!gfx_geometry_resident(geometry, group.page))
     {
         return;

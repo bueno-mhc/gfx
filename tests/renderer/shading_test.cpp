@@ -343,6 +343,41 @@ TEST(SceneMaterialTest, MaterialsAreCheckedWholeAndPackedWithTheirTextureTransfo
     EXPECT_THROW((void)scene.add_material(unsampled), InvalidUsageError);
 }
 
+TEST(SceneMaterialTest, VirtualTexturesAndUdimSetsAreNamedInTheirSlots)
+{
+    Scene scene{SMALL};
+    MaterialDescription description{};
+    description.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = {.sampler = SamplerIndex{5}, .virtual_texture = {.texture = 300, .layer = 2}};
+    description.textures[std::to_underlying(TextureSlot::NORMAL)] = {.sampler = SamplerIndex{5}, .virtual_texture = {.texture = 7, .layer = 1, .udim = true}};
+    const GpuMaterial record = scene.material_record(scene.add_material(description));
+    EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::BASE_COLOR)].image_index,
+              RENDERER_TEXTURE_VIRTUAL | 2U << RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT | 300U);
+    EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::NORMAL)].image_index,
+              RENDERER_TEXTURE_VIRTUAL | RENDERER_TEXTURE_UDIM | 1U << RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT | 7U);
+    EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::NORMAL)].sampler_index, 5U);
+    EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::EMISSIVE)].image_index, NO_TEXTURE);
+
+    // Both an image and a virtual texture, a layer and a texture out of range, no sampler: every problem at once.
+    MaterialDescription refused{};
+    refused.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = {.image = SampledImageIndex{3}, .sampler = SamplerIndex{1}, .virtual_texture = {.texture = 1}};
+    refused.textures[std::to_underlying(TextureSlot::NORMAL)] = {.sampler = SamplerIndex{1}, .virtual_texture = {.texture = RENDERER_MAXIMUM_VIRTUAL_TEXTURES}};
+    refused.textures[std::to_underlying(TextureSlot::EMISSIVE)] = {.sampler = SamplerIndex{1}, .virtual_texture = {.texture = 2, .layer = RENDERER_VIRTUAL_TEXTURE_LAYERS}};
+    refused.textures[std::to_underlying(TextureSlot::OCCLUSION)] = {.virtual_texture = {.texture = 2}};
+    try
+    {
+        static_cast<void>(scene.add_material(refused));
+        ADD_FAILURE() << "the material was accepted";
+    }
+    catch (const InvalidUsageError& error)
+    {
+        const std::string_view message = error.what();
+        EXPECT_NE(message.find("names both an image and a virtual texture"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("virtual texture 65536 layer 0 is out of range"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("virtual texture 2 layer 4 is out of range"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("has an image but no sampler"), std::string_view::npos) << message;
+    }
+}
+
 TEST(SceneMaterialTest, LightsAreCheckedWhole)
 {
     Scene scene{SMALL};

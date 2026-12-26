@@ -360,8 +360,9 @@ uvec3 gfx_geometry_triangle(GfxGeometry geometry, GfxGeometryClusterData data, u
 }
 
 // Reports page @p page of @p geometry as wanted, once per frame @p frame (> 0) thanks to @p marks (a word per page-table word,
-// zero at first): appended to feedback buffer @p feedback_buffer (counted always, written below its capacity).
-void gfx_geometry_feedback(uint feedback_buffer, uint marks, uint frame, GfxGeometry geometry, uint page)
+// zero at first): appended to feedback buffer @p feedback_buffer (counted always, written below its capacity), the geometry's index
+// with @p tag set in it (a buffer shared with other kinds of entries tells them apart; GeometryFeedback wants the index alone).
+void gfx_geometry_feedback(uint feedback_buffer, uint marks, uint frame, GfxGeometry geometry, uint page, uint tag)
 {
     if (atomicExchange(gfx_geometry_feedback_marks[nonuniformEXT(marks)].marks[geometry.first_entry + page], frame) == frame)
     {
@@ -370,8 +371,14 @@ void gfx_geometry_feedback(uint feedback_buffer, uint marks, uint frame, GfxGeom
     uint index = atomicAdd(gfx_geometry_feedback_buffers[nonuniformEXT(feedback_buffer)].appended, 1u);
     if (index < gfx_geometry_feedback_buffers[nonuniformEXT(feedback_buffer)].capacity)
     {
-        gfx_geometry_feedback_buffers[nonuniformEXT(feedback_buffer)].entries[index] = uvec2(geometry.index, page);
+        gfx_geometry_feedback_buffers[nonuniformEXT(feedback_buffer)].entries[index] = uvec2(geometry.index | tag, page);
     }
+}
+
+// The same without a tag.
+void gfx_geometry_feedback(uint feedback_buffer, uint marks, uint frame, GfxGeometry geometry, uint page)
+{
+    gfx_geometry_feedback(feedback_buffer, marks, frame, geometry, page, 0u);
 }
 
 #endif

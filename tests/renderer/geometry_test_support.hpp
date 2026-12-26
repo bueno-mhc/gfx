@@ -205,9 +205,11 @@ protected:
         m_sink.reset();
     }
 
-    /// Writes the page data of @p geometries into a pack, mounts it, and makes the sink, a provider of @p slots slots and the source.
+    /// Writes the page data of @p geometries into a pack, mounts it, and makes the sink, a provider of @p slots slots and the source
+    ///  (writing its feedback into @p feedback, else into its own).
     void stream(std::span<Cooked* const> geometries,
-                std::uint32_t slots)
+                std::uint32_t slots,
+                gfx::renderer_assets::StreamingFeedback* feedback = nullptr)
     {
         m_scratch = std::make_unique<gfx::tests::ScratchDirectory>(test_name());
         const std::filesystem::path path = m_scratch->path() / "geometry.gfxpack";
@@ -237,7 +239,8 @@ protected:
                                                                                                            .loads_per_frame = 16,
                                                                                                            .name = "test geometry"});
         m_source = std::make_unique<GeometryPageSource>(*m_device, gfx::renderer_assets::GeometryPageSourceDescription{
-                                                                       .provider = m_provider.get(), .sink = m_sink.get(), .frames_in_flight = 2});
+                                                                       .provider = m_provider.get(), .sink = m_sink.get(), .frames_in_flight = 2,
+                                                                       .feedback = feedback});
         for (Cooked* cooked : geometries)
         {
             const std::expected<assets::GeometryHandle, assets::AssetError> handle = m_source->add_geometry(cooked->view);
@@ -266,6 +269,10 @@ protected:
         ++m_frame;
         graph.begin_frame(m_frame);
         m_source->update(graph);
+        if (m_texture_source != nullptr)
+        {
+            m_texture_source->update(graph);
+        }
         if (words != nullptr)
         {
             const std::span<const std::uint32_t> copy = m_provider->copy_words(m_provider->current_copy());
@@ -300,6 +307,7 @@ protected:
     std::unique_ptr<assets::GraphicsGpuSink> m_sink{};
     std::unique_ptr<assets::GeometryPageProvider> m_provider{};
     std::unique_ptr<GeometryPageSource> m_source{};
+    gfx::renderer_assets::TexturePageSource* m_texture_source{nullptr}; // updated by frame() after the geometry, when set
     assets::GeometryHandle m_first{};
     std::uint64_t m_frame{0};
 };

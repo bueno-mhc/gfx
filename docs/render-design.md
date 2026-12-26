@@ -1464,3 +1464,87 @@ readback a frame with a region for texture tiles and one for geometry pages), th
 VirtualTextureProvider; tests: resolve sampling against the CPU's sampling of the exported levels, feedback of both kinds in one
 frame. R9b: UDIM sets (a slot names a set of virtual textures indexed by the integer part of the texture coordinates). R9c: runtime
 virtual textures (tiles rendered on the GPU when requested, invalidated by region).
+
+#### R9a as built
+
+- *Material slots naming virtual textures.* `VirtualTextureReference {texture, layer}` in `MaterialTexture` (`NO_VIRTUAL_TEXTURE`:
+  none); the slot's image word is `RENDERER_TEXTURE_VIRTUAL | layer << 16 | texture` (`RENDERER_MAXIMUM_VIRTUAL_TEXTURES` 2^16,
+  `RENDERER_VIRTUAL_TEXTURE_LAYERS` 4); the scene refuses a slot naming both an image and a virtual texture, a texture or layer out of
+  range, or no sampler. The sampler is the source's (linear, clamped, one level: the tiles' borders are the address mode).
+- *The renderer's interface.* `VirtualTextureSource`: `declare_frame(graph)` → `VirtualTextureFrame {page_table, feedback}` (once a
+  frame, before the views: the page table's storage index goes into each view's constants, `GpuView::virtual_texture_table`, word 104),
+  `feedback(graph)` (the frame's feedback as its last writer left it) and `feedback_written(graph, version)` around each resolve,
+  `finish_frame(graph)` after every view; `Renderer::set_virtual_texture_source()`. `VirtualGeometrySource::finish_frame(graph)`
+  (default: nothing) is called after every view too. Capture and shadow views write no feedback.
+- *Sampling* (`gfx/renderer/virtual_texture.glsl`, the asset include's locate/resolve operation for operation): trilinear between
+  the levels around the lod; **anisotropic**: the footprint's axes in texels, `samples = clamp(ceil(major / minor), 1,
+  RENDERER_MAXIMUM_ANISOTROPY 8)`, each sample trilinear at `log2(major / samples) + bias`, spread over the major axis at
+  `(i + ½) / samples − ½`, each located in its own tile (hardware anisotropy would read past a slot's border), averaged. The resolve
+  samples every slot of a virtual material this way (`sample_material()`); the masked visibility and shadow fragment shaders read
+  a virtual base color's opacity through the view's table (no feedback). Without a source or a table: 0.
+- *Feedback* (decision). The plan named a buffer with a region per kind. Options: (a) two regions, two counters, a capacity each;
+  (b) **one list of two-word entries, geometry entries tagged by `RENDERER_FEEDBACK_GEOMETRY_TAG` (bit 31 of the first word: texture
+  indices stay below 2^16)**; (c) two buffers read back together. Taken: (b) — one counter, the capacity shared by whichever kind
+  asks, the asset library's two-word entries unchanged (the tag cleared). A resolve's pixel writes its wanted tile (the footprint
+  center's, at the finer level) on its turn: one pixel of each `RENDERER_FEEDBACK_PERIOD` 8 square a frame, in turn.
+- *The bridge.* `StreamingFeedback` (a buffer and a host copy per frame in flight + 1; `buffer(graph)` imports and clears the frame's
+  buffer at its first call (a transfer pass: count 0, capacity), `wrote(graph, version)`, `declare_readback(graph)` once a frame
+  after every writer, `collect(graph)` once a graph frame (finished frames not read yet, split by the tag into `texture_tiles()` and
+  `geometry_pages()`), statistics). `TexturePageSource` (VirtualTextureSource over a VirtualTextureProvider + GraphicsGpuSink: add/
+  remove_texture, `material_texture(texture, layer, transform)`, `update(graph)` = wait for the frame that read the copy it rewrites,
+  collect, `submit_feedback`, `provider.update`), its own feedback or a shared one. `GeometryPageSource` now writes tagged entries into
+  a StreamingFeedback (its own or a shared one: `GeometryPageSourceDescription::feedback`); its per-view copies to the host are gone
+  (one read-back a frame in `finish_frame`). `gfx/assets/geometry.glsl`'s `gfx_geometry_feedback()` takes a tag (the untagged
+  overload stays).
+- *Deviation 1: the page table's layout mirrored, not generated.* The decision named the page table's words as records described
+  once (A25). The asset library describes them as constants (`VIRTUAL_TEXTURE_TABLE_HEADER_WORDS` …) with word offsets inside its
+  include; the renderer mirrors them (`RENDERER_VIRTUAL_TEXTURE_*`, `RENDERER_VIRTUAL_PAGE_*`, generated into records.glsl) and the
+  bridge `static_assert`s each against the asset library's (12 checks). The words inside a texture record and a pool record (width,
+  height, tile size, levels, pool, address; slots across/down, stored size, atlas size) are read by offset in both includes, as the
+  asset library's own GPU tests read them; the renderer's GPU test samples every case through them.
+- *Deviation 2: no separate probe shader.* The plan's "resolve sampling against the CPU" is tested end to end through the
+  resolve and the G-buffer (below) rather than by a compute probe of the include: the same code path a material takes.
+
+**Tests.** `gfx_renderer_texture_gpu_tests` (new executable, both GPUs, synchronization validation):
+`StreamedTexturesShadeAsTheirLevelsFilteredOnTheCpu` — six orthographic views of quads with UNLIT virtual materials (a WRAP
+512 × 256 noise texture: isotropic at lod 1.14, wrapped with offsets at lod 1.58, anisotropic 3.7:1 → 4 samples, rotated 0.5 rad
+5.3:0.9 → 5 samples; a two-layer CLAMP 300 × 200 texture in a second pool: past its edges, and its layer 1); frames until the
+provider stays quiet for 72 frames (every pixel's turn came, every page-table copy holds the tiles); every pixel's G-buffer base
+color against a CPU port of the sampling over the exported levels: largest difference 0.51–1.18 / 255, mean 0.25–0.27 / 255 (8-bit
+filtering weights and rounding); then the provider's mip bias raised by memory pressure (`shrink(GPU, 1, HIGH)`) and the same
+against the CPU at lod + 1; no feedback entry dropped or naming no tile, the entries a frame bounded by the pixels' turns.
+`OneFeedbackBufferStreamsTexturesAndGeometryAsTwoDo` — a streamed virtualized torus with a virtual material, settled through one
+StreamingFeedback (one read-back a frame: 78 frames, 14 249 tiles, 858 pages) and again through each source's own: the same
+11 719 covered pixels to the bit (visibility and base color). `gfx_renderer_geometry_allocation_tests` +
+`SteadyFramesStreamingGeometryAndATextureThroughOneFeedbackAllocateNothing` (a texture of 512 level-0 tiles in a pool of 128 slots:
+tiles stream during the counted frames): 0 allocations on both GPUs. `SceneMaterialTest` + the slots' encoding and refusals.
+
+**Mutations** (scratchpad r9_mutate.py, 19): wrong levels, no border, no anisotropy (and samples in one tile, from one end, unclamped
+counts), no bias, the wrong layer, every texture read from the first pool's record (survived at first: both test pools had the same
+slot grid — the second is now 4 × 4 × 2), feedback never written / from every pixel / of the coarser tile, the tag dropped or kept,
+the clear skipped, read-back of the wrong frame, a shared feedback cleared twice, the geometry pages' tag ignored: 19/19 caught.
+
+#### R9b as built
+
+- *UDIM sets* (decision). Options: (a) the scene owns sets of textures (a material slot holds a grid of texture indices); (b) the
+  page table holds them (records of the asset library's layout: the asset format changes); (c) **the bridge's source owns a set
+  table beside the page table** (a storage buffer per frame in flight + 1: header word 0 = slot count, `RENDERER_UDIM_TABLE_HEADER_WORDS`
+  4; a record of `RENDERER_UDIM_SET_WORDS` 4 per slot {first cell word, columns, rows}; cells holding provider texture indices or
+  `NO_VIRTUAL_TEXTURE`). Taken: (c) — the asset format and the scene stay as they are; a set is a source's object as its textures are.
+  `TexturePageSource::add_udim_set(UdimSetDescription {columns 10, rows 1, cells})` → `UdimSetHandle` (refuses an empty grid, a cell
+  count not columns × rows, unknown textures, past `maximum_udim_sets` 256 or `maximum_udim_cells` 4096), `remove_udim_set`,
+  `material_texture(set, layer, transform)`; constexpr `udim_cell(number)` (1001 → 0, 1011 → 10). The table is rewritten when a set
+  or a texture of one changes (`remove_texture` empties its cells); dead slots point at one shared missing cell.
+  `VirtualTextureFrame::sets` → `GpuView::virtual_texture_sets` (word 105).
+- *The slot.* `VirtualTextureReference::udim`: the image word gains `RENDERER_TEXTURE_UDIM` (bit 29) and names the set's slot.
+- *Sampling.* `virtual_texture_cell()`: the cell of uv's integer part, clamped to the grid; uv within it. The footprint is the center
+  cell's texture's (its size, the page table's bias); each anisotropic sample is read from its own cell's texture at its own
+  position within that cell (a footprint across a cell edge reads both textures); a missing center cell gives 0, a missing sample
+  cell adds 0; the feedback names the center cell's tile.
+
+**Tests.** `UdimSetsSampleEachCellsTextureAsTheCpuDoes` (both GPUs): a 2 × 2 set (cells 1001, 1002, 1011 missing, 1012) of
+three noise textures over a quad whose uv spans the grid, two views (isotropic and 4-sample anisotropic across the cells), against a
+CPU port: largest difference 0.756–1.008 / 255 (8 174 pixels in the missing cell, 128 across a cell edge); then one texture removed
+→ its cell reads as missing in the next frames (17 152 pixels), the same comparison; refusals checked. **Mutations** (r9b_mutate.py,
+7): cells by rounded coordinates, every sample in the center's cell, cells column-major, the flag left out of the slot, the set table
+written once, a removed texture's cells left: 7/7 caught.

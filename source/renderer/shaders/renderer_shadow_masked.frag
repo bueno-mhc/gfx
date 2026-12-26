@@ -4,6 +4,7 @@
 // fragment discarded below it (depth only: no output).
 #define GFX_RENDERER_READ_ONLY
 #include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/virtual_texture.glsl"
 
 layout(push_constant) uniform Push
 {
@@ -23,7 +24,18 @@ void main()
     const uint word = material_in * GFX_RENDERER_MATERIAL_WORDS;
     float opacity = load_float(push.materials, word + GFX_RENDERER_MATERIAL_BASE_COLOR_WORD + 3u);
     const GfxRendererTextureSlot slot = load_texture_slot(push.materials, material_in, TEXTURE_SLOT_BASE_COLOR);
-    if (slot.image_index != NO_TEXTURE)
+    const vec2 uv_dx = dFdx(uv_in);
+    const vec2 uv_dy = dFdy(uv_in);
+    if (slot.image_index != NO_TEXTURE && (slot.image_index & RENDERER_TEXTURE_VIRTUAL) != 0u)
+    {
+        // A virtual texture (no feedback here: the resolve's asks for what is seen).
+        const uint table = load_word(push.constants, push.view_word + GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_TABLE_WORD);
+        const uint sets = load_word(push.constants, push.view_word + GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_SETS_WORD);
+        VirtualTile wanted;
+        opacity *= virtual_texture_sample_slot(table, sets, slot.image_index, slot.sampler_index, slot_uv(slot, uv_in), slot_uv_derivative(slot, uv_dx),
+                                               slot_uv_derivative(slot, uv_dy), wanted).a;
+    }
+    else if (slot.image_index != NO_TEXTURE)
     {
         opacity *= texture(sampler2D(gfx_sampled_images[nonuniformEXT(slot.image_index)], gfx_samplers[nonuniformEXT(slot.sampler_index)]), slot_uv(slot, uv_in)).a;
     }
