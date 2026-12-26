@@ -367,8 +367,17 @@ TEST_P(TracingAllocationTest, SteadyFramesTracingAMovingInstanceAllocateNothing)
         Renderer renderer{*m_device, description};
         TestScene scene{};
         scene.build(renderer.scene());
-        const ViewHandle view = renderer.add_view(
-            {.camera = test_camera({.y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F), .extent = EXTENT, .culling = CullingMode::FRUSTUM});
+        // The view's shadows (a sun with an angular radius: blurred), ambient occlusion and reflections traced too (render-design.md R10c).
+        LightDescription sun = renderer.scene().light(scene.sun);
+        sun.radius = 0.02F;
+        sun.shadow = {.enabled = true};
+        renderer.scene().update_light(scene.sun, sun);
+        const ViewHandle view = renderer.add_view({.camera = test_camera({.y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
+                                                   .extent = EXTENT,
+                                                   .culling = CullingMode::FRUSTUM,
+                                                   .ambient_occlusion = AmbientOcclusionMethod::RAY_TRACED,
+                                                   .reflections = ReflectionMethod::RAY_TRACED,
+                                                   .shadows = ShadowSource::RAY_TRACED});
         ViewReader reader{*m_device, EXTENT, 256};
         TraceProbe probe{*m_device, method == TraceMethod::HARDWARE};
         // Rays from the camera toward the scene, through where the mover circles.
@@ -408,6 +417,8 @@ TEST_P(TracingAllocationTest, SteadyFramesTracingAMovingInstanceAllocateNothing)
         graph.wait_idle();
         EXPECT_EQ(counted, 0U);
         EXPECT_EQ(rebuilt, COUNTED_FRAMES) << "every frame traces the moved instance's new place";
+        EXPECT_TRUE(renderer.outputs(view).traced_shadows.is_valid() && renderer.outputs(view).ambient_occlusion.is_valid() &&
+                    renderer.outputs(view).reflections.is_valid());
         const std::vector<GpuResult> results = probe.results();
         EXPECT_GT(std::ranges::count_if(results, [](const GpuResult& result) { return result.nearest.found; }), 128) << "the rays meet the scene";
     }

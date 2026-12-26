@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Ray-traced effects with ray queries (devices with DeviceFeature::RAY_QUERY): renderer_traced.glsl.
+#define RENDERER_HARDWARE_RAYS
+#include "renderer_traced.glsl"

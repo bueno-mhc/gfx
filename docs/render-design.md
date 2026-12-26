@@ -1825,3 +1825,85 @@ builds' scratch or structures, and the GPUs' results did not change. They stay a
 (`GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0`, its fence timeout under the full load seen in R3–R9); Release
 2613/2615 (817 s): the same test and `CompileLauncher.RetriesModuleWritesWhileTheOldFileIsHeld` (its held file's timing under the full
 load). All three pass alone (13.5 s, 14.4 s, 1.0 s). R10a's commit ff58426 was a checkpoint: these runs are its suites too.
+
+#### R10c as built (2026-12-26)
+
+**What a view traces.** Three per-view choices, each falling back when the renderer traces no rays (`TraceMethod::NONE`, or a probe's
+capture views and the shadow cascades' internal views): `ViewDescription::shadows` (`ShadowSource` MAPS, RAY_TRACED → the maps),
+`AmbientOcclusionMethod::RAY_TRACED` (→ SCREEN_SPACE), `ReflectionMethod::RAY_TRACED` (→ SCREEN_SPACE). `ViewOutputs` gains
+`traced_shadows` (as the shading read them) and `traced_shadow_rays` (before the blur; invalid without one); `ambient_occlusion_horizons`
+holds the occlusion rays when they are traced, `reflections` the traced reflections.
+
+**The passes.** One source, `renderer_traced.glsl`, two modules (`renderer_traced.comp` with the software tracer, `renderer_traced_rays.comp`
+with ray queries; the pipeline the renderer's tracer calls for is made with the renderer). Each pixel's surface is read from the view's
+depth and G-buffer normal; its rays start RENDERER_RAY_OFFSET (2 mm) + RENDERER_RAY_OFFSET_SLOPE (10⁻⁴) × its distance from the camera
+along the normal (the error of a position read back from depth grows with the distance); its samples follow its place in the 4 × 4
+pattern the R10a blur averages. Mode 0, **shadows**: one ray toward the shadowed light within its angular radius (`LightDescription::radius`
+of a directional light; stratum p of a 4 × 4 grid over the disk it subtends) with `RENDERER_TRACE_MASK_SHADOW` → 1 unblocked, 0 blocked
+or facing away; blurred by renderer_ambient_occlusion.comp mode 1 (the 4 × 4 mean on the pixel's plane) when the radius is not 0 (a hard
+light: one exact ray, no blur). Mode 1, **ambient occlusion**: RENDERER_TRACED_OCCLUSION_RAYS (4) cosine-weighted rays about the normal
+within the view's radius, ray k of the pixel at place p in stratum 16k + p of an 8 × 8 grid (a 4 × 4 block covers every stratum once),
+then the same blur. Mode 2, **reflections**: the mirror ray (RENDERER_SSR_MAXIMUM_DISTANCE), faded by the R10a roughness band
+(confidence 1 − smoothstep(RENDERER_SSR_ROUGHNESS_START, _END, roughness); none traced at 0), the hit shaded as a rough approximation of
+the shading: its material's base color (an ordinary texture at its finest level; a virtual texture's or world-mapped slot: the factor
+alone — deviation), unlit materials as their color, else the environment's irradiance (sky) or the view's ambient light on the diffuse
+and specular albedo, plus the shadowed light with a shadow ray (the air's transmittance on a physical sky's sun), plus emission; a miss:
+confidence 0 (the environment's reflection stays). The shade pass reads the traced shadows through a new push word (`shadow_rays`,
+NO_TEXTURE: the maps) inside `light_visibility()`, so the lit image and the shadow debug views both use it; the traced occlusion and
+reflections take the screen-space images' places.
+
+**Hits name their mesh.** Hit shading needs the triangle's corners: `TraceHit::mesh` = the traced mesh's slot (a virtualized mesh's
+proxy) — the trace scene's record word 18 (software), the instance's binding-table offset (hardware: unused by ray queries, 24 bits).
+The R10b probe test now checks it on both tracers.
+
+**Shadow maps left out when nobody reads them (decision).** Options: (a) draw the maps every frame whatever the views trace; (b) **skip
+them when every application view shading the frame traces its shadows and no probe captures** (capture views shade with the maps) — the
+record still names the light (GPU_SHADOW_ENABLED, no cascades, no contact shadows); (c) trace the capture views' shadows too. Taken (b):
+the maps cost what the traced shadows replace; a frame with a probe capture or a view on the maps draws them (a different plan: R6's
+cached plans cover the switch). The virtual shadow map restarts after frames without it (its pages are kept only while it runs).
+
+**Deviations.** Reflections' hits are shaded with the shadowed light and the environment only (no other lights, no probes, no
+second bounce, virtual textures by their factor); the hit's normal is its triangle's geometric normal (no normal map, no interpolated
+normal). Rough reflections are faded, not traced as glossy cones (a denoiser is R11's temporal work). Masked materials are opaque to
+every traced ray (R10b's deviation, kept).
+
+**Tests.** tests/renderer/traced_gpu_test.cpp (6 × 2 GPUs: five checks and a measurement, validation + synchronization validation;
+both tracers on the RTX):
+`ShadowAndOcclusionRaysMeetWhatTheCpuCastsMeet` — each pixel's shadow ray and four occlusion rays rebuilt on the CPU from the read-back
+depth and normals (the shader's operations in double) and cast exactly by the R10b `CpuScene` (moved into tracing_test_support.hpp,
+given margins for the GPU's reconstructed origins and turned directions: 4·10⁻⁶ per meter, 8·10⁻⁶ rad); a cube casting no shadow;
+every clear verdict met: 13 205 shadow and 13 200 occlusion verdicts clear of 13 205 surface pixels, 0 wrong, the software and hardware
+tracers' images identical; the blurs against the CPU's R10a blur (≤ 6·10⁻⁸). `MirrorReflectionsMeetWhatTheCpuCastsMeetBehindTheCameraToo`
+— a mirror floor and wall, a satin sphere (roughness 0.35: its confidence faded), unlit objects before and behind the camera: every clear
+hit's color and confidence, every clear miss's 0, every too-rough pixel's 0 (7 327 clear, 600 of them behind the camera, 0 wrong).
+`TheShadingReadsTheTracedImages` (the shadow-factor, occlusion and reflection debug views show the traced images), `ViewsFallBackTo
+ScreenSpaceEffectsAndMapsWithoutATracer` (no tracer: SSAO, SSR, maps; a tracer: no maps until a view on the maps is added),
+`TracedEffectsAgainstTheirReferencePictures` (references traced_shaded, traced_ambient_occlusion, traced_shadow_factor, taken on the RTX;
+Intel p99 ΔE 0.29, the RTX's two tracers identical), `TheTracedPassesAreMeasured`. `TracingAllocationTest` traces the three effects too
+(0 allocations in steady frames).
+
+**Measured** (Release, no validation, the test scene at 1920 × 1080, GPU time of each pass, mean of 12 frames):
+
+| Pass | Intel UHD, software | RTX 5060, software | RTX 5060, ray queries |
+|---|---|---|---|
+| traced shadows (1 ray a pixel) | 13.6 ms | 2.03 ms | 0.43 ms |
+| traced shadows blur | 6.7 ms | 0.73 ms | 0.73 ms |
+| ambient occlusion (4 rays a pixel) | 66.2 ms | 8.86 ms | 0.69 ms |
+| ambient occlusion blur | 6.8 ms | 0.73 ms | 0.73 ms |
+| reflections (1 ray a metal pixel) | 20.1 ms | 2.83 ms | 0.30 ms |
+| every ray-traced pass | 113.5 ms | 15.2 ms | 2.9 ms |
+
+Ray queries trace 6–13× faster than the software hierarchies on the same GPU; there the plane-aware blurs cost more than the rays
+(a cheaper blur is R14's). The software tracer on Intel is for correctness, not real time (its occlusion alone is 66 ms).
+
+**Mutations** (scratchpad r10c_mutate.py, 23, all caught): rays starting on their surface; shadow rays ignoring the disk's strata;
+occlusion rays uniform in the disk's radius, not cosine-weighted; occlusion rays in other strata; occlusion reaching twice the radius;
+shadow rays meeting instances that cast no shadow; surfaces facing away from the light tracing their ray; nothing drawn shadowed and
+occluded; reflections never fading with roughness; missed reflections trusted; unlit hits white; lit hits without their shadow ray;
+hits reading the instance's slot as their mesh; the shading reading the maps, not the traced shadows; the maps drawn when no view reads
+them; soft shadows unblurred; traced occlusion unblurred; reflections without a tracer falling back to the environment alone; occlusion
+without a tracer falling back to none; views on the maps tracing their shadows anyway; software hits naming no mesh (trace scene; shader);
+ray-query hits naming no mesh.
+
+**Test counts.** 2627 (+ 12); Debug 2626/2627 (VulkanCapture.RenderDoc timed out under the full run's load; 1.6 s alone), Release
+2626/2627 (the Intel water measurement under load, as in earlier phases; 15 s alone).

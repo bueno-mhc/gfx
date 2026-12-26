@@ -108,8 +108,41 @@ struct ShadePush
     std::uint32_t candidates{0};
     std::uint32_t ambient_occlusion{NO_TEXTURE};
     std::uint32_t reflections{NO_TEXTURE};
+    std::uint32_t shadow_rays{NO_TEXTURE};
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
+
+// renderer_traced.glsl's push constants.
+struct TracedPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t depth{0};
+    std::uint32_t normal{0};
+    std::uint32_t target{0};
+    std::uint32_t mode{0};
+    std::uint32_t scene{0};
+    std::uint32_t pool{0};
+    std::uint32_t vertices{0};
+    std::uint32_t indices{0};
+    std::uint32_t structure{0};
+    std::uint32_t instances{0};
+    std::uint32_t materials{0};
+    std::uint32_t meshes{0};
+    std::uint32_t lights{0};
+    std::uint32_t ies_tables{0};
+    std::uint32_t dfg{0};
+    std::uint32_t irradiance{NO_TEXTURE};
+    std::uint32_t transmittance{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t atmosphere_word{0};
+};
+static_assert(sizeof(TracedPush) <= 128, "push constants are at most 128 bytes");
+
+// renderer_traced.glsl's modes.
+constexpr std::uint32_t TRACED_SHADOW_MODE = 0;
+constexpr std::uint32_t TRACED_OCCLUSION_MODE = 1;
+constexpr std::uint32_t TRACED_REFLECTION_MODE = 2;
 
 struct AmbientOcclusionPush
 {
@@ -597,6 +630,8 @@ enum class ViewName : std::uint8_t
     AMBIENT_OCCLUSION_BLUR,
     REFLECTIONS,
     COLOR_HISTORY,
+    TRACED_SHADOWS,
+    TRACED_SHADOWS_BLUR,
     COUNT,
 };
 
@@ -650,6 +685,7 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> irradiance{};
     std::unique_ptr<ComputePipeline> occlusion_pipeline{};
     std::unique_ptr<ComputePipeline> reflection_pipeline{};
+    std::unique_ptr<ComputePipeline> traced_pipeline{}; // ray-traced effects (render-design.md R10c; none without a tracer)
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
     // Virtualized geometry: the source selecting the clusters, their culling and visibility pipelines.
     VirtualGeometrySource* geometry_source{nullptr};
@@ -922,7 +958,8 @@ struct Renderer::State : private HandleIssuer
                 }
                 // Front faces as the software tracer's without a flip: Vulkan's ray queries name the side a counterclockwise triangle
                 // faces (seen from where the ray starts) its front (tracing_gpu_test.cpp compares the two).
-                top_instances.push_back(make_instance(level.address, instance.model, instance.slot, instance.mask, 0,
+                // The traced mesh's slot in the binding-table offset (unused by ray queries): a hit's TraceHit::mesh.
+                top_instances.push_back(make_instance(level.address, instance.model, instance.slot, instance.mask, instance.mesh,
                                                       AccelerationStructureInstanceOption::FORCE_OPAQUE_GEOMETRY));
             }
         }
@@ -1116,7 +1153,7 @@ struct Renderer::State : private HandleIssuer
             "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map",
             "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
-            "ambient occlusion", "ambient occlusion blur", "reflections", "color history"};
+            "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -2621,6 +2658,19 @@ struct Renderer::State : private HandleIssuer
         }
         const LightDescription& shadowed = scene.light(light);
         const LightShadow& shadow = shadowed.shadow;
+        // Every view that shades this frame traces its shadows (render-design.md R10c): the light is shadowed, no map is drawn (a
+        // probe's capture views read the maps).
+        bool maps_read = capturing.has_value();
+        for (std::size_t index = 0; index < description.maximum_views; ++index)
+        {
+            maps_read = maps_read || (views[index].live && !traces_shadows(views[index]));
+        }
+        if (!maps_read)
+        {
+            shadow_constants.flags = GPU_SHADOW_ENABLED;
+            shadow_constants.light = light.index(handle_key());
+            return {};
+        }
         const ViewDescription& view = views[*first_view].description;
         // The first view's clusters of virtualized geometry cast the shadows (its cut: the level of detail it draws; its candidates
         // are not culled to its frustum, render-design.md §E R8).
@@ -3588,7 +3638,7 @@ struct Renderer::State : private HandleIssuer
         };
         // Screen-space reflections read last frame's shaded color: the view's color is then a history.
         History<GraphTexture> color_history{};
-        const bool screen_reflections = view.reflections == ReflectionMethod::SCREEN_SPACE && !slot.capture && !slot.shadow;
+        const bool screen_reflections = reflection_method(slot) == ReflectionMethod::SCREEN_SPACE && !slot.capture && !slot.shadow;
         if (screen_reflections)
         {
             color_history = graph.history_texture(slot.names[std::to_underlying(ViewName::COLOR_HISTORY)],
@@ -3717,6 +3767,188 @@ struct Renderer::State : private HandleIssuer
     }
 
     /// A view's shading, output and counters (after the frame's shadows: a virtual shadow map's pages need every view's geometry).
+    // Whether view `slot` traces rays (a tracer, and a view of the application's).
+    [[nodiscard]] auto traces_rays(const ViewSlot& slot) const noexcept -> bool
+    {
+        return tracing != TraceMethod::NONE && !slot.capture && !slot.shadow;
+    }
+
+    // A view's reflections as drawn: RAY_TRACED falls back to SCREEN_SPACE without rays (render-design.md R10c).
+    [[nodiscard]] auto reflection_method(const ViewSlot& slot) const noexcept -> ReflectionMethod
+    {
+        const ReflectionMethod method = slot.description.reflections;
+        return method == ReflectionMethod::RAY_TRACED && !traces_rays(slot) ? ReflectionMethod::SCREEN_SPACE : method;
+    }
+
+    // A view's ambient occlusion as drawn: RAY_TRACED falls back to SCREEN_SPACE without rays.
+    [[nodiscard]] auto occlusion_method(const ViewSlot& slot) const noexcept -> AmbientOcclusionMethod
+    {
+        const AmbientOcclusionMethod method = slot.description.ambient_occlusion;
+        return method == AmbientOcclusionMethod::RAY_TRACED && !traces_rays(slot) ? AmbientOcclusionMethod::SCREEN_SPACE : method;
+    }
+
+    // Whether a view traces its shadows (else the maps).
+    [[nodiscard]] auto traces_shadows(const ViewSlot& slot) const noexcept -> bool
+    {
+        return slot.description.shadows == ShadowSource::RAY_TRACED && traces_rays(slot);
+    }
+
+    // A pass of renderer_traced.glsl over view `slot` in mode `mode`, written into a new texture of format `format`.
+    auto declare_traced_pass(RenderGraph& graph,
+                             const ViewSlot& slot,
+                             const FrameInputs& inputs,
+                             ViewName name,
+                             std::uint32_t mode,
+                             Format format,
+                             std::string_view debug_name) -> GraphTexture
+    {
+        struct Traced
+        {
+            FrameInputs inputs{};
+            TraceInputs trace{};
+            GraphTexture depth{};
+            GraphTexture normal{};
+            GraphTexture target{};
+            std::uint32_t view_word{0};
+            std::uint32_t mode{0};
+        };
+        const ViewGeometry& geometry = slot.geometry;
+        const Extent extent = slot.description.extent;
+        const Traced& traced = graph.add_compute_pass<Traced>(
+            slot.names[std::to_underlying(name)],
+            [&](PassBuilder& pass, Traced& data)
+            {
+                data.inputs = inputs;
+                data.trace = trace;
+                data.view_word = geometry.view_word;
+                data.mode = mode;
+                data.depth = geometry.depth;
+                data.normal = geometry.normal;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                pass.read(geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                if (trace.method == TraceMethod::HARDWARE)
+                {
+                    pass.read(trace.structure, ResourceState::ACCELERATION_STRUCTURE_READ);
+                }
+                else
+                {
+                    pass.read(trace.scene, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(trace.pool, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                pass.read(inputs.vertices, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.indices, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.lights, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                if (mode == TRACED_REFLECTION_MODE)
+                {
+                    pass.read(inputs.instances, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.materials, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.meshes, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.ies_tables, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    if (inputs.sky.enabled)
+                    {
+                        pass.read(inputs.sky.irradiance, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    if (inputs.sky.physical)
+                    {
+                        pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                }
+                data.target = pass.write(pass.create_texture({.format = format, .size = TextureSize::absolute(extent.width, extent.height), .debug_name = debug_name}),
+                                         ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this, extent](const Traced& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                const FrameInputs& frame = data.inputs;
+                TracedPush push{.constants = context.storage_index(frame.constants).value(),
+                                .view_word = data.view_word,
+                                .depth = context.sampled_index(data.depth).value(),
+                                .normal = context.sampled_index(data.normal).value(),
+                                .target = context.storage_index(data.target).value(),
+                                .mode = data.mode,
+                                .vertices = context.storage_index(frame.vertices).value(),
+                                .indices = context.storage_index(frame.indices).value(),
+                                .lights = context.storage_index(frame.lights).value(),
+                                .shadow_word = shadow_word(),
+                                .atmosphere_word = atmosphere_word()};
+                if (data.trace.method == TraceMethod::HARDWARE)
+                {
+                    push.structure = data.trace.structure_index.value();
+                }
+                else
+                {
+                    push.scene = context.storage_index(data.trace.scene).value();
+                    push.pool = context.storage_index(data.trace.pool).value();
+                }
+                if (data.mode == TRACED_REFLECTION_MODE)
+                {
+                    push.instances = context.storage_index(frame.instances).value();
+                    push.materials = context.storage_index(frame.materials).value();
+                    push.meshes = context.storage_index(frame.meshes).value();
+                    push.ies_tables = context.storage_index(frame.ies_tables).value();
+                    push.dfg = context.sampled_index(frame.dfg).value();
+                    push.irradiance = frame.sky.enabled ? context.storage_index(frame.sky.irradiance).value() : NO_TEXTURE;
+                    push.transmittance = frame.sky.physical ? context.sampled_index(frame.sky.transmittance).value() : 0U;
+                }
+                recorder.bind_pipeline(traced_pipeline->handle());
+                recorder.push_constants(push);
+                recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
+            });
+        return traced.target;
+    }
+
+    // The ambient occlusion blur (renderer_ambient_occlusion.comp mode 1) of `source` over view `slot`: the mean over each pixel's
+    // 4 × 4 block on its plane.
+    auto declare_blur_pass(RenderGraph& graph,
+                           const ViewSlot& slot,
+                           const FrameInputs& inputs,
+                           ViewName name,
+                           GraphTexture source,
+                           std::string_view debug_name) -> GraphTexture
+    {
+        struct Blur
+        {
+            GraphBuffer constants{};
+            GraphTexture depth{};
+            GraphTexture normal{};
+            GraphTexture source{};
+            GraphTexture target{};
+            std::uint32_t view_word{0};
+        };
+        const ViewGeometry& geometry = slot.geometry;
+        const Extent extent = slot.description.extent;
+        const Blur& blurred = graph.add_compute_pass<Blur>(
+            slot.names[std::to_underlying(name)],
+            [&](PassBuilder& pass, Blur& data)
+            {
+                data.constants = inputs.constants;
+                data.view_word = geometry.view_word;
+                data.depth = geometry.depth;
+                data.normal = geometry.normal;
+                data.source = source;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                pass.read(geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                pass.read(source, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                data.target = pass.write(pass.create_texture({.format = Format::R32_SFLOAT, .size = TextureSize::absolute(extent.width, extent.height), .debug_name = debug_name}),
+                                         ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this, extent](const Blur& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(occlusion_pipeline->handle());
+                recorder.push_constants(AmbientOcclusionPush{.constants = context.storage_index(data.constants).value(),
+                                                             .view_word = data.view_word,
+                                                             .depth = context.sampled_index(data.depth).value(),
+                                                             .normal = context.sampled_index(data.normal).value(),
+                                                             .source = context.sampled_index(data.source).value(),
+                                                             .target = context.storage_index(data.target).value(),
+                                                             .mode = 1});
+                recorder.dispatch(groups(extent.width, RENDERER_IMAGE_WORKGROUP), groups(extent.height, RENDERER_IMAGE_WORKGROUP));
+            });
+        return blurred.target;
+    }
+
     void declare_view_shading(RenderGraph& graph,
                               ViewSlot& slot,
                               const FrameInputs& inputs)
@@ -3732,10 +3964,28 @@ struct Renderer::State : private HandleIssuer
         const GraphTexture pyramid = geometry.pyramid;
         const GraphBuffer current_bits = geometry.current_bits;
 
-        // Screen-space ambient occlusion: the horizons, then the blur over the pattern's 4 × 4 turns.
+        // Ray-traced shadows (render-design.md R10c): a ray per pixel toward the shadowed light, blurred over the pattern's 4 × 4
+        // strata of its disk when it has an angular radius.
+        GraphTexture traced_shadows{};
+        GraphTexture traced_shadow_rays{};
+        if (traces_shadows(slot) && (shadow_constants.flags & GPU_SHADOW_ENABLED) != 0U)
+        {
+            traced_shadow_rays = declare_traced_pass(graph, slot, inputs, ViewName::TRACED_SHADOWS, TRACED_SHADOW_MODE, Format::R32_SFLOAT, "renderer: shadow rays");
+            traced_shadows = scene.light(scene.shadowed_light()).radius > 0.0F
+                                 ? declare_blur_pass(graph, slot, inputs, ViewName::TRACED_SHADOWS_BLUR, traced_shadow_rays, "renderer: traced shadows")
+                                 : traced_shadow_rays;
+        }
+
+        // Ambient occlusion: the horizons (screen space) or the rays (ray traced), then the blur over the pattern's 4 × 4 turns.
         GraphTexture ambient_occlusion{};
         GraphTexture ambient_occlusion_horizons{};
-        if (view.ambient_occlusion == AmbientOcclusionMethod::SCREEN_SPACE)
+        if (occlusion_method(slot) == AmbientOcclusionMethod::RAY_TRACED)
+        {
+            ambient_occlusion_horizons = declare_traced_pass(graph, slot, inputs, ViewName::AMBIENT_OCCLUSION, TRACED_OCCLUSION_MODE, Format::R32_SFLOAT,
+                                                             "renderer: ambient occlusion rays");
+            ambient_occlusion = declare_blur_pass(graph, slot, inputs, ViewName::AMBIENT_OCCLUSION_BLUR, ambient_occlusion_horizons, "renderer: ambient occlusion");
+        }
+        else if (occlusion_method(slot) == AmbientOcclusionMethod::SCREEN_SPACE)
         {
             struct Occlusion
             {
@@ -3788,10 +4038,15 @@ struct Renderer::State : private HandleIssuer
             }
         }
 
-        // Screen-space reflections: the nearest depths' hierarchy, then the trace against last frame's color.
+        // Reflections: the mirror ray traced through the scene, or screen-space reflections (the nearest depths' hierarchy, then the
+        // trace against last frame's color).
         GraphTexture reflections_found{};
         GraphTexture nearest_depth{};
-        if (view.reflections == ReflectionMethod::SCREEN_SPACE && !slot.capture)
+        if (reflection_method(slot) == ReflectionMethod::RAY_TRACED)
+        {
+            reflections_found = declare_traced_pass(graph, slot, inputs, ViewName::REFLECTIONS, TRACED_REFLECTION_MODE, RENDERER_COLOR_FORMAT, "renderer: reflections");
+        }
+        else if (reflection_method(slot) == ReflectionMethod::SCREEN_SPACE && !slot.capture)
         {
             nearest_depth = depth_pyramid_passes(graph, slot, geometry.depth, {}, true);
             struct Reflections
@@ -3860,6 +4115,7 @@ struct Renderer::State : private HandleIssuer
             GraphTexture aerial_perspective{};
             GraphTexture ambient_occlusion{};
             GraphTexture reflections{};
+            GraphTexture shadow_rays{};
             GraphBuffer candidates{};
             std::uint32_t view_word{0};
             std::uint32_t tile_count{0};
@@ -3931,6 +4187,11 @@ struct Renderer::State : private HandleIssuer
                     data.reflections = reflections_found;
                     pass.read(reflections_found, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 }
+                if (traced_shadows.is_valid())
+                {
+                    data.shadow_rays = traced_shadows;
+                    pass.read(traced_shadows, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
                 data.color = pass.read_write(geometry.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
@@ -3964,7 +4225,8 @@ struct Renderer::State : private HandleIssuer
                                      .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U,
                                      .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
                                      .ambient_occlusion = data.ambient_occlusion.is_valid() ? context.sampled_index(data.ambient_occlusion).value() : NO_TEXTURE,
-                                     .reflections = data.reflections.is_valid() ? context.sampled_index(data.reflections).value() : NO_TEXTURE};
+                                     .reflections = data.reflections.is_valid() ? context.sampled_index(data.reflections).value() : NO_TEXTURE,
+                                     .shadow_rays = data.shadow_rays.is_valid() ? context.sampled_index(data.shadow_rays).value() : NO_TEXTURE};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -4069,7 +4331,9 @@ struct Renderer::State : private HandleIssuer
                                    .ambient_occlusion = ambient_occlusion,
                                    .ambient_occlusion_horizons = ambient_occlusion_horizons,
                                    .reflections = reflections_found,
-                                   .nearest_depth = nearest_depth};
+                                   .nearest_depth = nearest_depth,
+                                   .traced_shadows = traced_shadows,
+                                   .traced_shadow_rays = traced_shadows == traced_shadow_rays ? GraphTexture{} : traced_shadow_rays};
         slot.declared = true;
 
         // This frame's camera is the next frame's previous.
@@ -4310,6 +4574,11 @@ Renderer::Renderer(Device& device,
     // The tracer (render-design.md R10b): hierarchies in the trace pool (software), or the pools as acceleration structures' inputs and
     // the top level's copies (hardware).
     state.tracing = State::resolve_tracing(device, description.tracing);
+    if (state.tracing != TraceMethod::NONE)
+    {
+        state.traced_pipeline = compute(state.tracing == TraceMethod::HARDWARE ? shaders::renderer_traced_rays_comp : shaders::renderer_traced_comp,
+                                        "renderer: traced effects");
+    }
     const bool hardware_rays = state.tracing == TraceMethod::HARDWARE;
     constexpr BufferUsage BUILD_INPUT = BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT | BufferUsage::SHADER_DEVICE_ADDRESS;
     state.vertices = buffer(std::uint64_t{scene.maximum_vertices} * sizeof(GpuVertex), hardware_rays ? RECORDS | BUILD_INPUT : RECORDS, "renderer: vertices");

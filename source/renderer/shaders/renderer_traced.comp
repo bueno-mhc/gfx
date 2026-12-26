@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Ray-traced effects with the software tracer (every GPU): renderer_traced.glsl.
+#include "renderer_traced.glsl"

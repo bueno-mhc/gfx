@@ -414,7 +414,7 @@ TraceSceneBuilder::build(std::span<const TracedInstance> instances) -> std::span
         record[15] = instance.first_vertex;
         record[16] = instance.first_index;
         record[17] = instance.mask;
-        record[18] = 0;
+        record[18] = instance.mesh;
         record[19] = 0;
     }
     return words();

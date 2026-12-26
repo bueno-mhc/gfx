@@ -3,7 +3,8 @@
 // module declaring GL_EXT_ray_query is invalid on a device without it: such passes are two SPIR-V modules), else by a software
 // traversal of the hierarchies the CPU built — the instances' (the frame's trace scene: RENDERER_TRACE_HEADER_WORDS words, its nodes,
 // its order, then a record of RENDERER_TRACE_RECORD_WORDS per instance) and each mesh's (the trace pool: its nodes, then its triangles'
-// order). Both give the same hits up to rounding: the instance's slot, the triangle within its mesh, the barycentric weights of its
+// order). Both give the same hits up to rounding: the instance's slot, the traced mesh's slot (a virtualized mesh's proxy: where the
+// triangle's corners are), the triangle within that mesh, the barycentric weights of its
 // second and third corners, and whether the ray met the side cross(b − a, c − a) faces in the mesh's space (the side its normals,
 // carried by the inverse transpose of its model, face). Masked materials are traced as opaque.
 //
@@ -31,7 +32,8 @@ struct TraceHit
 {
     float t;           // ray parameter (the direction's length is the unit)
     uint instance;     // the instance's slot
-    uint triangle;     // the triangle within its mesh
+    uint mesh;         // the traced mesh's slot (a virtualized mesh's proxy)
+    uint triangle;     // the triangle within that mesh
     vec2 barycentrics; // weights of the triangle's second and third corners
     bool front;        // the ray met the side cross(b − a, c − a) faces, in the mesh's space
 };
@@ -41,6 +43,7 @@ TraceHit no_trace_hit(float t_max)
     TraceHit hit;
     hit.t = t_max;
     hit.instance = 0xFFFFFFFFu;
+    hit.mesh = 0xFFFFFFFFu;
     hit.triangle = 0xFFFFFFFFu;
     hit.barycentrics = vec2(0.0);
     hit.front = true;
@@ -186,6 +189,7 @@ bool trace_rays(vec3 origin, vec3 direction, float t_min, float t_max, uint mask
             if (trace_mesh(record, local_origin, local_direction, t_min, first_hit, hit))
             {
                 hit.instance = load_word(scene, record + 12u);
+                hit.mesh = load_word(scene, record + 18u);
                 found = true;
                 if (first_hit)
                 {
@@ -214,6 +218,7 @@ bool trace_rays(vec3 origin, vec3 direction, float t_min, float t_max, uint mask
     }
     hit.t = rayQueryGetIntersectionTEXT(query, true);
     hit.instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+    hit.mesh = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(query, true);
     hit.triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
     hit.barycentrics = rayQueryGetIntersectionBarycentricsEXT(query, true);
     hit.front = rayQueryGetIntersectionFrontFaceEXT(query, true);

@@ -51,6 +51,7 @@ void main()
     const uint word = ray * 16u;
     write_hit(word, found, nearest);
     gfx_renderer_words[nonuniformEXT(push.results)].words[word + 6u] = nearest.front ? 1u : 0u;
+    gfx_renderer_words[nonuniformEXT(push.results)].words[word + 7u] = nearest.mesh;
     write_hit(word + 8u, shadow_found, shadow);
     gfx_renderer_words[nonuniformEXT(push.results)].words[word + 14u] = any_shadow ? 1u : 0u;
 }

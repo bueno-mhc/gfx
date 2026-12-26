@@ -231,6 +231,9 @@ records_glsl() -> std::string
     define(text, "RENDERER_SSR_THICKNESS_SLOPE", static_cast<double>(RENDERER_SSR_THICKNESS_SLOPE));
     define(text, "RENDERER_SSR_EDGE_FADE", static_cast<double>(RENDERER_SSR_EDGE_FADE));
     define(text, "RENDERER_SSR_MAXIMUM_DISTANCE", static_cast<double>(RENDERER_SSR_MAXIMUM_DISTANCE));
+    define(text, "RENDERER_TRACED_OCCLUSION_RAYS", RENDERER_TRACED_OCCLUSION_RAYS);
+    define(text, "RENDERER_RAY_OFFSET", static_cast<double>(RENDERER_RAY_OFFSET));
+    define(text, "RENDERER_RAY_OFFSET_SLOPE", static_cast<double>(RENDERER_RAY_OFFSET_SLOPE));
     define(text, "RENDERER_TANGENT_PLANE_TOLERANCE", static_cast<double>(RENDERER_TANGENT_PLANE_TOLERANCE));
     define(text, "RENDERER_BVH_NODE_WORDS", RENDERER_BVH_NODE_WORDS);
     define(text, "RENDERER_BVH_STACK", RENDERER_BVH_STACK);

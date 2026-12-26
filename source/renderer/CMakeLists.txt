@@ -123,7 +123,9 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_environment.comp
         shaders/renderer_irradiance.comp
         shaders/renderer_ambient_occlusion.comp
-        shaders/renderer_reflections.comp)
+        shaders/renderer_reflections.comp
+        shaders/renderer_traced.comp
+        shaders/renderer_traced_rays.comp)
 
 set(GFX_RENDERER_FORBIDDEN_DEPENDENCIES
     gfx_profiler gfx_profiler_graphics gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools

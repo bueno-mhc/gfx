@@ -61,6 +61,7 @@ struct ViewDescription
     AmbientOcclusionMethod ambient_occlusion = AmbientOcclusionMethod::NONE; ///< How the ambient light is occluded.
     float ambient_occlusion_radius = DEFAULT_AMBIENT_OCCLUSION_RADIUS;       ///< Meters within which ambient occlusion looks for occluders.
     ReflectionMethod reflections = ReflectionMethod::ENVIRONMENT;            ///< Where specular reflections come from.
+    ShadowSource shadows = ShadowSource::MAPS;                               ///< Where the shadowed light's shadows come from.
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -160,10 +161,16 @@ struct ViewOutputs
                                                      ///< layout; invalid when nothing selected clusters).
     render_graph::GraphBuffer geometry_lists{};      ///< Virtualized geometry: the indirect draws (RENDERER_GEOMETRY_LIST_HEADER_WORDS),
                                                      ///< then the clusters each list drew (candidate indices; a list's capacity each).
-    render_graph::GraphTexture ambient_occlusion{};  ///< Screen-space ambient occlusion as the shading read it, R32_SFLOAT (invalid: none).
-    render_graph::GraphTexture ambient_occlusion_horizons{}; ///< Its horizons' pass before the blur, R32_SFLOAT (invalid: none).
-    render_graph::GraphTexture reflections{};        ///< Screen-space reflections: radiance and confidence, RENDERER_COLOR_FORMAT (invalid: none).
+    render_graph::GraphTexture ambient_occlusion{};  ///< Ambient occlusion (screen-space or ray-traced) as the shading read it, R32_SFLOAT
+                                                     ///< (invalid: none).
+    render_graph::GraphTexture ambient_occlusion_horizons{}; ///< Its horizons' pass (screen space) or its rays (ray traced) before the
+                                                     ///< blur, R32_SFLOAT (invalid: none).
+    render_graph::GraphTexture reflections{};        ///< Screen-space or ray-traced reflections: radiance and confidence,
+                                                     ///< RENDERER_COLOR_FORMAT (invalid: none).
     render_graph::GraphTexture nearest_depth{};      ///< The nearest depth per region the reflections traced, every level (invalid: none).
+    render_graph::GraphTexture traced_shadows{};     ///< Ray-traced shadows of the shadowed light as the shading read them, R32_SFLOAT
+                                                     ///< (1 unblocked; invalid: the maps or no shadowed light).
+    render_graph::GraphTexture traced_shadow_rays{}; ///< The shadow rays before the blur, R32_SFLOAT (invalid: none or no blur).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).

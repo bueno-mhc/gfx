@@ -90,6 +90,8 @@ enum class AmbientOcclusionMethod : std::uint8_t
 {
     NONE,         ///< The materials' occlusion maps alone.
     SCREEN_SPACE, ///< Ground-truth ambient occlusion from the view's depth and normals (Jimenez et al. 2016), times the materials'.
+    RAY_TRACED,   ///< Rays traced from each pixel through the scene within the radius (RENDERER_TRACED_OCCLUSION_RAYS a pixel, the 4 × 4
+                  ///< blur's mean over 16 pixels), times the materials'; SCREEN_SPACE where the renderer traces no rays.
 };
 
 /// @brief Where a view's specular reflections of its surroundings come from (render-design.md A29).
@@ -97,6 +99,17 @@ enum class ReflectionMethod : std::uint8_t
 {
     ENVIRONMENT,  ///< The reflection probes and the sky (or the ambient light) alone.
     SCREEN_SPACE, ///< Last frame's picture where a ray traced across the screen meets it, faded into the environment's elsewhere.
+    RAY_TRACED,   ///< The mirror ray traced through the scene: what it meets lit by the shadowed light (with a shadow ray) and the
+                  ///< environment's irradiance, faded into the environment's reflection with roughness; SCREEN_SPACE where the
+                  ///< renderer traces no rays.
+};
+
+/// @brief Where a view's shadows of the shadowed light come from (render-design.md R10c).
+enum class ShadowSource : std::uint8_t
+{
+    MAPS,       ///< The light's shadow maps (LightShadow::method) and its contact shadows.
+    RAY_TRACED, ///< A ray per pixel toward the light within its angular radius (the 4 × 4 blur's mean over 16 pixels when it has one);
+                ///< the maps where the renderer traces no rays.
 };
 
 /// @brief The index of a virtual shadow map counter (VirtualShadowCounter order) in its counters.
@@ -767,8 +780,20 @@ inline constexpr float RENDERER_SSR_THICKNESS_SLOPE = 0.05F;
 /// @brief Share of the screen near its edges over which screen-space reflections fade out.
 inline constexpr float RENDERER_SSR_EDGE_FADE = 0.05F;
 
-/// @brief Meters a screen-space reflection's ray is projected over (it stops at the screen's edges first).
+/// @brief Meters a screen-space reflection's ray is projected over (it stops at the screen's edges first); a ray-traced reflection's
+///        reach too.
 inline constexpr float RENDERER_SSR_MAXIMUM_DISTANCE = 1000.0F;
+
+/// @brief Rays a pixel traces for ray-traced ambient occlusion (cosine-weighted; ray k of the pixel at place p of the 4 × 4 pattern
+///        in stratum 16k + p of an 8 × 8 grid, so a 4 × 4 block covers each stratum once).
+inline constexpr std::uint32_t RENDERER_TRACED_OCCLUSION_RAYS = 4;
+
+/// @brief Meters a traced ray starts off its surface along the surface's normal (plus RENDERER_RAY_OFFSET_SLOPE of its distance
+///        from the camera: the error of a position read back from the depth grows with it).
+inline constexpr float RENDERER_RAY_OFFSET = 0.002F;
+
+/// @brief Share of a surface's distance from the camera its traced rays start off it besides RENDERER_RAY_OFFSET.
+inline constexpr float RENDERER_RAY_OFFSET_SLOPE = 1.0e-4F;
 
 /// @brief Sine of the elevation above a pixel's tangent plane below which ambient occlusion takes a sample to lie in that plane:
 ///        such a point occludes nothing of the pixel's hemisphere. A sample read at a neighboring pixel's center lies beside the
@@ -803,7 +828,7 @@ inline constexpr std::uint32_t RENDERER_TRACE_HEADER_WORDS = 4;
 
 /// @brief Words of an instance's record in the trace scene: its inverse model rows (12, relative to the frame's origin), its slot, its
 ///        mesh's first node and first order word in the trace pool, its mesh's first vertex and first index, its mask (bit 0 every ray,
-///        bit 1 shadow rays: it casts shadows), 2 reserved.
+///        bit 1 shadow rays: it casts shadows), the traced mesh's slot (a hit's TraceHit::mesh), 1 reserved.
 inline constexpr std::uint32_t RENDERER_TRACE_RECORD_WORDS = 20;
 
 /// @brief Ray masks: rays of every kind, and shadow rays (instances casting no shadow are left out).
@@ -1031,6 +1056,7 @@ struct EnumerationTraits<renderer::AmbientOcclusionMethod>
     static constexpr std::array NAMES{
         EnumeratorName{renderer::AmbientOcclusionMethod::NONE, "NONE"},
         EnumeratorName{renderer::AmbientOcclusionMethod::SCREEN_SPACE, "SCREEN_SPACE"},
+        EnumeratorName{renderer::AmbientOcclusionMethod::RAY_TRACED, "RAY_TRACED"},
     };
 };
 
@@ -1041,6 +1067,17 @@ struct EnumerationTraits<renderer::ReflectionMethod>
     static constexpr std::array NAMES{
         EnumeratorName{renderer::ReflectionMethod::ENVIRONMENT, "ENVIRONMENT"},
         EnumeratorName{renderer::ReflectionMethod::SCREEN_SPACE, "SCREEN_SPACE"},
+        EnumeratorName{renderer::ReflectionMethod::RAY_TRACED, "RAY_TRACED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ShadowSource>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ShadowSource::MAPS, "MAPS"},
+        EnumeratorName{renderer::ShadowSource::RAY_TRACED, "RAY_TRACED"},
     };
 };
 
@@ -1199,5 +1236,6 @@ static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAME
 static_assert(verify<renderer::TraceMethod>(), "EnumerationTraits<TraceMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::AmbientOcclusionMethod>(), "EnumerationTraits<AmbientOcclusionMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ReflectionMethod>(), "EnumerationTraits<ReflectionMethod>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::ShadowSource>(), "EnumerationTraits<ShadowSource>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification

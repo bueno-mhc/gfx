@@ -58,7 +58,8 @@ layout(push_constant) uniform Push
     uint virtual_pages;       // the virtual shadow map's page table (virtual)
     uint candidates;          // the selection's clusters of virtualized geometry (valid when some were drawn)
     uint ambient_occlusion;   // sampled r32f: screen-space ambient occlusion (NO_TEXTURE: none)
-    uint reflections;         // sampled rgba16f: screen-space reflections' radiance and confidence (NO_TEXTURE: none)
+    uint reflections;         // sampled rgba16f: screen-space or ray-traced reflections' radiance and confidence (NO_TEXTURE: none)
+    uint shadow_rays;         // sampled r32f: the shadowed light's ray-traced visibility (NO_TEXTURE: its maps)
 } push;
 
 // The screen-space ambient occlusion at `pixel` (1: none).
@@ -397,9 +398,15 @@ float contact_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3
     return 1.0;
 }
 
-// The share of the shadowed light reaching pixel `pixel` (position, normal): its shadow maps' visibility times its contact shadow.
+// The share of the shadowed light reaching pixel `pixel` (position, normal): its ray-traced visibility, else its shadow maps'
+// visibility times its contact shadow.
 float light_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position, vec3 normal, out uint cascade_read)
 {
+    if (push.shadow_rays != NO_TEXTURE)
+    {
+        cascade_read = NO_CASCADE;
+        return texelFetch(gfx_sampled_images[nonuniformEXT(push.shadow_rays)], ivec2(pixel), 0).r;
+    }
     float visibility = (shadow.flags & GPU_SHADOW_VIRTUAL) != 0u ? virtual_visibility(shadow, pixel, size, position, normal, cascade_read)
                                                                  : shadow_visibility(shadow, position, normal, cascade_read);
     if ((shadow.flags & GPU_SHADOW_CONTACT) != 0u && visibility > 0.0 && shadow.contact_length > 0.0)
