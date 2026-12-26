@@ -378,6 +378,59 @@ TEST(SceneMaterialTest, VirtualTexturesAndUdimSetsAreNamedInTheirSlots)
     }
 }
 
+TEST(SceneMaterialTest, RuntimeAndWorldMappedSlotsAreWrittenRelativeToTheOrigin)
+{
+    Scene scene{SMALL};
+    const TextureTransform transform{.offset = {.x = 0.25F, .y = -0.5F}, .rotation = 0.3F, .scale = {.x = 1.0F / 32.0F, .y = 1.0F / 48.0F}};
+    MaterialDescription description{};
+    // A runtime texture read at the world's x and z (repeating), an image read at the world's x and z (not repeating), a streamed
+    // texture read at the mesh's coordinates.
+    description.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = {
+        .sampler = SamplerIndex{3},
+        .transform = transform,
+        .virtual_texture = {.texture = 7, .runtime = true, .repeating = true},
+        .coordinates = TextureCoordinates::WORLD_XZ};
+    description.textures[std::to_underlying(TextureSlot::OCCLUSION)] = {
+        .image = SampledImageIndex{9}, .sampler = SamplerIndex{3}, .transform = transform, .coordinates = TextureCoordinates::WORLD_XZ};
+    description.textures[std::to_underlying(TextureSlot::EMISSIVE)] = {.sampler = SamplerIndex{3}, .virtual_texture = {.texture = 2}};
+    const MaterialHandle material = scene.add_material(description);
+
+    const WorldPoint far{.x = 1048576.0, .y = 0.0, .z = -2097152.0};
+    for (const WorldPoint origin : {WorldPoint{}, far})
+    {
+        const GpuMaterial record = scene.material_record(material, origin);
+        const GpuRecordField& mapped = records::MATERIAL.field("world_mapped");
+        EXPECT_EQ((record.flags >> mapped.shift) & ((1U << mapped.bits) - 1U),
+                  (1U << std::to_underlying(TextureSlot::BASE_COLOR)) | (1U << std::to_underlying(TextureSlot::OCCLUSION)));
+        const GpuTextureSlot& base = record.textures[std::to_underlying(TextureSlot::BASE_COLOR)];
+        EXPECT_EQ(base.image_index, RENDERER_TEXTURE_VIRTUAL | RENDERER_TEXTURE_RUNTIME | 7U);
+        EXPECT_EQ(record.textures[std::to_underlying(TextureSlot::EMISSIVE)].image_index, RENDERER_TEXTURE_VIRTUAL | 2U);
+        // The offsets: u = a x + b z + c at the origin, in double from the transform's values; a turn of it for the repeating texture.
+        const double cosine = std::cos(double{transform.rotation});
+        const double sine = std::sin(double{transform.rotation});
+        const double scale_x = transform.scale.x;
+        const double scale_y = transform.scale.y;
+        const double u = cosine * scale_x * origin.x + sine * scale_y * origin.z + double{transform.offset.x};
+        const double v = -sine * scale_x * origin.x + cosine * scale_y * origin.z + double{transform.offset.y};
+        EXPECT_NEAR(base.transform_u[2], u - std::floor(u), 1e-6);
+        EXPECT_NEAR(base.transform_v[2], v - std::floor(v), 1e-6);
+        const GpuTextureSlot& occlusion = record.textures[std::to_underlying(TextureSlot::OCCLUSION)];
+        EXPECT_NEAR(occlusion.transform_u[2], u, std::abs(u) * 1e-7 + 1e-7);
+        EXPECT_NEAR(occlusion.transform_v[2], v, std::abs(v) * 1e-7 + 1e-7);
+        // The linear part does not depend on the origin.
+        EXPECT_FLOAT_EQ(base.transform_u[0], static_cast<float>(cosine * scale_x));
+        EXPECT_FLOAT_EQ(base.transform_v[1], static_cast<float>(cosine * scale_y));
+    }
+
+    // A MASK material's base color: neither at the world's x and z nor from a runtime texture.
+    description.alpha_mode = AlphaMode::MASK;
+    EXPECT_THROW(static_cast<void>(scene.add_material(description)), InvalidUsageError);
+    description.textures[std::to_underlying(TextureSlot::BASE_COLOR)].coordinates = TextureCoordinates::MESH;
+    EXPECT_THROW(static_cast<void>(scene.add_material(description)), InvalidUsageError);
+    description.textures[std::to_underlying(TextureSlot::BASE_COLOR)].virtual_texture.runtime = false;
+    EXPECT_NO_THROW(static_cast<void>(scene.add_material(description)));
+}
+
 TEST(SceneMaterialTest, LightsAreCheckedWhole)
 {
     Scene scene{SMALL};

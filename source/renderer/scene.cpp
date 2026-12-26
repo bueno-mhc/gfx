@@ -209,14 +209,72 @@ struct Scene::State
         std::string name{};
     };
 
+    // A slot read at the world's x and z: its transform in double precision (u = a x + b z + c, v = d x + e z + f in absolute meters),
+    // made relative to the frame's origin when the record is written.
+    struct WorldMapping
+    {
+        std::array<double, 6> transform{};
+        bool repeating{false};
+    };
+
     struct MaterialSlot
     {
         std::uint32_t generation{0};
         bool live{false};
         bool dirty{false};
+        bool changed{false}; // its content changed (not only the origin its world-mapped slots are relative to)
         GpuMaterial record{};
         std::uint32_t references{0};
+        std::uint32_t world_mapped{0};
+        std::array<WorldMapping, MATERIAL_TEXTURE_SLOTS> world{};
     };
+
+    // A material's record for a frame whose origin is @p origin: world-mapped slots' offsets made relative to it in double.
+    [[nodiscard]] auto material_record(std::uint32_t slot,
+                                       const WorldPoint& origin) const noexcept -> GpuMaterial
+    {
+        const MaterialSlot& material = materials[slot];
+        GpuMaterial record = material.record;
+        for (std::uint32_t texture = 0; texture < MATERIAL_TEXTURE_SLOTS; ++texture)
+        {
+            if ((material.world_mapped & (1U << texture)) == 0)
+            {
+                continue;
+            }
+            const std::array<double, 6>& m = material.world[texture].transform;
+            double u = m[0] * origin.x + m[1] * origin.z + m[2];
+            double v = m[3] * origin.x + m[4] * origin.z + m[5];
+            if (material.world[texture].repeating)
+            {
+                u -= std::floor(u);
+                v -= std::floor(v);
+            }
+            record.textures[texture].transform_u[2] = static_cast<float>(u);
+            record.textures[texture].transform_v[2] = static_cast<float>(v);
+        }
+        return record;
+    }
+
+    void set_world_mappings(MaterialSlot& material,
+                            const MaterialDescription& material_description) noexcept
+    {
+        material.world_mapped = 0;
+        for (std::uint32_t texture = 0; texture < MATERIAL_TEXTURE_SLOTS; ++texture)
+        {
+            const MaterialTexture& described = material_description.textures[texture];
+            if (described.coordinates != TextureCoordinates::WORLD_XZ)
+            {
+                continue;
+            }
+            const TextureTransform& transform = described.transform;
+            const double cosine = std::cos(double{transform.rotation});
+            const double sine = std::sin(double{transform.rotation});
+            material.world_mapped |= 1U << texture;
+            material.world[texture] = {.transform = {cosine * transform.scale.x, sine * transform.scale.y, double{transform.offset.x},
+                                                     -sine * transform.scale.x, cosine * transform.scale.y, double{transform.offset.y}},
+                                       .repeating = described.virtual_texture.repeating};
+        }
+    }
 
     struct InstanceSlot
     {
@@ -839,6 +897,7 @@ texture_slot(const MaterialTexture& texture) noexcept -> GpuTextureSlot
     const float cosine = std::cos(transform.rotation);
     const float sine = std::sin(transform.rotation);
     slot.image_index = is_virtual ? RENDERER_TEXTURE_VIRTUAL | (texture.virtual_texture.udim ? RENDERER_TEXTURE_UDIM : 0U) |
+                                        (texture.virtual_texture.runtime ? RENDERER_TEXTURE_RUNTIME : 0U) |
                                         texture.virtual_texture.layer << RENDERER_VIRTUAL_TEXTURE_LAYER_SHIFT | texture.virtual_texture.texture
                                   : texture.image.value();
     slot.sampler_index = texture.sampler.value();
@@ -898,6 +957,16 @@ make_material_record(const MaterialDescription& description,
                                            to_string(static_cast<TextureSlot>(slot)), reference.texture, reference.layer, RENDERER_MAXIMUM_VIRTUAL_TEXTURES,
                                            RENDERER_VIRTUAL_TEXTURE_LAYERS));
         }
+        if (is_virtual && reference.runtime && (reference.udim || reference.layer != 0))
+        {
+            problems.push_back(std::format("the {} texture names a runtime virtual texture as a UDIM set or with a layer", to_string(static_cast<TextureSlot>(slot))));
+        }
+        if (slot == std::to_underlying(TextureSlot::BASE_COLOR) && description.alpha_mode == AlphaMode::MASK &&
+            (texture.coordinates == TextureCoordinates::WORLD_XZ || (is_virtual && reference.runtime)))
+        {
+            problems.emplace_back("a MASK material's base color is read with the mesh's coordinates from images or streamed virtual textures "
+                                  "only (the visibility and shadow passes test it): not at the world's x and z, not from a runtime texture");
+        }
         if (!std::isfinite(texture.transform.rotation) || !std::isfinite(texture.transform.offset.x) || !std::isfinite(texture.transform.offset.y) ||
             !std::isfinite(texture.transform.scale.x) || !std::isfinite(texture.transform.scale.y))
         {
@@ -939,8 +1008,16 @@ make_material_record(const MaterialDescription& description,
         const GpuRecordField& described = records::MATERIAL.field(field);
         return value << described.shift;
     };
+    std::uint32_t world_mapped = 0;
+    for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
+    {
+        if (description.textures[slot].coordinates == TextureCoordinates::WORLD_XZ)
+        {
+            world_mapped |= 1U << slot;
+        }
+    }
     record.flags = place("shading_model", std::to_underlying(description.shading_model)) | place("alpha_mode", std::to_underlying(description.alpha_mode)) |
-                   place("double_sided", description.double_sided ? 1U : 0U);
+                   place("double_sided", description.double_sided ? 1U : 0U) | place("world_mapped", world_mapped);
     for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
     {
         record.textures[slot] = texture_slot(description.textures[slot]);
@@ -967,6 +1044,8 @@ Scene::add_material(const MaterialDescription& description) -> MaterialHandle
     material.generation = next_generation(material.generation);
     material.record = record;
     material.references = 0;
+    material.changed = true;
+    state.set_world_mappings(material, description);
     state.mark_material(*slot);
     ++state.live_materials;
     return State::make<MaterialTag>(*slot, material.generation);
@@ -979,6 +1058,8 @@ Scene::update_material(MaterialHandle material,
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.materials, material, "Scene::update_material");
     state.materials[slot].record = make_material_record(description, "Scene::update_material");
+    state.materials[slot].changed = true;
+    state.set_world_mappings(state.materials[slot], description);
     state.mark_material(slot);
 }
 
@@ -1879,6 +1960,14 @@ Scene::mark_placed_dirty() noexcept
             state.mark_light(slot);
         }
     }
+    // Materials read at the world's x and z hold offsets relative to the origin.
+    for (std::uint32_t slot = 0; slot < state.material_slots.high_water(); ++slot)
+    {
+        if (state.materials[slot].live && state.materials[slot].world_mapped != 0)
+        {
+            state.mark_material(slot);
+        }
+    }
 }
 
 void
@@ -1969,10 +2058,13 @@ Scene::write_records(std::span<std::byte> destination,
             return true;
         });
     uploads.material_word = word;
+    bool materials_changed = false;
     uploads.material_count = state.write_table<GpuMaterial>(
-        words, word, state.dirty_materials, [&state](std::uint32_t slot) { return state.materials[slot].record; },
-        [&state](std::uint32_t slot)
+        words, word, state.dirty_materials, [&state, &origin](std::uint32_t slot) { return state.material_record(slot, origin); },
+        [&state, &materials_changed](std::uint32_t slot)
         {
+            materials_changed = materials_changed || state.materials[slot].changed;
+            state.materials[slot].changed = false;
             state.materials[slot].dirty = false;
             return true;
         });
@@ -2003,7 +2095,7 @@ Scene::write_records(std::span<std::byte> destination,
     // Entries not written because the destination was full stay dirty (their flags too).
     uploads.bytes = std::uint64_t{word} * 4;
     // A mesh's record (its geometry now drawn) or a material's (an alpha cutoff, a texture) changes shadows wherever it is used.
-    state.casters_everything = state.casters_everything || uploads.mesh_count != 0 || uploads.material_count != 0;
+    state.casters_everything = state.casters_everything || uploads.mesh_count != 0 || materials_changed;
     return uploads;
 }
 
@@ -2019,6 +2111,14 @@ Scene::instance_record(InstanceHandle instance,
 {
     State& state = *m_state;
     return state.instance_record(state.resolve(state.instances, instance, "Scene::instance_record"), origin);
+}
+
+auto
+Scene::material_record(MaterialHandle material,
+                       const WorldPoint& origin) const -> GpuMaterial
+{
+    State& state = *m_state;
+    return state.material_record(state.resolve(state.materials, material, "Scene::material_record"), origin);
 }
 
 auto

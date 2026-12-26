@@ -66,6 +66,10 @@ struct VirtualTextureReference
                                                 ///< RENDERER_MAXIMUM_VIRTUAL_TEXTURES; NO_VIRTUAL_TEXTURE: none).
     std::uint32_t layer = 0;                    ///< The layer (below RENDERER_VIRTUAL_TEXTURE_LAYERS).
     bool udim = false;                          ///< `texture` names a UDIM set (RENDERER_TEXTURE_UDIM).
+    bool runtime = false;                       ///< `texture` names a runtime virtual texture of the renderer (RENDERER_TEXTURE_RUNTIME;
+                                                ///< Renderer::runtime_material_texture() fills the reference).
+    bool repeating = false;                     ///< The texture repeats: its world-mapped offset is reduced to one turn when made
+                                                ///< relative to the frame's origin (the coordinates stay exact anywhere).
 };
 
 /// @brief A material's texture: an image and a sampler by their bindless indices (the application owns both), or a virtual texture
@@ -77,6 +81,8 @@ struct MaterialTexture
     SamplerIndex sampler{};           ///< The sampler.
     TextureTransform transform{};     ///< The texture coordinates' transform.
     VirtualTextureReference virtual_texture{}; ///< A virtual texture instead of the image (sampled through the frame's page table).
+    TextureCoordinates coordinates = TextureCoordinates::MESH; ///< The coordinates it is read at (WORLD_XZ: not on a MASK material's base
+                                                               ///< color, which the visibility pass tests with the mesh's coordinates).
 };
 
 /// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit and
@@ -500,6 +506,11 @@ public:
     /// @brief The GPU record of @p instance relative to @p origin as this frame uploads it (tests compare culling with it).
     [[nodiscard]] auto instance_record(InstanceHandle instance,
                                        const WorldPoint& origin) const -> GpuInstance;
+
+    /// @brief The GPU record of @p material for a frame whose origin is @p origin (slots read at the world's x and z hold offsets
+    ///        relative to it).
+    [[nodiscard]] auto material_record(MaterialHandle material,
+                                       const WorldPoint& origin) const -> GpuMaterial;
 
     /// @brief The GPU record of @p mesh.
     [[nodiscard]] auto mesh_record(MeshHandle mesh) const -> GpuMesh;

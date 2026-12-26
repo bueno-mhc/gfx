@@ -180,7 +180,9 @@ VirtualFootprint virtual_footprint(vec2 size, vec2 uv_dx, vec2 uv_dy, uint bias)
     footprint.major = length_x >= length_y ? uv_dx : uv_dy;
     const float major_length = sqrt(max(length_x, length_y));
     const float minor_length = sqrt(min(length_x, length_y));
-    footprint.samples = clamp(ceil(major_length / max(minor_length, 1.0e-10)), 1.0, float(RENDERER_MAXIMUM_ANISOTROPY));
+    // The ratio of the axes rounded up, a little less first: a whole ratio does not round up past itself through rounding errors.
+    footprint.samples = clamp(ceil(major_length / max(minor_length, 1.0e-10) - float(RENDERER_ANISOTROPY_TOLERANCE_256THS) / 256.0), 1.0,
+                              float(RENDERER_MAXIMUM_ANISOTROPY));
     footprint.lod = log2(max(major_length / footprint.samples, 1.0e-10)) + float(bias);
     return footprint;
 }

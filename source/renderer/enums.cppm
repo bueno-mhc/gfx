@@ -43,6 +43,7 @@ enum class RendererSubsystem : std::uint8_t
     SKY,    ///< The sky: the atmosphere, the sun, the environment lighting and reflection probes.
     SHADOWS, ///< Shadows: cascaded and virtual shadow maps, contact shadows.
     GEOMETRY, ///< Virtualized geometry and the sources selecting its clusters (gfx::renderer_assets).
+    TEXTURES, ///< Virtual textures: streamed ones (their sources) and runtime ones (rendered on the GPU when asked for).
 };
 
 /// @brief What a view writes into its color: the shaded scene or one of the debug views.
@@ -150,6 +151,13 @@ enum class AlphaMode : std::uint8_t
     SOLID, ///< Opacity ignored (glTF's OPAQUE: a windows.h macro).
     MASK,  ///< Opacity tested against the material's cutoff: below it, no surface (the visibility pass discards it).
     BLEND, ///< Blended (transparency: R12; refused until then).
+};
+
+/// @brief The coordinates a material's texture is read at (both transformed by the slot's TextureTransform).
+enum class TextureCoordinates : std::uint8_t
+{
+    MESH,     ///< The mesh's texture coordinates (glTF's TEXCOORD_0).
+    WORLD_XZ, ///< The world's x and z in meters (a terrain's or a ground's layers; the scene keeps them exact far from the origin).
 };
 
 /// @brief A material's texture slots (glTF's metallic-roughness maps).
@@ -341,6 +349,10 @@ inline constexpr std::uint32_t RENDERER_MAXIMUM_VIRTUAL_TEXTURES = 65536;
 /// @brief Samples an anisotropic virtual-texture lookup takes at most along its footprint's major axis.
 inline constexpr std::uint32_t RENDERER_MAXIMUM_ANISOTROPY = 8;
 
+/// @brief Subtracted from a footprint's ratio of axes before it is rounded up to a count of samples, in 1/256ths: rounding errors of a
+///        ratio that is a whole number (an isotropic surface seen head-on: 1) must not take one more sample at a finer level.
+inline constexpr std::uint32_t RENDERER_ANISOTROPY_TOLERANCE_256THS = 1;
+
 /// @brief Side of the square of pixels of which one writes a virtual texture's feedback each frame, in turn.
 inline constexpr std::uint32_t RENDERER_FEEDBACK_PERIOD = 8;
 
@@ -354,6 +366,30 @@ inline constexpr std::uint32_t RENDERER_UDIM_TABLE_HEADER_WORDS = 4;
 /// @brief Words of a UDIM set's record in its table: the word of its first cell, columns, rows, one unused (its cells' texture
 ///        indices follow each other row after row; a missing cell names no texture of the page table).
 inline constexpr std::uint32_t RENDERER_UDIM_SET_WORDS = 4;
+
+/// @brief A virtual texture slot's image word naming a runtime virtual texture of the renderer (with RENDERER_TEXTURE_VIRTUAL; the low
+///        16 bits are its index): sampled through the runtime textures' page table (GpuView::runtime_virtual_texture_table), its
+///        feedback appended to the runtime textures' feedback.
+inline constexpr std::uint32_t RENDERER_TEXTURE_RUNTIME = 0x10000000U;
+
+/// @brief Texels a side of a runtime virtual texture at most.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_RUNTIME_TEXTURE_SIZE = 65536;
+
+/// @brief Texels a side of a runtime virtual texture's tiles at least.
+inline constexpr std::uint32_t RENDERER_MINIMUM_RUNTIME_TILE_SIZE = 16;
+
+/// @brief Texels a side of a runtime virtual texture's tiles at most.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_RUNTIME_TILE_SIZE = 512;
+
+/// @brief Texels a side of a runtime virtual texture's pool layer at most (its slots fill rows of it, then further layers).
+inline constexpr std::uint32_t RENDERER_RUNTIME_POOL_SIZE = 4096;
+
+/// @brief Frames a runtime virtual texture's tile stays resident at least after it was last sampled or rendered (and the frames its
+///        feedback takes to come back).
+inline constexpr std::uint32_t RENDERER_RUNTIME_PROTECTED_FRAMES = 4;
+
+/// @brief Frames a runtime virtual texture's request is kept without being asked for again.
+inline constexpr std::uint32_t RENDERER_RUNTIME_REQUEST_FRAMES = 30;
 
 /// @brief Default triangles of a virtualized mesh's ray-tracing proxy at most (gfx::renderer_assets: the finest level of its root pages
 ///        within them).
@@ -376,6 +412,15 @@ inline constexpr std::uint32_t RENDERER_MAXIMUM_CLUSTER_TRIANGLES = 256;
 /// @brief Bit of a visibility buffer's first word marking a cluster of virtualized geometry (the rest: its candidate plus one;
 ///        without it: the instance plus one).
 inline constexpr std::uint32_t RENDERER_VISIBILITY_GEOMETRY_BIT = 0x80000000U;
+
+/// @brief Default runtime virtual textures a renderer holds at most.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_RUNTIME_TEXTURES = 16;
+
+/// @brief Default entries of the runtime virtual textures' page table (a tile of every level of every texture each).
+inline constexpr std::uint32_t DEFAULT_RUNTIME_TEXTURE_ENTRIES = 1U << 18U;
+
+/// @brief Default feedback entries of runtime virtual textures a frame holds.
+inline constexpr std::uint32_t DEFAULT_RUNTIME_FEEDBACK_CAPACITY = 16384;
 
 /// @brief Default candidate clusters a view holds (a selection's clusters past it are dropped and counted).
 inline constexpr std::uint32_t DEFAULT_MAXIMUM_GEOMETRY_CANDIDATES = 1U << 17U;
@@ -809,6 +854,7 @@ struct EnumerationTraits<renderer::RendererSubsystem>
         EnumeratorName{renderer::RendererSubsystem::SKY, "SKY"},
         EnumeratorName{renderer::RendererSubsystem::SHADOWS, "SHADOWS"},
         EnumeratorName{renderer::RendererSubsystem::GEOMETRY, "GEOMETRY"},
+        EnumeratorName{renderer::RendererSubsystem::TEXTURES, "TEXTURES"},
     };
 };
 
@@ -942,6 +988,16 @@ struct EnumerationTraits<renderer::AlphaMode>
 };
 
 template<>
+struct EnumerationTraits<renderer::TextureCoordinates>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::TextureCoordinates::MESH, "MESH"},
+        EnumeratorName{renderer::TextureCoordinates::WORLD_XZ, "WORLD_XZ"},
+    };
+};
+
+template<>
 struct EnumerationTraits<renderer::TextureSlot>
 {
     static constexpr bool IS_BITMASK = false;
@@ -991,6 +1047,7 @@ static_assert(verify<renderer::InstanceFlag>(), "EnumerationTraits<InstanceFlag>
 static_assert(verify<renderer::RendererCounter>(), "EnumerationTraits<RendererCounter>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ShadingModel>(), "EnumerationTraits<ShadingModel>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::AlphaMode>(), "EnumerationTraits<AlphaMode>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::TextureCoordinates>(), "EnumerationTraits<TextureCoordinates>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::TextureSlot>(), "EnumerationTraits<TextureSlot>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::GeometryTarget>(), "EnumerationTraits<GeometryTarget>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAMES is out of sync with the enumeration");

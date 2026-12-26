@@ -56,9 +56,9 @@ to present frames.
 > streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
 > ([examples](#examples)) — and no library opens content files itself any more
 > ([docs/asset-migration.md](docs/asset-migration.md)). The [render graph](#render-graph) is complete; the
-> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R8 of R14 —
+> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R9 of R14 —
 > the GPU scene, culling, the visibility buffer, materials and lights, the sky and image-based lighting, shadows, virtualized
-> geometry).
+> geometry, virtual textures).
 
 ```cpp
 import std;
@@ -419,14 +419,22 @@ drawn from clusters chosen on the GPU: through the `VirtualGeometrySource` inter
 view's hierarchy against its pixel error and the pages resident, the renderer culls the clusters (frustum, backface cones, two-phase
 occlusion) and draws them by vertex pulling or mesh shading; clusters a few pixels across go to a **software rasterizer** (64-bit
 atomics where offered) that follows the hardware's rules to the pixel and is merged into the visibility buffer only where it drew;
-the first view's clusters cast the shadows; a proxy mesh of one level stands in for ray tracing. Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
+the first view's clusters cast the shadows; a proxy mesh of one level stands in for ray tracing. Any material slot can read a
+**virtual texture**: streamed ones (cooked by the asset manager, tiles loaded from what the views' pixels asked for, and UDIM sets of
+them over a mesh's unit squares — through `VirtualTextureSource` and the bridge's `AssetVirtualTextureSource`) or **runtime virtual
+textures** whose tiles the application's own passes render on demand into the renderer's pools (a terrain's splatted layers, decals
+baked once): only the tiles asked for are rendered, an invalidated region renders again exactly the tiles reading it, the least
+recently used tiles make room. Lookups are trilinear and anisotropic over tiles with borders, falling back to the finest resident
+level; any slot can also be read at the **world's x and z** (offsets kept in double: a texel stays a texel a million meters away).
+Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
 lights per cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the
 irradiance, the reflections, the probes' weights, the shadow factor, the cascades or levels read, the virtual pages and the
 clusters and levels of virtualized geometry. Culling
 changes no pixel (tested against frames that draw everything); the shading, the atmosphere's tables and the environment's levels are
 tested against the same equations on the CPU (a white furnace reflects what it receives); every pixel's shadow is judged against
-analytic occluders; steady frames allocate nothing, with the sky's sun moving, probes captured again and virtual pages drawn under a
-moving instance.
+analytic occluders; virtual textures and runtime tiles are compared with the same filtering on the CPU; steady frames allocate
+nothing, with the sky's sun moving, probes captured again, virtual pages drawn under a moving instance and runtime tiles rendered and
+evicted under a moving view.
 
 ```cpp
 import std;
@@ -511,8 +519,8 @@ int main()
 }
 ```
 
-It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Virtual textures in materials (R9),
-global illumination and ray tracing (R10) and the post chain (R11) come with the next phases of the plan.
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Global illumination and ray tracing
+(R10), the post chain (R11) and transparency (R12) come with the next phases of the plan.
 
 ## Platform library: windows and input
 

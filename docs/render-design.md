@@ -1447,7 +1447,7 @@ the software rasterizer for tiny triangles. R8d: ray-tracing proxies.
   twice the budget allowed, a virtualized mesh's ray-tracing mesh itself without a proxy, proxies removable while they stand for a
   mesh — caught; welding on a hash match alone — equivalent in practice (no two positions of a mesh share an XXH64), kept as written.
 
-### R9 — virtual texturing in materials (started 2026-12-26)
+### R9 — virtual texturing in materials (built 2026-12-26)
 
 **Where the tiles come from (decision).** As with clusters (R8), the renderer may not depend on the asset library, whose virtual
 textures (GVTX heads, the VirtualTextureProvider's page table and pools) a material's sample must read. Options: (a) the renderer's
@@ -1548,3 +1548,110 @@ CPU port: largest difference 0.756–1.008 / 255 (8 174 pixels in the missing ce
 → its cell reads as missing in the next frames (17 152 pixels), the same comparison; refusals checked. **Mutations** (r9b_mutate.py,
 7): cells by rounded coordinates, every sample in the center's cell, cells column-major, the flag left out of the slot, the set table
 written once, a removed texture's cells left: 7/7 caught.
+
+#### R9c as built
+
+- *Where they live* (decision). Options: (a) in the bridge, beside the streamed textures (gfx::renderer_assets); (b) **in the renderer**
+  (partition `gfx.renderer:runtime_textures`, class `RuntimeTextures`, made by the first `Renderer::add_runtime_texture()`); (c) a
+  separate library. Taken: (b) — a runtime texture's tiles are passes of the frame's render graph and the renderer's resolve samples
+  them; nothing comes from the asset manager, so the renderer stays decoupled. API: `add_runtime_texture(RuntimeTextureDescription
+  {width, height, tile_size 16–512, format, usage STORAGE and/or COLOR_ATTACHMENT, wrap, slots, tiles_per_frame, producer})` →
+  `RuntimeTextureHandle` (refused with every problem at once), `remove_runtime_texture`, `invalidate_runtime_texture(texture, minimum,
+  maximum)`, `runtime_texture_statistics`, `runtime_material_texture(texture, transform, coordinates)`, `runtime_texture_page_table()`;
+  `RendererDescription::maximum_runtime_textures` 16 (0: none), `runtime_texture_entries` 2^18, `runtime_feedback_capacity` 16384.
+  `RuntimeTileProducer::produce(graph, tiles, RuntimeTexturePool {texture, storage index of a 2D-array view of every layer, format,
+  extent, layers}) → GraphTexture` declares the passes rendering a frame's `RuntimeTile`s (level, tile, the level's size, the first
+  stored texel — its border starts `RENDERER_VIRTUAL_TEXTURE_BORDER` before the tile —, stored size, pool offset and layer, wrap).
+- *Page table* (decision). Options: (a) a device-local table copied in-frame by a transfer pass (every reader pass — resolve, masked
+  visibility, shadows — would declare it); (b) **one host-written storage buffer a frame in flight and one more, in the streamed
+  textures' layout** (pool i = texture i's pool; pool record word 8 = the pool's own array view's sampled index); (c) one table shared
+  with the streamed textures. Taken: (b) — nothing to declare, the shader's `virtual_texture_locate()` unchanged; a CPU mirror, each
+  copy told the word range it lacks (`stale`), written after waiting for the frame that read it last; `GpuView::runtime_virtual_texture_
+  table` (word 106). A slot's image word: `RENDERER_TEXTURE_VIRTUAL | RENDERER_TEXTURE_RUNTIME (bit 28) | index` (no UDIM, layer 0).
+- *Pools.* One 2D-array image per texture (SAMPLED | TRANSFER_DESTINATION | the description's usage), slots of tile + 2 × border in rows
+  of at most `RENDERER_RUNTIME_POOL_SIZE` 4096 texels, then layers; imported each frame (UNDEFINED and cleared by a compute pass the
+  first frame, then SHADER_SAMPLED_READ in and out); the resolve declares a read of every pool. A slot is overwritten only by a later
+  frame's producer pass, whose barrier on the pool follows every earlier frame's reads on the graphics queue: no quarantine.
+- *Residency.* The coarsest tile first (the first frame renders it: every texel has a tile to fall back to); then invalidated tiles
+  (coarse first, in place), then requested tiles whose parent is resident, coarse first and the most asked for first, within
+  `tiles_per_frame`. A request for a missing tile names the coarsest missing tile above it; a tile's entry and its descendants' are
+  remapped to it when it arrives, to its parent when it leaves. Eviction: the least recently used tile without resident children (not
+  the coarsest), unused for `RENDERER_RUNTIME_PROTECTED_FRAMES` 4 + the feedback's latency; the parents of the frame's candidates are
+  protected first. Requests not asked again for `RENDERER_RUNTIME_REQUEST_FRAMES` 30 frames are dropped. Feedback: a transient buffer a
+  frame (cleared, written by the user views' resolves through `push.runtime_feedback`, copied to a host buffer a frame in flight + 1).
+- *Invalidation.* The resident tiles whose stored texels (borders included) read a texel of the region at any level, through the
+  address mode (a repeating texture's region may cross its edges), are rendered again in place; the others keep their texels.
+- *World mapping* (decision). Options: (a) a separate projection per material; (b) **`MaterialTexture::coordinates`
+  (`TextureCoordinates::MESH | WORLD_XZ`)**, a bit per slot in the material's flags (`world_mapped`, bits 17–21); (c) a triplanar mode
+  (later). Taken: (b) — any slot (image, streamed, runtime) can be read at the world's x and z through its TextureTransform. The resolve
+  takes the derivatives of position from the barycentrics' (Σ world_i · ∂λ_i). The scene keeps each world-mapped slot's transform in
+  double and writes the offset relative to the frame's origin when the record is uploaded (`material_record(slot, origin)`; reduced to
+  a turn when `VirtualTextureReference::repeating`, which `runtime_material_texture()` sets for wrapping textures): a texel stays a texel a
+  million meters away. Origin moves upload world-mapped materials again (`mark_placed_dirty`); only content changes — not origin moves —
+  reset the virtual shadow map. A world-mapped normal map's tangent is where u grows (a, 0, b), its bitangent on the side v decreases (the
+  mesh tangents' convention). `Scene::material_record(material, origin)` (tests).
+- *Deviation 1: no runtime texture or world mapping in a MASK material's base color.* The visibility and shadow passes test it with the
+  mesh's coordinates and would have to declare every pool: refused by the scene with the reason.
+- *Defect found and fixed (R9a's sampling): isotropic footprints flipped levels.* The footprint's sample count was `ceil(major / minor)`;
+  for a surface seen head-on the ratio is 1 and float rounding made it 1.0000001 on some pixels → 2 samples at one level finer (with
+  independent levels the picture changed entirely; with real textures it flickers between levels). Now `ceil(ratio −
+  RENDERER_ANISOTROPY_TOLERANCE_256THS / 256)`, in the include and both CPU ports. Found by the world-mapping test (a view straight down).
+- *Defect found and fixed:* `add()` reset a removed texture's slot and lost its advanced generation (a reused slot handed out the old
+  handle again) — found by the refusal test.
+
+**Tests.** `gfx_renderer_gpu_tests` + `RuntimeTextureTest` (5 × 2 GPUs, synchronization validation; producer = compute shader
+tests/renderer/shaders/runtime_tiles.comp: an integer hash per level and texel through the address mode, another seed in a painted
+rectangle; the CPU port in tests/renderer/runtime_test_support.hpp): `RuntimeTexturesShadeAsTheirTilesFilteredOnTheCpu` (a repeating
+1024² texture and a clamped 600 × 400 one, four views: isotropic, rotated anisotropic, close up at level 0, past the edges; the first
+frame renders the coarsest tile alone; every pixel within 0.76–1.36 / 255 (mean 0.25–0.28); every entry maps to its tile or a resident
+ancestor; 55 of 341 tiles resident, each rendered once); `InvalidatedRegionsAreRenderedAgainAndNothingElse` (a rectangle starting on a
+tile's edge painted: exactly the 11 of 23 resident tiles reading it rendered again, the picture the new content's within 0.5 / 255);
+`WorldMappedTexturesFollowTheWorldsXAndZAnywhere` (a ground seen from above near the origin and 1 000 003 m away: base colors within
+1.1–1.8 / 255, normals from the world-mapped normal map within 0.008–0.016, mean 0.001; MASK refusals); `LeastRecentlyUsedTiles
+MakeRoomWhenThePoolIsShort` (32 slots, two regions of 23 tiles: 13 then 26 evictions, every picture right); `RuntimeTexturesRefuse
+WhatTheyCannotHold`. `gfx_renderer_allocation_tests` + `SteadyFramesRenderingRuntimeTilesAllocateNothing` (a moving view over a 2048²
+texture in a pool of 64: 88–93 tiles rendered and as many evicted in the counted frames, 0 allocations). `gfx_renderer_tests` +
+`SceneMaterialTest.RuntimeAndWorldMappedSlotsAreWrittenRelativeToTheOrigin`.
+
+**Mutations (R9c)** (scratchpad r9c_mutate.py, 19): tiles with resident children evicted, descendants not remapped, evicted tiles left
+mapped, invalidation without the borders, invalidation of whole rows, requests naming the asked tile instead of the missing ancestor,
+page-table changes reaching only the frame's copy, the pool's first clear skipped, a reused slot keeping generation 1, world offsets
+not reduced, world-mapped materials not uploaded when the origin moves, the runtime flag left out, the resolve not declaring the pools,
+world coordinates with the mesh's derivatives, runtime slots through the streamed table, runtime feedback into the streamed buffer, a
+world-mapped normal's tangent from the mesh, isotropic footprints rounded up: 18 caught. Two needed new checks first: the page-table
+checker now requires every resident tile's parent resident, and the shading test reads the compiled plan — the tile passes before the
+resolve, a barrier of the pool into SHADER_READ_ONLY between them (the pools are sampled through page-table indices synchronization
+validation cannot follow). Not caught: the protection of a candidate's parent from the eviction that makes room for it — it matters
+for a request no view renewed in the last frames whose parent became the least recently used leaf, which feedback does not produce
+deterministically (recorded).
+
+**Phase close (R9).** Release found what the R9a-b checkpoint (built in Debug only) left: gfx_renderer_geometry_allocation_tests'
+third test case changed GCC's inlining so that its replacement `operator new` was inlined and its `malloc()` met the sized `operator
+delete` (`-Wmismatched-new-delete`, an error under -Werror): its `operator new` and `operator new[]` are `[[gnu::noinline]]` now, as its
+deletes were (the gotcha recorded since the Vulkan allocation tests).
+
+### R10 — indirect light and ray tracing (started 2026-12-26)
+
+**How rays are traced where the GPU has no ray queries (decision).** A29 named rasterized probe captures as the fallback of probe rays
+and screen-space effects as the fallbacks of the ray-traced ones. Options: (a) as A29: every ray-traced effect exists only where
+`DeviceFeature::RAY_QUERY` is offered (here: the RTX 5060, not the Intel UHD), probes captured by the renderer's own capture views
+elsewhere; (b) **one tracing include over two tracers: hardware ray queries over acceleration structures where offered, else a
+software traversal of bounding volume hierarchies the CPU builds (one per mesh, binned SAH, built when the mesh is added; one over the
+instances, rebuilt when instances moved) in compute** — the same effects on every GPU, slower without the hardware; (c) software only.
+Taken: (b) — every ray-traced effect and the reference path tracer run and are tested on both GPUs; on the RTX the two tracers are
+compared ray for ray; the screen-space effects stay what a view picks when it wants no rays at all. A module declaring
+`GL_EXT_ray_query` is invalid on a device without it: each tracing pass is two SPIR-V modules (as the GPU physics' variants).
+Virtualized meshes are traced through their proxy meshes (R8d). Masked materials are traced as opaque (deviation to record if kept).
+
+**Plan.** R10a: screen space — GTAO (Jimenez et al. 2016: horizon search per slice, cosine-weighted visibility of the projected normal,
+a rotation per pixel over a 4 × 4 pattern, a depth-aware blur) into the ambient terms (diffuse × AO, specular occlusion from AO), and
+screen-space reflections traced on a hierarchical *closest* depth (reversed depth: the largest value of each cell) against the
+previous frame's shaded color, faded by roughness, screen edges and rays toward the camera, replacing the environment's specular where
+confident; tests: the GPU's AO against a CPU port on read-back depth and normals, an open plane exactly unoccluded, a mirror floor
+reflecting a box's faces where the CPU's ray hits them. R10b: the tracer (hardware acceleration structures: a bottom level per mesh,
+a top level a frame from the GPU scene's instances; software hierarchies; `gfx/renderer/tracing.glsl`); tests: both tracers against
+CPU ray casts on both GPUs. R10c: ray-traced shadows (the shadowed directional light, its angular radius), ambient occlusion and
+reflections (hits shaded by their material's base color, the sun and the sky's irradiance), each falling back to the screen-space or
+shadow-map method when a view does not ask for rays. R10d: probe GI (DDGI-style volumes: irradiance and visibility octahedra per probe,
+probe rays through the tracer, hysteresis) and a progressive reference path tracer (both tracers); tests: a white furnace converging to
+the environment, the path tracer against the real-time image of a simple scene.

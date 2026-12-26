@@ -39,6 +39,7 @@ layout(push_constant) uniform Push
     uint tile_count;     // tiles of the view (each list's capacity)
     uint candidates;     // the selection's clusters of virtualized geometry (valid when some were drawn)
     uint feedback;       // the frame's streaming feedback buffer (virtual textures' tiles; NO_TEXTURE: none)
+    uint runtime_feedback; // the runtime virtual textures' feedback buffer (NO_TEXTURE: none)
 } push;
 
 shared uint g_models;
@@ -53,21 +54,32 @@ uint view_uint(uint word)
     return load_word(push.constants, push.view_word + word);
 }
 
-// The slot's texel at `uv` with the screen derivatives `ddx`, `ddy`: an ordinary texture's (white when empty), or a virtual
-// texture's through the view's page table (0 without one), its wanted tile appended to the feedback on the pixel's turn.
-vec4 sample_material(GfxRendererTextureSlot slot, vec2 uv, vec2 ddx, vec2 ddy, bool feedback_turn)
+// Where a slot is read: coordinates and their changes one pixel across and down (the mesh's, or the world's x and z).
+struct Coordinates
+{
+    vec2 uv;
+    vec2 ddx;
+    vec2 ddy;
+};
+
+// The slot's texel at `at`: an ordinary texture's (white when empty), or a virtual texture's through the view's page table (a runtime
+// texture's through the runtime textures' table; 0 without one), its wanted tile appended to its feedback on the pixel's turn.
+vec4 sample_material(GfxRendererTextureSlot slot, Coordinates at, bool feedback_turn)
 {
     if (slot.image_index == NO_TEXTURE || (slot.image_index & RENDERER_TEXTURE_VIRTUAL) == 0u)
     {
-        return sample_slot(slot, uv, ddx, ddy);
+        return sample_slot(slot, at.uv, at.ddx, at.ddy);
     }
-    const uint table = view_uint(GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_TABLE_WORD);
+    const bool runtime = (slot.image_index & RENDERER_TEXTURE_RUNTIME) != 0u;
+    const uint table = view_uint(runtime ? GFX_RENDERER_VIEW_RUNTIME_VIRTUAL_TEXTURE_TABLE_WORD : GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_TABLE_WORD);
+    const uint sets = runtime ? NO_TEXTURE : view_uint(GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_SETS_WORD);
+    const uint feedback = runtime ? push.runtime_feedback : push.feedback;
     VirtualTile wanted;
-    const vec4 texel = virtual_texture_sample_slot(table, view_uint(GFX_RENDERER_VIEW_VIRTUAL_TEXTURE_SETS_WORD), slot.image_index, slot.sampler_index,
-                                                   slot_uv(slot, uv), slot_uv_derivative(slot, ddx), slot_uv_derivative(slot, ddy), wanted);
-    if (feedback_turn && push.feedback != NO_TEXTURE && table != NO_TEXTURE && wanted.texture < virtual_word(table, 0u))
+    const vec4 texel = virtual_texture_sample_slot(table, sets, slot.image_index, slot.sampler_index, slot_uv(slot, at.uv), slot_uv_derivative(slot, at.ddx),
+                                                   slot_uv_derivative(slot, at.ddy), wanted);
+    if (feedback_turn && feedback != NO_TEXTURE && table != NO_TEXTURE && wanted.texture < virtual_word(table, 0u))
     {
-        virtual_texture_feedback(push.feedback, wanted);
+        virtual_texture_feedback(feedback, wanted);
     }
     return texel;
 }
@@ -208,6 +220,10 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
     const vec2 uv = uvs[0] * lambda.x + uvs[1] * lambda.y + uvs[2] * lambda.z;
     const vec2 uv_ddx = uvs[0] * weights.ddx.x + uvs[1] * weights.ddx.y + uvs[2] * weights.ddx.z;
     const vec2 uv_ddy = uvs[0] * weights.ddy.x + uvs[1] * weights.ddy.y + uvs[2] * weights.ddy.z;
+    const vec3 position_ddx = world[0] * weights.ddx.x + world[1] * weights.ddx.y + world[2] * weights.ddx.z;
+    const vec3 position_ddy = world[0] * weights.ddy.x + world[1] * weights.ddy.y + world[2] * weights.ddy.z;
+    const Coordinates mesh_coordinates = Coordinates(uv, uv_ddx, uv_ddy);
+    const Coordinates world_coordinates = Coordinates(position.xz, position_ddx.xz, position_ddy.xz);
     const vec3 local_tangent = tangents[0].xyz * lambda.x + tangents[1].xyz * lambda.y + tangents[2].xyz * lambda.z;
     const float handedness = tangents[0].w;
 
@@ -221,24 +237,41 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
 
     // The material's textures.
     const bool feedback_turn = virtual_feedback_turn(pixel, view_uint(GFX_RENDERER_VIEW_FRAME_WORD));
-    const vec4 base_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_BASE_COLOR), uv, uv_ddx, uv_ddy, feedback_turn);
+    const uint world_mapped = material.world_mapped;
+#define COORDINATES(SLOT) ((world_mapped & (1u << (SLOT))) != 0u ? world_coordinates : mesh_coordinates)
+    const vec4 base_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_BASE_COLOR), COORDINATES(TEXTURE_SLOT_BASE_COLOR),
+                                            feedback_turn);
     const vec4 base_color = material.base_color * base_texel;
-    const vec4 metal_rough = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_METALLIC_ROUGHNESS), uv, uv_ddx, uv_ddy, feedback_turn);
+    const vec4 metal_rough = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_METALLIC_ROUGHNESS),
+                                             COORDINATES(TEXTURE_SLOT_METALLIC_ROUGHNESS), feedback_turn);
     const float metallic = clamp(material.metallic * metal_rough.b, 0.0, 1.0);
     const float roughness = clamp(material.roughness * metal_rough.g, 0.0, 1.0);
     const GfxRendererTextureSlot normal_slot = load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_NORMAL);
     vec3 shading_normal = normal;
     if (normal_slot.image_index != NO_TEXTURE)
     {
-        const vec3 tangent_normal = sample_material(normal_slot, uv, uv_ddx, uv_ddy, feedback_turn).xyz * 2.0 - 1.0;
-        const vec3 tangent = normalize(apply_model_to_vector(model, local_tangent) - normal * dot(normal, apply_model_to_vector(model, local_tangent)));
-        const vec3 bitangent = cross(normal, tangent) * handedness;
+        const vec3 tangent_normal = sample_material(normal_slot, COORDINATES(TEXTURE_SLOT_NORMAL), feedback_turn).xyz * 2.0 - 1.0;
+        vec3 along = apply_model_to_vector(model, local_tangent);
+        float side = handedness;
+        if ((world_mapped & (1u << TEXTURE_SLOT_NORMAL)) != 0u)
+        {
+            // Read at the world's x and z: the tangent where u grows (u = a x + b z + c), the bitangent on the side v decreases (the
+            // mesh tangents' convention).
+            along = vec3(normal_slot.transform_u.x, 0.0, normal_slot.transform_u.y);
+            const vec3 growing_v = vec3(normal_slot.transform_v.x, 0.0, normal_slot.transform_v.y);
+            side = dot(cross(normal, along - normal * dot(normal, along)), growing_v) > 0.0 ? -1.0 : 1.0;
+        }
+        const vec3 tangent = normalize(along - normal * dot(normal, along));
+        const vec3 bitangent = cross(normal, tangent) * side;
         shading_normal = normalize(tangent * (tangent_normal.x * material.normal_scale) + bitangent * (tangent_normal.y * material.normal_scale) +
                                    normal * tangent_normal.z);
     }
-    const float occlusion_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_OCCLUSION), uv, uv_ddx, uv_ddy, feedback_turn).r;
+    const float occlusion_texel = sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_OCCLUSION), COORDINATES(TEXTURE_SLOT_OCCLUSION),
+                                                  feedback_turn).r;
     const float occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
-    const vec3 emissive = material.emissive * sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_EMISSIVE), uv, uv_ddx, uv_ddy, feedback_turn).rgb;
+    const vec3 emissive = material.emissive * sample_material(load_texture_slot(push.materials, instance.material, TEXTURE_SLOT_EMISSIVE),
+                                                              COORDINATES(TEXTURE_SLOT_EMISSIVE), feedback_turn).rgb;
+#undef COORDINATES
 
     // Specular anti-aliasing from the interpolated normal's change over the pixel.
     const vec3 change_x = normal_x * facing - normal;

@@ -23,8 +23,9 @@ counted_allocation() noexcept
 
 } // namespace
 
-// Global allocation functions of this executable: counted while g_counting is set.
-auto
+// Global allocation functions of this executable: counted while g_counting is set. Never inlined either: an optimized caller seeing
+// malloc() behind operator new pairs it with the sized operator delete (-Wmismatched-new-delete in Release builds).
+[[gnu::noinline]] auto
 operator new(std::size_t size) -> void*
 {
     if (g_counting.load(std::memory_order_relaxed))
@@ -38,7 +39,7 @@ operator new(std::size_t size) -> void*
     throw std::bad_alloc{};
 }
 
-auto
+[[gnu::noinline]] auto
 operator new[](std::size_t size) -> void*
 {
     return operator new(size);

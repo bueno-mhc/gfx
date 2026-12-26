@@ -420,6 +420,7 @@ struct ResolvePush
     std::uint32_t tile_count{0};
     std::uint32_t candidates{0};
     std::uint32_t feedback{NO_TEXTURE};
+    std::uint32_t runtime_feedback{NO_TEXTURE};
 };
 
 struct OutputPush
@@ -621,6 +622,7 @@ struct Renderer::State : private HandleIssuer
     VirtualGeometrySource* geometry_source{nullptr};
     VirtualTextureSource* texture_source{nullptr};
     VirtualTextureFrame texture_frame{};  // this frame's (declared before the views)
+    std::unique_ptr<RuntimeTextures> runtime_textures{}; // made by the first runtime texture
     std::unique_ptr<ComputePipeline> geometry_cull{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> geometry_visibility{};
     // Mesh shading (devices with mesh shaders enabled) and the software rasterizer of small clusters (64-bit atomics where enabled).
@@ -911,6 +913,7 @@ struct Renderer::State : private HandleIssuer
         }
         constants.virtual_texture_table = texture_frame.page_table;
         constants.virtual_texture_sets = texture_frame.sets;
+        constants.runtime_virtual_texture_table = runtime_textures != nullptr ? runtime_textures->frame().table : NO_TEXTURE;
         slot.constants = constants;
     }
 
@@ -3207,6 +3210,7 @@ struct Renderer::State : private HandleIssuer
             GraphTexture specular{};
             GraphBuffer candidates{};
             GraphBuffer feedback{};
+            GraphBuffer runtime_feedback{};
             std::uint32_t view_word{0};
             std::uint32_t width{0};
             std::uint32_t height{0};
@@ -3214,6 +3218,7 @@ struct Renderer::State : private HandleIssuer
         };
         const bool writes_feedback = texture_frame.feedback && !slot.capture && !slot.shadow;
         const GraphBuffer feedback = writes_feedback ? texture_source->feedback(graph) : GraphBuffer{};
+        const bool writes_runtime_feedback = runtime_textures != nullptr && runtime_textures->frame().feedback.is_valid() && !slot.capture && !slot.shadow;
         const Resolve& resolved = graph.add_compute_pass<Resolve>(
             slot.names[std::to_underlying(ViewName::RESOLVE)],
             [&](PassBuilder& pass, Resolve& data)
@@ -3250,6 +3255,21 @@ struct Renderer::State : private HandleIssuer
                 {
                     data.feedback = pass.read_write(feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
                 }
+                if (runtime_textures != nullptr)
+                {
+                    // The runtime textures' pools as this frame's tiles left them, and their feedback.
+                    for (const GraphTexture pool : runtime_textures->frame().pools)
+                    {
+                        if (pool.is_valid())
+                        {
+                            pass.read(pool, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                        }
+                    }
+                    if (writes_runtime_feedback)
+                    {
+                        data.runtime_feedback = pass.read_write(runtime_textures->frame().feedback, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                    }
+                }
                 const auto target = [&](Format format, std::string_view name)
                 { return pass.write(pass.create_texture({.format = format, .size = size, .debug_name = name}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE); };
                 data.color = target(RENDERER_COLOR_FORMAT, "renderer: color");
@@ -3281,12 +3301,18 @@ struct Renderer::State : private HandleIssuer
                                                     .counters = context.storage_index(data.counters).value(),
                                                     .tile_count = data.tile_count,
                                                     .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
-                                                    .feedback = data.feedback.is_valid() ? context.storage_index(data.feedback).value() : NO_TEXTURE});
+                                                    .feedback = data.feedback.is_valid() ? context.storage_index(data.feedback).value() : NO_TEXTURE,
+                                                    .runtime_feedback = data.runtime_feedback.is_valid() ? context.storage_index(data.runtime_feedback).value()
+                                                                                                         : NO_TEXTURE});
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
             });
         if (writes_feedback)
         {
             texture_source->feedback_written(graph, resolved.feedback);
+        }
+        if (writes_runtime_feedback)
+        {
+            runtime_textures->feedback_written(resolved.runtime_feedback);
         }
 
         slot.geometry = ViewGeometry{.geometry_candidates = geometry.candidates,
@@ -3942,6 +3968,93 @@ Renderer::remove_view(ViewHandle view)
 }
 
 auto
+Renderer::add_runtime_texture(const RuntimeTextureDescription& description) -> RuntimeTextureHandle
+{
+    State& state = *m_state;
+    if (state.runtime_textures == nullptr)
+    {
+        if (state.description.maximum_runtime_textures == 0 || state.description.maximum_runtime_textures > RENDERER_MAXIMUM_VIRTUAL_TEXTURES)
+        {
+            throw_invalid_usage(RendererSubsystem::TEXTURES, "Renderer::add_runtime_texture",
+                                std::format("the renderer holds {} runtime textures (RendererDescription::maximum_runtime_textures; at most {})",
+                                            state.description.maximum_runtime_textures, RENDERER_MAXIMUM_VIRTUAL_TEXTURES),
+                                "make the renderer with maximum_runtime_textures between 1 and RENDERER_MAXIMUM_VIRTUAL_TEXTURES");
+        }
+        state.runtime_textures = std::make_unique<RuntimeTextures>(state.device, state.description.maximum_runtime_textures,
+                                                                   state.description.runtime_texture_entries,
+                                                                   state.description.runtime_feedback_capacity, state.description.frames_in_flight);
+    }
+    return state.runtime_textures->add(description);
+}
+
+namespace
+{
+
+[[noreturn]] void
+throw_no_runtime_texture(std::string_view operation)
+{
+    throw_invalid_handle(RendererSubsystem::TEXTURES, operation, RuntimeTextureTag::NAME, "the renderer holds no runtime texture");
+}
+
+} // namespace
+
+void
+Renderer::remove_runtime_texture(RuntimeTextureHandle texture)
+{
+    if (m_state->runtime_textures == nullptr)
+    {
+        throw_no_runtime_texture("Renderer::remove_runtime_texture");
+    }
+    m_state->runtime_textures->remove(texture);
+}
+
+void
+Renderer::invalidate_runtime_texture(RuntimeTextureHandle texture,
+                                     Vector2 minimum,
+                                     Vector2 maximum)
+{
+    if (m_state->runtime_textures == nullptr)
+    {
+        throw_no_runtime_texture("Renderer::invalidate_runtime_texture");
+    }
+    m_state->runtime_textures->invalidate(texture, minimum, maximum);
+}
+
+auto
+Renderer::runtime_texture_statistics(RuntimeTextureHandle texture) const -> RuntimeTextureStatistics
+{
+    if (m_state->runtime_textures == nullptr)
+    {
+        throw_no_runtime_texture("Renderer::runtime_texture_statistics");
+    }
+    return m_state->runtime_textures->statistics(texture);
+}
+
+auto
+Renderer::runtime_material_texture(RuntimeTextureHandle texture,
+                                   const TextureTransform& transform,
+                                   TextureCoordinates coordinates) const -> MaterialTexture
+{
+    constexpr std::string_view OPERATION = "Renderer::runtime_material_texture";
+    if (m_state->runtime_textures == nullptr)
+    {
+        throw_no_runtime_texture(OPERATION);
+    }
+    const RuntimeTextures& textures = *m_state->runtime_textures;
+    return {.sampler = textures.sampler(),
+            .transform = transform,
+            .virtual_texture = {.texture = textures.index_of(texture, OPERATION), .layer = 0, .udim = false, .runtime = true,
+                                .repeating = textures.wraps(texture)},
+            .coordinates = coordinates};
+}
+
+auto
+Renderer::runtime_texture_page_table() const noexcept -> std::span<const std::uint32_t>
+{
+    return m_state->runtime_textures != nullptr ? m_state->runtime_textures->words() : std::span<const std::uint32_t>{};
+}
+
+auto
 Renderer::view(ViewHandle view) const -> const ViewDescription&
 {
     return m_state->resolve_view(view, "Renderer::view").description;
@@ -4010,6 +4123,10 @@ Renderer::declare(RenderGraph& graph)
     // The frame's passes, the sky's, then each view's (a probe's capture views last). The virtual textures' page table and feedback
     // first: the views' constants name the table, their resolves append to the feedback.
     state.texture_frame = state.texture_source != nullptr ? state.texture_source->declare_frame(graph) : VirtualTextureFrame{};
+    if (state.runtime_textures != nullptr)
+    {
+        state.runtime_textures->declare_frame(graph); // tiles rendered before the views sample them
+    }
     std::ranges::fill(state.view_constants, GpuView{});
     FrameInputs inputs = state.declare_inputs(graph);
     if (sky)
@@ -4083,6 +4200,10 @@ Renderer::declare(RenderGraph& graph)
     if (state.texture_source != nullptr)
     {
         state.texture_source->finish_frame(graph);
+    }
+    if (state.runtime_textures != nullptr)
+    {
+        state.runtime_textures->finish_frame(graph);
     }
 
     state.statistics.frame = frame;

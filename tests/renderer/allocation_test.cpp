@@ -2,10 +2,11 @@
 // and a moving camera is declared and rendered (two views, one with occlusion culling, counters read back each frame), after
 // warm-up frames that upload the geometry, make the plans and the frames in flight's resources. (Allocations of the driver and
 // the validation layers go through their own modules' allocators: not counted.) The same under a sky whose sun moves, with a
-// reflection probe captured again every few frames.
+// reflection probe captured again every few frames; and while a runtime virtual texture renders tiles and evicts others every frame.
 #include <gtest/gtest.h>
 
 #include "renderer_test_support.hpp"
+#include "runtime_test_support.hpp"
 
 namespace
 {
@@ -264,6 +265,69 @@ TEST_P(RendererAllocationTest, SteadyFramesWithAVirtualShadowMapAllocateNothing)
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(drawn, COUNTED_FRAMES);
     EXPECT_GT(invalidated, COUNTED_FRAMES / 2);
+}
+
+TEST_P(RendererAllocationTest, SteadyFramesRenderingRuntimeTilesAllocateNothing)
+{
+    using gfx::tests::renderer_runtime::Content;
+    using gfx::tests::renderer_runtime::TestProducer;
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    const Content content{.width = 2048, .height = 2048, .tile_size = 64, .wrap = true, .seed = 61};
+    TestProducer producer{*m_device, content};
+    Renderer renderer{*m_device, renderer_description()};
+    // A pool shorter than what the moving view asks for over the frames: tiles rendered and evicted in the counted frames.
+    const RuntimeTextureHandle texture = renderer.add_runtime_texture(
+        {.width = 2048, .height = 2048, .tile_size = 64, .wrap = true, .slots = 64, .tiles_per_frame = 8, .producer = &producer, .debug_name = "test: moving"});
+    Scene& scene = renderer.scene();
+    const std::vector<MeshVertex> vertices{MeshVertex{.position = {.x = -8, .y = -4}, .normal = {.z = 1}, .uv = {.x = 0, .y = 1}},
+                                           MeshVertex{.position = {.x = 8, .y = -4}, .normal = {.z = 1}, .uv = {.x = 1, .y = 1}},
+                                           MeshVertex{.position = {.x = 8, .y = 4}, .normal = {.z = 1}, .uv = {.x = 1, .y = 0}},
+                                           MeshVertex{.position = {.x = -8, .y = 4}, .normal = {.z = 1}, .uv = {.x = 0, .y = 0}}};
+    const std::vector<std::uint32_t> indices{0, 1, 2, 0, 2, 3};
+    const auto material_at = [&](std::uint32_t frame)
+    {
+        MaterialDescription material{.shading_model = ShadingModel::UNLIT};
+        material.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = renderer.runtime_material_texture(
+            texture, {.offset = {.x = 0.004F * static_cast<float>(frame), .y = 0.002F * static_cast<float>(frame)}, .scale = {.x = 0.15F, .y = 0.15F}});
+        return material;
+    };
+    const MaterialHandle material = scene.add_material(material_at(0));
+    scene.add_instance({.mesh = scene.add_mesh({.vertices = vertices, .indices = indices, .debug_name = "quad"}), .material = material});
+    const ViewHandle view = renderer.add_view(
+        {.camera = {.projection = camera::OrthographicProjection{.left = -8.0F, .right = 8.0F, .bottom = -4.5F, .top = 4.5F, .near_plane = 0.1F, .far_plane = 100.0F},
+                    .position = {.z = 10.0F}},
+         .extent = EXTENT,
+         .culling = CullingMode::FRUSTUM});
+    ViewReader reader{*m_device, EXTENT, 256};
+    const std::array reads{std::pair{view, &reader}};
+    FrameRunner runner{*m_device, EXTENT};
+    std::uint64_t counted = 0;
+    std::uint64_t produced_counted = 0;
+    std::uint64_t evicted_counted = 0;
+    constexpr std::uint32_t WARM_UP = 3 * WARM_UP_FRAMES;
+    for (std::uint32_t index = 0; index < WARM_UP + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= WARM_UP;
+        const RuntimeTextureStatistics before = renderer.runtime_texture_statistics(texture);
+        g_allocations.store(0);
+        g_counting.store(counting);
+        scene.update_material(material, material_at(index));
+        const std::uint64_t frame = runner.run(renderer, reads, false);
+        g_counting.store(false);
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - WARM_UP << ") allocated " << g_allocations.load() << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+        const RuntimeTextureStatistics after = renderer.runtime_texture_statistics(texture);
+        produced_counted += counting ? after.total_produced - before.total_produced : 0;
+        evicted_counted += counting ? after.total_evicted - before.total_evicted : 0;
+    }
+    runner.graph().wait_idle();
+    std::println("counted frames: {} tiles rendered, {} evicted", produced_counted, evicted_counted);
+    EXPECT_EQ(counted, 0U);
+    EXPECT_GT(produced_counted, COUNTED_FRAMES / 4) << "the counted frames rendered tiles";
+    EXPECT_GT(evicted_counted, 0U) << "the counted frames evicted tiles";
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, RendererAllocationTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

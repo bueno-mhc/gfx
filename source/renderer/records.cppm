@@ -134,7 +134,8 @@ struct GpuMaterial
     float occlusion_strength = 1.0F;                          ///< Blends the occlusion map in.
     std::array<float, 3> dielectric_f0{0.04F, 0.04F, 0.04F};  ///< Reflectance at normal incidence of the non-metallic part.
     float dielectric_f90 = 1.0F;                              ///< Reflectance at grazing incidence of the non-metallic part.
-    std::uint32_t flags = 0;                                  ///< ShadingModel (bits 0–7), AlphaMode (8–15), double-sided (bit 16).
+    std::uint32_t flags = 0;                                  ///< ShadingModel (bits 0–7), AlphaMode (8–15), double-sided (bit 16),
+                                                              ///< the slots read at the world's x and z (bits 17–21, by TextureSlot).
     float ior = 1.5F;                                         ///< Index of refraction (dielectric_f0 is derived from it).
     float specular_factor = 1.0F;                             ///< KHR_materials_specular's factor (dielectric_f90).
     std::uint32_t reserved0 = 0;                              ///< Unused (0).
@@ -186,7 +187,8 @@ struct GpuView
     std::uint32_t reflection_probes = 0;              ///< Reflection probe slots the shading considers (0: none, capture views).
     std::uint32_t virtual_texture_table = NO_TEXTURE; ///< Storage index of the virtual textures' page table (NO_TEXTURE: none).
     std::uint32_t virtual_texture_sets = NO_TEXTURE;  ///< Storage index of the virtual textures' UDIM set table (NO_TEXTURE: none).
-    std::array<std::uint32_t, 22> reserved{};         ///< Unused (0).
+    std::uint32_t runtime_virtual_texture_table = NO_TEXTURE; ///< Storage index of the runtime virtual textures' page table (NO_TEXTURE: none).
+    std::array<std::uint32_t, 21> reserved{};         ///< Unused (0).
 };
 
 /// @brief A light's record (RENDERER_LIGHT_WORDS words), relative to the frame's origin, in the light kind's physical unit.
@@ -395,6 +397,7 @@ inline constexpr std::array MATERIAL_FIELDS{
     GpuRecordField{.name = "shading_model", .offset = 64, .shift = 0, .bits = 8, .description = "ShadingModel"},
     GpuRecordField{.name = "alpha_mode", .offset = 64, .shift = 8, .bits = 8, .description = "AlphaMode"},
     GpuRecordField{.name = "double_sided", .offset = 64, .shift = 16, .bits = 1, .description = "drawn from both sides"},
+    GpuRecordField{.name = "world_mapped", .offset = 64, .shift = 17, .bits = 5, .description = "the slots read at the world's x and z, by TextureSlot"},
     GpuRecordField{.name = "ior", .type = GpuFieldType::FLOAT, .offset = 68, .description = "index of refraction"},
     GpuRecordField{.name = "specular_factor", .type = GpuFieldType::FLOAT, .offset = 72, .description = "KHR_materials_specular factor"},
 };
@@ -455,6 +458,8 @@ inline constexpr std::array VIEW_FIELDS{
     GpuRecordField{.name = "reflection_probes", .offset = 412, .description = "reflection probe slots in use"},
     GpuRecordField{.name = "virtual_texture_table", .offset = 416, .description = "storage index of the virtual textures' page table (NO_TEXTURE: none)"},
     GpuRecordField{.name = "virtual_texture_sets", .offset = 420, .description = "storage index of the virtual textures' UDIM set table (NO_TEXTURE: none)"},
+    GpuRecordField{.name = "runtime_virtual_texture_table", .offset = 424,
+                   .description = "storage index of the runtime virtual textures' page table (NO_TEXTURE: none)"},
 };
 
 inline constexpr std::array ATMOSPHERE_FIELDS{
@@ -647,7 +652,8 @@ static_assert(mirrors(MATERIAL, std::array{MemberOffset{"base_color", offsetof(G
                                            MemberOffset{"dielectric_f0", offsetof(GpuMaterial, dielectric_f0)},
                                            MemberOffset{"dielectric_f90", offsetof(GpuMaterial, dielectric_f90)},
                                            MemberOffset{"shading_model", offsetof(GpuMaterial, flags)}, MemberOffset{"alpha_mode", offsetof(GpuMaterial, flags) + 1},
-                                           MemberOffset{"double_sided", offsetof(GpuMaterial, flags) + 2}, MemberOffset{"ior", offsetof(GpuMaterial, ior)},
+                                           MemberOffset{"double_sided", offsetof(GpuMaterial, flags) + 2},
+                                           MemberOffset{"world_mapped", offsetof(GpuMaterial, flags) + 2}, MemberOffset{"ior", offsetof(GpuMaterial, ior)},
                                            MemberOffset{"specular_factor", offsetof(GpuMaterial, specular_factor)}}));
 static_assert(mirrors(INSTANCE, std::array{MemberOffset{"model_0", offsetof(GpuInstance, model)}, MemberOffset{"model_1", offsetof(GpuInstance, model) + 16},
                                            MemberOffset{"model_2", offsetof(GpuInstance, model) + 32},
@@ -684,7 +690,8 @@ static_assert(mirrors(VIEW, std::array{MemberOffset{"view_projection_0", offseto
                                        MemberOffset{"tile_rows", offsetof(GpuView, tile_rows)}, MemberOffset{"planet_camera", offsetof(GpuView, planet_camera)},
                                        MemberOffset{"reflection_probes", offsetof(GpuView, reflection_probes)},
                                        MemberOffset{"virtual_texture_table", offsetof(GpuView, virtual_texture_table)},
-                                       MemberOffset{"virtual_texture_sets", offsetof(GpuView, virtual_texture_sets)}}));
+                                       MemberOffset{"virtual_texture_sets", offsetof(GpuView, virtual_texture_sets)},
+                                       MemberOffset{"runtime_virtual_texture_table", offsetof(GpuView, runtime_virtual_texture_table)}}));
 static_assert(mirrors(ATMOSPHERE, std::array{MemberOffset{"bottom_radius", offsetof(GpuAtmosphere, bottom_radius)},
                                              MemberOffset{"top_radius", offsetof(GpuAtmosphere, top_radius)},
                                              MemberOffset{"rayleigh_scale_height", offsetof(GpuAtmosphere, rayleigh_scale_height)},

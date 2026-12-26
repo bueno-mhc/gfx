@@ -55,6 +55,7 @@ target_sources(gfx_renderer
             atmosphere.cppm
             environment.cppm
             shadowing.cppm
+            runtime_textures.cppm
             scene.cppm
             views.cppm
             renderer.cppm
@@ -64,6 +65,7 @@ target_sources(gfx_renderer
         ies.cpp
         scene.cpp
         shadowing.cpp
+        runtime_textures.cpp
         views.cpp)
 
 target_compile_features(gfx_renderer PUBLIC cxx_std_23)

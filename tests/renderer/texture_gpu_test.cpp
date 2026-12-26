@@ -250,7 +250,7 @@ sample(const CookedTexture& texture,
     const Double2 major = length_x >= length_y ? uv_dx : uv_dy;
     const double major_length = std::sqrt(std::max(length_x, length_y));
     const double minor_length = std::sqrt(std::min(length_x, length_y));
-    const double samples = std::clamp(std::ceil(major_length / std::max(minor_length, 1.0e-10)), 1.0, double{RENDERER_MAXIMUM_ANISOTROPY});
+    const double samples = std::clamp(std::ceil(major_length / std::max(minor_length, 1.0e-10) - RENDERER_ANISOTROPY_TOLERANCE_256THS / 256.0), 1.0, double{RENDERER_MAXIMUM_ANISOTROPY});
     const double lod = std::log2(std::max(major_length / samples, 1.0e-10)) + bias;
     if (taken != nullptr)
     {
@@ -308,7 +308,7 @@ struct CpuUdimSet
         const Double2 major = length_x >= length_y ? uv_dx : uv_dy;
         const double major_length = std::sqrt(std::max(length_x, length_y));
         const double minor_length = std::sqrt(std::min(length_x, length_y));
-        const double samples = std::clamp(std::ceil(major_length / std::max(minor_length, 1.0e-10)), 1.0, double{RENDERER_MAXIMUM_ANISOTROPY});
+        const double samples = std::clamp(std::ceil(major_length / std::max(minor_length, 1.0e-10) - RENDERER_ANISOTROPY_TOLERANCE_256THS / 256.0), 1.0, double{RENDERER_MAXIMUM_ANISOTROPY});
         const double lod = std::log2(std::max(major_length / samples, 1.0e-10));
         if (taken != nullptr)
         {

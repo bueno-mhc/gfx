@@ -25,7 +25,8 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
         set(_gfx_target gfx_renderer_${_gfx_renderer_test}_tests)
         if(_gfx_renderer_test STREQUAL "gpu")
             gfx_add_test(${_gfx_target}
-                SOURCES gpu_test.cpp lighting_gpu_test.cpp sky_gpu_test.cpp shadow_gpu_test.cpp ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cpp
+                SOURCES gpu_test.cpp lighting_gpu_test.cpp sky_gpu_test.cpp shadow_gpu_test.cpp runtime_texture_gpu_test.cpp
+                        ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cpp
                 MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/examples/render_graph/common
                 MODULES ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cppm
                 LIBRARIES gfx::renderer gfx::gfx gfx::platform
@@ -39,6 +40,11 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
         endif()
         target_compile_definitions(${_gfx_target} PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
         target_include_directories(${_gfx_target} PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+        # The runtime virtual texture tests' tile producer (runtime_test_support.hpp).
+        gfx_add_shaders(${_gfx_target}
+            MODULE gfx.tests.renderer_shaders
+            NAMESPACE gfx::tests::renderer_shaders
+            SHADERS shaders/runtime_tiles.comp)
     endforeach()
 
     # Virtualized geometry (render-design.md R8): toruses cooked by gfx::asset_import, streamed by a GeometryPageProvider and drawn

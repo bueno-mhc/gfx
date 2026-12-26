@@ -40,6 +40,7 @@ import gfx.renderer.enums;
 import gfx.renderer.handles;
 export import gfx.renderer.records;
 import :scene;
+import :runtime_textures;
 
 export namespace gfx::renderer
 {
@@ -209,6 +210,10 @@ struct RendererDescription
                                                                      ///< wide_software_rasterization); 0: never.
     bool wide_software_rasterization = true;                         ///< The software rasterizer uses 64-bit atomics when the device
                                                                      ///< enabled them (one pass; else two with 32-bit atomics).
+    std::uint32_t maximum_runtime_textures = DEFAULT_MAXIMUM_RUNTIME_TEXTURES; ///< Runtime virtual textures at once (below
+                                                                     ///< RENDERER_MAXIMUM_VIRTUAL_TEXTURES; 0: none).
+    std::uint32_t runtime_texture_entries = DEFAULT_RUNTIME_TEXTURE_ENTRIES; ///< Entries of their page table (a tile of a level each).
+    std::uint32_t runtime_feedback_capacity = DEFAULT_RUNTIME_FEEDBACK_CAPACITY; ///< Feedback entries of theirs a frame holds.
     std::string_view debug_name = "renderer";                        ///< Prefix of its objects' names.
 };
 
@@ -293,6 +298,31 @@ public:
     /// @brief The source streaming the virtual textures materials name (nullptr: virtual textures sample as 0). It must outlive the
     ///        renderer or be replaced first.
     void set_virtual_texture_source(VirtualTextureSource* source) noexcept;
+
+    /// @brief Adds a runtime virtual texture (gfx.renderer:runtime_textures): its tiles are rendered by its producer when views
+    ///        sample them, during the frames' declare(). Refused, every problem at once, past the description's limits or
+    ///        RendererDescription::maximum_runtime_textures / runtime_texture_entries.
+    auto add_runtime_texture(const RuntimeTextureDescription& description) -> RuntimeTextureHandle;
+
+    /// @brief Removes a runtime virtual texture (its pool goes once the GPU is done with it; materials naming it read 0).
+    void remove_runtime_texture(RuntimeTextureHandle texture);
+
+    /// @brief Renders again, in the next frames, the resident tiles reading the region from @p minimum to @p maximum (texture
+    ///        coordinates; a repeating texture's region may cross its edges) whose content changed; the others keep their texels.
+    void invalidate_runtime_texture(RuntimeTextureHandle texture,
+                                    Vector2 minimum,
+                                    Vector2 maximum);
+
+    /// @brief What a runtime virtual texture holds and did.
+    [[nodiscard]] auto runtime_texture_statistics(RuntimeTextureHandle texture) const -> RuntimeTextureStatistics;
+
+    /// @brief A material slot reading @p texture at @p coordinates transformed by @p transform (the runtime textures' sampler).
+    [[nodiscard]] auto runtime_material_texture(RuntimeTextureHandle texture,
+                                                const TextureTransform& transform = {},
+                                                TextureCoordinates coordinates = TextureCoordinates::MESH) const -> MaterialTexture;
+
+    /// @brief The runtime virtual textures' page table as the next frame's copy holds it (empty before the first texture).
+    [[nodiscard]] auto runtime_texture_page_table() const noexcept -> std::span<const std::uint32_t>;
 
     /// @brief Declares the frame on @p graph (between its begin_frame and execute): the scene's uploads, then every view's passes.
     ///        The scene must not change between this call and the graph's execution.
