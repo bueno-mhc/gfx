@@ -311,9 +311,9 @@ TEST(SceneTest, FreedGeometryIsReused)
 TEST(RendererDeviceTest, DevicesLackingWhatTheRendererNeedsAreRefused)
 {
     // Every feature the renderer needs but one: the error names that one.
-    const std::array needed{DeviceFeature::DEPTH_CLAMP, DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_COUNT,
-                            DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, DeviceFeature::GEOMETRY_SHADER};
-    for (const DeviceFeature missing : {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::DEPTH_CLAMP})
+    const std::array needed{DeviceFeature::DEPTH_CLAMP, DeviceFeature::SHADER_CLIP_DISTANCE, DeviceFeature::MULTI_DRAW_INDIRECT,
+                            DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, DeviceFeature::GEOMETRY_SHADER};
+    for (const DeviceFeature missing : {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::DEPTH_CLAMP, DeviceFeature::SHADER_CLIP_DISTANCE})
     {
         std::vector<DeviceFeature> features{CORE_FEATURES.begin(), CORE_FEATURES.end()};
         std::ranges::copy_if(needed, std::back_inserter(features), [missing](DeviceFeature feature) { return feature != missing; });

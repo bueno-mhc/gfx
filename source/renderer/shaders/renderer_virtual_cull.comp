@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Virtual shadow maps: which instances draw into which pages. One invocation per (level, instance slot): a live instance casting
+// shadows covers, on the level's window, the pages under its bounding sphere's disk (a texel wider); those rectangle's pages narrowed
+// to the blocks that draw anything this frame (the render mask) give one draw of the instance over the rectangle — an instance per
+// page, its first instance (draw index << 14) naming the draw's description (instance slot, level, first page, pages across).
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/virtual_shadows.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint instances;
+    uint meshes;
+    uint materials;
+    uint state;        // the render masks; the lists' counts and the draws' counters
+    uint draws;        // RENDERER_DRAW_LISTS lists of RENDERER_VIRTUAL_LIST_DRAWS indexed indirect draws
+    uint descriptions; // RENDERER_VIRTUAL_DRAW_INFO_WORDS words per draw
+    uint shadow_word;
+    uint instance_slots;
+} push;
+
+#define STATE(word) GFX_RENDERER_WORD(push.state, word)
+
+bool block_drawn(uint level, ivec2 block)
+{
+    return load_word(push.state, RENDERER_VIRTUAL_STATE_MASKS + level * RENDERER_VIRTUAL_LEVEL_BLOCKS * RENDERER_VIRTUAL_LEVEL_BLOCKS +
+                                     uint(block.y) * RENDERER_VIRTUAL_LEVEL_BLOCKS + uint(block.x)) != 0u;
+}
+
+void main()
+{
+    const GfxRendererVirtualShadow shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    const uint level_index = gl_GlobalInvocationID.x / push.instance_slots;
+    const uint instance = gl_GlobalInvocationID.x % push.instance_slots;
+    if (level_index >= shadow.levels)
+    {
+        return;
+    }
+    const GfxRendererInstance record = load_instance(push.instances, instance);
+    if ((record.flags & GPU_INSTANCE_LIVE) == 0u || ((record.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_CASTS_NO_SHADOW) != 0u)
+    {
+        return;
+    }
+    const GfxRendererMesh mesh = load_mesh(push.meshes, record.mesh);
+    if (mesh.index_count == 0u)
+    {
+        return; // geometry not uploaded whole yet
+    }
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const vec3 center = apply_model(instance_model(record), mesh.center);
+    const vec2 texel = virtual_texel(shadow, level, center);
+    const float reach = mesh.radius * record.maximum_scale * level.inverse_texel_size + 1.0;
+    if (texel.x + reach < 0.0 || texel.y + reach < 0.0 || texel.x - reach >= float(VIRTUAL_LEVEL_TEXELS) || texel.y - reach >= float(VIRTUAL_LEVEL_TEXELS))
+    {
+        return;
+    }
+    const float pages = float(RENDERER_VIRTUAL_PAGE_TEXELS);
+    const ivec2 last = ivec2(int(RENDERER_VIRTUAL_LEVEL_PAGES) - 1);
+    ivec2 low = clamp(ivec2(floor((texel - reach) / pages)), ivec2(0), last);
+    ivec2 high = clamp(ivec2(floor((texel + reach) / pages)), ivec2(0), last);
+
+    // The rectangle narrowed to the blocks drawing anything this frame (none: no draw).
+    const ivec2 first_block = low / int(RENDERER_VIRTUAL_BLOCK_PAGES);
+    const ivec2 last_block = high / int(RENDERER_VIRTUAL_BLOCK_PAGES);
+    ivec2 drawn_low = ivec2(int(RENDERER_VIRTUAL_LEVEL_BLOCKS));
+    ivec2 drawn_high = ivec2(-1);
+    for (int y = first_block.y; y <= last_block.y; ++y)
+    {
+        for (int x = first_block.x; x <= last_block.x; ++x)
+        {
+            if (block_drawn(level_index, ivec2(x, y)))
+            {
+                drawn_low = min(drawn_low, ivec2(x, y));
+                drawn_high = max(drawn_high, ivec2(x, y));
+            }
+        }
+    }
+    if (drawn_high.x < 0)
+    {
+        return;
+    }
+    low = max(low, drawn_low * int(RENDERER_VIRTUAL_BLOCK_PAGES));
+    high = min(high, drawn_high * int(RENDERER_VIRTUAL_BLOCK_PAGES) + int(RENDERER_VIRTUAL_BLOCK_PAGES) - 1);
+    const ivec2 extent = high - low + 1;
+
+    const GfxRendererMaterial material = load_material(push.materials, record.material);
+    const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
+    const uint index = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_LIST_COUNTS + list), 1u);
+    if (index >= RENDERER_VIRTUAL_LIST_DRAWS)
+    {
+        atomicAdd(STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_OVERFLOWED_DRAWS), 1u);
+        return;
+    }
+    atomicAdd(STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_DRAWS), 1u);
+    const uint draw = list * RENDERER_VIRTUAL_LIST_DRAWS + index;
+    const uint word = draw * RENDERER_DRAW_WORDS;
+    GFX_RENDERER_WORD(push.draws, word) = mesh.index_count;
+    GFX_RENDERER_WORD(push.draws, word + 1u) = uint(extent.x * extent.y);
+    GFX_RENDERER_WORD(push.draws, word + 2u) = mesh.first_index;
+    GFX_RENDERER_WORD(push.draws, word + 3u) = mesh.first_vertex;
+    GFX_RENDERER_WORD(push.draws, word + 4u) = draw << 14u;
+    const uint description = draw * RENDERER_VIRTUAL_DRAW_INFO_WORDS;
+    GFX_RENDERER_WORD(push.descriptions, description) = instance;
+    GFX_RENDERER_WORD(push.descriptions, description + 1u) = level_index;
+    GFX_RENDERER_WORD(push.descriptions, description + 2u) = uint(low.x);
+    GFX_RENDERER_WORD(push.descriptions, description + 3u) = uint(low.y);
+    GFX_RENDERER_WORD(push.descriptions, description + 4u) = uint(extent.x);
+}

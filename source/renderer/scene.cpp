@@ -226,6 +226,11 @@ struct Scene::State
         InstanceTransform current{};
         InstanceTransform last_frame{};
         InstanceFlag flags{InstanceFlag::NONE};
+        // What the last upload reported to the shadow maps (caster_changes): whether it cast shadows, and how.
+        bool reported_casting{false};
+        std::uint32_t reported_mesh{0};
+        std::uint32_t reported_material{0};
+        InstanceTransform reported{};
     };
 
     struct LightSlot
@@ -279,6 +284,8 @@ struct Scene::State
     std::vector<std::uint32_t> pending_profiles{}; // tables not uploaded yet
     std::vector<std::uint32_t> probe_captures{};   // probe slots waiting for their capture, oldest first (reserved: no allocation)
     std::vector<std::uint32_t> carried{};        // scratch: dirty entries kept for the next frame
+    std::vector<CasterChange> caster_changes{};  // the last upload's (reserved: RENDERER_VIRTUAL_INVALIDATIONS)
+    bool casters_everything{false};
     std::uint32_t live_meshes{0};
     std::uint32_t live_materials{0};
     std::uint32_t live_instances{0};
@@ -313,6 +320,51 @@ struct Scene::State
         pending_profiles.reserve(scene.maximum_ies_profiles);
         probe_captures.reserve(scene.maximum_reflection_probes);
         carried.reserve(std::max({scene.maximum_meshes, scene.maximum_materials, scene.maximum_instances, scene.maximum_lights}));
+        caster_changes.reserve(RENDERER_VIRTUAL_INVALIDATIONS);
+    }
+
+    /// The bounding sphere of slot @p slot's mesh placed by @p transform.
+    [[nodiscard]] auto caster_sphere(std::uint32_t mesh,
+                                     const InstanceTransform& transform) const noexcept -> CasterChange
+    {
+        const GpuMesh& record = meshes[mesh].record;
+        const Vector3 scale = transform.scale;
+        const Vector3 center{.x = record.center[0] * scale.x, .y = record.center[1] * scale.y, .z = record.center[2] * scale.z};
+        return {.center = transform.translation + gfx::rotate(transform.rotation, center),
+                .radius = record.radius * std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)})};
+    }
+
+    /// Reports what instance @p slot's upload changed of the shadow casters (its spheres before and after).
+    void report_caster(std::uint32_t slot)
+    {
+        InstanceSlot& instance = instances[slot];
+        const bool casting = instance.live && !has_any(instance.flags, InstanceFlag::HIDDEN | InstanceFlag::CASTS_NO_SHADOW);
+        if (casting == instance.reported_casting &&
+            (!casting || (instance.reported == instance.current && instance.reported_mesh == instance.mesh && instance.reported_material == instance.material)))
+        {
+            return;
+        }
+        const auto push = [this](const CasterChange& change)
+        {
+            if (caster_changes.size() == caster_changes.capacity())
+            {
+                casters_everything = true;
+                return;
+            }
+            caster_changes.push_back(change);
+        };
+        if (instance.reported_casting)
+        {
+            push(caster_sphere(instance.reported_mesh, instance.reported));
+        }
+        if (casting)
+        {
+            push(caster_sphere(instance.mesh, instance.current));
+        }
+        instance.reported_casting = casting;
+        instance.reported_mesh = instance.mesh;
+        instance.reported_material = instance.material;
+        instance.reported = instance.current;
     }
 
     // ------------------------------------------------------------------------------------------------- handles
@@ -1049,6 +1101,24 @@ checked_light(const LightDescription& description,
                                            "the {} texels across a cascade",
                                            shadow.filter_radius + shadow.depth_bias + shadow.normal_bias + 2.5F, shadow.resolution));
         }
+        if (shadow.method == ShadowMethod::VIRTUAL)
+        {
+            if (shadow.virtual_levels == 0 || shadow.virtual_levels > RENDERER_MAXIMUM_VIRTUAL_LEVELS)
+            {
+                problems.push_back(std::format("its virtual shadow map's {} levels are not 1 to {}", shadow.virtual_levels, RENDERER_MAXIMUM_VIRTUAL_LEVELS));
+            }
+            if (!(shadow.virtual_radius >= 0.25F && shadow.virtual_radius <= 4096.0F))
+            {
+                problems.emplace_back("its virtual shadow map's finest radius must be 0.25 to 4096 meters");
+            }
+            if (std::isfinite(shadow.depth_bias) && std::isfinite(shadow.normal_bias) &&
+                shadow.filter_radius + shadow.depth_bias + shadow.normal_bias + 2.5F > static_cast<float>(RENDERER_VIRTUAL_PAGE_TEXELS) / 4.0F)
+            {
+                problems.push_back(std::format("its shadows' filter radius and biases ({} texels with the rasterization's) exceed a quarter of a "
+                                               "virtual page ({} texels)",
+                                               shadow.filter_radius + shadow.depth_bias + shadow.normal_bias + 2.5F, RENDERER_VIRTUAL_PAGE_TEXELS / 4));
+            }
+        }
         if (!(std::isfinite(shadow.depth_bias) && shadow.depth_bias >= 0.0F) || !(std::isfinite(shadow.normal_bias) && shadow.normal_bias >= 0.0F) ||
             !(shadow.filter_radius >= 0.0F && shadow.filter_radius <= 8.0F) || !(shadow.cascade_blend >= 0.0F && shadow.cascade_blend <= 0.5F) ||
             !(std::isfinite(shadow.contact_length) && shadow.contact_length >= 0.0F))
@@ -1772,6 +1842,8 @@ Scene::write_records(std::span<std::byte> destination,
     const std::span<std::uint32_t> words{reinterpret_cast<std::uint32_t*>(destination.data()), destination.size() / 4};
     RecordUploads uploads{};
     std::uint32_t word = 0;
+    state.caster_changes.clear();
+    state.casters_everything = false;
 
     uploads.mesh_word = word;
     uploads.mesh_count = state.write_table<GpuMesh>(
@@ -1794,6 +1866,7 @@ Scene::write_records(std::span<std::byte> destination,
         words, word, state.dirty_instances, [&state, &origin](std::uint32_t slot) { return state.instance_record(slot, origin); },
         [&state](std::uint32_t slot)
         {
+            state.report_caster(slot);
             // An instance that moved is uploaded again next frame, with this frame's place as its last.
             State::InstanceSlot& instance = state.instances[slot];
             if (instance.live && !(instance.last_frame == instance.current))
@@ -1814,7 +1887,15 @@ Scene::write_records(std::span<std::byte> destination,
         });
     // Entries not written because the destination was full stay dirty (their flags too).
     uploads.bytes = std::uint64_t{word} * 4;
+    // A mesh's record (its geometry now drawn) or a material's (an alpha cutoff, a texture) changes shadows wherever it is used.
+    state.casters_everything = state.casters_everything || uploads.mesh_count != 0 || uploads.material_count != 0;
     return uploads;
+}
+
+auto
+Scene::caster_changes() const noexcept -> CasterChanges
+{
+    return {.spheres = m_state->caster_changes, .everything = m_state->casters_everything};
 }
 
 auto

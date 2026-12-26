@@ -14,10 +14,10 @@
 > temporary; never weaken a test; stop only for destructive/irreversible actions, money, non-permissive licenses or missing
 > toolchain/GPU. Resumable log: [docs/render-design.md](../docs/render-design.md) §E (one "as built" section per phase, R0–R14 in
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
-> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5 (48d76b3), R6. **User 2026-12-24: after R3, continue to the next phases without
+> `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5 (48d76b3), R6 (525bab6), R7 (R7a e46d59b, R7b). **User 2026-12-24: after R3, continue to the next phases without
 > stopping** (an earlier "wait at R4" was withdrawn). **User 2026-12-25**: after R5, pictures of every render pass and effect built so far,
-> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R7
-> (cascaded shadows, contact shadows, virtual shadow maps).
+> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R8
+> (virtualized geometry in the renderer).
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2729,6 +2729,34 @@ Original hard requirements (from the user's initial specification):
   level 0 copies the source, a probe's 6 faces share one sky view, AP columns marched once (0.96 → 0.07 ms Intel). Render graph benchmark:
   cold compilations on a graph with cached_plans 1 + a "switching" measurement. Shading with the sky +2.2 ms Intel (manual cube reads):
   hardware-filtered lookups left to R14.
+- **Renderer R7 as built (2026-12-25)** — docs/render-design.md §E "R7" (8 deviations), PERFORMANCE.md §15. Two commits: **R7a**
+  (e46d59b) cascades + contact shadows, **R7b** virtual shadow maps. `LightShadow` on a directional light (one shadowed light;
+  scene checks every problem): method CASCADES|VIRTUAL, cascades/resolution/distance/split_blend, depth/normal bias + filter radius in
+  texels, cascade_blend, contact shadows + length, virtual_levels/virtual_radius; `InstanceFlag::CASTS_NO_SHADOW`. **Cascades**
+  (`gfx.renderer:shadowing`, CPU): Zhang splits of the first view's frustum, smallest sphere per slice + filter margin, snapped to light
+  texels; internal view slots after user + capture views; R4 culling (GPU_VIEW_SHADOW) → 4 depth-only lists (masked alpha-test frag),
+  **depth clamp** (DeviceFeature::DEPTH_CLAMP now required) + slope bias; D32 array; shading 4×4 hardware comparisons, fade over
+  cascade_blend. **Contact shadows**: 16 steps in the view's depth, tolerance from the pixel's depth slope. **Virtual shadow maps**: clipmap
+  of 1–12 levels (default 8 from 4 m), 128² pages of 128² texels each (16384²), windows centered on the first view's camera snapped to
+  pages in integer world pages (any distance), **toroidal page table** (slot = world page mod 128; entry 4 words: physical | MAPPED |
+  RENDER | DIRTY | REQUESTED, held world page x/y, last needed frame); per-level depth range centered on the camera snapped to r, ±(4r +
+  64 m), recentred (that level reset) beyond 2r along the light; pool D32 4096² = 1024 pages; state buffer (counts, free stack, request
+  and render lists, counters, clear draw, 8×8-page block masks). Frame: all views' geometry halves first, then per-view **mark** pass
+  (level = first texel ≥ footprint, then first window holding the point with the filter's room; pages under the filter corners at
+  level and level+1), **pages** pass (begin, invalidate by `Scene::caster_changes()` spheres × levels, update: free stale (reset/scrolled
+  /retention 30 frames/dirty unneeded/pool short), redraw dirty needed, request unmapped; allocate from the free stack, overflow counted;
+  finish), **culling** per level × instance (rect of pages narrowed by block masks → one indirect draw, firstInstance = draw << 14),
+  one **raster** pass into the pool (clear quads at depth 0 then 4 lists; the vertex shader maps to the physical page and clips with 4
+  `gl_ClipDistance`s: new **DeviceFeature::SHADER_CLIP_DISTANCE**, automatic in Vulkan), counters → host per frame in flight
+  (`virtual_shadow_counters(frame)`); then all views' shading halves (taps read through the table, clamped half a texel inside the page,
+  unmapped → coarser level). Full reset: first frame, light/levels/radius change, mesh/material record uploads (`CasterChanges::everything`)
+  or > 1024 changes, a frame without the map. Debug views SHADOW_CASCADES (levels: cascade colors then golden-ratio hues), SHADOW_FACTOR,
+  SHADOW_PAGES (per virtual page; red = drawn). Found: the render graph refused an UNDEFINED pool kept (first frame clears); the analytic
+  judge missed points beside a sphere (start inside the grown sphere now a hit). Tests: shadow_test.cpp (CPU cascades), shadow_gpu_test.cpp
+  (cascades vs analytic occluders under 3 suns, contact shadows, virtual: same judge with the CPU's level = the shown level, pages drawn
+  once and only under what moved (CPU lower/upper bounds of invalidated pages), a whole-window camera move (wraparound), levels whose
+  depth range moved, window edges with a 0.77° view; measurements), allocation tests with cascades and with VSM. Mutations: scratchpad
+  r7_mutate.py (12) + r7b_mutate.py (14), all caught.
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
@@ -3378,11 +3406,11 @@ query batches, the include for applications' shaders) committed**; **W7 (gfx_wat
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
 merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed**; R7–R14 to do (user 2026-12-24: continue without stopping) |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed (525bab6)**; **R7 (cascaded shadow maps + contact shadows (R7a, e46d59b); virtual shadow maps: clipmap of pages cached across frames, invalidated by moved instances (R7b)) committed**; R8–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
-Test count at last report: render worktree after R6 (2026-12-25): 2516 (+ 34); Debug and Release 2514/2516 (the render graph
+Test count at last report: render worktree after R7 (2026-12-25): 2538 (+ 22); Debug 2538/2538, Release 2537/2538 (the Intel water fence timeout under load; passes alone). Before: render worktree after R6 (2026-12-25): 2516 (+ 34); Debug and Release 2514/2516 (the render graph
 benchmark, fixed; the Intel water fence timeout under load, passes alone). After R5: 2482 (+ 34); Debug 2480/2482 (the file-read lint, fixed: renderer/tools/ allowed;
 the Intel water fence timeout), Release 2481/2482 (the fence timeout); both pass alone. After R4: 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
 timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures

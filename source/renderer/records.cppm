@@ -258,11 +258,45 @@ struct GpuShadowCascade
     std::array<std::uint32_t, 10> reserved{}; ///< Unused (0).
 };
 
+/// @brief The virtual shadow map's record (RENDERER_VIRTUAL_SHADOW_WORDS words): the light's basis and what this frame changes.
+///
+/// A point p (relative to the frame's origin) is at (p · right, p · down) on the light's plane and p · toward along the light
+/// (GpuShadow::light_direction); each level is a window of RENDERER_VIRTUAL_LEVEL_PAGES² pages around the first view's camera.
+struct GpuVirtualShadow
+{
+    std::array<float, 3> right{};             ///< The light plane's first axis (virtual texel x grows along it).
+    std::uint32_t levels = 0;                 ///< Levels in use.
+    std::array<float, 3> down{};              ///< The light plane's second axis (virtual texel y grows along it).
+    float first_radius = 0.0F;                ///< Half extent of the finest level (meters); level l's is 2^l × it.
+    std::uint32_t frame = 0;                  ///< This frame's number (pages remember the last frame a view needed them).
+    std::uint32_t invalidations = 0;          ///< Bounding spheres of changed instances this frame (after the level records).
+    std::uint32_t flags = 0;                  ///< GPU_VIRTUAL_RESET.
+    std::uint32_t retain_frames = 0;          ///< Frames an unneeded page keeps its physical page.
+    std::array<std::uint32_t, 4> reserved{};  ///< Unused (0).
+};
+
+/// @brief A virtual shadow map level's record (RENDERER_VIRTUAL_LEVEL_WORDS words), relative to the frame's origin.
+struct GpuVirtualShadowLevel
+{
+    std::array<float, 2> origin{};            ///< The window's first corner on the light's plane (right, down; meters from the frame's origin).
+    float depth_center = 0.0F;                ///< The depth range's center along the light (meters from the frame's origin).
+    float depth_scale = 0.0F;                 ///< Depth per meter toward the light (0.5 at the center: 1 / (2 × the half range)).
+    float texel_size = 0.0F;                  ///< Meters per virtual texel.
+    float inverse_texel_size = 0.0F;          ///< Virtual texels per meter.
+    std::int32_t first_page_x = 0;            ///< The window's first page in the light plane's page grid (x); slots wrap around.
+    std::int32_t first_page_y = 0;            ///< The window's first page (y).
+    std::uint32_t flags = 0;                  ///< GPU_VIRTUAL_LEVEL_RESET.
+    float radius = 0.0F;                      ///< Half extent of the window (meters).
+    std::array<std::uint32_t, 6> reserved{};  ///< Unused (0).
+};
+
 static_assert(sizeof(GpuVertex) == RENDERER_VERTEX_WORDS * 4);
 static_assert(sizeof(GpuAtmosphere) == RENDERER_ATMOSPHERE_WORDS * 4);
 static_assert(sizeof(GpuReflectionProbe) == RENDERER_REFLECTION_PROBE_WORDS * 4);
 static_assert(sizeof(GpuShadow) == RENDERER_SHADOW_WORDS * 4);
 static_assert(sizeof(GpuShadowCascade) == RENDERER_SHADOW_CASCADE_WORDS * 4);
+static_assert(sizeof(GpuVirtualShadow) == RENDERER_VIRTUAL_SHADOW_WORDS * 4);
+static_assert(sizeof(GpuVirtualShadowLevel) == RENDERER_VIRTUAL_LEVEL_WORDS * 4);
 static_assert(sizeof(GpuMesh) == RENDERER_MESH_WORDS * 4);
 static_assert(sizeof(GpuTextureSlot) == RENDERER_TEXTURE_SLOT_WORDS * 4);
 static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
@@ -465,13 +499,43 @@ inline constexpr std::array SHADOW_CASCADE_FIELDS{
     GpuRecordField{.name = "depth_scale", .type = GpuFieldType::FLOAT, .offset = 84, .description = "clip depth per meter toward the light"},
 };
 
+inline constexpr std::array VIRTUAL_SHADOW_FIELDS{
+    GpuRecordField{.name = "right", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "the light plane's first axis"},
+    GpuRecordField{.name = "levels", .offset = 12, .description = "levels in use"},
+    GpuRecordField{.name = "down", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "the light plane's second axis"},
+    GpuRecordField{.name = "first_radius", .type = GpuFieldType::FLOAT, .offset = 28, .description = "half extent of the finest level (m)"},
+    GpuRecordField{.name = "frame", .offset = 32, .description = "this frame's number"},
+    GpuRecordField{.name = "invalidations", .offset = 36, .description = "changed instances' spheres this frame"},
+    GpuRecordField{.name = "flags", .offset = 40, .description = "GPU_VIRTUAL_RESET"},
+    GpuRecordField{.name = "retain_frames", .offset = 44, .description = "frames an unneeded page keeps its physical page"},
+};
+
+inline constexpr std::array VIRTUAL_SHADOW_LEVEL_FIELDS{
+    GpuRecordField{.name = "origin", .type = GpuFieldType::FLOAT_2, .offset = 0, .description = "window's first corner (right, down)"},
+    GpuRecordField{.name = "depth_center", .type = GpuFieldType::FLOAT, .offset = 8, .description = "depth range's center along the light"},
+    GpuRecordField{.name = "depth_scale", .type = GpuFieldType::FLOAT, .offset = 12, .description = "depth per meter toward the light"},
+    GpuRecordField{.name = "texel_size", .type = GpuFieldType::FLOAT, .offset = 16, .description = "meters per virtual texel"},
+    GpuRecordField{.name = "inverse_texel_size", .type = GpuFieldType::FLOAT, .offset = 20, .description = "virtual texels per meter"},
+    GpuRecordField{.name = "first_page_x", .offset = 24, .description = "window's first page (x, two's complement)"},
+    GpuRecordField{.name = "first_page_y", .offset = 28, .description = "window's first page (y, two's complement)"},
+    GpuRecordField{.name = "flags", .offset = 32, .description = "GPU_VIRTUAL_LEVEL_RESET"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 36, .description = "half extent of the window (m)"},
+};
+
+inline constexpr GpuRecordLayout VIRTUAL_SHADOW{.name = "renderer_virtual_shadow", .bytes = sizeof(GpuVirtualShadow), .fields = VIRTUAL_SHADOW_FIELDS,
+                                                .description = "The virtual shadow map's record (after the cascades')"};
+inline constexpr GpuRecordLayout VIRTUAL_SHADOW_LEVEL{.name = "renderer_virtual_shadow_level", .bytes = sizeof(GpuVirtualShadowLevel),
+                                                      .fields = VIRTUAL_SHADOW_LEVEL_FIELDS,
+                                                      .description = "A virtual shadow map level's record (after the virtual shadow map's)"};
+
 inline constexpr GpuRecordLayout SHADOW{.name = "renderer_shadow", .bytes = sizeof(GpuShadow), .fields = SHADOW_FIELDS,
                                         .description = "The shadows' record (after the reflection probes')"};
 inline constexpr GpuRecordLayout SHADOW_CASCADE{.name = "renderer_shadow_cascade", .bytes = sizeof(GpuShadowCascade), .fields = SHADOW_CASCADE_FIELDS,
                                                 .description = "A shadow cascade's record (after the shadows' record)"};
 
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE};
+inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE,
+                                VIRTUAL_SHADOW, VIRTUAL_SHADOW_LEVEL};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
 struct MemberOffset
@@ -598,6 +662,22 @@ static_assert(mirrors(SHADOW_CASCADE, std::array{MemberOffset{"view_projection_0
                                                  MemberOffset{"radius", offsetof(GpuShadowCascade, radius)},
                                                  MemberOffset{"texel_size", offsetof(GpuShadowCascade, texel_size)},
                                                  MemberOffset{"depth_scale", offsetof(GpuShadowCascade, depth_scale)}}));
+static_assert(mirrors(VIRTUAL_SHADOW, std::array{MemberOffset{"right", offsetof(GpuVirtualShadow, right)}, MemberOffset{"levels", offsetof(GpuVirtualShadow, levels)},
+                                                 MemberOffset{"down", offsetof(GpuVirtualShadow, down)},
+                                                 MemberOffset{"first_radius", offsetof(GpuVirtualShadow, first_radius)},
+                                                 MemberOffset{"frame", offsetof(GpuVirtualShadow, frame)},
+                                                 MemberOffset{"invalidations", offsetof(GpuVirtualShadow, invalidations)},
+                                                 MemberOffset{"flags", offsetof(GpuVirtualShadow, flags)},
+                                                 MemberOffset{"retain_frames", offsetof(GpuVirtualShadow, retain_frames)}}));
+static_assert(mirrors(VIRTUAL_SHADOW_LEVEL, std::array{MemberOffset{"origin", offsetof(GpuVirtualShadowLevel, origin)},
+                                                       MemberOffset{"depth_center", offsetof(GpuVirtualShadowLevel, depth_center)},
+                                                       MemberOffset{"depth_scale", offsetof(GpuVirtualShadowLevel, depth_scale)},
+                                                       MemberOffset{"texel_size", offsetof(GpuVirtualShadowLevel, texel_size)},
+                                                       MemberOffset{"inverse_texel_size", offsetof(GpuVirtualShadowLevel, inverse_texel_size)},
+                                                       MemberOffset{"first_page_x", offsetof(GpuVirtualShadowLevel, first_page_x)},
+                                                       MemberOffset{"first_page_y", offsetof(GpuVirtualShadowLevel, first_page_y)},
+                                                       MemberOffset{"flags", offsetof(GpuVirtualShadowLevel, flags)},
+                                                       MemberOffset{"radius", offsetof(GpuVirtualShadowLevel, radius)}}));
 static_assert(mirrors(LIGHT, std::array{MemberOffset{"position", offsetof(GpuLight, position)}, MemberOffset{"range", offsetof(GpuLight, range)},
                                         MemberOffset{"direction", offsetof(GpuLight, direction)}, MemberOffset{"kind", offsetof(GpuLight, kind)},
                                         MemberOffset{"intensity", offsetof(GpuLight, intensity)}, MemberOffset{"radius", offsetof(GpuLight, radius)},

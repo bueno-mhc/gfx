@@ -83,7 +83,7 @@ protected:
     [[nodiscard]] auto required_features() const -> std::vector<DeviceFeature> override
     {
         return {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE,
-                DeviceFeature::GEOMETRY_SHADER};
+                DeviceFeature::GEOMETRY_SHADER, DeviceFeature::DEPTH_CLAMP, DeviceFeature::SHADER_CLIP_DISTANCE};
     }
 };
 

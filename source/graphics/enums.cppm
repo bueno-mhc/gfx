@@ -118,6 +118,7 @@ enum class DeviceFeature : std::uint8_t
                                ///< so GPU timings align with the CPU's.
     DRAW_INDIRECT_FIRST_INSTANCE, ///< Indirect draws whose records name a first instance other than 0 (GPU-driven
                                   ///< rendering: the record's instance names the object drawn).
+    SHADER_CLIP_DISTANCE,      ///< Vertex shaders writing clip distances (primitives cut against planes of their own).
 };
 
 /// @brief Subgroup (wave) operations compute shaders may use (DeviceLimits::subgroup_operations). Bitmask.
@@ -1226,6 +1227,7 @@ struct EnumerationTraits<DeviceFeature>
         EnumeratorName{DeviceFeature::SHADER_MEMORY_MODEL, "SHADER_MEMORY_MODEL"},
         EnumeratorName{DeviceFeature::CALIBRATED_TIMESTAMPS, "CALIBRATED_TIMESTAMPS"},
         EnumeratorName{DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, "DRAW_INDIRECT_FIRST_INSTANCE"},
+        EnumeratorName{DeviceFeature::SHADER_CLIP_DISTANCE, "SHADER_CLIP_DISTANCE"},
     };
 };
 

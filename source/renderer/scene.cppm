@@ -89,14 +89,23 @@ struct MaterialDescription
     std::array<MaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{};  ///< By TextureSlot.
 };
 
-/// @brief A directional light's shadows (render-design.md R7): cascaded shadow maps covering the first view's frustum up to
-///        @p distance — each cascade a sphere around a slice of it, seen along the light, its texels fixed in the world so that
-///        edges do not crawl when the camera moves —, filtered over @p filter_radius texels, and contact shadows marched in each
-///        view's depth toward the light (the small gaps a shadow map's bias leaves under objects). One directional light of a
-///        scene casts shadows at a time.
+/// @brief A directional light's shadows (render-design.md R7), drawn by one of two methods:
+///
+/// - ShadowMethod::CASCADES: cascaded shadow maps covering the first view's frustum up to @p distance — each cascade a sphere around
+///   a slice of it, seen along the light, its texels fixed in the world so that edges do not crawl when the camera moves —, drawn
+///   again every frame.
+/// - ShadowMethod::VIRTUAL: a virtual shadow map — @p virtual_levels clipmap levels around the first view's camera, level l a window
+///   of 16384² virtual texels across 2^l × @p virtual_radius meters each way, in pages of 128² texels. Each view asks for the pages
+///   its pixels read (the level whose texels match the pixel's footprint); a page is drawn once into a physical page of a shared pool
+///   and kept while nothing moves over it: an instance that moves, appears or goes draws again only the pages under its old and
+///   new places.
+///
+/// Either way the map is filtered over @p filter_radius texels, and contact shadows are marched in each view's depth toward the
+/// light (the small gaps a shadow map's bias leaves under objects). One directional light of a scene casts shadows at a time.
 struct LightShadow
 {
     bool enabled = false;                                 ///< Whether the light casts shadows (directional lights only).
+    ShadowMethod method = ShadowMethod::CASCADES;         ///< Cascaded or virtual shadow maps.
     std::uint32_t cascades = DEFAULT_SHADOW_CASCADES;     ///< Cascades (1 to RENDERER_MAXIMUM_CASCADES).
     std::uint32_t resolution = DEFAULT_SHADOW_RESOLUTION; ///< Texels across each cascade (64 to 8192).
     float distance = DEFAULT_SHADOW_DISTANCE;             ///< Meters of view depth the cascades cover (beyond: lit).
@@ -107,6 +116,8 @@ struct LightShadow
     float cascade_blend = 0.1F;                           ///< Share of a cascade's radius over which it fades into the next (0 to 0.5).
     bool contact_shadows = true;                          ///< Also march each pixel's ray toward the light through the view's depth.
     float contact_length = 0.25F;                         ///< Length of that ray (meters).
+    std::uint32_t virtual_levels = DEFAULT_VIRTUAL_SHADOW_LEVELS; ///< Virtual shadow maps: levels (1 to RENDERER_MAXIMUM_VIRTUAL_LEVELS).
+    float virtual_radius = DEFAULT_VIRTUAL_SHADOW_RADIUS; ///< Virtual shadow maps: half extent of the finest level (0.25 to 4096 m).
 
     /// @brief Equal members.
     [[nodiscard]] constexpr auto operator==(const LightShadow&) const noexcept -> bool = default;
@@ -190,6 +201,22 @@ struct GeometryCopy
     std::uint64_t staging_offset = 0;   ///< First byte in the staging buffer.
     std::uint64_t destination_offset = 0; ///< First byte in the destination buffer.
     std::uint64_t size = 0;             ///< Bytes.
+};
+
+/// @brief An instance's bounding sphere before or after a change of what casts shadows (it moved, appeared, went, changed its
+///        material or flags).
+struct CasterChange
+{
+    WorldPoint center{}; ///< The sphere's center.
+    float radius = 0.0F; ///< Its radius.
+};
+
+/// @brief The shadow casters the last record upload changed: the bounding spheres of each changed instance before and after its
+///        change (shadow maps kept across frames draw again what lies under them), or @p everything.
+struct CasterChanges
+{
+    std::span<const CasterChange> spheres{}; ///< Before and after, for each instance that changed (none twice for one change).
+    bool everything = false; ///< A mesh's or material's record was uploaded (what draws changed), or more changed than the list holds.
 };
 
 /// @brief Where a frame's record upload put each kind of record: tables of (slot, record words) entries.
@@ -430,6 +457,10 @@ public:
     ///        size; what does not fit stays for the next frame), instances and lights relative to @p origin. Allocates nothing.
     auto write_records(std::span<std::byte> destination,
                        const WorldPoint& origin) -> RecordUploads;
+
+    /// @brief What the last write_records() changed of the shadow casters (valid until the next one; at most
+    ///        RENDERER_VIRTUAL_INVALIDATIONS spheres, more report CasterChanges::everything).
+    [[nodiscard]] auto caster_changes() const noexcept -> CasterChanges;
 
     /// @brief The GPU record of @p instance relative to @p origin as this frame uploads it (tests compare culling with it).
     [[nodiscard]] auto instance_record(InstanceHandle instance,

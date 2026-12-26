@@ -14,7 +14,7 @@ to present frames.
 | platform | `import gfx.platform;` | windows, monitors, cursors, events, input devices, action mapping ([Platform library](#platform-library-windows-and-input)) |
 | bridge | `import gfx.platform.graphics;` | swapchains for platform windows ([Presenting](#presenting-to-a-window)) |
 | render graph | `import gfx.render_graph;` | a frame declared as passes and the resources they use; the graph orders them, places barriers, layouts and semaphores, aliases transient memory, spreads work over queues and records it in parallel ([Render graph](#render-graph)) |
-| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, a physical sky with aerial perspective and image-based lighting, reflection probes with parallax, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
+| renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, a physical sky with aerial perspective and image-based lighting, reflection probes with parallax, cascaded and virtual shadow maps with contact shadows, debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, rivers and lakes too ([Physics](#physics), [on the GPU](#physics-on-the-gpu), [water](#water-on-the-gpu)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
@@ -56,8 +56,8 @@ to present frames.
 > streams and reloads every library's content — cooked packs, virtual textures, virtualized geometry, worlds streamed by cells
 > ([examples](#examples)) — and no library opens content files itself any more
 > ([docs/asset-migration.md](docs/asset-migration.md)). The [render graph](#render-graph) is complete; the
-> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R6 of R14 —
-> the GPU scene, culling, the visibility buffer, materials and lights, the sky and image-based lighting).
+> [renderer](#renderer) on top of it is being built ([docs/render-design.md](docs/render-design.md): phase R7 of R14 —
+> the GPU scene, culling, the visibility buffer, materials and lights, the sky and image-based lighting, shadows).
 
 ```cpp
 import std;
@@ -408,11 +408,18 @@ Rayleigh and Mie scattering, ozone, multiple scattering; a sun placed by time of
 crosses) draws the background, lays aerial perspective over the surfaces and lights them: the environment around the camera is
 captured into a cube, averaged, prefiltered for GGX on the GPU and projected onto spherical harmonics for the diffuse light.
 **Reflection probes** are captured by six views of the renderer itself (one probe a frame) and read with box parallax, blended by
-their influence boxes. Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models, lights per
-cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the irradiance, the
-reflections and the probes' weights. Culling changes no pixel (tested against frames that draw everything); the shading, the
-atmosphere's tables and the environment's levels are tested against the same equations on the CPU (a white furnace reflects what
-it receives); steady frames allocate nothing, with the sky's sun moving and probes captured again.
+their influence boxes. One directional light casts **shadows**: either cascades (spheres around slices of the first view's frustum,
+snapped to texels, drawn depth only with a slope bias, read through a 4 × 4 grid of hardware comparisons, fading into the next) or a
+**virtual shadow map** — a clipmap of up to twelve levels of 16384² virtual texels in 128² pages, of which only the pages under some
+view's pixels (and their filter) get a physical page of a 4096² pool; pages are drawn once and kept: only those under an instance
+that moved, or that a camera's move brought into a level, are drawn again —, with contact shadows marched through the view's depth
+for what the map cannot resolve. Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
+lights per cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the
+irradiance, the reflections, the probes' weights, the shadow factor, the cascades or levels read and the virtual pages. Culling
+changes no pixel (tested against frames that draw everything); the shading, the atmosphere's tables and the environment's levels are
+tested against the same equations on the CPU (a white furnace reflects what it receives); every pixel's shadow is judged against
+analytic occluders; steady frames allocate nothing, with the sky's sun moving, probes captured again and virtual pages drawn under a
+moving instance.
 
 ```cpp
 import std;

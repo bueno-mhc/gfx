@@ -85,7 +85,7 @@ protected:
     [[nodiscard]] auto required_features() const -> std::vector<DeviceFeature> override
     {
         return {DeviceFeature::DRAW_INDIRECT_COUNT, DeviceFeature::MULTI_DRAW_INDIRECT, DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE,
-                DeviceFeature::GEOMETRY_SHADER, DeviceFeature::DEPTH_CLAMP};
+                DeviceFeature::GEOMETRY_SHADER, DeviceFeature::DEPTH_CLAMP, DeviceFeature::SHADER_CLIP_DISTANCE};
     }
 };
 
@@ -203,6 +203,67 @@ TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocate
     EXPECT_EQ(environments, COUNTED_FRAMES);
     EXPECT_EQ(shadowed, COUNTED_FRAMES);
     EXPECT_GE(captures, COUNTED_FRAMES / 4);
+}
+
+TEST_P(RendererAllocationTest, SteadyFramesWithAVirtualShadowMapAllocateNothing)
+{
+    // A virtual shadow map while the camera moves (its windows scroll), an instance moves (pages under it invalidated every frame) and
+    // a reflection probe is captured every fourth frame (its six views ask for pages too).
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    Renderer renderer{*m_device, renderer_description()};
+    TestScene scene{};
+    scene.build(renderer.scene());
+    renderer.scene().set_sky({.enabled = true, .sun = scene.sun});
+    const ReflectionProbeHandle probe = renderer.scene().add_reflection_probe({.position = {.y = 1.5, .z = -3.5}});
+    LightDescription sun = renderer.scene().light(scene.sun);
+    sun.direction = normalized(Vector3{.x = 0.4F, .y = -0.8F, .z = -0.45F});
+    sun.intensity = 100000.0F;
+    sun.shadow = {.enabled = true, .method = ShadowMethod::VIRTUAL};
+    renderer.scene().update_light(scene.sun, sun);
+    const auto view_at = [](std::uint32_t frame)
+    {
+        const auto f = static_cast<float>(frame);
+        return ViewDescription{.camera = test_camera({.x = 0.2F * f - 4.0F, .y = 2.0F, .z = 6.0F}, {.x = 0.2F * f - 4.0F, .y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
+                               .extent = EXTENT,
+                               .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
+                               .exposure = exposure_from_ev100(14.0F)};
+    };
+    const ViewHandle view = renderer.add_view(view_at(0));
+    ViewReader reader{*m_device, EXTENT, 256};
+    const std::array reads{std::pair{view, &reader}};
+    FrameRunner runner{*m_device, EXTENT};
+    std::uint64_t counted = 0;
+    std::uint32_t drawn = 0;
+    std::uint32_t invalidated = 0;
+    for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= WARM_UP_FRAMES;
+        g_allocations.store(0);
+        g_counting.store(counting);
+        renderer.update_view(view, view_at(index));
+        renderer.scene().set_transform(scene.mover, TestScene::mover_transform(index));
+        if (index % 4U == 0U)
+        {
+            renderer.scene().recapture_reflection_probe(probe);
+        }
+        const std::uint64_t frame = runner.run(renderer, reads, false);
+        const std::optional<VirtualShadowCounters> counters = frame > 2 ? renderer.virtual_shadow_counters(frame - 2) : std::nullopt;
+        g_counting.store(false);
+        if (counting)
+        {
+            drawn += renderer.statistics().virtual_shadow_levels == DEFAULT_VIRTUAL_SHADOW_LEVELS ? 1U : 0U;
+            invalidated += counters.has_value() && counters->invalidated_pages > 0 ? 1U : 0U;
+        }
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - WARM_UP_FRAMES << ") allocated " << g_allocations.load() << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+    }
+    runner.graph().wait_idle();
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(drawn, COUNTED_FRAMES);
+    EXPECT_GT(invalidated, COUNTED_FRAMES / 2);
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu, RendererAllocationTest, testing::ValuesIn(gfx::tests::usable_physical_devices()),

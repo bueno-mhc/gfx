@@ -1,0 +1,272 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Virtual shadow maps: the page table's frame, after every view asked for its pages (renderer_virtual_mark.comp).
+//   mode 0, begin (one workgroup): this frame's counts and render masks cleared; on a reset (GPU_VIRTUAL_RESET) every physical
+//           page put back on the free stack.
+//   mode 1, invalidate (a workgroup per changed instance's sphere × level): the mapped pages under the sphere flagged dirty.
+//   mode 2, update (an invocation per entry of every level): pages whose level reset or scrolled away, or no view needed for a while
+//           (or not this frame when the pool ran short last frame), or dirty and not needed, give their physical page back; dirty
+//           needed pages are drawn again; needed pages without a physical page ask for one.
+//   mode 3, allocate (an invocation per request): physical pages taken off the free stack, drawn this frame; the rest overflow.
+//   mode 4, finish (one invocation): the free stack's count, the clears' indirect draw, the counters.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/virtual_shadows.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint pages;   // the page table
+    uint state;   // counts, counters, free stack, requests, render list, masks
+    uint shadow_word;
+    uint mode;
+} push;
+
+#define STATE(word) GFX_RENDERER_WORD(push.state, word)
+#define PAGE(word) GFX_RENDERER_WORD(push.pages, word)
+
+void count(uint counter, uint amount)
+{
+    atomicAdd(STATE(RENDERER_VIRTUAL_STATE_COUNTERS + counter), amount);
+}
+
+// The window page (0 to the pages across − 1) the slot of entry `slot` holds in a level whose window starts at `first`.
+ivec2 window_page(uint slot, ivec2 first)
+{
+    const ivec2 slot_page = ivec2(int(slot % RENDERER_VIRTUAL_LEVEL_PAGES), int(slot / RENDERER_VIRTUAL_LEVEL_PAGES));
+    return (slot_page - first) & ivec2(int(RENDERER_VIRTUAL_LEVEL_PAGES) - 1);
+}
+
+// Entry `entry` (of level `level_index`, window page `page`) drawn this frame: on the render list and its block's mask.
+void render(uint entry, uint level_index, ivec2 page)
+{
+    const uint index = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_RENDERS), 1u);
+    STATE(RENDERER_VIRTUAL_STATE_RENDER_LIST + index) = entry;
+    const ivec2 block = page / int(RENDERER_VIRTUAL_BLOCK_PAGES);
+    STATE(RENDERER_VIRTUAL_STATE_MASKS + level_index * RENDERER_VIRTUAL_LEVEL_BLOCKS * RENDERER_VIRTUAL_LEVEL_BLOCKS +
+          uint(block.y) * RENDERER_VIRTUAL_LEVEL_BLOCKS + uint(block.x)) = 1u;
+}
+
+void begin(GfxRendererVirtualShadow shadow)
+{
+    const uint invocation = gl_LocalInvocationID.x;
+    if (invocation == 0u)
+    {
+        STATE(RENDERER_VIRTUAL_STATE_TAKEN) = 0u;
+        STATE(RENDERER_VIRTUAL_STATE_REQUESTS) = 0u;
+        STATE(RENDERER_VIRTUAL_STATE_RENDERS) = 0u;
+        if ((shadow.flags & GPU_VIRTUAL_RESET) != 0u)
+        {
+            STATE(RENDERER_VIRTUAL_STATE_FREE) = RENDERER_VIRTUAL_POOL_PAGES;
+            STATE(RENDERER_VIRTUAL_STATE_SHORT) = 0u;
+        }
+    }
+    for (uint word = RENDERER_VIRTUAL_STATE_COUNTERS + invocation; word < RENDERER_VIRTUAL_STATE_HEADER_WORDS; word += 64u)
+    {
+        STATE(word) = 0u; // the counters, the clears' draw, the lists' counts
+    }
+    for (uint word = invocation; word < RENDERER_MAXIMUM_VIRTUAL_LEVELS * RENDERER_VIRTUAL_LEVEL_BLOCKS * RENDERER_VIRTUAL_LEVEL_BLOCKS; word += 64u)
+    {
+        STATE(RENDERER_VIRTUAL_STATE_MASKS + word) = 0u;
+    }
+    if ((shadow.flags & GPU_VIRTUAL_RESET) != 0u)
+    {
+        for (uint page = invocation; page < RENDERER_VIRTUAL_POOL_PAGES; page += 64u)
+        {
+            STATE(RENDERER_VIRTUAL_STATE_FREE_STACK + page) = page;
+        }
+    }
+}
+
+void invalidate(GfxRendererVirtualShadow shadow)
+{
+    const uint sphere_index = gl_WorkGroupID.x;
+    const uint level_index = gl_WorkGroupID.y;
+    if (sphere_index >= shadow.invalidations || level_index >= shadow.levels)
+    {
+        return;
+    }
+    const uint word = virtual_invalidation_word(push.shadow_word) + sphere_index * 4u;
+    const vec3 center = load_vector3(push.constants, word);
+    const float radius = load_float(push.constants, word + 3u);
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    // The sphere's disk on the light's plane, a texel wider (the rasterization's).
+    const vec2 texel = virtual_texel(shadow, level, center);
+    const float reach = radius * level.inverse_texel_size + 1.0;
+    const float pages = float(RENDERER_VIRTUAL_PAGE_TEXELS);
+    if (texel.x + reach < 0.0 || texel.y + reach < 0.0 || texel.x - reach >= float(VIRTUAL_LEVEL_TEXELS) || texel.y - reach >= float(VIRTUAL_LEVEL_TEXELS))
+    {
+        return;
+    }
+    const ivec2 last = ivec2(int(RENDERER_VIRTUAL_LEVEL_PAGES) - 1);
+    const ivec2 low = clamp(ivec2(floor((texel - reach) / pages)), ivec2(0), last);
+    const ivec2 high = clamp(ivec2(floor((texel + reach) / pages)), ivec2(0), last);
+    const ivec2 extent = high - low + 1;
+    const ivec2 first = ivec2(int(level.first_page_x), int(level.first_page_y));
+    for (uint index = gl_LocalInvocationID.x; index < uint(extent.x * extent.y); index += 64u)
+    {
+        const ivec2 page = low + ivec2(int(index % uint(extent.x)), int(index / uint(extent.x)));
+        const uint entry = virtual_entry(level, level_index, page);
+        const uint flags = load_word(push.pages, entry * RENDERER_VIRTUAL_PAGE_WORDS);
+        // Only a mapped page holding this window's page (a stale one goes at the update anyway).
+        const ivec2 held = ivec2(int(load_word(push.pages, entry * RENDERER_VIRTUAL_PAGE_WORDS + 1u)), int(load_word(push.pages, entry * RENDERER_VIRTUAL_PAGE_WORDS + 2u)));
+        if ((flags & GPU_VIRTUAL_PAGE_MAPPED) != 0u && held == first + page)
+        {
+            const uint before = atomicOr(PAGE(entry * RENDERER_VIRTUAL_PAGE_WORDS), GPU_VIRTUAL_PAGE_DIRTY);
+            if ((before & GPU_VIRTUAL_PAGE_DIRTY) == 0u)
+            {
+                count(VIRTUAL_COUNTER_INVALIDATED_PAGES, 1u);
+            }
+        }
+    }
+}
+
+void update(GfxRendererVirtualShadow shadow)
+{
+    const uint entry = gl_GlobalInvocationID.x;
+    if (entry >= RENDERER_MAXIMUM_VIRTUAL_LEVELS * RENDERER_VIRTUAL_LEVEL_ENTRIES)
+    {
+        return;
+    }
+    const uint level_index = entry / RENDERER_VIRTUAL_LEVEL_ENTRIES;
+    const uint word = entry * RENDERER_VIRTUAL_PAGE_WORDS;
+    uint flags = load_word(push.pages, word);
+    const bool requested = (flags & GPU_VIRTUAL_PAGE_REQUESTED) != 0u;
+    const bool reset_all = (shadow.flags & GPU_VIRTUAL_RESET) != 0u;
+    if (level_index >= shadow.levels)
+    {
+        // Beyond the levels in use (they changed: a reset gave every page back already).
+        if (flags != 0u)
+        {
+            PAGE(word) = 0u;
+        }
+        return;
+    }
+    if (requested)
+    {
+        count(VIRTUAL_COUNTER_REQUESTED_PAGES, 1u);
+    }
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const ivec2 first = ivec2(int(level.first_page_x), int(level.first_page_y));
+    const ivec2 page = window_page(entry % RENDERER_VIRTUAL_LEVEL_ENTRIES, first);
+    bool mapped = (flags & GPU_VIRTUAL_PAGE_MAPPED) != 0u;
+    if (mapped)
+    {
+        const ivec2 held = ivec2(int(load_word(push.pages, word + 1u)), int(load_word(push.pages, word + 2u)));
+        const uint unused_frames = shadow.frame - load_word(push.pages, word + 3u);
+        const bool dirty = (flags & GPU_VIRTUAL_PAGE_DIRTY) != 0u;
+        const bool stale = reset_all || (level.flags & GPU_VIRTUAL_LEVEL_RESET) != 0u || held != first + page;
+        const bool unused = !requested && (dirty || unused_frames > shadow.retain_frames || load_word(push.state, RENDERER_VIRTUAL_STATE_SHORT) != 0u);
+        if (stale || unused)
+        {
+            // Back on the free stack (after a reset, every page is there already).
+            if (!reset_all)
+            {
+                const uint index = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_FREE), 1u);
+                STATE(RENDERER_VIRTUAL_STATE_FREE_STACK + index) = flags & GPU_VIRTUAL_PAGE_PHYSICAL_MASK;
+            }
+            count(VIRTUAL_COUNTER_FREED_PAGES, 1u);
+            mapped = false;
+            flags = 0u;
+        }
+        else
+        {
+            flags &= GPU_VIRTUAL_PAGE_PHYSICAL_MASK | GPU_VIRTUAL_PAGE_MAPPED;
+            if (dirty)
+            {
+                flags |= GPU_VIRTUAL_PAGE_RENDER;
+                render(entry, level_index, page);
+            }
+        }
+    }
+    else
+    {
+        flags = 0u;
+    }
+    if (requested && !mapped)
+    {
+        const uint index = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_REQUESTS), 1u);
+        if (index < RENDERER_VIRTUAL_POOL_PAGES)
+        {
+            STATE(RENDERER_VIRTUAL_STATE_REQUEST_LIST + index) = entry;
+        }
+        else
+        {
+            count(VIRTUAL_COUNTER_OVERFLOWED_PAGES, 1u);
+        }
+    }
+    PAGE(word) = flags;
+}
+
+void allocate(GfxRendererVirtualShadow shadow)
+{
+    const uint request = gl_GlobalInvocationID.x;
+    if (request >= min(load_word(push.state, RENDERER_VIRTUAL_STATE_REQUESTS), RENDERER_VIRTUAL_POOL_PAGES))
+    {
+        return;
+    }
+    const uint entry = load_word(push.state, RENDERER_VIRTUAL_STATE_REQUEST_LIST + request);
+    const uint taken = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_TAKEN), 1u);
+    const uint free_pages = load_word(push.state, RENDERER_VIRTUAL_STATE_FREE);
+    if (taken >= free_pages)
+    {
+        count(VIRTUAL_COUNTER_OVERFLOWED_PAGES, 1u);
+        return;
+    }
+    const uint physical = load_word(push.state, RENDERER_VIRTUAL_STATE_FREE_STACK + free_pages - 1u - taken);
+    const uint level_index = entry / RENDERER_VIRTUAL_LEVEL_ENTRIES;
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const ivec2 first = ivec2(int(level.first_page_x), int(level.first_page_y));
+    const ivec2 page = window_page(entry % RENDERER_VIRTUAL_LEVEL_ENTRIES, first);
+    const uint word = entry * RENDERER_VIRTUAL_PAGE_WORDS;
+    PAGE(word) = physical | GPU_VIRTUAL_PAGE_MAPPED | GPU_VIRTUAL_PAGE_RENDER;
+    PAGE(word + 1u) = uint(first.x + page.x);
+    PAGE(word + 2u) = uint(first.y + page.y);
+    PAGE(word + 3u) = shadow.frame;
+    render(entry, level_index, page);
+}
+
+void finish()
+{
+    if (gl_GlobalInvocationID.x != 0u)
+    {
+        return;
+    }
+    const uint free_pages = load_word(push.state, RENDERER_VIRTUAL_STATE_FREE);
+    const uint taken = min(load_word(push.state, RENDERER_VIRTUAL_STATE_TAKEN), free_pages);
+    const uint left = free_pages - taken;
+    STATE(RENDERER_VIRTUAL_STATE_FREE) = left;
+    const uint overflowed = load_word(push.state, RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_OVERFLOWED_PAGES);
+    STATE(RENDERER_VIRTUAL_STATE_SHORT) = overflowed != 0u ? 1u : 0u;
+    const uint renders = load_word(push.state, RENDERER_VIRTUAL_STATE_RENDERS);
+    STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_MAPPED_PAGES) = RENDERER_VIRTUAL_POOL_PAGES - left;
+    STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_RENDERED_PAGES) = renders;
+    STATE(RENDERER_VIRTUAL_STATE_CLEAR_DRAW) = 6u;
+    STATE(RENDERER_VIRTUAL_STATE_CLEAR_DRAW + 1u) = renders;
+    STATE(RENDERER_VIRTUAL_STATE_CLEAR_DRAW + 2u) = 0u;
+    STATE(RENDERER_VIRTUAL_STATE_CLEAR_DRAW + 3u) = 0u;
+}
+
+void main()
+{
+    const GfxRendererVirtualShadow shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    switch (push.mode)
+    {
+        case 0u:
+            begin(shadow);
+            break;
+        case 1u:
+            invalidate(shadow);
+            break;
+        case 2u:
+            update(shadow);
+            break;
+        case 3u:
+            allocate(shadow);
+            break;
+        default:
+            finish();
+            break;
+    }
+}

@@ -1068,3 +1068,171 @@ at the cost of the 8-bit filter weights the CPU comparisons would have to allow)
 allocation 1 × 2). Full runs, Debug and Release: 2514 passed in each; the two failures were the render graph benchmark (fixed as
 above; passes in both builds) and `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`, which has timed out
 under the full load in every run since R3 and passes alone (50 s Debug, 48 s Release).
+
+### R7 — shadows: cascades, contact shadows, virtual shadow maps (2026-12-25)
+
+Built in two commits (A28): **R7a** cascaded shadow maps and contact shadows (e46d59b), **R7b** virtual shadow maps.
+
+**Built (R7a).**
+
+- *One shadowed light.* `LightDescription::shadow` (`LightShadow`: enabled, method, cascades, resolution, distance, split blend,
+  depth and normal biases in texels, filter radius, cascade blend, contact shadows and their length, the virtual map's levels and
+  radius) on a directional light; the scene checks it whole (one shadowed light, directional, ranges, biases + filter within a
+  texel budget) and names every problem. `InstanceFlag::CASTS_NO_SHADOW` leaves an instance out of every shadow map (it still
+  receives).
+- *Cascades* (`gfx.renderer:shadowing`, CPU only, tested alone). The first user view's frustum up to `distance` is split by Zhang's
+  practical scheme (`split_blend` between uniform and logarithmic); each slice gets the smallest sphere around it (its center along
+  the view's axis where the slice's two planes' circles are equally far, clamped to the far plane), grown by the filter's and the
+  biases' texels, and its center snapped to the light's texel grid (no shimmer as the camera moves). Each cascade is an internal view
+  slot (after the user and capture views) with an orthographic, reversed-depth projection along the light; the culling of R4
+  (frustum only; `GPU_VIEW_SHADOW` skips CASTS_NO_SHADOW instances) feeds depth-only draws (four lists: solid/masked × single/double
+  sided; masked ones alpha-test in `renderer_shadow_masked.frag`) with **depth clamp** (casters between the light and the sphere are
+  kept at the near plane) and a slope-scaled bias (`RENDERER_SHADOW_SLOPE_BIAS`), one layer each of a D32 array.
+- *Reading.* The shading moves the point toward the light by `depth_bias` texels of its cascade and along its normal by
+  `normal_bias` texels, picks the first cascade whose sphere holds the point with room for the
+  filter, and compares it at a 4 × 4 grid of hardware comparisons (`RENDERER_SHADOW_FILTER_TAPS`, spacing from `filter_radius`) with a
+  GREATER_OR_EQUAL comparison sampler; over the last `cascade_blend` of a cascade's radius it fades into the next.
+- *Contact shadows* (`contact_length` 0.25 m): `RENDERER_CONTACT_SHADOW_STEPS` 16 steps along the ray toward the light, projected
+  into the view and compared with its depth; a step counts as blocked when it is behind the depth by more than the pixel's own depth
+  slope (no self-shadowing on slopes) and less than `RENDERER_CONTACT_SHADOW_THICKNESS` steps (thin objects do not cast long
+  shadows).
+- *Debug views* SHADOW_CASCADES (a color per cascade, darkened in shadow) and SHADOW_FACTOR. The renderer now needs
+  `DeviceFeature::DEPTH_CLAMP`.
+
+**Built (R7b): virtual shadow maps** (`LightShadow::method = ShadowMethod::VIRTUAL`).
+
+- *The clipmap.* `virtual_levels` levels (default 8, at most `RENDERER_MAXIMUM_VIRTUAL_LEVELS` 12); level l covers a square of half
+  extent `virtual_radius` · 2^l (default 4 m: the coarsest 512 m) on the light's plane in 128 × 128 pages of 128² texels (16384²
+  virtual texels). The light's basis: right, down (= −up, so texel rows grow downward like the pages' layout) and toward the light. Each
+  level's window is centered on the first user view's camera, snapped to its page grid (`first_page` = round(camera / page) − 64, in
+  integers: any distance from the origin), and its pages live in a **toroidal** page table (slot = (first page + page) mod 128): a
+  window that scrolls keeps the pages it still covers. Depth: each level's range is centered on the camera along the light, snapped to
+  the level's radius, ± (4 radii + 64 m); it moves (and only that level resets) when the camera moves more than two radii along the
+  light; depth clamp keeps casters beyond it.
+- *The page table* (persistent storage buffer, 4 words an entry, 12 × 128² entries): physical page (16 bits), MAPPED, RENDER, DIRTY,
+  REQUESTED, the world page it holds (x, y: a stale page is told by its place, not by a frame count) and the last frame it was needed.
+  *The pool*: one D32 texture of 4096² = 32 × 32 = 1024 physical pages, made at the first virtual frame. *The state buffer*: counts,
+  the free stack, this frame's requests and render list, the counters (`VirtualShadowCounter`), the clears' indirect draw, per level a
+  16 × 16 mask of 8 × 8-page blocks with something to draw.
+- *A frame.* Every view's geometry half runs first (culling, visibility, resolve: `declare()` now declares all views' geometry, then
+  the shadows, then all views' shading). (1) **Marking** (`renderer_virtual_mark.comp`, per view): each pixel finds its level — the
+  first whose texel is at least the pixel's footprint (the distance to the neighbor pixel's point at the same depth), then the first
+  from there whose window holds the point with room for the filter and the biases — and flags the pages under its filter's corners at
+  that level and the next (the shading's fallback and the levels' blend), storing the frame. (2) **Pages**
+  (`renderer_virtual_pages.comp`, one pass, five steps separated by in-pass barriers): *begin* clears the frame's counts and masks (a
+  reset puts every physical page back on the free stack); *invalidate*: each instance sphere that changed (`Scene::caster_changes()`:
+  moved, added or removed casters, their old and new spheres) flags the mapped pages its disk (a texel wider) covers in every level
+  DIRTY; *update* (an invocation per entry): pages whose level reset, whose window scrolled past them, that nothing needed for
+  `RENDERER_VIRTUAL_RETAIN_FRAMES` 30 frames, that are dirty and not needed, or not needed while the pool ran short last frame give
+  their physical page back; dirty needed pages are queued to be drawn again; needed pages without a physical page are queued for one;
+  *allocate* pops physical pages off the stack for the requests (the rest overflow: counted, and the pool counts as short next frame);
+  *finish* sets the free count, the counters and the clears' draw. (3) **Culling** (`renderer_virtual_cull.comp`, per level ×
+  instance): the instance's sphere's rectangle of pages, narrowed by the blocks' masks, becomes one draw description (an indirect
+  draw whose instance count is the rectangle's pages; firstInstance = description << 14). (4) **Drawing**: one raster pass into the
+  pool (kept): the pages drawn this frame are cleared by quads at depth 0 (ALWAYS), then the four lists' pipelines draw each
+  description's pages; the vertex shader (`renderer_virtual_shadow.vert`) maps the triangle into the page's physical place and clips
+  it to the page with four clip distances (`DeviceFeature::SHADER_CLIP_DISTANCE`, automatic in Vulkan). Pages already drawn are not
+  drawn again. (5) The counters are copied to a host buffer per frame in flight (`Renderer::virtual_shadow_counters(frame)`).
+- *Reading.* The shading finds the pixel's level as the marking did, moves the point by the biases in that level's texels, and reads
+  each of the 4 × 4 taps through the page table (its local coordinates clamped half a texel inside the page: a bilinear comparison
+  never reads the neighboring physical page); when a tap's page has no physical page, the next coarser level is tried (pages are
+  requested at both). Debug views: SHADOW_CASCADES shows the level (the cascades' four colors, then hues a golden-ratio turn apart),
+  SHADOW_PAGES a color per virtual page (red where drawn this frame).
+- *Resets.* Every level resets on the first virtual frame, a change of the light's direction, levels or radius, and when the
+  scene's mesh or material records were uploaded (`CasterChanges::everything`: meshes and materials change what instances draw, which
+  no sphere bounds), or more than 1024 casters changed in a frame. A frame drawing no virtual map marks the state stale: the next one
+  starts with a reset.
+- API: `ShadowMethod`, `VirtualShadowCounter`, `VirtualShadowCounters`, `Renderer::virtual_shadow_counters()`,
+  `virtual_shadow_constants()`, `virtual_shadow_level_constants()`, `Scene::caster_changes()`; records `GpuVirtualShadow`,
+  `GpuVirtualShadowLevel` (16 words each, generated into `records.glsl`); statistics `virtual_shadow_levels`, `_invalidations`,
+  `_reset`, `_resets`, `_level_resets`.
+
+**Found and fixed while testing R7b.**
+- *A pool kept undefined on its first frame.* The render graph refused the first frame (READ_BEFORE_WRITE: an imported texture in
+  state UNDEFINED kept with `Load::keep()`): the first frame now clears the pool.
+- *Level tints too alike to tell apart.* Levels past the fourth were tinted with hashed pastel colors, which the comparison of
+  the levels' view with the CPU could not tell apart reliably; they are now saturated hues a golden-ratio turn apart.
+- *The pages view's colors depended on which physical page a virtual page got* (the free stack's order differs run to run when
+  requests race): it now colors by the virtual page.
+- *The analytic judge (R7a's test helper) missed points beside a sphere*: a ray starting inside the grown sphere and leaving it
+  counted as a miss, so a point within the margin of a sphere could be judged "certainly lit". Found when the caching test's slab
+  cut into the sphere (contact shadow within a texel of it); a start inside now counts as a hit (stricter: fewer points judged lit).
+  The cascade tests pass with it.
+
+**Deviations.**
+1. *One shadowed light, directional only*; cascades and the virtual map's windows are fitted to the first user view (other views
+   read what they cover; capture views read the first view's cascades).
+2. *Eviction* is by retention (30 frames unneeded) and by the pool running short (then every unneeded page goes), not a full
+   least-recently-used order; a frame needing more pages than the pool holds draws what fits and counts the rest
+   (`overflowed_pages`); those pixels fall back to a coarser level, or are lit beyond the last.
+3. *Uploading mesh or material records resets every level* (no finer invalidation): adding content redraws the map.
+4. *A clipmap whose coarsest texel is finer than the pixels' footprints* asks for pages at the coarsest level's density (the
+   level choice keeps the last level for any footprint): with too few levels for a scene's distances the pool overflows. The
+   defaults (8 levels from 4 m: 6.25 cm texels at 512 m) cover a 1080p view to about 100 m of depth.
+5. *No static/dynamic page split* (Unreal keeps static casters' pages and redraws moving ones over them): a moving instance redraws
+   the pages under it with everything in them. The measured cost is small (below).
+6. *The pool is an atlas of pages in one D32 texture* (not sparse residency): the asset manager's measurements (AM6.3: sparse binds
+   cost 16–120 µs a page) and the renderer's need to clear and draw pages in one pass favored it.
+7. *State in views.cpp.* The shadows' CPU side lives in the renderer's views unit (as the sky's does), not in a partition of its own.
+8. *The shadow references of `EveryDebugViewMatchesItsReferencePicture` are trivial* (the test scene casts no shadow: gray); the
+   shadow tests have their own pictures.
+
+**Tests.**
+- `gfx_renderer_tests` (R7a): `ShadowTest` — splits blend uniform and logarithmic ones, each slice's sphere holds its slice and is
+  as small as any centered on the axis, light bases are right-handed and orthonormal, cascades stay on the texel grid as the camera
+  moves (and keep the filter's margin), the cascades' depth planes hold the sphere and leave the light's side open;
+  `ShadowSceneTest.OneDirectionalLightCastsShadowsWithCheckedSettings` (every problem named, both methods); `RendererDeviceTest`
+  checks that DEPTH_CLAMP and SHADER_CLIP_DISTANCE are required.
+- `gfx_renderer_gpu_tests` (`shadow_gpu_test.cpp`, synchronization validation on, both GPUs):
+  - R7a: `ShadowsFallWhereAnalyticOccludersPutThem` (three suns down to 15° above the horizon; every upward-facing pixel judged:
+    fully shadowed where its ray toward the light passes through a box, sphere or cutout deeper than K = 5 texels of its cascade,
+    fully lit where it misses by as much; the cascade shown = the one the CPU picks; instances casting no shadow and transparent
+    cutouts cast none), `ContactShadowsDarkenWhatTheMapCannotResolve`, pictures (`shadows_shaded`, `shadows_cascades`), measurements.
+  - R7b: `VirtualShadowsFallWhereAnalyticOccludersPutThem` (the same scene and suns, ten levels; the level the CPU picks from the
+    levels' records = the level the debug view shows, judged at K = 5 texels of it; no page or draw overflows; pictures
+    `virtual_shadows_shaded`, `_levels`, `_pages`), `VirtualPagesAreDrawnOnceAndAgainOnlyUnderWhatChanged` (steady frames draw,
+    free and invalidate no page; the hovering box moved and grown into a 4 m slab: the invalidated pages are at least every page the
+    last frame certainly needed under the two spheres' disks — computed on the CPU from the pixels and the levels' records as the
+    shaders compute them — and at most every page under the disks, fewer than half the mapped pages are drawn, and the shadows are
+    right with the slab at its new place; a 3 m camera move draws only newly needed pages; a move by the coarsest level's window
+    along the light's right — every level wraps around, each slot now standing for a place a whole number of windows away — draws
+    every page the new place needs and shows none of the old place's shadows on its empty ground; a mesh added resets every level),
+    `VirtualLevelsFollowTheCameraAlongTheLight` (twelve levels from 1 m and a box floating 400 m up along the light, beyond level 6's
+    depth range: its depth must be clamped; the camera moves 145 m toward the light — no window scrolls, the seven levels up to 64 m
+    reset alone, level 6 recentred 128 m along the light — and back, where level 6 keeps that range: its pages, drawn with the old
+    range, were given back and are drawn again; 77 804 pixels judged right in it), `VirtualLevelsMeetWhereTheirWindowsEnd` (a 0.77° view from 30
+    m onto ground 163 to 178 m away: 44 110 pixels read a coarser level than their footprint asks, 1577 lie within twice the filter's
+    room of their level's window edge; every pixel's level = the CPU's, boxes' shadows judged).
+  - `EveryDebugViewMatchesItsReferencePicture` covers SHADOW_CASCADES, SHADOW_FACTOR and SHADOW_PAGES.
+- `gfx_renderer_allocation_tests`: steady frames with cascades (R7a, under the sky test) and with a virtual shadow map while the
+  camera scrolls, an instance moves (its pages invalidated and drawn every frame) and a probe is captured every fourth frame
+  (`SteadyFramesWithAVirtualShadowMapAllocateNothing`): 0 allocations.
+- Mutations: R7a (scratchpad `r7_mutate.py`, 12) — receivers biased away from the light, cascades read up to their edge, contact
+  shadows left out or without the pixel's slope, instances casting no shadow casting one, masked texels below their cutoff casting,
+  casters' depth not clamped, cascades fitted without the filter's margin, the comparison reversed, no slope-scaled bias, cascade
+  centers not snapped, slice spheres centered between the planes; all caught, again after R7b's changes. R7b (scratchpad
+  `r7b_mutate.py`, 14): moved instances invalidating nothing, invalidation disks half as wide, scrolled windows keeping their pages,
+  levels whose depth range moved keeping their pages, pages drawn again without being cleared, dirty needed pages not drawn again,
+  casters not clipped to their page, taps reading across their page's edge, levels read up to their window's edge, levels chosen
+  one finer, no invalidation spheres sent, virtual casters' depth not clamped, virtual pages without the slope-scaled bias, depth
+  ranges never moving. The first run caught 8 of 12; the misses led to stronger tests: the moved box grown into a slab whose disks
+  cross page boundaries and an exact CPU lower bound of the invalidated pages; the camera moved by a whole window (a 3 m move never
+  reaches a wrapped slot); the camera moved along the light (moving it up also scrolled the windows, which freed the pages first) with
+  warm-up frames (the new instances' settling invalidated every page the view needed); the narrow view for window edges; the floating
+  box for depth clamping. All 14 are caught.
+
+**Measurements** (`Gpu/ShadowGpuTest.TheShadowPassesAreMeasured`, Release, validation off; the test scene with a field
+of 400 boxes at 1920 × 1080; GPU time per frame, Intel UHD / RTX 5060). Shading: no shadows 10.1 / 0.81 ms; cascades read by one
+comparison 18.1 / 1.48, by the 4 × 4 filter 25.8 / 2.46, with contact shadows 43.1 / 2.82; the virtual map by the filter 31.6 /
+1.84–2.50 (the RTX's clocks move it from run to run). Shadow maps: four 2048² cascades 4.3–4.4 / 0.63–0.93 ms (each culled in 0.01–0.03
+ms, drawn in 0.04–1.3 ms); the virtual map, steady (192 of the pool's 1024 pages hold the view, none drawn) 4.11 / 0.32 ms, and with an
+instance moving every frame (4 pages drawn, 721 draws) 4.49 / 0.42 ms: marking 3.75 / 0.26, the page table 0.17 / 0.04, culling 0.15 /
+0.03, drawing 0.42 / 0.09. On the RTX 5060 the cached map costs a third of the cascades and gives finer texels near the camera. On the
+Intel GPU the marking pass dominates (each pixel finds its level and flags the pages under its filter's corners with atomics), the 16
+comparisons a pixel cost 15.7 ms with cascades and 21.5 ms through the page table, and contact shadows (16 depth reads a pixel) 17 ms.
+Left to R14's performance work: marking per tile of pixels (one request per distinct page, subgroup ballots), one page-table read per
+pixel when its taps share a page, fewer taps or half-resolution contact shadows on small GPUs.
+
+**Test counts.** 2538 tests (22 new in R7: renderer CPU 6 (R7a), renderer GPU 3 × 2 (R7a) and 4 × 2 (R7b), renderer allocation
+1 × 2 (R7b)). Full runs: Debug 2538/2538 (898 s); Release 2537/2538 — `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`
+timed out under the full load, as in every run since R3, and passes alone (49 s).

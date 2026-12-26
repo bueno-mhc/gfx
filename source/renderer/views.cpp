@@ -107,8 +107,71 @@ struct ShadePush
     std::uint32_t shadow_word{0};
     std::uint32_t shadow_map{0};
     std::uint32_t shadow_sampler{0};
+    std::uint32_t virtual_pages{0};
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
+
+struct VirtualMarkPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t depth{0};
+    std::uint32_t normal{0};
+    std::uint32_t pages{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+};
+
+/// The page table pass's modes (renderer_virtual_pages.comp).
+enum class VirtualPagesMode : std::uint32_t
+{
+    BEGIN,
+    INVALIDATE,
+    UPDATE,
+    ALLOCATE,
+    FINISH,
+};
+
+struct VirtualPagesPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t pages{0};
+    std::uint32_t state{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t mode{0};
+};
+
+struct VirtualCullPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t instances{0};
+    std::uint32_t meshes{0};
+    std::uint32_t materials{0};
+    std::uint32_t state{0};
+    std::uint32_t draws{0};
+    std::uint32_t descriptions{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t instance_slots{0};
+};
+
+struct VirtualShadowPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t vertices{0};
+    std::uint32_t materials{0};
+    std::uint32_t pages{0};
+    std::uint32_t descriptions{0};
+    std::uint32_t shadow_word{0};
+};
+
+struct VirtualClearPush
+{
+    std::uint32_t pages{0};
+    std::uint32_t state{0};
+};
 
 /// The atmosphere pass's modes (renderer_atmosphere.comp).
 enum class AtmosphereMode : std::uint32_t
@@ -266,6 +329,10 @@ static_assert(RENDERER_LIST_COUNTERS >= ENUMERATOR_COUNT<RendererCounter> && REN
 constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> SHADOW_LIST_NAMES{"renderer: shadow map (solid)", "renderer: shadow map (solid, double-sided)",
                                                                              "renderer: shadow map (masked)", "renderer: shadow map (masked, double-sided)"};
 
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> VIRTUAL_LIST_NAMES{
+    "renderer: virtual shadow map (solid)", "renderer: virtual shadow map (solid, double-sided)", "renderer: virtual shadow map (masked)",
+    "renderer: virtual shadow map (masked, double-sided)"};
+
 constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> LIST_NAMES{"renderer: visibility (solid)", "renderer: visibility (solid, double-sided)",
                                                                         "renderer: visibility (masked)", "renderer: visibility (masked, double-sided)"};
 
@@ -304,7 +371,30 @@ struct FrameInputs
     GraphBuffer lights{};
     GraphBuffer ies_tables{};
     GraphTexture dfg{};
-    GraphTexture shadow_map{}; // the shadowed light's cascades, a depth layer each (invalid: no shadows)
+    GraphTexture shadow_map{}; // the shadowed light's cascades, a depth layer each, or the virtual shadow map's pool (invalid: no shadows)
+    GraphBuffer virtual_pages{}; // the virtual shadow map's page table (invalid: no virtual shadow map)
+};
+
+/// What a view's geometry passes left for its shading (declare_view_geometry, then declare_view_shading once the frame's shadows
+/// are declared: a virtual shadow map's pages need every view's depth first).
+struct ViewGeometry
+{
+    GraphTexture visibility{};
+    GraphTexture depth{};
+    GraphTexture pyramid{};
+    GraphTexture normal{};
+    GraphTexture base_color{};
+    GraphTexture emissive{};
+    GraphTexture specular{};
+    GraphTexture color{};
+    GraphTexture sky_view{};
+    GraphTexture aerial_perspective{};
+    GraphBuffer tiles{};
+    GraphBuffer counters{};
+    GraphBuffer clusters{};
+    GraphBuffer current_bits{};
+    std::uint32_t view_word{0};
+    std::uint32_t tile_count{0};
 };
 
 /// The names of a view's passes and images (kept: the graph copies names, but the strings are made once per view).
@@ -325,6 +415,7 @@ enum class ViewName : std::uint8_t
     SKY_VIEW,
     AERIAL_PERSPECTIVE,
     SHADOW_MAP,
+    SHADOW_PAGES,
     COUNT,
 };
 
@@ -348,6 +439,8 @@ struct Renderer::State : private HandleIssuer
         std::vector<std::unique_ptr<Buffer>> readbacks{};
         std::vector<std::uint64_t> readback_frames{};
         ViewOutputs outputs{};
+        ViewGeometry geometry{};
+        bool geometry_declared{false};
         bool declared{false};
         bool capture{false}; // a reflection probe's face: no output, no counters, no aerial perspective, no probes
         bool shadow{false};  // a shadow cascade: culled and drawn into the shadow map's layer, nothing else
@@ -374,6 +467,29 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<Sampler> shadow_sampler{};
     GpuShadow shadow_constants{};
     std::array<GpuShadowCascade, RENDERER_MAXIMUM_CASCADES> cascade_constants{};
+    // Virtual shadow maps: the pipelines; the page table, the state (counts, free stack, lists, masks) and the pool, made at the first
+    // frame drawing one; what the pages were drawn for (a change of light, levels or radius resets every level; a level's depth range
+    // moving resets it).
+    std::unique_ptr<ComputePipeline> virtual_mark{};
+    std::unique_ptr<ComputePipeline> virtual_pages{};
+    std::unique_ptr<ComputePipeline> virtual_cull{};
+    std::unique_ptr<GraphicsPipeline> virtual_clear{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> virtual_pipelines{};
+    std::unique_ptr<Buffer> virtual_page_table{};
+    std::unique_ptr<Buffer> virtual_state{};
+    std::unique_ptr<Image> virtual_pool{};
+    std::vector<std::unique_ptr<Buffer>> virtual_readbacks{};
+    std::vector<std::uint64_t> virtual_readback_frames{};
+    bool virtual_written{false};  // the page table, state and pool hold the pages of the last frame (else: cleared, every level reset)
+    bool virtual_imported{false}; // they were used by a frame (their state between frames is known)
+    bool virtual_active{false};   // this frame draws a virtual shadow map
+    GpuVirtualShadow virtual_constants{};
+    std::array<GpuVirtualShadowLevel, RENDERER_MAXIMUM_VIRTUAL_LEVELS> virtual_level_constants{};
+    std::vector<std::array<float, 4>> virtual_invalidations{};
+    std::array<float, 3> virtual_key_direction{};
+    std::uint32_t virtual_key_levels{0};
+    float virtual_key_radius{0.0F};
+    std::array<double, RENDERER_MAXIMUM_VIRTUAL_LEVELS> virtual_depth_centers{};
     std::unique_ptr<Buffer> vertices{};
     std::unique_ptr<Buffer> indices{};
     std::unique_ptr<Buffer> meshes{};
@@ -484,10 +600,18 @@ struct Renderer::State : private HandleIssuer
         return probe_word() + description.scene.maximum_reflection_probes * RENDERER_REFLECTION_PROBE_WORDS;
     }
 
+    /// The first word of the virtual shadow map's record (after the cascades'), its levels' records following it, then the changed
+    /// instances' spheres (gfx/renderer/virtual_shadows.glsl).
+    [[nodiscard]] auto virtual_word() const noexcept -> std::uint32_t
+    {
+        return shadow_word() + RENDERER_SHADOW_WORDS + RENDERER_MAXIMUM_CASCADES * RENDERER_SHADOW_CASCADE_WORDS;
+    }
+
     /// The bytes of the frame's constants.
     [[nodiscard]] auto constant_bytes() const noexcept -> std::uint64_t
     {
-        return (std::uint64_t{shadow_word()} + RENDERER_SHADOW_WORDS + std::uint64_t{RENDERER_MAXIMUM_CASCADES} * RENDERER_SHADOW_CASCADE_WORDS) * 4;
+        return (std::uint64_t{virtual_word()} + RENDERER_VIRTUAL_SHADOW_WORDS + std::uint64_t{RENDERER_MAXIMUM_VIRTUAL_LEVELS} * RENDERER_VIRTUAL_LEVEL_WORDS +
+                std::uint64_t{RENDERER_VIRTUAL_INVALIDATIONS} * 4) * 4;
     }
 
     /// The camera of @p description from the planet's center, in kilometers (the planet's surface at the world's y = 0).
@@ -505,7 +629,8 @@ struct Renderer::State : private HandleIssuer
         slot.name.assign(slot.description.debug_name);
         static constexpr std::array<std::string_view, std::to_underlying(ViewName::COUNT)> SUFFIXES{
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
-            "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map"};
+            "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map",
+            "shadow pages"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -693,6 +818,15 @@ struct Renderer::State : private HandleIssuer
                 std::memcpy(constants.data() + std::size_t{shadow_word()} * 4, &shadow_constants, sizeof(GpuShadow));
                 std::memcpy(constants.data() + (std::size_t{shadow_word()} + RENDERER_SHADOW_WORDS) * 4, cascade_constants.data(),
                             cascade_constants.size() * sizeof(GpuShadowCascade));
+                std::byte* const virtual_records = constants.data() + std::size_t{virtual_word()} * 4;
+                std::memcpy(virtual_records, &virtual_constants, sizeof(GpuVirtualShadow));
+                std::memcpy(virtual_records + sizeof(GpuVirtualShadow), virtual_level_constants.data(),
+                            virtual_level_constants.size() * sizeof(GpuVirtualShadowLevel));
+                if (!virtual_invalidations.empty())
+                {
+                    std::memcpy(virtual_records + sizeof(GpuVirtualShadow) + virtual_level_constants.size() * sizeof(GpuVirtualShadowLevel),
+                                virtual_invalidations.data(), virtual_invalidations.size() * sizeof(std::array<float, 4>));
+                }
                 if (uploads.bytes != 0)
                 {
                     std::memcpy(context.mapped_memory(data.uploads).data(), record_staging.data(), uploads.bytes);
@@ -1397,6 +1531,13 @@ struct Renderer::State : private HandleIssuer
         shadow_constants = GpuShadow{};
         cascade_constants.fill(GpuShadowCascade{});
         statistics.shadow_cascades = 0;
+        virtual_active = false;
+        virtual_constants = GpuVirtualShadow{};
+        virtual_level_constants.fill(GpuVirtualShadowLevel{});
+        virtual_invalidations.clear();
+        statistics.virtual_shadow_levels = 0;
+        statistics.virtual_shadow_invalidations = 0;
+        statistics.virtual_shadow_reset = false;
         const LightHandle light = scene.shadowed_light();
         if (!light.is_valid() || !first_view)
         {
@@ -1405,6 +1546,11 @@ struct Renderer::State : private HandleIssuer
         const LightDescription& shadowed = scene.light(light);
         const LightShadow& shadow = shadowed.shadow;
         const ViewDescription& view = views[*first_view].description;
+        if (shadow.method == ShadowMethod::VIRTUAL)
+        {
+            prepare_virtual_shadows(graph.frame(), light, shadowed, view);
+            return {};
+        }
 
         // The first view's slices: the depths the cascades split it at, and the smallest sphere around each slice.
         const WorldPoint camera = camera_world(view);
@@ -1578,9 +1724,394 @@ struct Renderer::State : private HandleIssuer
         return map;
     }
 
-    void declare_view(RenderGraph& graph,
-                      ViewSlot& slot,
-                      const FrameInputs& inputs)
+    /// The virtual shadow map's records for this frame: the light's basis; each level's window around the first view's camera,
+    /// snapped to its page grid, and depth range (kept while the camera stays within half of it along the light: a move resets the
+    /// level); the changed instances' spheres. A change of light, levels or finest radius, a mesh's or material's record uploaded,
+    /// too many changes, or the first frame (nothing held) resets every level.
+    void prepare_virtual_shadows(std::uint64_t frame,
+                                 LightHandle light,
+                                 const LightDescription& shadowed,
+                                 const ViewDescription& view)
+    {
+        const LightShadow& shadow = shadowed.shadow;
+        const shadowing::LightBasis basis = shadowing::light_basis({.x = -shadowed.direction.x, .y = -shadowed.direction.y, .z = -shadowed.direction.z});
+        const shading::Double3 down{.x = -basis.up.x, .y = -basis.up.y, .z = -basis.up.z};
+        const std::array<float, 3> direction{shadowed.direction.x, shadowed.direction.y, shadowed.direction.z};
+        const CasterChanges changes = scene.caster_changes();
+        const bool reset = !virtual_written || direction != virtual_key_direction || shadow.virtual_levels != virtual_key_levels ||
+                           shadow.virtual_radius != virtual_key_radius || changes.everything;
+        virtual_key_direction = direction;
+        virtual_key_levels = shadow.virtual_levels;
+        virtual_key_radius = shadow.virtual_radius;
+
+        const WorldPoint camera = camera_world(view);
+        const auto along = [](const WorldPoint& point, const shading::Double3& axis) { return point.x * axis.x + point.y * axis.y + point.z * axis.z; };
+        for (std::uint32_t level = 0; level < shadow.virtual_levels; ++level)
+        {
+            const double radius = static_cast<double>(shadow.virtual_radius) * std::ldexp(1.0, static_cast<int>(level));
+            const double page = 2.0 * radius / RENDERER_VIRTUAL_LEVEL_PAGES;
+            const double texel = page / RENDERER_VIRTUAL_PAGE_TEXELS;
+            const auto first_page = [page](double coordinate)
+            { return static_cast<std::int64_t>(std::floor(coordinate / page + 0.5)) - std::int64_t{RENDERER_VIRTUAL_LEVEL_PAGES / 2}; };
+            const std::int64_t first_x = first_page(along(camera, basis.right));
+            const std::int64_t first_y = first_page(along(camera, down));
+            const double depth = along(camera, basis.toward);
+            bool level_reset = false;
+            if (reset || std::abs(depth - virtual_depth_centers[level]) > 2.0 * radius)
+            {
+                level_reset = !reset;
+                virtual_depth_centers[level] = std::round(depth / radius) * radius;
+            }
+            const double half_range = 4.0 * radius + static_cast<double>(RENDERER_VIRTUAL_DEPTH_SLACK);
+            GpuVirtualShadowLevel& record = virtual_level_constants[level];
+            record.origin = {static_cast<float>(static_cast<double>(first_x) * page - along(origin, basis.right)),
+                             static_cast<float>(static_cast<double>(first_y) * page - along(origin, down))};
+            record.depth_center = static_cast<float>(virtual_depth_centers[level] - along(origin, basis.toward));
+            record.depth_scale = static_cast<float>(1.0 / (2.0 * half_range));
+            record.texel_size = static_cast<float>(texel);
+            record.inverse_texel_size = static_cast<float>(1.0 / texel);
+            record.first_page_x = static_cast<std::int32_t>(first_x);
+            record.first_page_y = static_cast<std::int32_t>(first_y);
+            record.flags = level_reset ? GPU_VIRTUAL_LEVEL_RESET : 0U;
+            record.radius = static_cast<float>(radius);
+            statistics.virtual_shadow_level_resets += level_reset ? 1U : 0U;
+        }
+        virtual_constants.right = {static_cast<float>(basis.right.x), static_cast<float>(basis.right.y), static_cast<float>(basis.right.z)};
+        virtual_constants.levels = shadow.virtual_levels;
+        virtual_constants.down = {static_cast<float>(down.x), static_cast<float>(down.y), static_cast<float>(down.z)};
+        virtual_constants.first_radius = shadow.virtual_radius;
+        virtual_constants.frame = static_cast<std::uint32_t>(frame);
+        virtual_constants.flags = reset ? GPU_VIRTUAL_RESET : 0U;
+        virtual_constants.retain_frames = RENDERER_VIRTUAL_RETAIN_FRAMES;
+        if (!reset)
+        {
+            for (const CasterChange& change : changes.spheres)
+            {
+                const Vector3 center = change.center.relative_to(origin);
+                virtual_invalidations.push_back({center.x, center.y, center.z, change.radius});
+            }
+        }
+        virtual_constants.invalidations = static_cast<std::uint32_t>(virtual_invalidations.size());
+
+        shadow_constants.flags = GPU_SHADOW_ENABLED | GPU_SHADOW_VIRTUAL | (shadow.contact_shadows ? GPU_SHADOW_CONTACT : 0U);
+        shadow_constants.light = light.index(handle_key());
+        shadow_constants.depth_bias = shadow.depth_bias;
+        shadow_constants.normal_bias = shadow.normal_bias;
+        shadow_constants.filter_radius = shadow.filter_radius;
+        shadow_constants.light_direction = {static_cast<float>(basis.toward.x), static_cast<float>(basis.toward.y), static_cast<float>(basis.toward.z)};
+        shadow_constants.contact_length = shadow.contact_length;
+        virtual_active = true;
+        statistics.virtual_shadow_levels = shadow.virtual_levels;
+        statistics.virtual_shadow_invalidations = virtual_constants.invalidations;
+        statistics.virtual_shadow_reset = reset;
+        statistics.virtual_shadow_resets += reset ? 1U : 0U;
+    }
+
+    /// The virtual shadow map's frame passes, after every view's geometry: each view asks for the pages its pixels read, the page
+    /// table frees, keeps and gives pages, the instances are culled into the pages drawn this frame, those pages are cleared and
+    /// drawn into the pool, and the counters are read back. Gives the shading the pool and the page table.
+    void declare_virtual_shadows(RenderGraph& graph,
+                                 FrameInputs& inputs)
+    {
+        if (!virtual_page_table)
+        {
+            virtual_page_table = device.create_buffer({.size = std::uint64_t{RENDERER_MAXIMUM_VIRTUAL_LEVELS} * RENDERER_VIRTUAL_LEVEL_ENTRIES * RENDERER_VIRTUAL_PAGE_WORDS * 4,
+                                                       .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION | BufferUsage::TRANSFER_SOURCE,
+                                                       .location = MemoryLocation::DEVICE_LOCAL,
+                                                       .debug_name = "renderer: virtual shadow page table"});
+            virtual_state = device.create_buffer({.size = std::uint64_t{RENDERER_VIRTUAL_STATE_WORDS} * 4,
+                                                  .usage = BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::TRANSFER_DESTINATION | BufferUsage::TRANSFER_SOURCE,
+                                                  .location = MemoryLocation::DEVICE_LOCAL,
+                                                  .debug_name = "renderer: virtual shadow state"});
+            const std::uint32_t pool_texels = RENDERER_VIRTUAL_POOL_PAGES_ACROSS * RENDERER_VIRTUAL_PAGE_TEXELS;
+            virtual_pool = device.create_image({.format = RENDERER_SHADOW_FORMAT,
+                                                .extent = {.width = pool_texels, .height = pool_texels, .depth = 1},
+                                                .usage = ImageUsage::SAMPLED | ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                                                .debug_name = "renderer: virtual shadow pool"});
+        }
+        const auto import_buffer = [&graph, this](Buffer& buffer)
+        {
+            ImportedBuffer imported = ImportedBuffer::of(buffer);
+            imported.initial_state = virtual_imported ? ResourceState::SHADER_STORAGE_READ : ResourceState::UNDEFINED;
+            imported.final_state = ResourceState::SHADER_STORAGE_READ;
+            return graph.import_buffer(imported);
+        };
+        GraphBuffer pages = import_buffer(*virtual_page_table);
+        GraphBuffer state = import_buffer(*virtual_state);
+        ImportedTexture pool_import = ImportedTexture::of(*virtual_pool);
+        pool_import.initial_state = virtual_imported ? ResourceState::SHADER_SAMPLED_READ : ResourceState::UNDEFINED;
+        pool_import.final_state = ResourceState::SHADER_SAMPLED_READ;
+        const GraphTexture pool = graph.import_texture(pool_import);
+        // Its first frame clears the pool (contents undefined until then); later frames keep it (a reset clears the pages it draws).
+        const Load pool_load = virtual_imported ? Load::keep() : Load::clear_depth(0.0F);
+        virtual_imported = true;
+
+        // Nothing held (the first frame, or the first after frames without a virtual shadow map): the page table and state cleared.
+        if (!virtual_written)
+        {
+            struct Cleared
+            {
+                GraphBuffer pages{};
+                GraphBuffer state{};
+            };
+            const Cleared& cleared = graph.add_transfer_pass<Cleared>(
+                "renderer: virtual shadow map cleared",
+                [&](PassBuilder& pass, Cleared& data)
+                {
+                    data.pages = pass.write(pages, ResourceState::TRANSFER_DESTINATION);
+                    data.state = pass.write(state, ResourceState::TRANSFER_DESTINATION);
+                },
+                [](const Cleared& data, PassContext& context, TransferRecorder& recorder)
+                {
+                    recorder.fill_buffer(context.buffer(data.pages), 0, WHOLE_SIZE, 0);
+                    recorder.fill_buffer(context.buffer(data.state), 0, WHOLE_SIZE, 0);
+                });
+            pages = cleared.pages;
+            state = cleared.state;
+        }
+
+        // Each view asks for the pages its pixels read.
+        struct Mark
+        {
+            GraphBuffer constants{};
+            GraphBuffer pages{};
+            GraphTexture depth{};
+            GraphTexture normal{};
+            std::uint32_t view_word{0};
+            std::uint32_t width{0};
+            std::uint32_t height{0};
+        };
+        for (ViewSlot& slot : views)
+        {
+            if (!slot.geometry_declared)
+            {
+                continue;
+            }
+            const Mark& marked = graph.add_compute_pass<Mark>(
+                slot.names[std::to_underlying(ViewName::SHADOW_PAGES)],
+                [&](PassBuilder& pass, Mark& data)
+                {
+                    data.constants = inputs.constants;
+                    data.depth = slot.geometry.depth;
+                    data.normal = slot.geometry.normal;
+                    data.view_word = slot.geometry.view_word;
+                    data.width = slot.description.extent.width;
+                    data.height = slot.description.extent.height;
+                    pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(slot.geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(slot.geometry.normal, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.pages = pass.read_write(pages, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                },
+                [this](const Mark& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(virtual_mark->handle());
+                    recorder.push_constants(VirtualMarkPush{.constants = context.storage_index(data.constants).value(),
+                                                            .view_word = data.view_word,
+                                                            .depth = context.sampled_index(data.depth).value(),
+                                                            .normal = context.sampled_index(data.normal).value(),
+                                                            .pages = context.storage_index(data.pages).value(),
+                                                            .shadow_word = shadow_word(),
+                                                            .width = data.width,
+                                                            .height = data.height});
+                    recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            pages = marked.pages;
+        }
+
+        // The page table's frame: begin, invalidate, update, allocate, finish (in one pass, a barrier between the steps).
+        struct Pages
+        {
+            GraphBuffer constants{};
+            GraphBuffer pages{};
+            GraphBuffer state{};
+            std::uint32_t invalidations{0};
+            std::uint32_t levels{0};
+        };
+        const Pages& updated = graph.add_compute_pass<Pages>(
+            "renderer: virtual shadow pages",
+            [&](PassBuilder& pass, Pages& data)
+            {
+                data.constants = inputs.constants;
+                data.invalidations = virtual_constants.invalidations;
+                data.levels = virtual_constants.levels;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.pages = pass.read_write(pages, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.state = pass.read_write(state, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            },
+            [this](const Pages& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(virtual_pages->handle());
+                VirtualPagesPush push{.constants = context.storage_index(data.constants).value(),
+                                      .pages = context.storage_index(data.pages).value(),
+                                      .state = context.storage_index(data.state).value(),
+                                      .shadow_word = shadow_word()};
+                const std::array between{GlobalMemoryBarrier{.source_stages = PipelineStage::COMPUTE_SHADER,
+                                                             .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
+                                                             .destination_stages = PipelineStage::COMPUTE_SHADER,
+                                                             .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE}};
+                const auto step = [&](VirtualPagesMode mode, std::uint32_t x, std::uint32_t y, bool barrier)
+                {
+                    push.mode = std::to_underlying(mode);
+                    recorder.push_constants(push);
+                    recorder.dispatch(x, y);
+                    if (barrier)
+                    {
+                        recorder.barrier({.memory_barriers = between});
+                    }
+                };
+                step(VirtualPagesMode::BEGIN, 1, 1, true);
+                if (data.invalidations != 0)
+                {
+                    step(VirtualPagesMode::INVALIDATE, data.invalidations, data.levels, true);
+                }
+                step(VirtualPagesMode::UPDATE, groups(RENDERER_MAXIMUM_VIRTUAL_LEVELS * RENDERER_VIRTUAL_LEVEL_ENTRIES, RENDERER_CULLING_WORKGROUP), 1, true);
+                step(VirtualPagesMode::ALLOCATE, groups(RENDERER_VIRTUAL_POOL_PAGES, RENDERER_CULLING_WORKGROUP), 1, true);
+                step(VirtualPagesMode::FINISH, 1, 1, false);
+            });
+
+        // The instances culled into the pages drawn this frame.
+        struct Cull
+        {
+            FrameInputs inputs{};
+            GraphBuffer state{};
+            GraphBuffer draws{};
+            GraphBuffer descriptions{};
+            std::uint32_t count{0};
+        };
+        constexpr std::uint64_t VIRTUAL_DRAWS = std::uint64_t{RENDERER_DRAW_LISTS} * RENDERER_VIRTUAL_LIST_DRAWS;
+        const Cull& culled = graph.add_compute_pass<Cull>(
+            "renderer: virtual shadow culling",
+            [&](PassBuilder& pass, Cull& data)
+            {
+                data.inputs = inputs;
+                data.count = virtual_constants.levels * instance_slots;
+                for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.meshes, inputs.materials})
+                {
+                    pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                data.state = pass.read_write(updated.state, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.draws = pass.write(pass.create_buffer({.size = VIRTUAL_DRAWS * DRAW_BYTES, .debug_name = "renderer: virtual shadow draws"}),
+                                        ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                data.descriptions = pass.write(pass.create_buffer({.size = VIRTUAL_DRAWS * RENDERER_VIRTUAL_DRAW_INFO_WORDS * 4,
+                                                                   .debug_name = "renderer: virtual shadow draw descriptions"}),
+                                               ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+            },
+            [this](const Cull& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                if (data.count == 0)
+                {
+                    return;
+                }
+                recorder.bind_pipeline(virtual_cull->handle());
+                recorder.push_constants(VirtualCullPush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                        .instances = context.storage_index(data.inputs.instances).value(),
+                                                        .meshes = context.storage_index(data.inputs.meshes).value(),
+                                                        .materials = context.storage_index(data.inputs.materials).value(),
+                                                        .state = context.storage_index(data.state).value(),
+                                                        .draws = context.storage_index(data.draws).value(),
+                                                        .descriptions = context.storage_index(data.descriptions).value(),
+                                                        .shadow_word = shadow_word(),
+                                                        .instance_slots = instance_slots});
+                recorder.dispatch(groups(data.count, RENDERER_CULLING_WORKGROUP));
+            });
+
+        // The pages drawn this frame: cleared, then every draw over them.
+        struct Draw
+        {
+            FrameInputs inputs{};
+            GraphBuffer pages{};
+            GraphBuffer state{};
+            GraphBuffer draws{};
+            GraphBuffer descriptions{};
+            GraphTexture pool{};
+        };
+        const Draw& drawn = graph.add_raster_pass<Draw>(
+            "renderer: virtual shadow map",
+            [&](PassBuilder& pass, Draw& data)
+            {
+                data.inputs = inputs;
+                data.pages = updated.pages;
+                data.state = culled.state;
+                data.draws = culled.draws;
+                data.descriptions = culled.descriptions;
+                pass.read(culled.draws, ResourceState::INDIRECT_ARGUMENT);
+                pass.read(culled.state, ResourceState::INDIRECT_ARGUMENT);
+                pass.read(culled.state, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(updated.pages, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(culled.descriptions, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(inputs.constants, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(inputs.instances, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(inputs.vertices, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(inputs.materials, ResourceState::SHADER_STORAGE_READ);
+                pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
+                data.pool = pass.depth_attachment(pool, pool_load);
+            },
+            [this](const Draw& data, PassContext& context, RenderingCommands& commands)
+            {
+                const std::uint32_t pages_index = context.storage_index(data.pages).value();
+                const BufferHandle state_buffer = context.buffer(data.state);
+                commands.bind_pipeline(virtual_clear->handle());
+                commands.push_constants(VirtualClearPush{.pages = pages_index, .state = context.storage_index(data.state).value()});
+                commands.draw_indirect({.buffer = state_buffer, .offset = std::uint64_t{RENDERER_VIRTUAL_STATE_CLEAR_DRAW} * 4, .draw_count = 1});
+                if (instance_slots == 0)
+                {
+                    return;
+                }
+                commands.bind_index_buffer(context.buffer(data.inputs.indices), 0, IndexType::UNSIGNED_INTEGER_32);
+                const VirtualShadowPush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                             .view_word = 0,
+                                             .instances = context.storage_index(data.inputs.instances).value(),
+                                             .vertices = context.storage_index(data.inputs.vertices).value(),
+                                             .materials = context.storage_index(data.inputs.materials).value(),
+                                             .pages = pages_index,
+                                             .descriptions = context.storage_index(data.descriptions).value(),
+                                             .shadow_word = shadow_word()};
+                constexpr std::uint64_t LIST_BYTES = std::uint64_t{RENDERER_VIRTUAL_LIST_DRAWS} * DRAW_BYTES;
+                for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+                {
+                    commands.bind_pipeline(virtual_pipelines[list]->handle());
+                    commands.push_constants(push);
+                    commands.draw_indexed_indirect_count(
+                        {.buffer = context.buffer(data.draws), .offset = list * LIST_BYTES, .draw_count = RENDERER_VIRTUAL_LIST_DRAWS, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
+                        {.buffer = state_buffer, .offset = std::uint64_t{RENDERER_VIRTUAL_STATE_LIST_COUNTS + list} * 4, .maximum_draw_count = RENDERER_VIRTUAL_LIST_DRAWS});
+                }
+            });
+
+        // The counters, into this frame's read-back buffer.
+        const std::size_t readback_index = graph.frame() % virtual_readbacks.size();
+        ImportedBuffer readback = ImportedBuffer::of(*virtual_readbacks[readback_index]);
+        readback.initial_state = ResourceState::UNDEFINED;
+        readback.final_state = ResourceState::HOST_READ;
+        const GraphBuffer readback_buffer = graph.import_buffer(readback);
+        struct CopyCounters
+        {
+            GraphBuffer state{};
+            GraphBuffer readback{};
+        };
+        graph.add_transfer_pass<CopyCounters>(
+            "renderer: virtual shadow counters",
+            [&](PassBuilder& pass, CopyCounters& data)
+            {
+                data.state = culled.state;
+                pass.read(culled.state, ResourceState::TRANSFER_SOURCE);
+                data.readback = pass.write(readback_buffer, ResourceState::TRANSFER_DESTINATION);
+            },
+            [](const CopyCounters& data, PassContext& context, TransferRecorder& recorder)
+            {
+                const std::array regions{BufferCopyRegion{.source_offset = std::uint64_t{RENDERER_VIRTUAL_STATE_COUNTERS} * 4,
+                                                          .size = std::uint64_t{ENUMERATOR_COUNT<VirtualShadowCounter>} * 4}};
+                recorder.copy_buffer(context.buffer(data.state), context.buffer(data.readback), regions);
+            });
+        virtual_readback_frames[readback_index] = graph.frame();
+
+        inputs.shadow_map = drawn.pool;
+        inputs.virtual_pages = updated.pages;
+        virtual_written = true;
+    }
+
+    void declare_view_geometry(RenderGraph& graph,
+                               ViewSlot& slot,
+                               const FrameInputs& inputs)
     {
         const ViewDescription& view = slot.description;
         const Extent extent = view.extent;
@@ -1841,6 +2372,41 @@ struct Renderer::State : private HandleIssuer
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
             });
 
+        slot.geometry = ViewGeometry{.visibility = targets.visibility,
+                                     .depth = targets.depth,
+                                     .pyramid = pyramid,
+                                     .normal = resolved.normal,
+                                     .base_color = resolved.base_color,
+                                     .emissive = resolved.emissive,
+                                     .specular = resolved.specular,
+                                     .color = resolved.color,
+                                     .sky_view = sky_view,
+                                     .aerial_perspective = aerial_perspective,
+                                     .tiles = resolved.tiles,
+                                     .counters = resolved.counters,
+                                     .clusters = lit.clusters,
+                                     .current_bits = current_bits,
+                                     .view_word = view_word,
+                                     .tile_count = tile_count};
+        slot.geometry_declared = true;
+    }
+
+    /// A view's shading, output and counters (after the frame's shadows: a virtual shadow map's pages need every view's geometry).
+    void declare_view_shading(RenderGraph& graph,
+                              ViewSlot& slot,
+                              const FrameInputs& inputs)
+    {
+        const ViewGeometry& geometry = slot.geometry;
+        const ViewDescription& view = slot.description;
+        const Extent extent = view.extent;
+        const TextureSize size = TextureSize::absolute(extent.width, extent.height);
+        const std::uint32_t view_word = geometry.view_word;
+        const std::uint32_t tile_count = geometry.tile_count;
+        const GraphTexture sky_view = geometry.sky_view;
+        const GraphTexture aerial_perspective = geometry.aerial_perspective;
+        const GraphTexture pyramid = geometry.pyramid;
+        const GraphBuffer current_bits = geometry.current_bits;
+
         // Shade: one indirect dispatch per shading model over its tiles (background, unlit, metallic-roughness).
         struct Shade
         {
@@ -1870,18 +2436,18 @@ struct Renderer::State : private HandleIssuer
                 {
                     pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
                 }
-                data.clusters = lit.clusters;
-                pass.read(lit.clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
-                data.tiles = resolved.tiles;
-                pass.read(resolved.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ);
-                pass.read(resolved.tiles, ResourceState::INDIRECT_ARGUMENT);
-                data.visibility = targets.visibility;
-                data.depth = targets.depth;
-                data.normal = resolved.normal;
-                data.base_color = resolved.base_color;
-                data.emissive = resolved.emissive;
-                data.specular = resolved.specular;
-                for (const GraphTexture texture : {targets.visibility, targets.depth, resolved.normal, resolved.base_color, resolved.emissive, resolved.specular})
+                data.clusters = geometry.clusters;
+                pass.read(geometry.clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.tiles = geometry.tiles;
+                pass.read(geometry.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(geometry.tiles, ResourceState::INDIRECT_ARGUMENT);
+                data.visibility = geometry.visibility;
+                data.depth = geometry.depth;
+                data.normal = geometry.normal;
+                data.base_color = geometry.base_color;
+                data.emissive = geometry.emissive;
+                data.specular = geometry.specular;
+                for (const GraphTexture texture : {geometry.visibility, geometry.depth, geometry.normal, geometry.base_color, geometry.emissive, geometry.specular})
                 {
                     pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 }
@@ -1907,7 +2473,11 @@ struct Renderer::State : private HandleIssuer
                 {
                     pass.read(inputs.shadow_map, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                 }
-                data.color = pass.read_write(resolved.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                if (inputs.virtual_pages.is_valid())
+                {
+                    pass.read(inputs.virtual_pages, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                data.color = pass.read_write(geometry.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
             },
             [this](const Shade& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -1939,7 +2509,8 @@ struct Renderer::State : private HandleIssuer
                                      .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
                                      .shadow_word = shadow_word(),
                                      .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
-                                     .shadow_sampler = shadow_sampler->bindless_index().value()};
+                                     .shadow_sampler = shadow_sampler->bindless_index().value(),
+                                     .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -1951,16 +2522,16 @@ struct Renderer::State : private HandleIssuer
         if (slot.capture)
         {
             slot.outputs = ViewOutputs{.color = shaded.color,
-                                       .visibility = targets.visibility,
-                                       .depth = targets.depth,
-                                       .normal = resolved.normal,
-                                       .base_color = resolved.base_color,
-                                       .emissive = resolved.emissive,
-                                       .specular = resolved.specular,
-                                       .tiles = resolved.tiles,
-                                       .clusters = lit.clusters,
+                                       .visibility = geometry.visibility,
+                                       .depth = geometry.depth,
+                                       .normal = geometry.normal,
+                                       .base_color = geometry.base_color,
+                                       .emissive = geometry.emissive,
+                                       .specular = geometry.specular,
+                                       .tiles = geometry.tiles,
+                                       .clusters = geometry.clusters,
                                        .dfg = inputs.dfg,
-                                       .counters = resolved.counters,
+                                       .counters = geometry.counters,
                                        .sky_view = sky_view};
             slot.declared = true;
             return;
@@ -2012,8 +2583,8 @@ struct Renderer::State : private HandleIssuer
             slot.names[std::to_underlying(ViewName::COUNTERS)],
             [&](PassBuilder& pass, CopyCounters& data)
             {
-                data.counters = resolved.counters;
-                pass.read(resolved.counters, ResourceState::TRANSFER_SOURCE);
+                data.counters = geometry.counters;
+                pass.read(geometry.counters, ResourceState::TRANSFER_SOURCE);
                 data.readback = pass.write(readback_buffer, ResourceState::TRANSFER_DESTINATION);
             },
             [](const CopyCounters& data, PassContext& context, TransferRecorder& recorder)
@@ -2025,17 +2596,17 @@ struct Renderer::State : private HandleIssuer
 
         slot.outputs = ViewOutputs{.output = outputted.output,
                                    .color = shaded.color,
-                                   .visibility = targets.visibility,
-                                   .depth = targets.depth,
+                                   .visibility = geometry.visibility,
+                                   .depth = geometry.depth,
                                    .hierarchical_depth = pyramid,
-                                   .normal = resolved.normal,
-                                   .base_color = resolved.base_color,
-                                   .emissive = resolved.emissive,
-                                   .specular = resolved.specular,
-                                   .tiles = resolved.tiles,
-                                   .clusters = lit.clusters,
+                                   .normal = geometry.normal,
+                                   .base_color = geometry.base_color,
+                                   .emissive = geometry.emissive,
+                                   .specular = geometry.specular,
+                                   .tiles = geometry.tiles,
+                                   .clusters = geometry.clusters,
                                    .dfg = inputs.dfg,
-                                   .counters = resolved.counters,
+                                   .counters = geometry.counters,
                                    .visibility_bits = current_bits,
                                    .sky_view = sky_view,
                                    .aerial_perspective = aerial_perspective};
@@ -2056,8 +2627,9 @@ Renderer::Renderer(Device& device,
 {
     constexpr std::string_view OPERATION = "Renderer::Renderer";
     // What the passes need of the device.
-    static constexpr std::array<std::pair<DeviceFeature, std::string_view>, 5> NEEDED{
+    static constexpr std::array<std::pair<DeviceFeature, std::string_view>, 6> NEEDED{
         std::pair{DeviceFeature::DEPTH_CLAMP, "shadow maps clamp the depth of casters between a cascade and the light"},
+        std::pair{DeviceFeature::SHADER_CLIP_DISTANCE, "virtual shadow maps cut each draw at its page's edges with clip distances"},
         std::pair{DeviceFeature::DRAW_INDIRECT_COUNT, "the culling's draws are indirect, their count read from a buffer"},
         std::pair{DeviceFeature::MULTI_DRAW_INDIRECT, "one indirect command draws every instance the culling kept"},
         std::pair{DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE, "each draw record names its instance as its first instance"},
@@ -2149,6 +2721,42 @@ Renderer::Renderer(Device& device,
                        .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
                        .debug_name = SHADOW_LIST_NAMES[list]}});
     }
+    // The virtual shadow map's passes: pages requested, the page table's frame, the culling, the clears and one pipeline per list.
+    state.virtual_mark = compute(shaders::renderer_virtual_mark_comp, "renderer: virtual shadow pages requested");
+    state.virtual_pages = compute(shaders::renderer_virtual_pages_comp, "renderer: virtual shadow page table");
+    state.virtual_cull = compute(shaders::renderer_virtual_cull_comp, "renderer: virtual shadow culling");
+    state.virtual_clear = device.create_graphics_pipeline(
+        {.vertex_shader = module(shaders::renderer_virtual_clear_vert),
+         .depth_format = RENDERER_SHADOW_FORMAT,
+         .state = {.rasterization = {.cull_mode = CullMode::NONE},
+                   .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::ALWAYS},
+                   .debug_name = "renderer: virtual shadow clears"}});
+    const ShaderModuleHandle virtual_vertex = module(shaders::renderer_virtual_shadow_vert);
+    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+    {
+        const bool masked = list >= 2;
+        const bool double_sided = (list & 1U) != 0;
+        state.virtual_pipelines[list] = device.create_graphics_pipeline(
+            {.vertex_shader = virtual_vertex,
+             .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+             .depth_format = RENDERER_SHADOW_FORMAT,
+             .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
+                                         .depth_clamp = true,
+                                         .depth_bias = true,
+                                         .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS},
+                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                       .debug_name = VIRTUAL_LIST_NAMES[list]}});
+    }
+    for (std::uint32_t index = 0; index <= description.frames_in_flight; ++index)
+    {
+        state.virtual_readbacks.push_back(device.create_buffer({.size = std::uint64_t{ENUMERATOR_COUNT<VirtualShadowCounter>} * 4,
+                                                                .usage = BufferUsage::TRANSFER_DESTINATION,
+                                                                .location = MemoryLocation::HOST_READBACK,
+                                                                .bindless = false,
+                                                                .debug_name = "renderer: virtual shadow counters read back"}));
+    }
+    state.virtual_readback_frames.assign(description.frames_in_flight + 1, 0);
+    state.virtual_invalidations.reserve(RENDERER_VIRTUAL_INVALIDATIONS);
     state.shadow_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
                                                   .minification_filter = Filter::LINEAR,
                                                   .mipmap_mode = SamplerMipmapMode::NEAREST,
@@ -2400,22 +3008,50 @@ Renderer::declare(RenderGraph& graph)
     }
     inputs.shadow_map = state.declare_shadows(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
                                                                       : std::nullopt);
+    // Every view's geometry, the virtual shadow map's pages (which need every view's depth), then every view's shading.
+    for (State::ViewSlot& slot : state.views)
+    {
+        slot.declared = false;
+        slot.geometry_declared = false;
+    }
     std::uint32_t declared_views = 0;
     for (State::ViewSlot& slot : user_views)
     {
-        slot.declared = false;
         if (slot.live)
         {
-            state.declare_view(graph, slot, inputs);
+            state.declare_view_geometry(graph, slot, inputs);
             ++declared_views;
+        }
+    }
+    const std::span<State::ViewSlot> capture_views = std::span{state.views}.subspan(state.description.maximum_views, CAPTURE_FACES);
+    if (state.capturing)
+    {
+        state.capture_sky_view = {};
+        for (State::ViewSlot& slot : capture_views)
+        {
+            state.declare_view_geometry(graph, slot, inputs);
+        }
+    }
+    if (state.virtual_active)
+    {
+        state.declare_virtual_shadows(graph, inputs);
+    }
+    else
+    {
+        state.virtual_written = false; // the scene's changes are not followed meanwhile: the next virtual shadow map starts again
+    }
+    for (State::ViewSlot& slot : user_views)
+    {
+        if (slot.live)
+        {
+            state.declare_view_shading(graph, slot, inputs);
         }
     }
     if (state.capturing)
     {
-        state.capture_sky_view = {};
-        for (State::ViewSlot& slot : std::span{state.views}.subspan(state.description.maximum_views, CAPTURE_FACES))
+        for (State::ViewSlot& slot : capture_views)
         {
-            state.declare_view(graph, slot, inputs);
+            state.declare_view_shading(graph, slot, inputs);
         }
         state.store_probe(graph, inputs.sky, *state.capturing);
         state.scene.mark_reflection_probe_captured(*state.capturing);
@@ -2507,6 +3143,42 @@ auto
 Renderer::shadow_cascade_constants() const noexcept -> std::span<const GpuShadowCascade>
 {
     return std::span{m_state->cascade_constants}.first(m_state->statistics.shadow_cascades);
+}
+
+auto
+Renderer::virtual_shadow_constants() const noexcept -> const GpuVirtualShadow&
+{
+    return m_state->virtual_constants;
+}
+
+auto
+Renderer::virtual_shadow_level_constants() const noexcept -> std::span<const GpuVirtualShadowLevel>
+{
+    return std::span{m_state->virtual_level_constants}.first(m_state->statistics.virtual_shadow_levels);
+}
+
+auto
+Renderer::virtual_shadow_counters(std::uint64_t frame) const -> std::optional<VirtualShadowCounters>
+{
+    const State& state = *m_state;
+    const std::size_t index = frame % state.virtual_readbacks.size();
+    if (frame == 0 || state.virtual_readback_frames[index] != frame)
+    {
+        return std::nullopt;
+    }
+    Buffer& readback = *state.virtual_readbacks[index];
+    readback.invalidate_mapped_range();
+    std::array<std::uint32_t, ENUMERATOR_COUNT<VirtualShadowCounter>> words{};
+    std::memcpy(words.data(), readback.mapped_memory().data(), sizeof(words));
+    const auto word = [&words](VirtualShadowCounter counter) { return words[std::to_underlying(counter)]; };
+    return VirtualShadowCounters{.requested_pages = word(VirtualShadowCounter::REQUESTED_PAGES),
+                                 .mapped_pages = word(VirtualShadowCounter::MAPPED_PAGES),
+                                 .rendered_pages = word(VirtualShadowCounter::RENDERED_PAGES),
+                                 .overflowed_pages = word(VirtualShadowCounter::OVERFLOWED_PAGES),
+                                 .invalidated_pages = word(VirtualShadowCounter::INVALIDATED_PAGES),
+                                 .freed_pages = word(VirtualShadowCounter::FREED_PAGES),
+                                 .draws = word(VirtualShadowCounter::DRAWS),
+                                 .overflowed_draws = word(VirtualShadowCounter::OVERFLOWED_DRAWS)};
 }
 
 auto

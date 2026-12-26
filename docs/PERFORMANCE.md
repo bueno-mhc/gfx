@@ -1064,3 +1064,32 @@ and fails when a median misses its target; targets are judged in optimized build
 build\release\benchmarks\render_graph\gfx_render_graph_benchmark.exe --frames 200 --check-targets
 build\release\benchmarks\render_graph\gfx_render_graph_benchmark.exe --frames 200 --device 0
 ```
+
+## 15. Shadows (R7, 2026-12-25)
+
+`Gpu/ShadowGpuTest.TheShadowPassesAreMeasured` (Release, validation off): the renderer's test scene with a field of 400 boxes at
+1920 × 1080, the sun casting shadows; GPU time per frame of the shading and of every shadow pass (averages of 10 frames after 6),
+Intel UHD / RTX 5060:
+
+| GPU time per frame (ms) | Intel UHD | RTX 5060 |
+|---|---|---|
+| Shading, no shadows | 10.1 | 0.81 |
+| Shading, cascades, one comparison | 18.1 | 1.48 |
+| Shading, cascades, 4 × 4 filter | 25.8 | 2.46 |
+| Shading, cascades, filter + contact shadows | 43.1 | 2.82 |
+| Shading, virtual map, 4 × 4 filter | 31.6 | 1.84–2.50 |
+| Four 2048² cascades (culling + drawing) | 4.3–4.4 | 0.63–0.93 |
+| Virtual map, steady (192 pages hold the view, none drawn) | 4.11 | 0.32 |
+| Virtual map, an instance moving (4 pages, 721 draws) | 4.49 | 0.42 |
+| of which: marking / page table / culling / drawing | 3.75 / 0.17 / 0.15 / 0.42 | 0.26 / 0.04 / 0.03 / 0.09 |
+
+A virtual shadow map draws its pages once and keeps them: on the RTX 5060 its frame costs a third of four cascades' while its texels
+near the camera are finer (the level read matches each pixel's footprint). On the Intel GPU the marking pass dominates (every pixel finds
+its level and flags the pages under its filter's corners with atomics) and the shading's 16 comparisons a pixel are expensive (15.7 ms
+through cascades, 21.5 ms through the page table); contact shadows (16 depth reads a pixel) add 17 ms. Left to R14: marking per tile of
+pixels with subgroup ballots, one page-table read when a pixel's taps share a page, fewer taps or half-resolution contact shadows on
+small GPUs. Details: [render-design.md](render-design.md) §E R7.
+
+```powershell
+$env:GFX_TEST_VALIDATION = "0"; build\release\tests\renderer\gfx_renderer_gpu_tests.exe --gtest_filter=*ShadowPassesAreMeasured*
+```

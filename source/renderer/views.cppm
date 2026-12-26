@@ -124,6 +124,24 @@ struct RendererStatistics
     bool reflection_probe_captured = false; ///< The frame captured a reflection probe (its slot: captured_reflection_probe).
     std::uint32_t captured_reflection_probe = 0; ///< The probe slot the frame captured.
     std::uint32_t shadow_cascades = 0;      ///< Shadow cascades the frame drew (0: no light casts shadows, or no view).
+    std::uint32_t virtual_shadow_levels = 0; ///< Levels of the virtual shadow map the frame drew (0: none).
+    std::uint32_t virtual_shadow_invalidations = 0; ///< Changed instances' spheres the frame's virtual shadow map invalidated pages under.
+    bool virtual_shadow_reset = false;      ///< The frame reset every level of the virtual shadow map (pages drawn again when needed).
+    std::uint64_t virtual_shadow_resets = 0; ///< Frames that reset every level since the renderer was made.
+    std::uint64_t virtual_shadow_level_resets = 0; ///< Levels reset alone (their depth range moved with the camera) since then.
+};
+
+/// @brief What a frame's virtual shadow map did, read back from the GPU (VirtualShadowCounter order).
+struct VirtualShadowCounters
+{
+    std::uint32_t requested_pages = 0;   ///< Pages the views needed.
+    std::uint32_t mapped_pages = 0;      ///< Pages holding a physical page after the frame's allocation.
+    std::uint32_t rendered_pages = 0;    ///< Pages drawn (newly needed, or under something that changed).
+    std::uint32_t overflowed_pages = 0;  ///< Needed pages left without a physical page (read from a coarser level).
+    std::uint32_t invalidated_pages = 0; ///< Mapped pages under a changed instance.
+    std::uint32_t freed_pages = 0;       ///< Physical pages given back.
+    std::uint32_t draws = 0;             ///< Draws of instances into levels.
+    std::uint32_t overflowed_draws = 0;  ///< Draws dropped past a list's capacity.
 };
 
 /// @brief The renderer (see the module's documentation).
@@ -185,6 +203,16 @@ public:
 
     /// @brief The records of the last declared frame's shadow cascades (as many as the shadowed light has; empty without shadows).
     [[nodiscard]] auto shadow_cascade_constants() const noexcept -> std::span<const GpuShadowCascade>;
+
+    /// @brief The virtual shadow map's record of the last declared frame (levels 0: no virtual shadow map).
+    [[nodiscard]] auto virtual_shadow_constants() const noexcept -> const GpuVirtualShadow&;
+
+    /// @brief The records of the last declared frame's virtual shadow map levels (empty without one).
+    [[nodiscard]] auto virtual_shadow_level_constants() const noexcept -> std::span<const GpuVirtualShadowLevel>;
+
+    /// @brief The virtual shadow map's counters of frame @p frame, read back from the GPU (valid as counters() are); std::nullopt
+    ///        when that frame drew no virtual shadow map or its buffer was reused.
+    [[nodiscard]] auto virtual_shadow_counters(std::uint64_t frame) const -> std::optional<VirtualShadowCounters>;
 
     /// @brief What the last declared frame did.
     [[nodiscard]] auto statistics() const noexcept -> const RendererStatistics&;

@@ -94,6 +94,11 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_visibility.frag
         shaders/renderer_visibility_masked.frag
         shaders/renderer_shadow_masked.frag
+        shaders/renderer_virtual_mark.comp
+        shaders/renderer_virtual_pages.comp
+        shaders/renderer_virtual_cull.comp
+        shaders/renderer_virtual_shadow.vert
+        shaders/renderer_virtual_clear.vert
         shaders/renderer_lights.comp
         shaders/renderer_dfg.comp
         shaders/renderer_resolve.comp

@@ -68,6 +68,28 @@ enum class DebugView : std::uint8_t
     REFLECTION_PROBES,  ///< A color per reflection probe weighing on each pixel (the sky: black).
     SHADOW_CASCADES,    ///< A color per shadow cascade each pixel reads (dark: in shadow; gray: beyond the cascades).
     SHADOW_FACTOR,      ///< The shadowed light's visibility at each pixel, gray (white: lit), contact shadows included.
+    SHADOW_PAGES,       ///< Virtual shadow maps: a color per virtual page each pixel reads (red: drawn this frame; gray: none).
+};
+
+/// @brief How the shadowed light's shadows are drawn (render-design.md A28).
+enum class ShadowMethod : std::uint8_t
+{
+    CASCADES, ///< Cascaded shadow maps around slices of the first view's frustum, drawn again every frame.
+    VIRTUAL,  ///< Virtual shadow maps: a clipmap of 16384² virtual texels a level, in pages drawn when a view needs them, kept while
+              ///< nothing moves over them (a moved instance draws again only the pages under its old and new places).
+};
+
+/// @brief The index of a virtual shadow map counter (VirtualShadowCounter order) in its counters.
+enum class VirtualShadowCounter : std::uint8_t
+{
+    REQUESTED_PAGES,   ///< Pages the views needed this frame.
+    MAPPED_PAGES,      ///< Pages with a physical page after this frame's allocation.
+    RENDERED_PAGES,    ///< Pages drawn this frame (newly needed, or under something that moved).
+    OVERFLOWED_PAGES,  ///< Needed pages left without a physical page (the pool was full): read from a coarser level.
+    INVALIDATED_PAGES, ///< Mapped pages under an instance that moved, appeared or went (drawn again).
+    FREED_PAGES,       ///< Physical pages given back (not needed for a while, or their level scrolled or was reset).
+    DRAWS,             ///< Draws of instances into levels (each over a rectangle of pages).
+    OVERFLOWED_DRAWS,  ///< Draws dropped past a list's capacity.
 };
 
 /// @brief How a view culls instances before drawing them.
@@ -513,6 +535,112 @@ inline constexpr std::uint32_t GPU_SHADOW_ENABLED = 1U;
 /// @brief GpuShadow::flags: contact shadows are marched in each view's depth.
 inline constexpr std::uint32_t GPU_SHADOW_CONTACT = 2U;
 
+/// @brief GpuShadow::flags: the shadows are a virtual shadow map (GpuVirtualShadow and its levels follow the cascades' records).
+inline constexpr std::uint32_t GPU_SHADOW_VIRTUAL = 4U;
+
+/// @brief Virtual shadow maps: texels across a page (virtual and physical).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_PAGE_TEXELS = 128;
+
+/// @brief Virtual shadow maps: pages across a level (16384 virtual texels).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_LEVEL_PAGES = 128;
+
+/// @brief Virtual shadow maps: entries of a level's page table (one per page).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_LEVEL_ENTRIES = RENDERER_VIRTUAL_LEVEL_PAGES * RENDERER_VIRTUAL_LEVEL_PAGES;
+
+/// @brief Virtual shadow maps: physical pages across the pool (a 4096² depth image).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_POOL_PAGES_ACROSS = 32;
+
+/// @brief Virtual shadow maps: physical pages in the pool.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_POOL_PAGES = RENDERER_VIRTUAL_POOL_PAGES_ACROSS * RENDERER_VIRTUAL_POOL_PAGES_ACROSS;
+
+/// @brief Virtual shadow maps: the most levels of the clipmap.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_VIRTUAL_LEVELS = 12;
+
+/// @brief Virtual shadow maps: the default levels (the coarsest covers 2^7 × the finest's radius around the camera).
+inline constexpr std::uint32_t DEFAULT_VIRTUAL_SHADOW_LEVELS = 8;
+
+/// @brief Virtual shadow maps: the default half extent of the finest level, in meters (its texel: 2 × it / 16384).
+inline constexpr float DEFAULT_VIRTUAL_SHADOW_RADIUS = 4.0F;
+
+/// @brief Virtual shadow maps: pages across a block of a level's render mask (the culling skips levels whose blocks draw nothing).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_BLOCK_PAGES = 8;
+
+/// @brief Virtual shadow maps: blocks across a level's render mask.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_LEVEL_BLOCKS = RENDERER_VIRTUAL_LEVEL_PAGES / RENDERER_VIRTUAL_BLOCK_PAGES;
+
+/// @brief Virtual shadow maps: frames a page no view needs keeps its physical page (all of them go when the pool ran short).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_RETAIN_FRAMES = 30;
+
+/// @brief Virtual shadow maps: bounding spheres of changed instances a frame invalidates pages under (more: every level is reset).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_INVALIDATIONS = 1024;
+
+/// @brief Virtual shadow maps: draws a draw list holds a frame (an instance into a level, over a rectangle of pages).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_LIST_DRAWS = 16384;
+
+/// @brief Virtual shadow maps: words of a page table entry: physical page and GPU_VIRTUAL_PAGE_* flags, world page x, world page y,
+///        the last frame a view needed it.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_PAGE_WORDS = 4;
+
+/// @brief Virtual shadow maps: words of the record (GpuVirtualShadow), followed by RENDERER_MAXIMUM_VIRTUAL_LEVELS level records.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_SHADOW_WORDS = 16;
+
+/// @brief Virtual shadow maps: words of a level's record (GpuVirtualShadowLevel).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_LEVEL_WORDS = 16;
+
+/// @brief Virtual shadow maps: meters added to the half depth range of each level (4 × its radius): casters nearer the light than
+///        the range are clamped onto its near end, so the range need only hold the receivers.
+inline constexpr float RENDERER_VIRTUAL_DEPTH_SLACK = 64.0F;
+
+/// @brief A page table entry's first word: the physical page (the low 16 bits) and these flags.
+inline constexpr std::uint32_t GPU_VIRTUAL_PAGE_PHYSICAL_MASK = 0xFFFFU;
+/// @brief The entry holds a physical page (drawn by the end of the frame that gave it).
+inline constexpr std::uint32_t GPU_VIRTUAL_PAGE_MAPPED = 1U << 16;
+/// @brief The page is cleared and drawn this frame.
+inline constexpr std::uint32_t GPU_VIRTUAL_PAGE_RENDER = 1U << 17;
+/// @brief Something that moved over the page: drawn again this frame.
+inline constexpr std::uint32_t GPU_VIRTUAL_PAGE_DIRTY = 1U << 18;
+/// @brief A view needs the page this frame.
+inline constexpr std::uint32_t GPU_VIRTUAL_PAGE_REQUESTED = 1U << 19;
+
+/// @brief GpuVirtualShadow::flags: every level is reset this frame (pages freed, drawn again when needed).
+inline constexpr std::uint32_t GPU_VIRTUAL_RESET = 1U;
+
+/// @brief GpuVirtualShadowLevel::flags: the level is reset this frame (its depth range moved).
+inline constexpr std::uint32_t GPU_VIRTUAL_LEVEL_RESET = 1U;
+
+/// @brief The virtual shadow maps' state buffer: words of its header (counts, the counters, the clears' indirect draw).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_HEADER_WORDS = 32;
+/// @brief State word: physical pages on the free stack.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_FREE = 0;
+/// @brief State word: pages taken off the free stack this frame (the allocation's counter).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_TAKEN = 1;
+/// @brief State word: allocation requests this frame.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_REQUESTS = 2;
+/// @brief State word: pages drawn this frame (the render list's length).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_RENDERS = 3;
+/// @brief State word: 1 when the last frame left needed pages without a physical page (unneeded pages are then all freed).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_SHORT = 4;
+/// @brief State word: the first counter (VirtualShadowCounter order).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_COUNTERS = 8;
+/// @brief State word: the clears' indirect draw (vertex count, instance count, first vertex, first instance).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_CLEAR_DRAW = 20;
+/// @brief State word: the draw lists' counts (RENDERER_DRAW_LISTS words).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_LIST_COUNTS = 24;
+/// @brief State word: the free stack (RENDERER_VIRTUAL_POOL_PAGES words), then the allocation requests, then the render list (each
+///        RENDERER_VIRTUAL_POOL_PAGES words), then the render masks (RENDERER_MAXIMUM_VIRTUAL_LEVELS × blocks² words).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_FREE_STACK = RENDERER_VIRTUAL_STATE_HEADER_WORDS;
+/// @brief State word: the allocation requests (entry indices).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_REQUEST_LIST = RENDERER_VIRTUAL_STATE_FREE_STACK + RENDERER_VIRTUAL_POOL_PAGES;
+/// @brief State word: the render list (entry indices of the pages drawn this frame).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_RENDER_LIST = RENDERER_VIRTUAL_STATE_REQUEST_LIST + RENDERER_VIRTUAL_POOL_PAGES;
+/// @brief State word: the levels' render masks (a word per block: 1 when a page of the block is drawn this frame).
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_MASKS = RENDERER_VIRTUAL_STATE_RENDER_LIST + RENDERER_VIRTUAL_POOL_PAGES;
+/// @brief Words of the virtual shadow maps' state buffer.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_STATE_WORDS =
+    RENDERER_VIRTUAL_STATE_MASKS + RENDERER_MAXIMUM_VIRTUAL_LEVELS * RENDERER_VIRTUAL_LEVEL_BLOCKS * RENDERER_VIRTUAL_LEVEL_BLOCKS;
+/// @brief Words of a virtual shadow draw's description: instance slot, level, first page x, first page y, pages across.
+inline constexpr std::uint32_t RENDERER_VIRTUAL_DRAW_INFO_WORDS = 5;
+
 /// @brief The atmosphere's tables (transmittance, multiple scattering, sky view) and the aerial perspective volume.
 inline constexpr Format RENDERER_ATMOSPHERE_TABLE_FORMAT = Format::R16G16B16A16_SFLOAT;
 
@@ -566,6 +694,33 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::REFLECTION_PROBES, "REFLECTION_PROBES"},
         EnumeratorName{renderer::DebugView::SHADOW_CASCADES, "SHADOW_CASCADES"},
         EnumeratorName{renderer::DebugView::SHADOW_FACTOR, "SHADOW_FACTOR"},
+        EnumeratorName{renderer::DebugView::SHADOW_PAGES, "SHADOW_PAGES"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ShadowMethod>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ShadowMethod::CASCADES, "CASCADES"},
+        EnumeratorName{renderer::ShadowMethod::VIRTUAL, "VIRTUAL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::VirtualShadowCounter>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::VirtualShadowCounter::REQUESTED_PAGES, "REQUESTED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::MAPPED_PAGES, "MAPPED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::RENDERED_PAGES, "RENDERED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::OVERFLOWED_PAGES, "OVERFLOWED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::INVALIDATED_PAGES, "INVALIDATED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::FREED_PAGES, "FREED_PAGES"},
+        EnumeratorName{renderer::VirtualShadowCounter::DRAWS, "DRAWS"},
+        EnumeratorName{renderer::VirtualShadowCounter::OVERFLOWED_DRAWS, "OVERFLOWED_DRAWS"},
     };
 };
 

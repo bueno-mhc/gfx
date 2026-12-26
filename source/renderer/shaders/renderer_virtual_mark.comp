@@ -1,0 +1,82 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Virtual shadow maps: a view asks for the pages its pixels read. Each pixel with a surface finds its level as the shading will
+// (gfx/renderer/virtual_shadows.glsl, from the same depth and constants), and flags the pages under its filter's taps in that level
+// and the next coarser one (the shading's fallback) as requested this frame.
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/virtual_shadows.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint depth;       // sampled: the view's depth
+    uint normal;      // sampled: the G-buffer's normal
+    uint pages;       // the page table
+    uint shadow_word;
+    uint width;
+    uint height;
+} push;
+
+// Flags the pages under the taps around biased point `position` in level `level_index`.
+void request(GfxRendererShadow shadow, GfxRendererVirtualShadow virtual_shadow, uint level_index, vec3 position, vec3 normal)
+{
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const vec2 texel = virtual_texel(virtual_shadow, level, virtual_biased(shadow, level, position, normal));
+    const float reach = shadow.filter_radius + 1.0;
+    const ivec2 last = ivec2(int(RENDERER_VIRTUAL_LEVEL_PAGES) - 1);
+    const ivec2 low = clamp(ivec2(floor((texel - reach) / float(RENDERER_VIRTUAL_PAGE_TEXELS))), ivec2(0), last);
+    const ivec2 high = clamp(ivec2(floor((texel + reach) / float(RENDERER_VIRTUAL_PAGE_TEXELS))), ivec2(0), last);
+    for (int y = low.y; y <= high.y; ++y)
+    {
+        for (int x = low.x; x <= high.x; ++x)
+        {
+            const uint word = virtual_entry(level, level_index, ivec2(x, y)) * RENDERER_VIRTUAL_PAGE_WORDS;
+            // Most pixels find their page flagged already: read before the atomic.
+            if ((load_word(push.pages, word) & GPU_VIRTUAL_PAGE_REQUESTED) == 0u)
+            {
+                atomicOr(GFX_RENDERER_WORD(push.pages, word), GPU_VIRTUAL_PAGE_REQUESTED);
+            }
+            if (load_word(push.pages, word + 3u) != virtual_shadow.frame)
+            {
+                GFX_RENDERER_WORD(push.pages, word + 3u) = virtual_shadow.frame;
+            }
+        }
+    }
+}
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= push.width || pixel.y >= push.height)
+    {
+        return;
+    }
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(pixel), 0).r;
+    if (depth <= 0.0)
+    {
+        return; // no surface
+    }
+    const uvec2 size = uvec2(push.width, push.height);
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    const vec2 device = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    const vec4 point = inverse_view_projection * vec4(device, depth, 1.0);
+    const vec3 position = point.xyz / point.w;
+    const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0).xyz);
+
+    const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
+    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    const float footprint = virtual_footprint(inverse_view_projection, pixel, size, depth, position);
+    const uint level = virtual_level(push.constants, push.shadow_word, virtual_shadow, position, footprint, virtual_margin(shadow));
+    if (level == NO_VIRTUAL_LEVEL)
+    {
+        return;
+    }
+    request(shadow, virtual_shadow, level, position, normal);
+    if (level + 1u < virtual_shadow.levels)
+    {
+        request(shadow, virtual_shadow, level + 1u, position, normal);
+    }
+}

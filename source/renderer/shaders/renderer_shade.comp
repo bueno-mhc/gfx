@@ -7,13 +7,15 @@
 // the directional albedo), every light of the pixel's cluster and every directional light (the sky's sun dimmed by the air above
 // the point), and the emission. UNLIT: the base color and the emission. Both then seen through the air (aerial perspective).
 // BACKGROUND: the sky (the sky-view table and the sun's disk, or the constant environment), else the view's background. The
-// shadowed light's term is multiplied by its visibility: the cascade whose sphere holds the point (fading into the next), a grid of
-// hardware comparisons over the filter's radius, and a contact shadow marched toward the light through the view's depth. The
-// SHADING_MODEL, LIGHT_COUNT, environment and shadow debug views are written here too.
+// shadowed light's term is multiplied by its visibility: the cascade whose sphere holds the point (fading into the next) — or the
+// virtual shadow map's level whose texels match the pixel's footprint, read through its page table (a coarser level where a page
+// has no physical page) —, a grid of hardware comparisons over the filter's radius, and a contact shadow marched toward the light
+// through the view's depth. The SHADING_MODEL, LIGHT_COUNT, environment and shadow debug views are written here too.
 #include "gfx/renderer/scene.glsl"
 #include "gfx/renderer/shading.glsl"
 #include "gfx/renderer/atmosphere.glsl"
 #include "gfx/renderer/environment.glsl"
+#include "gfx/renderer/virtual_shadows.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const uint SHADING_MODEL = 0u;
@@ -49,8 +51,9 @@ layout(push_constant) uniform Push
     uint probe_word;          // the reflection probes' records in the constants
     uint probes;              // sampled array: the probes' prefiltered cubes
     uint shadow_word;         // the shadows' record in the constants (its cascades follow it)
-    uint shadow_map;          // sampled array: a depth layer per cascade (shadows)
+    uint shadow_map;          // sampled array: a depth layer per cascade (cascades); sampled: the physical pool (virtual)
     uint shadow_sampler;      // a comparison sampler (GREATER_OR_EQUAL: 1 where the point is at least as near the light)
+    uint virtual_pages;       // the virtual shadow map's page table (virtual)
 } push;
 
 #define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
@@ -201,6 +204,87 @@ float shadow_visibility(GfxRendererShadow shadow, vec3 position, vec3 normal, ou
     return 1.0;
 }
 
+// The virtual shadow map page holding tap `tap` (a virtual texel of level `level`), and the pool coordinates of that tap clamped half
+// a texel inside the page (a bilinear comparison stays in it); false when the page has no physical page.
+bool virtual_tap(GfxRendererVirtualShadowLevel level, uint level_index, vec2 tap, out vec2 pool_coordinates, out uint flags)
+{
+    const ivec2 page = ivec2(floor(tap / float(RENDERER_VIRTUAL_PAGE_TEXELS)));
+    flags = load_word(push.virtual_pages, virtual_entry(level, level_index, page) * RENDERER_VIRTUAL_PAGE_WORDS);
+    if ((flags & GPU_VIRTUAL_PAGE_MAPPED) == 0u)
+    {
+        pool_coordinates = vec2(0.0);
+        return false;
+    }
+    const uint physical = flags & GPU_VIRTUAL_PAGE_PHYSICAL_MASK;
+    const vec2 corner = vec2(float(physical % RENDERER_VIRTUAL_POOL_PAGES_ACROSS), float(physical / RENDERER_VIRTUAL_POOL_PAGES_ACROSS)) *
+                        float(RENDERER_VIRTUAL_PAGE_TEXELS);
+    const vec2 local = clamp(tap - vec2(page) * float(RENDERER_VIRTUAL_PAGE_TEXELS), vec2(0.5), vec2(float(RENDERER_VIRTUAL_PAGE_TEXELS) - 0.5));
+    pool_coordinates = (corner + local) / float(VIRTUAL_POOL_TEXELS);
+    return true;
+}
+
+// The share of the light reaching `position` (normal `normal`) through virtual shadow map level `level_index`: the point moved by
+// the biases (texels of the level), compared at the cascades' grid of taps, each read through the page table; negative when a tap's
+// page has no physical page.
+float virtual_level_visibility(GfxRendererShadow shadow, GfxRendererVirtualShadow virtual_shadow, uint level_index, vec3 position, vec3 normal)
+{
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const vec3 biased = virtual_biased(shadow, level, position, normal);
+    const vec2 texel = virtual_texel(virtual_shadow, level, biased);
+    const float depth = virtual_depth(shadow.light_direction, level, biased);
+    const uint taps = shadow.filter_radius > 0.0 ? RENDERER_SHADOW_FILTER_TAPS : 1u;
+    const float spacing = taps > 1u ? 2.0 * shadow.filter_radius / float(taps - 1u) : 0.0;
+    const vec2 first = texel - shadow.filter_radius * float(taps > 1u);
+    float lit = 0.0;
+    for (uint y = 0u; y < taps; ++y)
+    {
+        for (uint x = 0u; x < taps; ++x)
+        {
+            vec2 coordinates;
+            uint flags;
+            if (!virtual_tap(level, level_index, first + vec2(float(x), float(y)) * spacing, coordinates, flags))
+            {
+                return -1.0;
+            }
+            lit += texture(sampler2DShadow(gfx_sampled_images[nonuniformEXT(push.shadow_map)], gfx_samplers[nonuniformEXT(push.shadow_sampler)]),
+                           vec3(coordinates, depth));
+        }
+    }
+    return lit / float(taps * taps);
+}
+
+// The level of the virtual shadow map pixel `pixel` (its point `position`) reads, as renderer_virtual_mark.comp found it.
+uint virtual_pixel_level(GfxRendererShadow shadow, GfxRendererVirtualShadow virtual_shadow, uvec2 pixel, uvec2 size, vec3 position)
+{
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(pixel), 0).r;
+    const mat4 inverse_view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_INVERSE_VIEW_PROJECTION_0_WORD);
+    const float footprint = virtual_footprint(inverse_view_projection, pixel, size, depth, position);
+    return virtual_level(push.constants, push.shadow_word, virtual_shadow, position, footprint, virtual_margin(shadow));
+}
+
+// The share of the shadowed light reaching pixel `pixel` from the virtual shadow map, and the level read (NO_CASCADE: none, lit):
+// the pixel's level, else the first coarser one whose taps all have physical pages.
+float virtual_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position, vec3 normal, out uint level_read)
+{
+    level_read = NO_CASCADE;
+    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    const uint level = virtual_pixel_level(shadow, virtual_shadow, pixel, size, position);
+    if (level == NO_VIRTUAL_LEVEL)
+    {
+        return 1.0;
+    }
+    for (uint index = level; index < virtual_shadow.levels; ++index)
+    {
+        const float visibility = virtual_level_visibility(shadow, virtual_shadow, index, position, normal);
+        if (visibility >= 0.0)
+        {
+            level_read = index;
+            return visibility;
+        }
+    }
+    return 1.0;
+}
+
 // The view depth of the point a depth buffer texel holds, from its normalized device coordinates (x, y, depth, 1) v: the inverse
 // view-projection M folded with the camera's axis once, depth = (a · v) / (b · v) − c (a_j = forward · M_j.xyz, b_j = M_j.w).
 struct DepthReconstruction
@@ -294,7 +378,8 @@ float contact_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3
 // The share of the shadowed light reaching pixel `pixel` (position, normal): its shadow maps' visibility times its contact shadow.
 float light_visibility(GfxRendererShadow shadow, uvec2 pixel, uvec2 size, vec3 position, vec3 normal, out uint cascade_read)
 {
-    float visibility = shadow_visibility(shadow, position, normal, cascade_read);
+    float visibility = (shadow.flags & GPU_SHADOW_VIRTUAL) != 0u ? virtual_visibility(shadow, pixel, size, position, normal, cascade_read)
+                                                                 : shadow_visibility(shadow, position, normal, cascade_read);
     if ((shadow.flags & GPU_SHADOW_CONTACT) != 0u && visibility > 0.0 && shadow.contact_length > 0.0)
     {
         visibility *= contact_visibility(shadow, pixel, size, position);
@@ -565,23 +650,51 @@ void main()
             color = count == 0u ? vec3(0.0) : mix(vec3(0.1, 0.2, 1.0), vec3(1.0, 0.1, 0.05), sqrt(share));
         }
     }
-    else if (debug_view == DEBUG_VIEW_SHADOW_CASCADES || debug_view == DEBUG_VIEW_SHADOW_FACTOR)
+    else if (debug_view == DEBUG_VIEW_SHADOW_CASCADES || debug_view == DEBUG_VIEW_SHADOW_FACTOR || debug_view == DEBUG_VIEW_SHADOW_PAGES)
     {
-        // The shadowed light's visibility (its shadow maps and contact shadow) and the cascade read, wherever a surface is.
+        // The shadowed light's visibility (its shadow maps and contact shadow) and the cascade or virtual level read, wherever a
+        // surface is; the pages view: a color per virtual page the pixel's center tap reads (its level and world page: physical pages
+        // are given in no fixed order), red where drawn this frame.
         color = vec3(0.0);
         if (SHADING_MODEL != SHADING_MODEL_BACKGROUND)
         {
             const GfxRendererShadow shadow = gfx_load_renderer_shadow(push.constants, push.shadow_word);
             uint cascade = NO_CASCADE;
             float visibility = 1.0;
+            const vec3 position = pixel_position(pixel, size);
+            const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0).xyz);
             if ((shadow.flags & GPU_SHADOW_ENABLED) != 0u)
             {
-                const vec3 normal = normalize(texelFetch(gfx_sampled_images[nonuniformEXT(push.normal)], ivec2(pixel), 0).xyz);
-                visibility = light_visibility(shadow, pixel, size, pixel_position(pixel, size), normal, cascade);
+                visibility = light_visibility(shadow, pixel, size, position, normal, cascade);
             }
             const vec3 cascade_colors[4] = vec3[4](vec3(1.0, 0.25, 0.2), vec3(0.3, 0.9, 0.3), vec3(0.25, 0.45, 1.0), vec3(1.0, 0.85, 0.2));
-            const vec3 tint = cascade == NO_CASCADE ? vec3(0.5) : cascade_colors[min(cascade, 3u)];
-            color = debug_view == DEBUG_VIEW_SHADOW_FACTOR ? vec3(visibility) : tint * (0.3 + 0.7 * visibility);
+            // Levels past the cascades' four: saturated hues a golden-ratio turn apart.
+            const float hue = fract(float(cascade) * 0.618034);
+            const vec3 wheel = clamp(abs(fract(vec3(hue) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+            const vec3 tint = cascade == NO_CASCADE ? vec3(0.5) : cascade < 4u ? cascade_colors[cascade] : 0.25 + 0.75 * wheel;
+            if (debug_view == DEBUG_VIEW_SHADOW_PAGES)
+            {
+                vec3 page_color = vec3(0.5);
+                if ((shadow.flags & GPU_SHADOW_VIRTUAL) != 0u && cascade != NO_CASCADE)
+                {
+                    const GfxRendererVirtualShadow virtual_shadow = load_virtual_shadow(push.constants, push.shadow_word);
+                    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, cascade);
+                    vec2 coordinates;
+                    uint flags;
+                    const vec2 tap = virtual_texel(virtual_shadow, level, virtual_biased(shadow, level, position, normal));
+                    if (virtual_tap(level, cascade, tap, coordinates, flags))
+                    {
+                        const ivec2 world = ivec2(int(level.first_page_x), int(level.first_page_y)) + ivec2(floor(tap / float(RENDERER_VIRTUAL_PAGE_TEXELS)));
+                        const uint key = uint(world.x) * 0x9E3779B1u ^ uint(world.y) * 0x85EBCA77u ^ cascade * 0xC2B2AE3Du;
+                        page_color = (flags & GPU_VIRTUAL_PAGE_RENDER) != 0u ? vec3(1.0, 0.1, 0.1) : hash_color(key) * 0.8 + 0.2;
+                    }
+                }
+                color = page_color * (0.3 + 0.7 * visibility);
+            }
+            else
+            {
+                color = debug_view == DEBUG_VIEW_SHADOW_FACTOR ? vec3(visibility) : tint * (0.3 + 0.7 * visibility);
+            }
         }
     }
     else if (debug_view != DEBUG_VIEW_SHADED && debug_view != DEBUG_VIEW_AERIAL_PERSPECTIVE && debug_view != DEBUG_VIEW_IRRADIANCE &&

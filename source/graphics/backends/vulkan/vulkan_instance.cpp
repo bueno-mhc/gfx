@@ -513,6 +513,8 @@ VulkanPhysicalDevice::supports(DeviceFeature feature) const noexcept -> bool
             return calibrates_timestamps();
         case DeviceFeature::DRAW_INDIRECT_FIRST_INSTANCE:
             return features.drawIndirectFirstInstance == VK_TRUE;
+        case DeviceFeature::SHADER_CLIP_DISTANCE:
+            return features.shaderClipDistance == VK_TRUE;
     }
     return false;
 }
