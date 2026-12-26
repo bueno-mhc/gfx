@@ -32,8 +32,9 @@
 //   --validation   enables the Vulkan validation layers; the exit code is 1 if they report an error
 //   --capture F    writes the last frame (or the one --capture-frame counts from 0) to F (binary PPM)
 //   --near M       how the water is shown around the player: off, the simulation's cells as they are; shading, the same mesh with the
-//                  near water's look; visual (the default), a finely tessellated window with ripples of its own over the same simulation;
-//                  simulated, that window over a simulation whose cells are finer around the player (near_water.cppm)
+//                  near water's look; visual (the default, but for the stress test: off), a finely tessellated window with ripples of
+//                  its own over the same simulation; simulated, that window over a simulation whose cells are finer around the player
+//                  (near_water.cppm)
 //   --refined N    with simulated: the cells there halved N times (default 2: 6.25 cm), --focus R: within R meters (default 4)
 //   --ripples on|off  the window's own ripples (default: on with visual, off with simulated)
 //   --shot S       a short scripted scene seen from close by, without panel, for captures and measurements that compare: wade, swim,
@@ -180,7 +181,8 @@ constexpr std::array<std::string_view, 5> SHOTS{"wade", "swim", "splash", "shore
 /// What the command line asks for.
 struct Options
 {
-    NearMode near_mode = NearMode::VISUAL;
+    std::optional<NearMode> near_asked{};   ///< --near,
+    NearMode near_mode = NearMode::VISUAL; ///< and what it is for the scene played.
     std::uint32_t refined = 2;
     float focus = 4.0F;
     std::optional<bool> ripples{};
@@ -283,7 +285,7 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
             {
                 return std::nullopt;
             }
-            options.near_mode = *mode;
+            options.near_asked = mode;
         }
         else if (argument == "--shot" && has_value)
         {
@@ -857,14 +859,14 @@ public:
                 commands.run = true;
                 break;
             case Shot::SPLASH:
-                camera.set_angles(0.25F, -0.38F);
-                camera.set_distance(5.0F);
+                camera.set_angles(0.25F, -0.40F);
+                camera.set_distance(4.4F);
                 if (moving && (frame - SETTLED) % 35 == 0 && (frame - SETTLED) / 35 < 5)
                 {
                     constexpr std::array THROWN{Throwable::CRATE, Throwable::STONE, Throwable::BEACH_BALL, Throwable::LOG, Throwable::CRATE};
                     const std::uint64_t index = (frame - SETTLED) / 35;
                     const gfx::Vector3 from = character.position() + gfx::Vector3{0.0F, HEAD + 0.3F, -0.6F};
-                    const gfx::Vector3 to{from.x - 1.5F + 1.1F * static_cast<float>(index), POND_LEVEL, from.z - 3.2F - 0.4F * static_cast<float>(index % 2)};
+                    const gfx::Vector3 to{from.x + 0.9F + 0.6F * static_cast<float>(index % 3), POND_LEVEL, from.z - 1.4F - 0.9F * static_cast<float>(index % 2)};
                     static_cast<void>(playground.throw_object(THROWN[index], from, throwing_velocity(from, to, 6.5F)));
                 }
                 break;
@@ -960,6 +962,8 @@ run(Options options) -> int
         std::println(std::cerr, "no platform backend is available: {}", platform::platform_backend_availability(platform::PlatformBackendKind::SDL3).reason);
         return 1;
     }
+    // (The stress test measures the water as it always was, unless asked.)
+    options.near_mode = options.near_asked.value_or(options.layout == PlaygroundLayout::STRESS ? NearMode::OFF : NearMode::VISUAL);
     if (options.shot)
     {
         options.frames = options.frames.value_or(PlaygroundShot::frames(*options.shot));

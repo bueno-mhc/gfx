@@ -30,7 +30,8 @@ constexpr std::uint32_t MOST_STEPS = 8;       ///< Of the ripples in a frame.
 constexpr double RIPPLE_STEP = 1.0 / 60.0;    ///< The longest, in seconds.
 constexpr float PATCH_SIZE = 1.0F;            ///< The window's patches, in m.
 constexpr std::uint32_t CAUSTIC_CELLS = 320;  ///< Of a side of the grid of rays.
-constexpr std::uint32_t CAUSTIC_TEXELS = 512; ///< Of a side of the image they fall on.
+constexpr std::uint32_t CAUSTIC_TEXELS = 512; ///< Of a side of the image they fall on,
+constexpr std::uint32_t CAUSTIC_LEVELS = 5;   ///< whose mips spread the light with the depth.
 constexpr std::uint32_t NONE = 0xFFFFFFFFU;
 constexpr std::uint32_t DROPS = 96;           ///< Of a splash.
 constexpr std::size_t MOST_SPLASHES = 96;     ///< At once (the oldest goes).
@@ -84,7 +85,7 @@ enum class BodyKindOnRipples : std::uint8_t
 struct Splash
 {
     std::array<float, 4> origin{}; ///< Where, on the surface; when, in seconds.
-    std::array<float, 4> thrown{}; ///< The velocity its drops share (x and z), the ring's radius, how fast they leave.
+    std::array<float, 4> thrown{}; ///< The velocity its drops share (x and z), the ring's radius (negative: a small spray), how fast they leave.
 };
 
 /// The push constants of every pass (near_frame.glsl).
@@ -404,7 +405,7 @@ NearWater::NearWater(gfx::Device& device,
     }
     state.surface = make_image(device, Format::R32_SFLOAT, texels, ImageUsage::STORAGE, "near water, heights");
     state.detail = make_image(device, Format::R16G16B16A16_SFLOAT, texels, ImageUsage::STORAGE, "near water, slopes and foam", levels);
-    state.caustics = make_image(device, Format::R16_SFLOAT, CAUSTIC_TEXELS, ImageUsage::COLOR_ATTACHMENT, "near water, caustics");
+    state.caustics = make_image(device, Format::R16_SFLOAT, CAUSTIC_TEXELS, ImageUsage::COLOR_ATTACHMENT, "near water, caustics", CAUSTIC_LEVELS);
 
     // The pipelines.
     const auto module = [&device, &state](const gfx::ShaderModuleDescription& shader) {
@@ -532,8 +533,8 @@ NearWater::State::throw_drops(const Scene& scene,
         const bool enters = last == submerged.end() || last->second < 0.03F;
         const float run = std::hypot(velocity.x - body.water_velocity.x, velocity.z - body.water_velocity.z);
         const auto seconds = static_cast<float>(std::fmod(view.seconds, 3600.0));
-        const auto add = [&](float speed, float ring, gfx::Vector3 shared) {
-            splashes.push_back({.origin = {pose.position.x, body.surface, pose.position.z, seconds}, .thrown = {shared.x, shared.z, ring, speed}});
+        const auto add = [&](float speed, float ring, gfx::Vector3 shared, gfx::Vector3 aside = {}) {
+            splashes.push_back({.origin = {pose.position.x + aside.x, body.surface, pose.position.z + aside.z, seconds}, .thrown = {shared.x, shared.z, ring, speed}});
         };
         if (enters && velocity.y < -1.0F)
         {
@@ -547,7 +548,9 @@ NearWater::State::throw_drops(const Scene& scene,
             if (view.seconds - when > 0.09 || view.seconds < when)
             {
                 when = view.seconds;
-                add(std::min(0.45F * run, 1.8F), 0.8F * radius, velocity * 0.45F);
+                // (At its bow, where the water piles up, and going with it.)
+                const float pace = std::max(std::hypot(velocity.x, velocity.z), 1.0e-3F);
+                add(std::min(0.42F * run, 1.6F), -0.45F * radius, velocity * 0.75F, gfx::Vector3{velocity.x, 0.0F, velocity.z} * (0.8F * radius / pace));
             }
         }
     }
@@ -815,7 +818,9 @@ NearWater::prepare(gfx::GraphicsRecorder& recorder,
                 scope.push_constants(constants);
                 scope.draw({.vertex_count = 2 * (CAUSTIC_CELLS + 1), .instance_count = CAUSTIC_CELLS});
             }
-            state.bring(recorder, {&state.caustics}, ResourceState::SHADER_SAMPLED_READ);
+            recorder.generate_mipmaps(state.caustics.image->handle(), {.width = CAUSTIC_TEXELS, .height = CAUSTIC_TEXELS, .depth = 1}, CAUSTIC_LEVELS,
+                                      ResourceState::COLOR_ATTACHMENT_READ_WRITE, ResourceState::SHADER_SAMPLED_READ);
+            state.caustics.state = ResourceState::SHADER_SAMPLED_READ;
         });
     }
     else if (state.caustics.state == ResourceState::UNDEFINED)

@@ -20,7 +20,7 @@ void main()
     const vec4 base = sample_level(FRAME.base_images.z, LINEAR_CLAMPED, base_uv(at), 0.0);
     const float depth = clamp(base.x - base.y, 0.0, DEEPEST);
     const Wind wind = wind_at_level(at, wind_scale(depth), 1.0);
-    const vec2 slope = sample_level(FRAME.near_images.y, DETAIL_CLAMPED, uv, 0.5).xy + wind.slope;
+    const vec2 slope = sample_level(FRAME.near_images.y, DETAIL_CLAMPED, uv, 1.0).xy + wind.slope;
     const vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
     const vec3 bent = refract(-FRAME.light.xyz, normal, WATER_OVER_AIR);
     const vec2 aside = (bent.xz / min(bent.y, -0.2) - FRAME.refracted.xz / FRAME.refracted.y) * -depth;

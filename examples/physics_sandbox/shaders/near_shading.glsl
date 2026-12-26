@@ -181,9 +181,9 @@ vec3 shade(Surface surface)
     if (near_share > 0.0 && FRAME.look.y > 0.0)
     {
         const vec2 from = bed.xz + FRAME.refracted.xz / FRAME.refracted.y * below;
-        const float light = sample_level(FRAME.near_images.w, LINEAR_CLAMPED, window_uv(from), 0.0).r;
+        const float light = sample_level(FRAME.near_images.w, DETAIL_CLAMPED, window_uv(from), 0.55 + 0.5 * min(below, 3.0)).r;
         const float lit = near_share * inside_window(from, 1.0) * FRAME.look.y * smoothstep(0.0, 0.25, below) * exp(-0.25 * below);
-        ground *= 1.0 + lit * (min(light, 4.5) - 1.0) * 0.55;
+        ground *= 1.0 + lit * (min(light, 4.0) - 1.0) * 0.7;
     }
     const vec3 through = exp(-TAKEN * (way + 0.6 * below));
     const float sun = max(FRAME.light.y, 0.0) * FRAME.light.w;
@@ -200,7 +200,10 @@ vec3 shade(Surface surface)
     if (FRAME.look.z > 0.5 && mirrored > 0.03)
     {
         const float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        const vec4 solid = mirrored_solid(surface.position + vec3(0.0, 0.01, 0.0), toward, dither);
+        // (Far away the waves are finer than the pixels: a calmer ray, or what it meets would flicker from one to the next.)
+        const vec3 calmer = normalize(mix(normal, vec3(0.0, 1.0, 0.0), 0.75 * smoothstep(6.0, 40.0, distance_away)));
+        const vec3 ray = reflect(-view, calmer);
+        const vec4 solid = mirrored_solid(surface.position + vec3(0.0, 0.01, 0.0), normalize(vec3(ray.x, max(ray.y, 0.015), ray.z)), dither);
         sky = mix(sky, solid.rgb, solid.a);
     }
 
@@ -223,7 +226,9 @@ vec3 shade(Surface surface)
         const float lit = 0.34 + 0.62 * max(dot(normalize(normal + vec3(0.0, 0.5, 0.0)), FRAME.light.xyz), 0.0) * FRAME.light.w;
         color = mix(color, vec3(0.86, 0.93, 0.95) * lit * (0.82 + 0.25 * pattern), covers * (0.45 + 0.5 * amount));
     }
-    return mix(solid_color(pixel), color, surface.whole);
+    // (A film goes over into the ground it lies on, or the two would fight for the pixels; foam stays.)
+    const float film = smoothstep(0.0, 0.02, straight_way * max(view.y, 0.0));
+    return mix(solid_color(pixel), color, surface.whole * max(film, amount));
 }
 
 #endif

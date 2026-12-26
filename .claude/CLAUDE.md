@@ -2330,29 +2330,52 @@ Original hard requirements (from the user's initial specification):
   NtGdiDdDDISubmitCommand blocks up to 0.5 s** (gdb sampling, scratchpad am10/sample_stalls.py; RTX never); the SSD's throughput
   right after 2 GiB writes varies 47–100 % (quiet runs only). Gotcha: rebuild the benchmark you run (a run measured a stale binary
   after only gfx_world_simulation was rebuilt).
-- **Asset manager AM10.3 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.3 as built" (3 deviations), PERFORMANCE.md
-  §12.1. **gfx_asset_benchmark gate** (own main; MedianReporter : ConsoleReporter keeps each `median` aggregate):
-  `--record-baseline/--check-baseline <dir>` (+ `--confirmations` 2, `--only-when-asked`), ten repetitions, 0.2 s warm-up,
-  `baseline-<FNV-1a 64 of "processor | OS">.tsv` (settings line: build, profiler in/out, repetitions, arguments, logical processors);
-  5 % on medians, suspects and missed targets' benchmarks measured again, best judged, targets after the confirmations
-  (`check_targets()` → `Miss {message, benchmarks}`); **recorded baseline = median of 3 whole runs**; **gating keeps the process on
-  the performance cores at HIGH priority** (`prefer_performance_cores()`), the scaling benchmarks pin each thread to its own P-core
-  (`pin_thread_to_performance_core()` / `restore_thread_affinity()`: thread 0 is Google Benchmark's main thread); UNGATED (targets
-  only): pump_pipeline, resolve_percentiles, metadata_per_asset. Baseline in **benchmarks/assets/baselines/** (release build,
-  "profiler compiled out"). Noise measured: unpinned 4/30 flagged at +5.7–8.6 %; pinned + one-run baseline 2/30; as built 0/30.
-  **gfx_world_simulation**: `--check-targets` (stalls, activation ≤ budget × 1.05, LOADED p99 ≤ 250 ms, hitches; optimized builds),
-  **`--soak <minutes>`** (`--soak-speed` 30, `--soak-frame-ms` 1, `--soak-budget-mib` 64; fast travel away and back every 5 simulated
-  minutes; per-minute private bytes / manager bytes / latencies; fails on growth after the first sixth (> max(2 MiB, 1 %) private,
-  max(1 MiB, 2 %) manager), hitches, early entries, a minute's ACTIVE p99 > max(2× median, median + 50 ms), frame allocations;
-  stalled pumps reported with `QueryThreadCycleTime` running time, judged by the scenarios' gate), `--only-when-asked`.
-  **benchmarks/common/environment.{cpp,hpp}** (moved from physics; namespace **gfx::benchmark_environment** — `gfx::benchmark`
-  collided with Google Benchmark's namespace under `using namespace gfx`): + process_memory(), thread_cycles(), the pinning
-  helpers; `gfx_add_benchmark_environment(target)` (benchmarks/CMakeLists.txt; compiled per program, psapi). CTests
-  `AssetBenchmark.Gate`, `WorldSimulation.Gate`, `WorldSimulation.Soak` (label benchmark, GFX_RUN_BENCHMARKS=1, RUN_SERIAL),
-  `WorldSimulation.SoakSmoke` (label example, `--check-allocations`). **Found by the soak, fixed**: the streamer's `order` and
-  fast travel's `minimal` lists grew on the frame's thread now and then → reserved at construction (+ candidates, variants, guids).
-  Measured: hour soak in 226 s, private bytes flat at 15.8 MiB from minute 30, 0 hitches/early entries/frame allocations.
-  Gotchas: `--benchmark_min_warmup_time` takes a plain number (no "s"); GNU sed -i turned benchmark.cpp's CRLF into LF again.
+- **Asset manager AM10.3 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.3 as built" (3 deviations), PERFORMANCE.md
+
+  §12.1. **gfx_asset_benchmark gate** (own main; MedianReporter : ConsoleReporter keeps each `median` aggregate):
+
+  `--record-baseline/--check-baseline <dir>` (+ `--confirmations` 2, `--only-when-asked`), ten repetitions, 0.2 s warm-up,
+
+  `baseline-<FNV-1a 64 of "processor | OS">.tsv` (settings line: build, profiler in/out, repetitions, arguments, logical processors);
+
+  5 % on medians, suspects and missed targets' benchmarks measured again, best judged, targets after the confirmations
+
+  (`check_targets()` → `Miss {message, benchmarks}`); **recorded baseline = median of 3 whole runs**; **gating keeps the process on
+
+  the performance cores at HIGH priority** (`prefer_performance_cores()`), the scaling benchmarks pin each thread to its own P-core
+
+  (`pin_thread_to_performance_core()` / `restore_thread_affinity()`: thread 0 is Google Benchmark's main thread); UNGATED (targets
+
+  only): pump_pipeline, resolve_percentiles, metadata_per_asset. Baseline in **benchmarks/assets/baselines/** (release build,
+
+  "profiler compiled out"). Noise measured: unpinned 4/30 flagged at +5.7–8.6 %; pinned + one-run baseline 2/30; as built 0/30.
+
+  **gfx_world_simulation**: `--check-targets` (stalls, activation ≤ budget × 1.05, LOADED p99 ≤ 250 ms, hitches; optimized builds),
+
+  **`--soak <minutes>`** (`--soak-speed` 30, `--soak-frame-ms` 1, `--soak-budget-mib` 64; fast travel away and back every 5 simulated
+
+  minutes; per-minute private bytes / manager bytes / latencies; fails on growth after the first sixth (> max(2 MiB, 1 %) private,
+
+  max(1 MiB, 2 %) manager), hitches, early entries, a minute's ACTIVE p99 > max(2× median, median + 50 ms), frame allocations;
+
+  stalled pumps reported with `QueryThreadCycleTime` running time, judged by the scenarios' gate), `--only-when-asked`.
+
+  **benchmarks/common/environment.{cpp,hpp}** (moved from physics; namespace **gfx::benchmark_environment** — `gfx::benchmark`
+
+  collided with Google Benchmark's namespace under `using namespace gfx`): + process_memory(), thread_cycles(), the pinning
+
+  helpers; `gfx_add_benchmark_environment(target)` (benchmarks/CMakeLists.txt; compiled per program, psapi). CTests
+
+  `AssetBenchmark.Gate`, `WorldSimulation.Gate`, `WorldSimulation.Soak` (label benchmark, GFX_RUN_BENCHMARKS=1, RUN_SERIAL),
+
+  `WorldSimulation.SoakSmoke` (label example, `--check-allocations`). **Found by the soak, fixed**: the streamer's `order` and
+
+  fast travel's `minimal` lists grew on the frame's thread now and then → reserved at construction (+ candidates, variants, guids).
+
+  Measured: hour soak in 226 s, private bytes flat at 15.8 MiB from minute 30, 0 hitches/early entries/frame allocations.
+
+  Gotchas: `--benchmark_min_warmup_time` takes a plain number (no "s"); GNU sed -i turned benchmark.cpp's CRLF into LF again.
+
 - **Asset manager AM10.4 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.4 as built" (2 deviations: the acceptance
   list not met in full here — no Clang/MSVC/sanitizers/libFuzzer, one machine, no scene-importer swap: step 6 —; footer recovery
   is a function the application calls). README "## Asset manager" (snippet: own asset type `Dialogue`, PackWriter, ThreadPoolIoBackend +
@@ -2606,6 +2629,21 @@ Original hard requirements (from the user's initial specification):
   the look around, a hull's four reaches in one pass, a separate surroundings pass (0.233 + 0.120 = the old 0.37: each per-body
   pass starts with ~0.04 ms of dependent reads for 530 bodies), pressure without its barrier beside the ghosts, graphics queue
   priority 0 (ignored). Now: water GPU 1.26–1.39 ms alone, 1.97–2.05 beside a drawn frame, CPU 0.40–0.44 ms.
+- **Water around the player (2026-12-26; branch `claude/festive-wozniak-liesco`, awaiting validation and the RTX 5060's figures)** —
+  water-design.md §E "Follow-up after W8 (2026-12-26)", PERFORMANCE.md §13.2. User: near-player water too coarse to look at; wanted both
+  a visual-only tessellation and a finer simulation tested, profiled and pictured. `gfx_water_playground --near off|shading|visual|simulated`
+  (default **visual**): module `physics_sandbox.near_water` (NearWater: prepare() before the scene's pass, draw() through the renderer's new
+  `SceneView::draw_over` — a second MSAA pass over the finished solids, whose color and depth it reads (`SceneBehind`) —; passes near_base
+  (the simulation's surface from above, a texel per cell corner) → near_extend (under the shore) → near_ripple_sources/near_ripples (512²
+  texels of 1/32 m, w² = g k, 9 × 9 kernel, bodies press with their shapes; only seen) → near_surface (cubic B-spline + ripples) →
+  near_caustics → tessellated patches of 1 m (near_patch.*, `triangle_pixels` 10) + near_far (the other tiles, same look) + near_spray).
+  **Library**: `Water::set_focuses(span<const WaterFocus{center, radius, level}>)` (tiles holding water there split a level a step, joined
+  coarsen_delay after). `--refined N`, `--focus R`, `--ripples on|off`, `--shot wade|swim|splash|shore|river` (short scenes from close by),
+  `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
+  player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.Focuses…  × 2.
+  Built and measured in a Linux container on a software Vulkan driver (llvmpipe): **no RTX 5060 figures yet**. Gotchas: the llvmpipe
+  timestamps of single graphics passes do not hold their rasterization (compare whole frames); `texture()` after a `discard` has no
+  derivatives (sample first); narrow folded caustic triangles leave beads (read the image through its mips).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain
