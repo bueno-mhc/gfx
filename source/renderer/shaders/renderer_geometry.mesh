@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_GOOGLE_include_directive : require
+// The visibility pass's clusters of virtualized geometry by mesh shading (devices with DeviceFeature::MESH_SHADER enabled;
+// render-design.md R8c): a workgroup per cluster of a list (its mesh tasks' arguments in the lists' header), each vertex once, each
+// triangle its primitive id — the visibility fragment shaders see what renderer_geometry.vert gives them (the candidate marked as a
+// cluster, its material, the texture coordinates, the triangle as the primitive id).
+#define GFX_RENDERER_READ_ONLY
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 64) in;
+layout(triangles, max_vertices = 256, max_primitives = 256) out;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint view_word;
+    uint instances;
+    uint candidates;
+    uint materials;
+    uint lists;
+    uint list; // the phase's list: phase × RENDERER_DRAW_LISTS + list
+} push;
+
+layout(location = 0) flat out uint instance_out[];
+layout(location = 1) flat out uint material_out[];
+layout(location = 2) out vec2 uv_out[];
+
+void main()
+{
+    // The list's entries start where its draw's first instance does.
+    const uint first = load_word(push.lists, push.list * 4u + 3u);
+    const uint candidate = load_word(push.lists, RENDERER_GEOMETRY_LIST_HEADER_WORDS + first + gl_WorkGroupID.x);
+    const GfxRendererGeometryCluster cluster = load_geometry_cluster(push.candidates, candidate);
+    const uint material = load_word(push.instances, cluster.instance * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MATERIAL_WORD);
+    SetMeshOutputsEXT(cluster.vertices, cluster.triangles);
+    const Model model = load_model(push.instances, cluster.instance);
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+    for (uint vertex = gl_LocalInvocationID.x; vertex < cluster.vertices; vertex += gl_WorkGroupSize.x)
+    {
+        const vec3 world = apply_model(model, geometry_position(cluster, vertex));
+        gl_MeshVerticesEXT[vertex].gl_Position = view_projection[0] * world.x + view_projection[1] * world.y + view_projection[2] * world.z + view_projection[3];
+        instance_out[vertex] = candidate | RENDERER_VISIBILITY_GEOMETRY_BIT;
+        material_out[vertex] = material;
+        uv_out[vertex] = geometry_uv(cluster, vertex);
+    }
+    for (uint triangle = gl_LocalInvocationID.x; triangle < cluster.triangles; triangle += gl_WorkGroupSize.x)
+    {
+        gl_PrimitiveTriangleIndicesEXT[triangle] = geometry_triangle(cluster, triangle);
+        gl_MeshPrimitivesEXT[triangle].gl_PrimitiveID = int(triangle);
+    }
+}

@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The software rasterizer with 32-bit atomics: mode 0 keeps each pixel's nearest depth, mode 1 the largest payload among the
+// fragments at that depth (renderer_geometry_raster.glsl).
+#include "renderer_geometry_raster.glsl"

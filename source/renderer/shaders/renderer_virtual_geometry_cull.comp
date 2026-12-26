@@ -1,0 +1,131 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Virtual shadow maps: which clusters of virtualized geometry draw into which pages (render-design.md R8b) — the first view's
+// candidates (its cut: shadows show the level of detail the view draws), as renderer_virtual_cull.comp does for instances.
+//   mode 0 (one workgroup): the lists' counts cleared; the dispatch of mode 1 (an invocation per level and candidate).
+//   mode 1: a cluster of an instance casting shadows covers, on the level's window, the pages under its sphere's disk (a texel wider);
+//           that rectangle narrowed to the blocks drawing anything this frame gives one non-indexed draw of the cluster over it — an
+//           instance per page, its first instance (draw index << 14) naming the draw's description (candidate, level, first page,
+//           pages across).
+#include "gfx/renderer/scene.glsl"
+#include "gfx/renderer/virtual_shadows.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;
+    uint instances;
+    uint candidates;
+    uint materials;
+    uint state;        // the render masks; the overflow counter
+    uint draws;        // RENDERER_GEOMETRY_DRAW_HEADER_WORDS (the lists' counts), then RENDERER_DRAW_LISTS lists of draws
+    uint descriptions; // RENDERER_VIRTUAL_DRAW_INFO_WORDS words per draw
+    uint arguments;    // mode 0: mode 1's dispatch
+    uint shadow_word;
+    uint mode;
+    uint capacity;     // candidates the candidates buffer holds
+} push;
+
+#define STATE(word) GFX_RENDERER_WORD(push.state, word)
+#define DRAW_WORDS 4u
+
+bool block_drawn(uint level, ivec2 block)
+{
+    return load_word(push.state, RENDERER_VIRTUAL_STATE_MASKS + level * RENDERER_VIRTUAL_LEVEL_BLOCKS * RENDERER_VIRTUAL_LEVEL_BLOCKS +
+                                     uint(block.y) * RENDERER_VIRTUAL_LEVEL_BLOCKS + uint(block.x)) != 0u;
+}
+
+void main()
+{
+    const GfxRendererVirtualShadow shadow = load_virtual_shadow(push.constants, push.shadow_word);
+    const uint count = min(load_word(push.candidates, 0u), push.capacity);
+    if (push.mode == 0u)
+    {
+        if (gl_GlobalInvocationID.x < RENDERER_DRAW_LISTS)
+        {
+            GFX_RENDERER_WORD(push.draws, gl_GlobalInvocationID.x) = 0u;
+        }
+        if (gl_GlobalInvocationID.x == 0u)
+        {
+            GFX_RENDERER_WORD(push.arguments, 0u) = (count * shadow.levels + 63u) / 64u;
+            GFX_RENDERER_WORD(push.arguments, 1u) = 1u;
+            GFX_RENDERER_WORD(push.arguments, 2u) = 1u;
+        }
+        return;
+    }
+    if (count == 0u)
+    {
+        return;
+    }
+    const uint level_index = gl_GlobalInvocationID.x / count;
+    const uint candidate = gl_GlobalInvocationID.x % count;
+    if (level_index >= shadow.levels)
+    {
+        return;
+    }
+    const GfxRendererGeometryCluster cluster = load_geometry_cluster(push.candidates, candidate);
+    const GfxRendererInstance record = load_instance(push.instances, cluster.instance);
+    if ((record.flags & GPU_INSTANCE_LIVE) == 0u || ((record.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_CASTS_NO_SHADOW) != 0u)
+    {
+        return;
+    }
+    const GfxRendererVirtualShadowLevel level = load_virtual_level(push.constants, push.shadow_word, level_index);
+    const vec3 center = apply_model(instance_model(record), cluster.center);
+    const vec2 texel = virtual_texel(shadow, level, center);
+    const float reach = cluster.radius * record.maximum_scale * level.inverse_texel_size + 1.0;
+    if (texel.x + reach < 0.0 || texel.y + reach < 0.0 || texel.x - reach >= float(VIRTUAL_LEVEL_TEXELS) || texel.y - reach >= float(VIRTUAL_LEVEL_TEXELS))
+    {
+        return;
+    }
+    const float pages = float(RENDERER_VIRTUAL_PAGE_TEXELS);
+    const ivec2 last = ivec2(int(RENDERER_VIRTUAL_LEVEL_PAGES) - 1);
+    ivec2 low = clamp(ivec2(floor((texel - reach) / pages)), ivec2(0), last);
+    ivec2 high = clamp(ivec2(floor((texel + reach) / pages)), ivec2(0), last);
+
+    // The rectangle narrowed to the blocks drawing anything this frame (none: no draw).
+    const ivec2 first_block = low / int(RENDERER_VIRTUAL_BLOCK_PAGES);
+    const ivec2 last_block = high / int(RENDERER_VIRTUAL_BLOCK_PAGES);
+    ivec2 drawn_low = ivec2(int(RENDERER_VIRTUAL_LEVEL_BLOCKS));
+    ivec2 drawn_high = ivec2(-1);
+    for (int y = first_block.y; y <= last_block.y; ++y)
+    {
+        for (int x = first_block.x; x <= last_block.x; ++x)
+        {
+            if (block_drawn(level_index, ivec2(x, y)))
+            {
+                drawn_low = min(drawn_low, ivec2(x, y));
+                drawn_high = max(drawn_high, ivec2(x, y));
+            }
+        }
+    }
+    if (drawn_high.x < 0)
+    {
+        return;
+    }
+    low = max(low, drawn_low * int(RENDERER_VIRTUAL_BLOCK_PAGES));
+    high = min(high, drawn_high * int(RENDERER_VIRTUAL_BLOCK_PAGES) + int(RENDERER_VIRTUAL_BLOCK_PAGES) - 1);
+    const ivec2 extent = high - low + 1;
+
+    const GfxRendererMaterial material = load_material(push.materials, record.material);
+    const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
+    const uint index = atomicAdd(GFX_RENDERER_WORD(push.draws, list), 1u);
+    if (index >= RENDERER_VIRTUAL_LIST_DRAWS)
+    {
+        atomicAdd(STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_OVERFLOWED_DRAWS), 1u);
+        return;
+    }
+    atomicAdd(STATE(RENDERER_VIRTUAL_STATE_COUNTERS + VIRTUAL_COUNTER_DRAWS), 1u);
+    const uint draw = list * RENDERER_VIRTUAL_LIST_DRAWS + index;
+    const uint word = RENDERER_GEOMETRY_DRAW_HEADER_WORDS + draw * DRAW_WORDS;
+    GFX_RENDERER_WORD(push.draws, word) = cluster.triangles * 3u;
+    GFX_RENDERER_WORD(push.draws, word + 1u) = uint(extent.x * extent.y);
+    GFX_RENDERER_WORD(push.draws, word + 2u) = 0u;
+    GFX_RENDERER_WORD(push.draws, word + 3u) = draw << 14u;
+    const uint description = draw * RENDERER_VIRTUAL_DRAW_INFO_WORDS;
+    GFX_RENDERER_WORD(push.descriptions, description) = candidate;
+    GFX_RENDERER_WORD(push.descriptions, description + 1u) = level_index;
+    GFX_RENDERER_WORD(push.descriptions, description + 2u) = uint(low.x);
+    GFX_RENDERER_WORD(push.descriptions, description + 3u) = uint(low.y);
+    GFX_RENDERER_WORD(push.descriptions, description + 4u) = uint(extent.x);
+}

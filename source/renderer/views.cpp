@@ -168,6 +168,36 @@ struct VirtualShadowPush
     std::uint32_t shadow_word{0};
 };
 
+/// renderer_virtual_geometry.vert's push constants (the masked lists' fragment shader shares the first five words).
+struct VirtualGeometryShadowPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t candidates{0};
+    std::uint32_t materials{0};
+    std::uint32_t pages{0};
+    std::uint32_t descriptions{0};
+    std::uint32_t shadow_word{0};
+};
+static_assert(offsetof(VirtualGeometryShadowPush, materials) == offsetof(VirtualShadowPush, materials), "the masked fragment shader reads the materials there");
+
+/// renderer_virtual_geometry_cull.comp's push constants.
+struct VirtualGeometryCullPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t instances{0};
+    std::uint32_t candidates{0};
+    std::uint32_t materials{0};
+    std::uint32_t state{0};
+    std::uint32_t draws{0};
+    std::uint32_t descriptions{0};
+    std::uint32_t arguments{0};
+    std::uint32_t shadow_word{0};
+    std::uint32_t mode{0};
+    std::uint32_t capacity{0};
+};
+
 struct VirtualClearPush
 {
     std::uint32_t pages{0};
@@ -306,7 +336,54 @@ struct GeometryCullPush
     std::uint32_t capacity{0};
     std::uint32_t cluster_triangles{0};
     std::uint32_t flags{0};
+    std::uint32_t software_pixels{0};
 };
+
+/// renderer_geometry.mesh's push constants (GeometryVisibilityPush, then the phase's list).
+struct GeometryMeshPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t candidates{0};
+    std::uint32_t materials{0};
+    std::uint32_t lists{0};
+    std::uint32_t list{0};
+};
+static_assert(offsetof(GeometryMeshPush, materials) == offsetof(VisibilityPush, materials), "the masked fragment shader reads the materials there");
+
+/// renderer_geometry_raster.glsl's push constants.
+struct GeometryRasterPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t candidates{0};
+    std::uint32_t materials{0};
+    std::uint32_t lists{0};
+    std::uint32_t raster{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t mode{0};
+    std::uint32_t capacity{0};
+    std::uint32_t marks{0};
+    std::uint32_t tiles{0};
+    std::uint32_t tiles_across{0};
+};
+
+/// renderer_geometry_merge.vert/.frag's push constants.
+struct GeometryMergePush
+{
+    std::uint32_t raster{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t marks{0};
+    std::uint32_t tiles{0};
+    std::uint32_t tiles_across{0};
+};
+
+/// The software rasterizer's tiles (pixels a side).
+constexpr std::uint32_t SOFTWARE_TILE_SIZE = 8;
 
 /// GeometryCullPush::mode and flags.
 constexpr std::uint32_t GEOMETRY_CULL_CLEAR = 0;
@@ -317,6 +394,8 @@ constexpr std::uint32_t GEOMETRY_TEST_DEPTH = 1;
 constexpr std::uint32_t GEOMETRY_FRUSTUM = 2;
 constexpr std::uint32_t GEOMETRY_BACKFACE = 4;
 constexpr std::uint32_t GEOMETRY_OCCLUSION = 8;
+constexpr std::uint32_t GEOMETRY_SHARED = 16; // the candidates are the first view's (shadows): neither cleared nor their phases written
+constexpr std::uint32_t GEOMETRY_SOFTWARE = 32; // small clusters of solid materials to the software rasterizer
 
 struct ResolvePush
 {
@@ -375,6 +454,18 @@ constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> SHADOW_LIST_NAMES{"r
 constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> VIRTUAL_LIST_NAMES{
     "renderer: virtual shadow map (solid)", "renderer: virtual shadow map (solid, double-sided)", "renderer: virtual shadow map (masked)",
     "renderer: virtual shadow map (masked, double-sided)"};
+
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> GEOMETRY_MESH_LIST_NAMES{
+    "renderer: visibility of mesh-shaded clusters (solid)", "renderer: visibility of mesh-shaded clusters (solid, double-sided)",
+    "renderer: visibility of mesh-shaded clusters (masked)", "renderer: visibility of mesh-shaded clusters (masked, double-sided)"};
+
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> SHADOW_GEOMETRY_LIST_NAMES{
+    "renderer: shadow map of clusters (solid)", "renderer: shadow map of clusters (solid, double-sided)", "renderer: shadow map of clusters (masked)",
+    "renderer: shadow map of clusters (masked, double-sided)"};
+
+constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> VIRTUAL_GEOMETRY_LIST_NAMES{
+    "renderer: virtual shadow map of clusters (solid)", "renderer: virtual shadow map of clusters (solid, double-sided)",
+    "renderer: virtual shadow map of clusters (masked)", "renderer: virtual shadow map of clusters (masked, double-sided)"};
 
 constexpr std::array<std::string_view, RENDERER_DRAW_LISTS> LIST_NAMES{"renderer: visibility (solid)", "renderer: visibility (solid, double-sided)",
                                                                         "renderer: visibility (masked)", "renderer: visibility (masked, double-sided)"};
@@ -470,6 +561,10 @@ enum class ViewName : std::uint8_t
     GEOMETRY_CULLING,
     GEOMETRY_CULLING_SECOND,
     PYRAMID_HISTORY,
+    SOFTWARE_CLEAR,
+    SOFTWARE_DEPTHS,
+    SOFTWARE_PAYLOADS,
+    SOFTWARE_MERGE,
     COUNT,
 };
 
@@ -498,6 +593,10 @@ struct Renderer::State : private HandleIssuer
         bool declared{false};
         bool capture{false}; // a reflection probe's face: no output, no counters, no aerial perspective, no probes
         bool shadow{false};  // a shadow cascade: culled and drawn into the shadow map's layer, nothing else
+        // The software rasterizer's raster buffer (kept: zero where nothing is drawn; made for the view's extent, cleared once).
+        std::unique_ptr<Buffer> software_raster{};
+        Extent software_raster_extent{};
+        bool software_raster_clean{false};
     };
 
     Device& device;
@@ -521,8 +620,16 @@ struct Renderer::State : private HandleIssuer
     VirtualGeometrySource* geometry_source{nullptr};
     std::unique_ptr<ComputePipeline> geometry_cull{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> geometry_visibility{};
+    // Mesh shading (devices with mesh shaders enabled) and the software rasterizer of small clusters (64-bit atomics where enabled).
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> geometry_mesh_visibility{};
+    std::unique_ptr<ComputePipeline> geometry_raster{};
+    std::unique_ptr<GraphicsPipeline> geometry_merge{};
+    bool geometry_raster_wide{false};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> shadow_pipelines{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> shadow_geometry_pipelines{};
     std::unique_ptr<Sampler> shadow_sampler{};
+    // The view whose clusters of virtualized geometry cast this frame's shadows (the first view: its cut), when it has any.
+    GraphBuffer shadow_clusters{};
     GpuShadow shadow_constants{};
     std::array<GpuShadowCascade, RENDERER_MAXIMUM_CASCADES> cascade_constants{};
     // Virtual shadow maps: the pipelines; the page table, the state (counts, free stack, lists, masks) and the pool, made at the first
@@ -533,6 +640,8 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> virtual_cull{};
     std::unique_ptr<GraphicsPipeline> virtual_clear{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> virtual_pipelines{};
+    std::unique_ptr<ComputePipeline> virtual_geometry_cull{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> virtual_geometry_pipelines{};
     std::unique_ptr<Buffer> virtual_page_table{};
     std::unique_ptr<Buffer> virtual_state{};
     std::unique_ptr<Image> virtual_pool{};
@@ -688,7 +797,8 @@ struct Renderer::State : private HandleIssuer
         static constexpr std::array<std::string_view, std::to_underlying(ViewName::COUNT)> SUFFIXES{
             "prepare culling", "cull", "visibility", "depth pyramid 0", "cull (second phase)", "visibility (second phase)",
             "light clusters", "resolve", "shade", "output", "counters", "visibility bits", "sky view", "aerial perspective", "shadow map",
-            "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history"};
+            "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
+            "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1513,10 +1623,17 @@ struct Renderer::State : private HandleIssuer
                 pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
                 if (geometry)
                 {
+                    // Read by the vertex shader, or by the mesh shader (any shader stage).
+                    const ResourceState read = geometry_mesh_visibility[0] ? ResourceState::SHADER_STORAGE_READ : ResourceState::VERTEX_SHADER_STORAGE_READ;
                     data.geometry = geometry;
                     pass.read(geometry->lists, ResourceState::INDIRECT_ARGUMENT);
-                    pass.read(geometry->lists, ResourceState::VERTEX_SHADER_STORAGE_READ);
-                    pass.read(geometry->candidates, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                    pass.read(geometry->lists, read);
+                    pass.read(geometry->candidates, read);
+                    if (geometry_mesh_visibility[0])
+                    {
+                        pass.read(inputs.constants, ResourceState::SHADER_STORAGE_READ);
+                        pass.read(inputs.instances, ResourceState::SHADER_STORAGE_READ);
+                    }
                 }
                 if (keep)
                 {
@@ -1565,12 +1682,27 @@ struct Renderer::State : private HandleIssuer
                                                                .lists = context.storage_index(data.geometry->lists).value()};
                     for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
                     {
+                        const std::uint32_t phase_list = data.geometry->phase * RENDERER_DRAW_LISTS + list;
+                        if (geometry_mesh_visibility[list])
+                        {
+                            // A workgroup per cluster: the list's mesh tasks.
+                            commands.bind_pipeline(geometry_mesh_visibility[list]->handle());
+                            commands.push_constants(GeometryMeshPush{.constants = geometry_push.constants,
+                                                                     .view_word = geometry_push.view_word,
+                                                                     .instances = geometry_push.instances,
+                                                                     .candidates = geometry_push.candidates,
+                                                                     .materials = geometry_push.materials,
+                                                                     .lists = geometry_push.lists,
+                                                                     .list = phase_list});
+                            commands.draw_mesh_tasks_indirect({.buffer = context.buffer(data.geometry->lists),
+                                                               .offset = (std::uint64_t{RENDERER_GEOMETRY_MESH_TASKS_WORD} + std::uint64_t{phase_list} * 4) * 4,
+                                                               .draw_count = 1,
+                                                               .stride = 16});
+                            continue;
+                        }
                         commands.bind_pipeline(geometry_visibility[list]->handle());
                         commands.push_constants(geometry_push);
-                        commands.draw_indirect({.buffer = context.buffer(data.geometry->lists),
-                                                .offset = std::uint64_t{data.geometry->phase * RENDERER_DRAW_LISTS + list} * 16,
-                                                .draw_count = 1,
-                                                .stride = 16});
+                        commands.draw_indirect({.buffer = context.buffer(data.geometry->lists), .offset = std::uint64_t{phase_list} * 16, .draw_count = 1, .stride = 16});
                     }
                 }
             });
@@ -1599,7 +1731,7 @@ struct Renderer::State : private HandleIssuer
                                         .debug_name = "renderer: cluster candidates"}),
                     ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 data.lists = pass.write(
-                    pass.create_buffer({.size = (std::uint64_t{RENDERER_GEOMETRY_LIST_HEADER_WORDS} + std::uint64_t{RENDERER_DRAW_LISTS} * capacity) * 4,
+                    pass.create_buffer({.size = (std::uint64_t{RENDERER_GEOMETRY_LIST_HEADER_WORDS} + std::uint64_t{RENDERER_DRAW_LISTS + 1} * capacity) * 4,
                                         .debug_name = "renderer: cluster lists"}),
                     ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
                 data.retry = pass.write(pass.create_buffer({.size = (std::uint64_t{RENDERER_GEOMETRY_RETRY_HEADER_WORDS} + capacity) * 4,
@@ -1679,6 +1811,159 @@ struct Renderer::State : private HandleIssuer
         return {.candidates = selected, .lists = cleared.lists, .retry = cleared.retry, .arguments = argued.arguments, .counters = argued.counters};
     }
 
+    /// Whether the software rasterizer draws @p slot's small clusters (user views; not shadow cascades nor a probe's faces).
+    [[nodiscard]] auto software_rasterized(const ViewSlot& slot) const -> bool
+    {
+        return geometry_raster != nullptr && !slot.capture && !slot.shadow;
+    }
+
+    /// The software rasterizer's passes over @p geometry's software list (render-design.md R8c): its raster buffer cleared, the
+    /// depths (and, with 32-bit atomics, the payloads where they won) rasterized, then merged into @p targets through the depth test.
+    auto software_rasterizer_passes(RenderGraph& graph,
+                                    ViewSlot& slot,
+                                    const FrameInputs& inputs,
+                                    const GeometryBuffers& geometry,
+                                    VisibilityTargets targets) -> VisibilityTargets
+    {
+        const std::uint32_t width = slot.constants.width;
+        const std::uint32_t height = slot.constants.height;
+
+        // The view's raster buffer: two words a pixel of its extent, then a word a tile; made when the extent changes (in steady
+        // frames, never), cleared once, then kept zero by the merge, which clears what it reads.
+        const Extent extent = slot.description.extent;
+        const std::uint32_t tiles_across = (extent.width + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE;
+        const std::uint32_t tile_count = tiles_across * ((extent.height + SOFTWARE_TILE_SIZE - 1) / SOFTWARE_TILE_SIZE);
+        const std::uint32_t marks = extent.width * extent.height * 2;
+        if (!slot.software_raster || slot.software_raster_extent.width != extent.width || slot.software_raster_extent.height != extent.height)
+        {
+            slot.software_raster = device.create_buffer({.size = (std::uint64_t{marks} + tile_count) * 4,
+                                                         .usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_DESTINATION,
+                                                         .debug_name = "renderer: software raster"});
+            slot.software_raster_extent = extent;
+            slot.software_raster_clean = false;
+        }
+        ImportedBuffer imported = ImportedBuffer::of(*slot.software_raster);
+        imported.initial_state = ResourceState::SHADER_STORAGE_READ_WRITE;
+        imported.final_state = ResourceState::SHADER_STORAGE_READ_WRITE;
+        GraphBuffer raster = graph.import_buffer(imported);
+        const bool clear = !slot.software_raster_clean;
+        slot.software_raster_clean = true;
+
+        // The frame's tiles: the merge's draw (six vertices; an instance per tile listed), then the list.
+        struct Tiles
+        {
+            GraphBuffer raster{};
+            GraphBuffer tiles{};
+            bool clear{false};
+        };
+        const Tiles& listed = graph.add_transfer_pass<Tiles>(
+            slot.names[std::to_underlying(ViewName::SOFTWARE_CLEAR)],
+            [&](PassBuilder& pass, Tiles& data)
+            {
+                data.clear = clear;
+                data.tiles = pass.write(pass.create_buffer({.size = (std::uint64_t{tile_count} + 4) * 4, .debug_name = "renderer: software rasterizer tiles"}),
+                                        ResourceState::TRANSFER_DESTINATION);
+                data.raster = clear ? pass.write(raster, ResourceState::TRANSFER_DESTINATION) : GraphBuffer{};
+            },
+            [](const Tiles& data, PassContext& context, TransferRecorder& recorder)
+            {
+                recorder.fill_buffer(context.buffer(data.tiles), 0, 4, 6);
+                recorder.fill_buffer(context.buffer(data.tiles), 4, 12, 0);
+                if (data.clear)
+                {
+                    recorder.fill_buffer(context.buffer(data.raster), 0, WHOLE_SIZE, 0);
+                }
+            });
+        if (clear)
+        {
+            raster = listed.raster;
+        }
+        GraphBuffer tiles = listed.tiles;
+        struct Raster
+        {
+            FrameInputs inputs{};
+            GraphBuffer candidates{};
+            GraphBuffer lists{};
+            GraphBuffer raster{};
+            GraphBuffer tiles{};
+            std::uint32_t view_word{0};
+            std::uint32_t mode{0};
+        };
+        const std::uint32_t view_word = static_cast<std::uint32_t>(static_cast<std::size_t>(&slot - views.data()) * RENDERER_VIEW_WORDS);
+        for (std::uint32_t mode = 0; mode < (geometry_raster_wide ? 1U : 2U); ++mode)
+        {
+            const Raster& rasterized = graph.add_compute_pass<Raster>(
+                slot.names[std::to_underlying(mode == 0 ? ViewName::SOFTWARE_DEPTHS : ViewName::SOFTWARE_PAYLOADS)],
+                [&](PassBuilder& pass, Raster& data)
+                {
+                    data.inputs = inputs;
+                    data.view_word = view_word;
+                    data.mode = mode;
+                    data.candidates = geometry.candidates;
+                    data.lists = geometry.lists;
+                    for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.materials, geometry.candidates, geometry.lists})
+                    {
+                        pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    pass.read(geometry.lists, ResourceState::INDIRECT_ARGUMENT);
+                    data.raster = pass.read_write(raster, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                    data.tiles = pass.read_write(tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                },
+                [this, width, height, marks, tiles_across](const Raster& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(geometry_raster->handle());
+                    recorder.push_constants(GeometryRasterPush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                               .view_word = data.view_word,
+                                                               .instances = context.storage_index(data.inputs.instances).value(),
+                                                               .candidates = context.storage_index(data.candidates).value(),
+                                                               .materials = context.storage_index(data.inputs.materials).value(),
+                                                               .lists = context.storage_index(data.lists).value(),
+                                                               .raster = context.storage_index(data.raster).value(),
+                                                               .width = width,
+                                                               .height = height,
+                                                               .mode = data.mode,
+                                                               .capacity = description.maximum_geometry_candidates,
+                                                               .marks = marks,
+                                                               .tiles = context.storage_index(data.tiles).value(),
+                                                               .tiles_across = tiles_across});
+                    recorder.dispatch_indirect(context.buffer(data.lists), std::uint64_t{RENDERER_GEOMETRY_SOFTWARE_WORD} * 4);
+                });
+            raster = rasterized.raster;
+            tiles = rasterized.tiles;
+        }
+
+        // The merge: a quad per tile listed (an indirect draw), each pixel read and cleared.
+        struct Merge
+        {
+            GraphBuffer raster{};
+            GraphBuffer tiles{};
+            VisibilityTargets targets{};
+            GeometryMergePush push{};
+        };
+        const Merge& merged = graph.add_raster_pass<Merge>(
+            slot.names[std::to_underlying(ViewName::SOFTWARE_MERGE)],
+            [&](PassBuilder& pass, Merge& data)
+            {
+                data.push = {.width = width, .height = height, .marks = marks, .tiles_across = tiles_across};
+                data.raster = pass.read_write(raster, ResourceState::SHADER_STORAGE_READ_WRITE);
+                data.tiles = tiles;
+                pass.read(tiles, ResourceState::SHADER_STORAGE_READ);
+                pass.read(tiles, ResourceState::INDIRECT_ARGUMENT);
+                data.targets.visibility = pass.color_attachment(targets.visibility, 0, Load::keep());
+                data.targets.depth = pass.depth_attachment(targets.depth, Load::keep());
+            },
+            [this](const Merge& data, PassContext& context, RenderingCommands& commands)
+            {
+                GeometryMergePush push = data.push;
+                push.raster = context.storage_index(data.raster).value();
+                push.tiles = context.storage_index(data.tiles).value();
+                commands.bind_pipeline(geometry_merge->handle());
+                commands.push_constants(push);
+                commands.draw_indirect({.buffer = context.buffer(data.tiles), .offset = 0, .draw_count = 1, .stride = 16});
+            });
+        return merged.targets;
+    }
+
     /// A culling pass of the view's clusters: the first phase (or the single pass: mode GEOMETRY_CULL_FIRST without occlusion) or
     /// the second (GEOMETRY_CULL_SECOND, against this frame's @p pyramid). The first phase with occlusion tests against last frame's
     /// @p pyramid when valid, else retries every cluster.
@@ -1703,6 +1988,10 @@ struct Renderer::State : private HandleIssuer
         if (culling == CullingMode::FRUSTUM_AND_OCCLUSION)
         {
             flags |= GEOMETRY_OCCLUSION | (pyramid.is_valid() ? GEOMETRY_TEST_DEPTH : 0U);
+        }
+        if (software_rasterized(slot))
+        {
+            flags |= GEOMETRY_SOFTWARE;
         }
         const std::uint32_t capacity = description.maximum_geometry_candidates;
         const Cull& made = graph.add_compute_pass<Cull>(
@@ -1751,7 +2040,8 @@ struct Renderer::State : private HandleIssuer
                                                          .mode = data.mode,
                                                          .capacity = capacity,
                                                          .cluster_triangles = description.cluster_triangles,
-                                                         .flags = data.flags});
+                                                         .flags = data.flags,
+                                                         .software_pixels = description.software_rasterization_pixels});
                 if (data.mode == GEOMETRY_CULL_SECOND)
                 {
                     recorder.dispatch_indirect(context.buffer(data.geometry.retry), 4);
@@ -1827,11 +2117,116 @@ struct Renderer::State : private HandleIssuer
     /// The shadowed light's cascades (render-design.md R7): spheres around slices of the first view's frustum, each culled and drawn
     /// (depth only, clamped) into a layer of the shadow map the shading reads; the shadows' records for the frame's constants.
     /// Nothing (and no record) when no light casts shadows or no view is live.
+    /// A shadow cascade's clusters of virtualized geometry.
+    struct ShadowClusters
+    {
+        GraphBuffer lists{};
+        GraphBuffer counters{};
+    };
+
+    /// The first view's clusters (shadow_clusters) a shadow cascade draws: its lists cleared with the dispatch over the candidates,
+    /// then each candidate in the cascade's frustum and facing the light kept (no occlusion; the candidates are the first view's,
+    /// neither cleared nor their phases written). @p counters is the cascade's, counted into.
+    auto shadow_cluster_passes(RenderGraph& graph,
+                               ViewSlot& slot,
+                               const FrameInputs& inputs,
+                               GraphBuffer counters) -> ShadowClusters
+    {
+        struct Clear
+        {
+            GraphBuffer candidates{};
+            GraphBuffer lists{};
+            GraphBuffer retry{};
+            GraphBuffer arguments{};
+            GraphBuffer counters{};
+        };
+        const std::uint32_t capacity = description.maximum_geometry_candidates;
+        const Clear& cleared = graph.add_compute_pass<Clear>(
+            slot.names[std::to_underlying(ViewName::GEOMETRY_CLEAR)],
+            [&](PassBuilder& pass, Clear& data)
+            {
+                data.candidates = shadow_clusters;
+                pass.read(shadow_clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                data.lists = pass.write(
+                    pass.create_buffer({.size = (std::uint64_t{RENDERER_GEOMETRY_LIST_HEADER_WORDS} + std::uint64_t{RENDERER_DRAW_LISTS} * capacity) * 4,
+                                        .debug_name = "renderer: shadow cluster lists"}),
+                    ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                // Nothing is retried without occlusion: the clear's retried count only.
+                data.retry = pass.write(pass.create_buffer({.size = std::uint64_t{RENDERER_GEOMETRY_RETRY_HEADER_WORDS} * 4, .debug_name = "renderer: shadow retried clusters"}),
+                                        ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                data.arguments = pass.write(pass.create_buffer({.size = 16, .debug_name = "renderer: shadow cluster culling dispatch"}),
+                                            ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                data.counters = pass.read_write(counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            },
+            [this, capacity](const Clear& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                // Two dispatches writing different buffers (the lists, the dispatch): no barrier between them.
+                recorder.bind_pipeline(geometry_cull->handle());
+                recorder.push_constants(GeometryCullPush{.candidates = context.storage_index(data.candidates).value(),
+                                                         .lists = context.storage_index(data.lists).value(),
+                                                         .retry = context.storage_index(data.retry).value(),
+                                                         .mode = GEOMETRY_CULL_CLEAR,
+                                                         .capacity = capacity,
+                                                         .cluster_triangles = description.cluster_triangles,
+                                                         .flags = GEOMETRY_SHARED});
+                recorder.dispatch(1);
+                recorder.push_constants(GeometryCullPush{.candidates = context.storage_index(data.candidates).value(),
+                                                         .arguments = context.storage_index(data.arguments).value(),
+                                                         .counters = context.storage_index(data.counters).value(),
+                                                         .mode = GEOMETRY_CULL_ARGUMENTS,
+                                                         .capacity = capacity});
+                recorder.dispatch(1);
+            });
+        struct Cull
+        {
+            FrameInputs inputs{};
+            GraphBuffer candidates{};
+            GraphBuffer lists{};
+            GraphBuffer arguments{};
+            GraphBuffer counters{};
+            std::uint32_t view_word{0};
+        };
+        const Cull& culled = graph.add_compute_pass<Cull>(
+            slot.names[std::to_underlying(ViewName::GEOMETRY_CULLING)],
+            [&](PassBuilder& pass, Cull& data)
+            {
+                data.inputs = inputs;
+                data.view_word = static_cast<std::uint32_t>(static_cast<std::size_t>(&slot - views.data()) * RENDERER_VIEW_WORDS);
+                data.candidates = shadow_clusters;
+                data.arguments = cleared.arguments;
+                pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.instances, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(inputs.materials, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(shadow_clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                pass.read(cleared.arguments, ResourceState::INDIRECT_ARGUMENT);
+                data.lists = pass.read_write(cleared.lists, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                data.counters = pass.read_write(cleared.counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+            },
+            [this, capacity](const Cull& data, PassContext& context, ComputeRecorder& recorder)
+            {
+                recorder.bind_pipeline(geometry_cull->handle());
+                recorder.push_constants(GeometryCullPush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                         .view_word = data.view_word,
+                                                         .instances = context.storage_index(data.inputs.instances).value(),
+                                                         .materials = context.storage_index(data.inputs.materials).value(),
+                                                         .candidates = context.storage_index(data.candidates).value(),
+                                                         .lists = context.storage_index(data.lists).value(),
+                                                         .counters = context.storage_index(data.counters).value(),
+                                                         .mode = GEOMETRY_CULL_FIRST,
+                                                         .capacity = capacity,
+                                                         .cluster_triangles = description.cluster_triangles,
+                                                         .flags = GEOMETRY_FRUSTUM | GEOMETRY_BACKFACE | GEOMETRY_SHARED});
+                recorder.dispatch_indirect(context.buffer(data.arguments), 0);
+            });
+        return {.lists = culled.lists, .counters = culled.counters};
+    }
+
     auto declare_shadows(RenderGraph& graph,
                          const FrameInputs& inputs,
                          std::optional<std::size_t> first_view) -> GraphTexture
     {
         shadow_constants = GpuShadow{};
+        shadow_clusters = {};
         cascade_constants.fill(GpuShadowCascade{});
         statistics.shadow_cascades = 0;
         virtual_active = false;
@@ -1849,6 +2244,9 @@ struct Renderer::State : private HandleIssuer
         const LightDescription& shadowed = scene.light(light);
         const LightShadow& shadow = shadowed.shadow;
         const ViewDescription& view = views[*first_view].description;
+        // The first view's clusters of virtualized geometry cast the shadows (its cut: the level of detail it draws; its candidates
+        // are not culled to its frustum, render-design.md §E R8).
+        shadow_clusters = views[*first_view].geometry_declared ? views[*first_view].geometry.geometry_candidates : GraphBuffer{};
         if (shadow.method == ShadowMethod::VIRTUAL)
         {
             prepare_virtual_shadows(graph.frame(), light, shadowed, view);
@@ -1961,6 +2359,8 @@ struct Renderer::State : private HandleIssuer
             FrameInputs inputs{};
             GraphBuffer draws{};
             GraphBuffer counters{};
+            GraphBuffer clusters{};
+            GraphBuffer cluster_lists{};
             GraphTexture map{};
             std::uint32_t view_word{0};
         };
@@ -1973,6 +2373,12 @@ struct Renderer::State : private HandleIssuer
             if (layer < shadow.cascades)
             {
                 culled = cull_pass(graph, slot, inputs, CULL_SINGLE, cleared.counters[layer], {}, {}, {});
+            }
+            ShadowClusters clusters{};
+            if (layer < shadow.cascades && shadow_clusters.is_valid())
+            {
+                clusters = shadow_cluster_passes(graph, slot, inputs, culled.counters);
+                culled.counters = clusters.counters;
             }
             const ShadowDraw& drawn = graph.add_raster_pass<ShadowDraw>(
                 slot.names[std::to_underlying(ViewName::SHADOW_MAP)],
@@ -1991,6 +2397,14 @@ struct Renderer::State : private HandleIssuer
                         pass.read(inputs.vertices, ResourceState::VERTEX_SHADER_STORAGE_READ);
                         pass.read(inputs.materials, ResourceState::SHADER_STORAGE_READ);
                         pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
+                    }
+                    if (clusters.lists.is_valid())
+                    {
+                        data.clusters = shadow_clusters;
+                        data.cluster_lists = clusters.lists;
+                        pass.read(shadow_clusters, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(clusters.lists, ResourceState::INDIRECT_ARGUMENT);
+                        pass.read(clusters.lists, ResourceState::VERTEX_SHADER_STORAGE_READ);
                     }
                     const GraphTexture target = map.is_valid() ? map
                                                                : pass.create_texture({.format = RENDERER_SHADOW_FORMAT,
@@ -2020,6 +2434,22 @@ struct Renderer::State : private HandleIssuer
                         commands.draw_indexed_indirect_count(
                             {.buffer = context.buffer(data.draws), .offset = list * list_bytes, .draw_count = instance_slots, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
                             {.buffer = context.buffer(data.counters), .offset = std::uint64_t{RENDERER_LIST_COUNTERS + list} * 4, .maximum_draw_count = instance_slots});
+                    }
+                    // The clusters of virtualized geometry the cascade keeps: per list one draw, an instance per cluster.
+                    if (data.cluster_lists.is_valid())
+                    {
+                        const GeometryVisibilityPush geometry_push{.constants = push.constants,
+                                                                   .view_word = push.view_word,
+                                                                   .instances = push.instances,
+                                                                   .candidates = context.storage_index(data.clusters).value(),
+                                                                   .materials = push.materials,
+                                                                   .lists = context.storage_index(data.cluster_lists).value()};
+                        for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+                        {
+                            commands.bind_pipeline(shadow_geometry_pipelines[list]->handle());
+                            commands.push_constants(geometry_push);
+                            commands.draw_indirect({.buffer = context.buffer(data.cluster_lists), .offset = std::uint64_t{list} * 16, .draw_count = 1, .stride = 16});
+                        }
                     }
                 });
             map = drawn.map;
@@ -2318,6 +2748,94 @@ struct Renderer::State : private HandleIssuer
                 recorder.dispatch(groups(data.count, RENDERER_CULLING_WORKGROUP));
             });
 
+        // The first view's clusters of virtualized geometry culled into the pages drawn this frame: the lists' counts cleared with
+        // the dispatch (a level and candidate an invocation), then each cluster's draw over its pages.
+        struct ClusterClear
+        {
+            FrameInputs inputs{};
+            GraphBuffer candidates{};
+            GraphBuffer draws{};
+            GraphBuffer arguments{};
+        };
+        struct ClusterCull
+        {
+            FrameInputs inputs{};
+            GraphBuffer candidates{};
+            GraphBuffer state{};
+            GraphBuffer draws{};
+            GraphBuffer descriptions{};
+            GraphBuffer arguments{};
+        };
+        GraphBuffer cluster_state = culled.state;
+        GraphBuffer cluster_draws{};
+        GraphBuffer cluster_descriptions{};
+        if (shadow_clusters.is_valid())
+        {
+            const std::uint32_t capacity = description.maximum_geometry_candidates;
+            const ClusterClear& cluster_cleared = graph.add_compute_pass<ClusterClear>(
+                "renderer: virtual shadow clusters cleared",
+                [&](PassBuilder& pass, ClusterClear& data)
+                {
+                    data.inputs = inputs;
+                    data.candidates = shadow_clusters;
+                    pass.read(inputs.constants, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(shadow_clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    data.draws = pass.write(pass.create_buffer({.size = (std::uint64_t{RENDERER_GEOMETRY_DRAW_HEADER_WORDS} + VIRTUAL_DRAWS * 4) * 4,
+                                                                .debug_name = "renderer: virtual shadow cluster draws"}),
+                                            ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.arguments = pass.write(pass.create_buffer({.size = 16, .debug_name = "renderer: virtual shadow cluster culling dispatch"}),
+                                                ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                },
+                [this, capacity](const ClusterClear& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(virtual_geometry_cull->handle());
+                    recorder.push_constants(VirtualGeometryCullPush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                                    .candidates = context.storage_index(data.candidates).value(),
+                                                                    .draws = context.storage_index(data.draws).value(),
+                                                                    .arguments = context.storage_index(data.arguments).value(),
+                                                                    .shadow_word = shadow_word(),
+                                                                    .mode = 0,
+                                                                    .capacity = capacity});
+                    recorder.dispatch(1);
+                });
+            const ClusterCull& cluster_culled = graph.add_compute_pass<ClusterCull>(
+                "renderer: virtual shadow cluster culling",
+                [&](PassBuilder& pass, ClusterCull& data)
+                {
+                    data.inputs = inputs;
+                    data.candidates = shadow_clusters;
+                    data.arguments = cluster_cleared.arguments;
+                    for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.materials, shadow_clusters})
+                    {
+                        pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    pass.read(cluster_cleared.arguments, ResourceState::INDIRECT_ARGUMENT);
+                    data.state = pass.read_write(culled.state, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                    data.draws = pass.read_write(cluster_cleared.draws, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                    data.descriptions = pass.write(pass.create_buffer({.size = VIRTUAL_DRAWS * RENDERER_VIRTUAL_DRAW_INFO_WORDS * 4,
+                                                                       .debug_name = "renderer: virtual shadow cluster draw descriptions"}),
+                                                   ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                },
+                [this, capacity](const ClusterCull& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    recorder.bind_pipeline(virtual_geometry_cull->handle());
+                    recorder.push_constants(VirtualGeometryCullPush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                                    .instances = context.storage_index(data.inputs.instances).value(),
+                                                                    .candidates = context.storage_index(data.candidates).value(),
+                                                                    .materials = context.storage_index(data.inputs.materials).value(),
+                                                                    .state = context.storage_index(data.state).value(),
+                                                                    .draws = context.storage_index(data.draws).value(),
+                                                                    .descriptions = context.storage_index(data.descriptions).value(),
+                                                                    .shadow_word = shadow_word(),
+                                                                    .mode = 1,
+                                                                    .capacity = capacity});
+                    recorder.dispatch_indirect(context.buffer(data.arguments), 0);
+                });
+            cluster_state = cluster_culled.state;
+            cluster_draws = cluster_culled.draws;
+            cluster_descriptions = cluster_culled.descriptions;
+        }
+
         // The pages drawn this frame: cleared, then every draw over them.
         struct Draw
         {
@@ -2326,6 +2844,9 @@ struct Renderer::State : private HandleIssuer
             GraphBuffer state{};
             GraphBuffer draws{};
             GraphBuffer descriptions{};
+            GraphBuffer clusters{};
+            GraphBuffer cluster_draws{};
+            GraphBuffer cluster_descriptions{};
             GraphTexture pool{};
         };
         const Draw& drawn = graph.add_raster_pass<Draw>(
@@ -2334,12 +2855,21 @@ struct Renderer::State : private HandleIssuer
             {
                 data.inputs = inputs;
                 data.pages = updated.pages;
-                data.state = culled.state;
+                data.state = cluster_state;
                 data.draws = culled.draws;
                 data.descriptions = culled.descriptions;
                 pass.read(culled.draws, ResourceState::INDIRECT_ARGUMENT);
-                pass.read(culled.state, ResourceState::INDIRECT_ARGUMENT);
-                pass.read(culled.state, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                pass.read(cluster_state, ResourceState::INDIRECT_ARGUMENT);
+                pass.read(cluster_state, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                if (cluster_draws.is_valid())
+                {
+                    data.clusters = shadow_clusters;
+                    data.cluster_draws = cluster_draws;
+                    data.cluster_descriptions = cluster_descriptions;
+                    pass.read(shadow_clusters, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                    pass.read(cluster_draws, ResourceState::INDIRECT_ARGUMENT);
+                    pass.read(cluster_descriptions, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                }
                 pass.read(updated.pages, ResourceState::VERTEX_SHADER_STORAGE_READ);
                 pass.read(culled.descriptions, ResourceState::VERTEX_SHADER_STORAGE_READ);
                 pass.read(inputs.constants, ResourceState::VERTEX_SHADER_STORAGE_READ);
@@ -2378,6 +2908,27 @@ struct Renderer::State : private HandleIssuer
                         {.buffer = context.buffer(data.draws), .offset = list * LIST_BYTES, .draw_count = RENDERER_VIRTUAL_LIST_DRAWS, .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
                         {.buffer = state_buffer, .offset = std::uint64_t{RENDERER_VIRTUAL_STATE_LIST_COUNTS + list} * 4, .maximum_draw_count = RENDERER_VIRTUAL_LIST_DRAWS});
                 }
+                // The clusters of virtualized geometry over their pages: per list its draws (counts before them in the same buffer).
+                if (data.cluster_draws.is_valid())
+                {
+                    const VirtualGeometryShadowPush geometry_push{.constants = push.constants,
+                                                                  .instances = push.instances,
+                                                                  .candidates = context.storage_index(data.clusters).value(),
+                                                                  .materials = push.materials,
+                                                                  .pages = pages_index,
+                                                                  .descriptions = context.storage_index(data.cluster_descriptions).value(),
+                                                                  .shadow_word = push.shadow_word};
+                    const BufferHandle draws = context.buffer(data.cluster_draws);
+                    constexpr std::uint64_t CLUSTER_LIST_BYTES = std::uint64_t{RENDERER_VIRTUAL_LIST_DRAWS} * 16;
+                    for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+                    {
+                        commands.bind_pipeline(virtual_geometry_pipelines[list]->handle());
+                        commands.push_constants(geometry_push);
+                        commands.draw_indirect_count(
+                            {.buffer = draws, .offset = std::uint64_t{RENDERER_GEOMETRY_DRAW_HEADER_WORDS} * 4 + list * CLUSTER_LIST_BYTES, .draw_count = RENDERER_VIRTUAL_LIST_DRAWS, .stride = 16},
+                            {.buffer = draws, .offset = std::uint64_t{list} * 4, .maximum_draw_count = RENDERER_VIRTUAL_LIST_DRAWS});
+                    }
+                }
             });
 
         // The counters, into this frame's read-back buffer.
@@ -2395,8 +2946,8 @@ struct Renderer::State : private HandleIssuer
             "renderer: virtual shadow counters",
             [&](PassBuilder& pass, CopyCounters& data)
             {
-                data.state = culled.state;
-                pass.read(culled.state, ResourceState::TRANSFER_SOURCE);
+                data.state = cluster_state;
+                pass.read(cluster_state, ResourceState::TRANSFER_SOURCE);
                 data.readback = pass.write(readback_buffer, ResourceState::TRANSFER_DESTINATION);
             },
             [](const CopyCounters& data, PassContext& context, TransferRecorder& recorder)
@@ -2627,6 +3178,12 @@ struct Renderer::State : private HandleIssuer
             }
             targets = visibility_pass(graph, slot, inputs, second.draws, counters, RENDERER_LIST_COUNTERS + RENDERER_DRAW_LISTS, targets, geometry_draws(1));
             current_bits = second.bits;
+        }
+        if (geometry_active && software_rasterized(slot))
+        {
+            // The small clusters both phases handed to the software rasterizer (not in the hierarchical depth: fewer occluders, never a
+            // wrong cull).
+            targets = software_rasterizer_passes(graph, slot, inputs, geometry, targets);
         }
 
         // Resolve: the G-buffer, the tiles of each shading model, and the debug views made of the G-buffer.
@@ -3074,6 +3631,41 @@ Renderer::Renderer(Device& device,
                                                                            .state = visibility_state});
     }
     state.geometry_cull = compute(shaders::renderer_geometry_cull_comp, "renderer: cull clusters");
+    if (description.geometry_mesh_shading && device.enabled(DeviceFeature::MESH_SHADER))
+    {
+        // Mesh shading: the same fragment shaders and states as vertex pulling.
+        const ShaderModuleHandle geometry_mesh = module(shaders::renderer_geometry_mesh);
+        for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
+        {
+            const bool masked = list >= 2;
+            const bool double_sided = (list & 1U) != 0;
+            state.geometry_mesh_visibility[list] = device.create_graphics_pipeline(
+                {.fragment_shader = masked ? visibility_masked : visibility_solid,
+                 .mesh_shader = geometry_mesh,
+                 .color_formats = VISIBILITY_FORMATS,
+                 .depth_format = RENDERER_DEPTH_FORMAT,
+                 .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK},
+                           .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                           .debug_name = GEOMETRY_MESH_LIST_NAMES[list]}});
+        }
+    }
+    if (description.software_rasterization_pixels > 0)
+    {
+        // The software rasterizer: one pass with 64-bit atomics where enabled, else two; its merge through the depth test.
+        state.geometry_raster_wide = description.wide_software_rasterization && device.enabled(DeviceFeature::SHADER_INTEGER64_ATOMICS);
+        state.geometry_raster = compute(state.geometry_raster_wide ? shaders::renderer_geometry_raster_wide_comp : shaders::renderer_geometry_raster_comp,
+                                        "renderer: software rasterizer");
+        state.geometry_merge = device.create_graphics_pipeline(
+            {.vertex_shader = module(shaders::renderer_geometry_merge_vert),
+             .fragment_shader = module(shaders::renderer_geometry_merge_frag),
+             .color_formats = VISIBILITY_FORMATS,
+             .depth_format = RENDERER_DEPTH_FORMAT,
+             .state = {.rasterization = {.cull_mode = CullMode::NONE},
+                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                       .debug_name = "renderer: software rasterizer merge"}});
+    }
+    state.statistics.geometry_mesh_shading = state.geometry_mesh_visibility[0] != nullptr;
+    state.statistics.wide_software_rasterization = state.geometry_raster != nullptr && state.geometry_raster_wide;
 
     // The shadow maps' pipelines, one per draw list: depth only (alpha tested for the masked lists), depth clamped and biased.
     const ShaderModuleHandle shadow_masked = module(shaders::renderer_shadow_masked_frag);
@@ -3081,16 +3673,21 @@ Renderer::Renderer(Device& device,
     {
         const bool masked = list >= 2;
         const bool double_sided = (list & 1U) != 0;
-        state.shadow_pipelines[list] = device.create_graphics_pipeline(
-            {.vertex_shader = visibility_vertex,
-             .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
-             .depth_format = RENDERER_SHADOW_FORMAT,
-             .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
-                                         .depth_clamp = true,
-                                         .depth_bias = true,
-                                         .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS}, // reversed depth: away from the light is smaller
-                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
-                       .debug_name = SHADOW_LIST_NAMES[list]}});
+        GraphicsPipelineState shadow_state{.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
+                                                             .depth_clamp = true,
+                                                             .depth_bias = true,
+                                                             .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS}, // reversed depth: away from the light is smaller
+                                           .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                                           .debug_name = SHADOW_LIST_NAMES[list]};
+        state.shadow_pipelines[list] = device.create_graphics_pipeline({.vertex_shader = visibility_vertex,
+                                                                        .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+                                                                        .depth_format = RENDERER_SHADOW_FORMAT,
+                                                                        .state = shadow_state});
+        shadow_state.debug_name = SHADOW_GEOMETRY_LIST_NAMES[list];
+        state.shadow_geometry_pipelines[list] = device.create_graphics_pipeline({.vertex_shader = geometry_vertex,
+                                                                                 .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+                                                                                 .depth_format = RENDERER_SHADOW_FORMAT,
+                                                                                 .state = shadow_state});
     }
     // The virtual shadow map's passes: pages requested, the page table's frame, the culling, the clears and one pipeline per list.
     state.virtual_mark = compute(shaders::renderer_virtual_mark_comp, "renderer: virtual shadow pages requested");
@@ -3102,21 +3699,28 @@ Renderer::Renderer(Device& device,
          .state = {.rasterization = {.cull_mode = CullMode::NONE},
                    .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::ALWAYS},
                    .debug_name = "renderer: virtual shadow clears"}});
+    state.virtual_geometry_cull = compute(shaders::renderer_virtual_geometry_cull_comp, "renderer: virtual shadow cluster culling");
     const ShaderModuleHandle virtual_vertex = module(shaders::renderer_virtual_shadow_vert);
+    const ShaderModuleHandle virtual_geometry_vertex = module(shaders::renderer_virtual_geometry_vert);
     for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
     {
         const bool masked = list >= 2;
         const bool double_sided = (list & 1U) != 0;
-        state.virtual_pipelines[list] = device.create_graphics_pipeline(
-            {.vertex_shader = virtual_vertex,
-             .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
-             .depth_format = RENDERER_SHADOW_FORMAT,
-             .state = {.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
-                                         .depth_clamp = true,
-                                         .depth_bias = true,
-                                         .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS},
-                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
-                       .debug_name = VIRTUAL_LIST_NAMES[list]}});
+        GraphicsPipelineState virtual_state{.rasterization = {.cull_mode = double_sided ? CullMode::NONE : CullMode::BACK,
+                                                              .depth_clamp = true,
+                                                              .depth_bias = true,
+                                                              .depth_bias_slope = -RENDERER_SHADOW_SLOPE_BIAS},
+                                            .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                                            .debug_name = VIRTUAL_LIST_NAMES[list]};
+        state.virtual_pipelines[list] = device.create_graphics_pipeline({.vertex_shader = virtual_vertex,
+                                                                         .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+                                                                         .depth_format = RENDERER_SHADOW_FORMAT,
+                                                                         .state = virtual_state});
+        virtual_state.debug_name = VIRTUAL_GEOMETRY_LIST_NAMES[list];
+        state.virtual_geometry_pipelines[list] = device.create_graphics_pipeline({.vertex_shader = virtual_geometry_vertex,
+                                                                                  .fragment_shader = masked ? shadow_masked : ShaderModuleHandle{},
+                                                                                  .depth_format = RENDERER_SHADOW_FORMAT,
+                                                                                  .state = virtual_state});
     }
     for (std::uint32_t index = 0; index <= description.frames_in_flight; ++index)
     {
@@ -3383,9 +3987,8 @@ Renderer::declare(RenderGraph& graph)
         inputs.sky = state.declare_sky(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
                                                                : std::nullopt);
     }
-    inputs.shadow_map = state.declare_shadows(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
-                                                                      : std::nullopt);
-    // Every view's geometry, the virtual shadow map's pages (which need every view's depth), then every view's shading.
+    // Every view's geometry, the shadow maps (the cascades draw the first view's clusters of virtualized geometry; the virtual shadow
+    // map's pages need every view's depth), then every view's shading.
     for (State::ViewSlot& slot : state.views)
     {
         slot.declared = false;
@@ -3409,6 +4012,8 @@ Renderer::declare(RenderGraph& graph)
             state.declare_view_geometry(graph, slot, inputs);
         }
     }
+    inputs.shadow_map = state.declare_shadows(graph, inputs, has_view ? std::optional<std::size_t>{static_cast<std::size_t>(first_view - user_views.begin())}
+                                                                      : std::nullopt);
     if (state.virtual_active)
     {
         state.declare_virtual_shadows(graph, inputs);
@@ -3497,6 +4102,7 @@ Renderer::counters(ViewHandle view,
     counters.geometry_first_phase = words[std::to_underlying(RendererCounter::GEOMETRY_FIRST_PHASE)];
     counters.geometry_second_phase = words[std::to_underlying(RendererCounter::GEOMETRY_SECOND_PHASE)];
     counters.geometry_triangles = words[std::to_underlying(RendererCounter::GEOMETRY_TRIANGLES)];
+    counters.geometry_software = words[std::to_underlying(RendererCounter::GEOMETRY_SOFTWARE)];
     for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
     {
         counters.first_phase_lists[list] = words[RENDERER_LIST_COUNTERS + list];

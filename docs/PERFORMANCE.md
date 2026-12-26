@@ -1093,3 +1093,24 @@ small GPUs. Details: [render-design.md](render-design.md) §E R7.
 ```powershell
 $env:GFX_TEST_VALIDATION = "0"; build\release\tests\renderer\gfx_renderer_gpu_tests.exe --gtest_filter=*ShadowPassesAreMeasured*
 ```
+
+## 16. Rasterizing virtualized geometry (R8, 2026-12-26)
+
+`Gpu/MeasuredRasterizationTest.TheRasterizationPassesAreMeasured` (Release, validation off, mesh shaders and 64-bit atomics enabled
+where offered): a field of 400 toruses of 15 360 triangles from 4 m to 80 m at 1920 × 1080, one pixel of error — 6 386 clusters and
+337 152 triangles drawn, 384 clusters 32 pixels across or less. GPU time per frame (two runs alike):
+
+| Path | Intel UHD (RaptorLake): visibility + software | RTX 5060: visibility + software |
+|---|---|---|
+| vertex pulling | 1.93–1.95 + 0 ms | 0.149–0.151 + 0 ms |
+| + software rasterizer (two 32-bit passes) | 1.71–1.72 + 0.185 ms | 0.149–0.151 + 0.061 ms |
+| + software rasterizer (one 64-bit pass) | — (no 64-bit atomics) | 0.147–0.149 + 0.032–0.039 ms |
+| mesh shading | — (no mesh shaders) | 0.113–0.114 + 0 ms |
+| mesh shading + software (64-bit) | — | 0.114–0.117 + 0.031–0.037 ms |
+
+Cluster culling 0.33–0.34 ms on the Intel GPU, 0.047–0.051 ms on the RTX. Findings: mesh shading draws the same pixels in three
+quarters of the time on the RTX; the software rasterizer breaks even on the Intel GPU in this field (1.90 against 1.94 ms) and costs
+0.03 ms more on the RTX, whose rasterizer handles these triangles well — only 6 % of the clusters are small enough here. Its first
+version cleared and merged the whole screen each frame: 1.29 + 0.49 ms on the Intel GPU (0.024 + 0.019 ms on the RTX) whatever it
+drew; the kept raster buffer with merged tiles only removed that (render-design.md §E "R8c as built"). Left to R14: the threshold and
+the default per device (denser fields of finer clusters favor the software path), and the software clusters in the depth pyramid.

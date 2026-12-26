@@ -80,7 +80,30 @@ using namespace gfx::tests::renderer_geometry;
 constexpr std::uint32_t WARM_UP_FRAMES = 24;
 constexpr std::uint32_t COUNTED_FRAMES = 60;
 
-TEST_P(GeometryRendererTest, SteadyFramesDrawingStreamedGeometryAllocateNothing)
+class GeometryAllocationTest : public GeometryRendererTest
+{
+protected:
+    /// Steady frames of a camera swinging around streamed toruses (casting shadows by @p shadows when set) allocate nothing.
+    void steady_frames(std::optional<ShadowMethod> shadows);
+};
+
+TEST_P(GeometryAllocationTest, SteadyFramesDrawingStreamedGeometryAllocateNothing)
+{
+    steady_frames(std::nullopt);
+}
+
+TEST_P(GeometryAllocationTest, SteadyFramesDrawingStreamedGeometryWithCascadedShadowsAllocateNothing)
+{
+    steady_frames(ShadowMethod::CASCADES);
+}
+
+TEST_P(GeometryAllocationTest, SteadyFramesDrawingStreamedGeometryWithVirtualShadowsAllocateNothing)
+{
+    steady_frames(ShadowMethod::VIRTUAL);
+}
+
+void
+GeometryAllocationTest::steady_frames(std::optional<ShadowMethod> shadows)
 {
     std::unique_ptr<Cooked> cooked = cook(5, torus(128, 48, 1.0F, 0.35F));
     const std::array<Cooked*, 1> geometries{cooked.get()};
@@ -97,6 +120,17 @@ TEST_P(GeometryRendererTest, SteadyFramesDrawingStreamedGeometryAllocateNothing)
     {
         (void)renderer.scene().add_instance(
             {.mesh = mesh, .material = material, .transform = {.translation = {.x = 4.0 + 2.5 * index, .y = 1.0, .z = 4.0 - 1.5 * index}}});
+    }
+    if (shadows)
+    {
+        // A ground under a sun: the toruses' clusters cast its shadows.
+        TestScene scene{};
+        const MeshHandle plane = renderer.scene().add_mesh({.vertices = scene.data[TestScene::PLANE].vertices, .indices = scene.data[TestScene::PLANE].indices});
+        (void)renderer.scene().add_instance({.mesh = plane, .material = material, .transform = {.translation = {.x = 6.0F, .z = 3.0F}}});
+        (void)renderer.scene().add_light({.kind = LightKind::DIRECTIONAL,
+                                          .direction = normalized(Vector3{.x = 0.4F, .y = -0.8F, .z = -0.45F}),
+                                          .intensity = 50000.0F,
+                                          .shadow = {.enabled = true, .method = *shadows, .resolution = 1024, .distance = 16.0F}});
     }
     const auto view_at = [](std::uint32_t frame, CullingMode culling)
     {
@@ -137,12 +171,16 @@ TEST_P(GeometryRendererTest, SteadyFramesDrawingStreamedGeometryAllocateNothing)
     EXPECT_EQ(counted, 0U);
     EXPECT_GT(m_provider->statistics().total_uploaded, uploaded_at_start) << "pages were streamed during the counted frames";
     EXPECT_GT(m_source->statistics().feedback_pages, 0U);
+    if (shadows)
+    {
+        EXPECT_GT(renderer.statistics().shadow_cascades + renderer.statistics().virtual_shadow_levels, 0U) << "the frames drew shadows";
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu,
-                         GeometryRendererTest,
+                         GeometryAllocationTest,
                          testing::ValuesIn(gfx::tests::usable_physical_devices()),
                          [](const testing::TestParamInfo<std::size_t>& information) { return std::format("Device{}", information.param); });
-GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(GeometryRendererTest);
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(GeometryAllocationTest);
 
 } // namespace

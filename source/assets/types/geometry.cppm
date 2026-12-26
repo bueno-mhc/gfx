@@ -417,6 +417,29 @@ auto select_geometry_level(const GeometryView& view,
                                      GeometryPageReader& data,
                                      std::uint32_t limit = 32) -> std::vector<std::string>;
 
+/// @brief Triangles decoded from clusters of a virtualized geometry (decode_geometry_clusters()).
+struct GeometryTriangles
+{
+    std::vector<std::array<float, 3>> positions{}; ///< The vertices' positions, as decoded (in the geometry's space).
+    std::vector<std::array<float, 3>> normals{};   ///< Their normals (empty: the geometry has none).
+    std::vector<std::array<float, 2>> uvs{};       ///< Their texture coordinates (empty: the geometry has none).
+    std::vector<std::uint32_t> indices{};          ///< Three per triangle, as the clusters wind them.
+};
+
+/// @brief @p clusters of @p view decoded (pages read through @p data, root pages from the head), their triangles in the order given:
+///        each cluster's vertices once, or with @p weld every vertex once per position (clusters' borders decode to the same floats:
+///        a closed surface's welded triangles are closed; the first vertex at a position gives its normal and texture coordinates).
+///        CORRUPT when a page cannot be read.
+[[nodiscard]] auto decode_geometry_clusters(const GeometryView& view,
+                                            GeometryPageReader& data,
+                                            std::span<const std::uint32_t> clusters,
+                                            bool weld) -> std::expected<GeometryTriangles, AssetError>;
+
+/// @brief The largest deviation from the source of @p clusters (each cluster's: the error of the simplification that made it, 0 for
+///        clusters of level 0), in the geometry's space.
+[[nodiscard]] auto geometry_clusters_error(const GeometryView& view,
+                                           std::span<const std::uint32_t> clusters) noexcept -> float;
+
 /// @brief @p clusters (of any meshes of @p view) as a binary glTF: a mesh per geometry mesh present, one primitive each
 ///        (positions, normals and texture coordinates when the geometry has them, 32-bit indices), clusters' vertices as decoded.
 ///        CORRUPT when a page cannot be read.

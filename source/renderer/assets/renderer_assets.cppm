@@ -41,6 +41,16 @@ struct GeometryPageSourceDescription
     std::string_view debug_name = "geometry pages";   ///< Prefix of its passes and buffers.
 };
 
+/// @brief A virtualized mesh's ray-tracing proxy (GeometryPageSource::proxy_mesh()): an ordinary mesh of one level of its clusters,
+///        their vertices welded (closed where the geometry is).
+struct GeometryProxy
+{
+    std::vector<renderer::MeshVertex> vertices{}; ///< Positions, normals and texture coordinates as decoded (tangents left to the scene).
+    std::vector<std::uint32_t> indices{};         ///< Three per triangle.
+    std::uint32_t level = 0;                      ///< The level of detail it was made of (0: the finest).
+    float error = 0.0F;                           ///< Its largest deviation from the source, in the geometry's space.
+};
+
 /// @brief What a GeometryPageSource did.
 struct GeometryPageSourceStatistics
 {
@@ -72,6 +82,16 @@ public:
     ///        mesh, its box and sphere. @throws InvalidUsageError for an unknown geometry or mesh.
     [[nodiscard]] auto mesh_description(assets::GeometryHandle geometry,
                                         std::uint32_t mesh) const -> renderer::VirtualizedMeshDescription;
+
+    /// @brief A ray-tracing proxy of mesh @p mesh of @p geometry: the finest level of detail of at most @p maximum_triangles
+    ///        triangles (else the coarsest level), its pages read through @p data (assets::FilesystemGeometryPageReader: the page data
+    ///        in its pack); without @p data, the finest such level held by the root pages alone (in the head: nothing is read), which
+    ///        may be much coarser. CORRUPT when a page cannot be read or does not decode. @throws InvalidUsageError for an unknown
+    ///        geometry or mesh.
+    [[nodiscard]] auto proxy_mesh(assets::GeometryHandle geometry,
+                                  std::uint32_t mesh,
+                                  std::uint32_t maximum_triangles = renderer::DEFAULT_PROXY_TRIANGLES,
+                                  assets::GeometryPageReader* data = nullptr) const -> std::expected<GeometryProxy, assets::AssetError>;
 
     /// @brief Hands the provider the pages frames whose GPU work finished wanted, then updates it for @p graph's frame (its loads,
     ///        uploads and the frame's page-table copy, once the frame that read that copy last finished). Call once a frame, after

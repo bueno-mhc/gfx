@@ -100,6 +100,13 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_virtual_pages.comp
         shaders/renderer_virtual_cull.comp
         shaders/renderer_virtual_shadow.vert
+        shaders/renderer_virtual_geometry.vert
+        shaders/renderer_virtual_geometry_cull.comp
+        shaders/renderer_geometry.mesh
+        shaders/renderer_geometry_raster.comp
+        shaders/renderer_geometry_raster_wide.comp
+        shaders/renderer_geometry_merge.vert
+        shaders/renderer_geometry_merge.frag
         shaders/renderer_virtual_clear.vert
         shaders/renderer_lights.comp
         shaders/renderer_dfg.comp

@@ -1797,30 +1797,28 @@ validate_geometry(const GeometryView& view,
 // =================================================================================================
 
 auto
-export_geometry_gltf(const GeometryView& view,
-                     GeometryPageReader& data,
-                     std::span<const std::uint32_t> clusters) -> std::expected<std::vector<std::byte>, AssetError>
+decode_geometry_clusters(const GeometryView& view,
+                         GeometryPageReader& data,
+                         std::span<const std::uint32_t> clusters,
+                         bool weld) -> std::expected<GeometryTriangles, AssetError>
 {
-    // Each page decoded once; each mesh's clusters gathered in the order given.
+    // Each page decoded once; with welding, a vertex per position (its bits: borders decode to the same floats).
     std::map<std::uint32_t, std::vector<std::byte>> pages;
-    struct Primitive
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> welded;
+    const auto position_key = [](const std::array<float, 3>& position) -> std::uint64_t
     {
-        std::vector<float> positions{};
-        std::vector<float> normals{};
-        std::vector<float> uvs{};
-        std::vector<std::uint32_t> indices{};
-        std::array<float, 3> minimum{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-        std::array<float, 3> maximum{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+        return xxhash64(std::as_bytes(std::span{position}), 0);
     };
-    std::map<std::uint32_t, Primitive> meshes;
+    GeometryTriangles result{};
     const std::uint32_t stride = view.vertex_stride();
     const bool normals = has_any(view.attributes(), GeometryAttribute::NORMAL);
     const bool uvs = has_any(view.attributes(), GeometryAttribute::UV0);
+    std::vector<std::uint32_t> remap;
     for (const std::uint32_t index : clusters)
     {
         if (index >= view.cluster_count())
         {
-            return corrupt("a virtualized geometry's export names a cluster it does not have");
+            return corrupt("a virtualized geometry's decoding names a cluster it does not have");
         }
         const GeometryCluster cluster = view.cluster(index);
         const GeometryGroup group = view.group(cluster.group);
@@ -1841,29 +1839,33 @@ export_geometry_gltf(const GeometryView& view,
         const std::size_t table = layout.clusters + std::size_t{index - record.first_cluster} * GEOMETRY_DECODED_CLUSTER_BYTES;
         const auto first_vertex = load<std::uint32_t>(page, table + DECODED_FIRST_VERTEX);
         const auto first_triangle = load<std::uint32_t>(page, table + DECODED_FIRST_TRIANGLE);
-        Primitive& primitive = meshes[group.mesh];
-        const auto base = static_cast<std::uint32_t>(primitive.positions.size() / 3);
+        remap.assign(cluster.vertices, 0);
         for (std::uint32_t vertex = 0; vertex < cluster.vertices; ++vertex)
         {
             const std::size_t at = layout.vertices + std::size_t{first_vertex + vertex} * stride;
             const std::array<float, 3> position = load_vector(page, at);
-            for (std::size_t axis = 0; axis < 3; ++axis)
+            if (weld)
             {
-                primitive.positions.push_back(position[axis]);
-                primitive.minimum[axis] = std::min(primitive.minimum[axis], position[axis]);
-                primitive.maximum[axis] = std::max(primitive.maximum[axis], position[axis]);
+                std::vector<std::uint32_t>& same = welded[position_key(position)];
+                const auto existing = std::ranges::find_if(same, [&](std::uint32_t other) { return result.positions[other] == position; });
+                if (existing != same.end())
+                {
+                    remap[vertex] = *existing;
+                    continue;
+                }
+                same.push_back(static_cast<std::uint32_t>(result.positions.size()));
             }
+            remap[vertex] = static_cast<std::uint32_t>(result.positions.size());
+            result.positions.push_back(position);
             std::size_t word = at + 12;
             if (normals)
             {
-                const std::array<float, 3> normal = octahedral_vector(load<std::uint32_t>(page, word));
-                primitive.normals.insert(primitive.normals.end(), normal.begin(), normal.end());
+                result.normals.push_back(octahedral_vector(load<std::uint32_t>(page, word)));
                 word += 4;
             }
             if (uvs)
             {
-                const std::array<float, 2> uv = half_pair(load<std::uint32_t>(page, word));
-                primitive.uvs.insert(primitive.uvs.end(), uv.begin(), uv.end());
+                result.uvs.push_back(half_pair(load<std::uint32_t>(page, word)));
             }
         }
         for (std::uint32_t triangle = 0; triangle < cluster.triangles; ++triangle)
@@ -1871,9 +1873,82 @@ export_geometry_gltf(const GeometryView& view,
             const auto word = load<std::uint32_t>(page, layout.triangles + std::size_t{first_triangle + triangle} * 4U);
             for (std::uint32_t corner = 0; corner < 3; ++corner)
             {
-                primitive.indices.push_back(base + ((word >> (8U * corner)) & 0xFFU));
+                result.indices.push_back(remap[(word >> (8U * corner)) & 0xFFU]);
             }
         }
+    }
+    return result;
+}
+
+auto
+geometry_clusters_error(const GeometryView& view,
+                        std::span<const std::uint32_t> clusters) noexcept -> float
+{
+    float error = 0.0F;
+    for (const std::uint32_t index : clusters)
+    {
+        const GeometryCluster cluster = view.cluster(index);
+        if (cluster.refined != GEOMETRY_NO_GROUP)
+        {
+            error = std::max(error, view.group(cluster.refined).error);
+        }
+    }
+    return error;
+}
+
+auto
+export_geometry_gltf(const GeometryView& view,
+                     GeometryPageReader& data,
+                     std::span<const std::uint32_t> clusters) -> std::expected<std::vector<std::byte>, AssetError>
+{
+    // Each mesh's clusters, in the order given, decoded together.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> mesh_clusters;
+    for (const std::uint32_t index : clusters)
+    {
+        if (index >= view.cluster_count())
+        {
+            return corrupt("a virtualized geometry's export names a cluster it does not have");
+        }
+        mesh_clusters[view.group(view.cluster(index).group).mesh].push_back(index);
+    }
+    struct Primitive
+    {
+        std::vector<float> positions{};
+        std::vector<float> normals{};
+        std::vector<float> uvs{};
+        std::vector<std::uint32_t> indices{};
+        std::array<float, 3> minimum{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+        std::array<float, 3> maximum{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+    };
+    std::map<std::uint32_t, Primitive> meshes;
+    const bool normals = has_any(view.attributes(), GeometryAttribute::NORMAL);
+    const bool uvs = has_any(view.attributes(), GeometryAttribute::UV0);
+    for (const auto& [mesh, indices] : mesh_clusters)
+    {
+        std::expected<GeometryTriangles, AssetError> triangles = decode_geometry_clusters(view, data, indices, false);
+        if (!triangles)
+        {
+            return std::unexpected(triangles.error());
+        }
+        Primitive& primitive = meshes[mesh];
+        for (const std::array<float, 3>& position : triangles->positions)
+        {
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                primitive.positions.push_back(position[axis]);
+                primitive.minimum[axis] = std::min(primitive.minimum[axis], position[axis]);
+                primitive.maximum[axis] = std::max(primitive.maximum[axis], position[axis]);
+            }
+        }
+        for (const std::array<float, 3>& normal : triangles->normals)
+        {
+            primitive.normals.insert(primitive.normals.end(), normal.begin(), normal.end());
+        }
+        for (const std::array<float, 2>& uv : triangles->uvs)
+        {
+            primitive.uvs.insert(primitive.uvs.end(), uv.begin(), uv.end());
+        }
+        primitive.indices = std::move(triangles->indices);
     }
 
     // The binary chunk (positions, normals, texture coordinates, indices of each mesh) and the JSON describing it.

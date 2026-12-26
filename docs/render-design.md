@@ -1237,7 +1237,13 @@ pixel when its taps share a page, fewer taps or half-resolution contact shadows 
 1 × 2 (R7b)). Full runs: Debug 2538/2538 (898 s); Release 2537/2538 — `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`
 timed out under the full load, as in every run since R3, and passes alone (49 s).
 
-### R8 — virtualized geometry in the renderer (in progress, 2026-12-25)
+### R8 — virtualized geometry in the renderer (built 2026-12-26)
+
+**Test counts.** 2571 tests (33 new in R8: mostly `gfx_renderer_geometry_gpu_tests`, 12 cases on both GPUs, and
+`gfx_renderer_geometry_allocation_tests`, steady frames without shadows, with cascades and with a virtual shadow map on both GPUs;
+then the asset library's cone test and the render graph's completed-frame test). Full runs: Debug 2570/2571 — `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`
+timed out under the full load (as in every run since R3) and passes alone (55 s); Release 2571/2571. Commits: R8a 0e3df62; R8b–R8d in
+the phase's second commit.
 
 **Where the clusters come from (decision).** The renderer may not depend on the asset library (§1), whose format (GGEO heads, the
 GeometryPageProvider's page table and pool) the hierarchy traversal reads. Options: (a) the renderer's shaders include
@@ -1314,3 +1320,147 @@ the software rasterizer for tiny triangles. R8d: ray-tracing proxies.
   `StreamedGeometryMatchesItsReferencePictures` (references `virtual_geometry_shaded`, `virtual_geometry_levels`);
   `gfx_renderer_geometry_allocation_tests` (60 steady frames, pages streaming: 0 allocations); `RenderGraphGpuTest.
   TheCompletedFrameFollowsTheGpuAndWaitsReachIt`; references for the two new debug views.
+
+#### R8b as built
+
+- **Who casts the shadows (decision).** Options: (a) a selection per shadow view (each cascade, each virtual level) — a GPU traversal
+  per view, feedback from views nobody sees, and a cascade's lod scale has no meaning (orthographic, no pixel error); (b) **the first
+  view's candidates** — its cut, not culled to its frustum (§E R8a), so the casters out of its view are there, at the level of
+  detail its camera chose; (c) the coarsest resident level everywhere — shadows from far coarser surfaces than the view draws. Taken:
+  (b): shadows show what the view draws, and nothing is traversed again.
+- **Order**: the shadow maps are now declared after every view's geometry (`Renderer::declare`): the cascades read the first view's
+  candidates. Nothing in a view's geometry half read the shadow map; the shading half still follows.
+- **Cascades**: per cascade, two passes on `renderer_geometry_cull.comp` — its lists cleared with the dispatch over the candidates (two
+  dispatches writing different buffers), then mode 2 with `FRUSTUM | BACKFACE | SHARED` (new flag: the candidates are another
+  view's: the clear leaves their count, the culling writes no phase word); instances with `CASTS_NO_SHADOW` skipped in shadow views;
+  the backface cone's orthographic branch tests along the light. Drawn by `shadow_geometry_pipelines` (the cluster vertex shader, the
+  masked fragment shader for masked lists, depth clamp and slope bias as the instances').
+- **Virtual shadow maps**: `renderer_virtual_geometry_cull.comp` after the instances' culling — mode 0 clears the four lists' counts
+  (`RENDERER_GEOMETRY_DRAW_HEADER_WORDS` 16 before the draws) and writes the dispatch (a level and candidate an invocation), mode 1
+  takes the pages under the cluster's sphere (a texel wider) on the level's window, narrowed to the blocks drawn this frame, and writes
+  one non-indexed draw over them (an instance per page, its first instance naming the draw's description: candidate, level, first
+  page, pages across); `renderer_virtual_geometry.vert` maps each vertex into its page of the pool as `renderer_virtual_shadow.vert`
+  does. Draws past `RENDERER_VIRTUAL_LIST_DRAWS` a list are counted as overflowed (the instances' counter).
+- **Deviation (recorded)**: a cached virtual page keeps the clusters it was drawn with — when the first view's cut becomes finer (pages
+  streamed in) or coarser, the shadows of pages drawn earlier keep the old level of detail until something invalidates them (moved
+  casters, retention, a reset). Invalidating pages when a cut changes would need the cut's change per cluster on the GPU; left to
+  R14's performance pass if it shows.
+- **Tests**: `VirtualizedCastersShadowAsTheirMeshesDo` (both GPUs): toruses as ordinary meshes in one renderer and as virtualized
+  geometry (every page resident, the finest level) in another, cascades then a virtual shadow map — the shadow factors differ in 0–3
+  of ~4 500 shadowed pixels (allowed 1 %), the torus casting no shadow casts none, the scaled one's reach scales; references
+  `virtual_geometry_shadows_cascades`, `virtual_geometry_shadows_virtual`; the allocation test now runs without shadows, with cascades
+  and with a virtual shadow map (0 allocations in 60 steady frames each, pages streaming).
+- **Mutations** (scratchpad `r8_mutate.py`): 9 — cascades or virtual shadow maps drawing no cluster, the cascades clearing the first
+  view's candidates, `CASTS_NO_SHADOW` ignored in cascades and in virtual shadow maps, the cascades' backface cones reversed along the
+  light, a cluster's virtual draw over one page only — caught; the reach unscaled by the instance and triangles past a cluster's count
+  in the virtual vertex shader — not caught (the first retried with a stretched torus and retaken references). **Not observable
+  here (recorded)**: (1) the virtual culling's reach unscaled by the instance's largest scale: at the test's 240 × 135 views the map
+  picks levels whose pages are meters across, and a third stretched sphere still lands in the same pages; (2) the virtual vertex shader
+  drawing past a cluster's triangle count: those junk triangles of the cluster's own vertices fall inside its own shadow. Neither
+  changes a picture the tests can take; both are kept as written (the reach's scale is the instances' rule).
+
+#### R8c as built
+
+- **Software rasterizer (decision).** Options for clusters a few pixels across: (a) the hardware — pixel quads and small triangles
+  waste most of its work; (b) **a compute rasterizer** writing a per-view raster buffer merged into the visibility buffer; (c) a
+  rasterizer that also writes the hardware's depth buffer directly — storage writes to depth images are not portable. Taken: (b). The
+  cluster culling (`renderer_geometry_cull.comp`, flag `SOFTWARE`, user views only) hands a kept cluster of a solid material whose box
+  spans at most `RendererDescription::software_rasterization_pixels` (default `DEFAULT_SOFTWARE_RASTERIZATION_PIXELS` 32) each way,
+  wholly in front of the camera, to the software list (at most `RENDERER_MAXIMUM_SOFTWARE_CLUSTERS` 65 535 a view and candidates
+  below 2^24 — the payload holds candidate << 8 | triangle; past either, the hardware draws it). After both phases, the software
+  rasterizer's passes on the view's **raster buffer** (two words a pixel of its extent — payload, depth bits — then a word per 8 × 8
+  tile): `renderer_geometry_raster.comp` mode 0 keeps each pixel's nearest depth with `atomicMax` and marks its tile (the tile's
+  first pixel appends it to the frame's tile list, a draw's instances), mode 1 the largest payload among fragments at that depth (or
+  one pass of 64-bit `atomicMax` of depth << 32 | payload, `renderer_geometry_raster_wide.comp`, when the device enabled
+  `SHADER_INTEGER64_ATOMICS` and `wide_software_rasterization`): both keep the same fragment, deterministically; then the merge
+  (`renderer_geometry_merge.vert/.frag`) draws a quad per listed tile (one indirect draw) writing covered pixels' visibility and
+  `gl_FragDepth` through the depth test (GREATER), and **clears every pixel it reads and each tile's mark**.
+- **The raster buffer kept (decision, from the measurements).** The first version cleared a transient raster buffer and merged the
+  whole screen every frame: at 1920 × 1080 the clear took 1.29 ms and the merge 0.49 ms on the Intel GPU (0.024 + 0.019 ms on the
+  RTX 5060), more than the software rasterizer saved. Options: (a) **a buffer the renderer keeps per view (made for its extent,
+  cleared once, imported each frame), kept zero by the merge, which visits only the tiles drawn** — no full-screen pass; (b) the
+  clear and merge restricted to the software clusters' screen boxes — boxes overlap, and the merge still needs the list; (c) the
+  software rasterizer off by default — leaves the hardware's small-triangle waste. Taken: (a). The software passes went from 1.92 to
+  0.19 ms on the Intel GPU (Debug, the field below), the pictures unchanged to the pixel.
+  The rasterizer follows the hardware's rules: vertices snapped to 1/256 pixel (`round`), pixel centers at half texels, the top-left
+  fill rule, front faces counter-clockwise as seen (negative area in framebuffer coordinates), edge functions relative to the first
+  corner in 32-bit integers, depth interpolated in screen space. **Both GPUs give the hardware's pictures to the pixel** (clusters,
+  depths, shading: 0 differing pixels with 50 of 54 clusters drawn in software). Software clusters are not in the hierarchical depth
+  the second phase tests against (fewer occluders, never a wrong cull).
+- **Mesh shading.** `renderer_geometry.mesh` (a workgroup per cluster of a list, each vertex once, each triangle its primitive id) when
+  the device enabled `MESH_SHADER` and `RendererDescription::geometry_mesh_shading`: the lists' header gained each list's mesh tasks
+  (`RENDERER_GEOMETRY_MESH_TASKS_WORD`) and the software dispatch (`RENDERER_GEOMETRY_SOFTWARE_WORD`); `RENDERER_GEOMETRY_LIST_HEADER_WORDS`
+  32 → 72. The same fragment shaders and states: mesh shading draws vertex pulling's pictures to the bit (RTX 5060; Intel UHD has no
+  mesh shaders). Shadow cascades and virtual shadow maps keep vertex pulling (deviation: mesh shading there is R14's to measure).
+- **Measurements** (PERFORMANCE.md §16; Release, 1920 × 1080, 400 toruses, 384 of 6 386 clusters small): Intel UHD visibility
+  1.94 ms by vertex pulling, 1.71 + 0.185 ms with the software rasterizer (break-even); RTX 5060 0.150 ms by vertex pulling, 0.148 +
+  0.032–0.039 ms with the 64-bit software pass (0.03 ms more), 0.114 ms by mesh shading. The software rasterizer stays on by default
+  (32 pixels); the threshold and default per device are R14's to tune.
+- **Counters and statistics**: `RendererCounter::GEOMETRY_SOFTWARE` (`ViewCounters::geometry_software`),
+  `RendererStatistics::geometry_mesh_shading`, `wide_software_rasterization`.
+- **Tests** (`gfx_renderer_geometry_gpu_tests`): `RasterizationTest.SmallClustersRasterizedInSoftwareShowWhatTheHardwareDraws` (both
+  GPUs: twelve toruses near and far, half double-sided; hardware only vs software for clusters up to 64 pixels: at most 4 differing
+  pixels in each of the clusters', depths' and shaded pictures — 0 measured — and most clusters in software),
+  `MeshShadingTest.MeshShadedClustersAreTheVertexPulledOnesToTheBit` and `WideRasterizationTest.OneWideAtomicKeepsWhatTwoNarrowOnesKeep`
+  (devices offering the feature: every picture equal); the earlier tests run with the software rasterizer on (the default).
+  `GeometryRendererTest.EdgesThroughPixelCentersFollowTheHardwaresFillRule` (both GPUs; found necessary by the mutations — the toruses
+  have no edge through a pixel center and no back face in view): a bumpy virtualized grid of 1 m squares seen orthographically at
+  0.25 m a pixel, its vertices on pixel centers (every edge crosses centers: only the fill rule decides) and the same grid moved by
+  three quarters of a subpixel (snapping down instead of to the nearest moves every edge); front and back views without culling —
+  the software rasterizer covers exactly the hardware's pixels with the same triangles (0 differences in 30 720 and 30 592 covered
+  pixels) and draws no back face.
+  `RasterizationTest.SoftwareRasterizedPixelsLastOneFrame` (both GPUs): the camera walks 24 frames past the field, then back; the
+  pictures are the hardware's drawn from there directly (stale pixels of the kept raster buffer would show).
+  `MeasuredRasterizationTest.TheRasterizationPassesAreMeasured` (mesh shaders and 64-bit atomics enabled where offered): the
+  measurements below.
+- **Mutations**: 15 — pixel centers at corners, depths from the first corner, payloads written where the depth lost, the merge without
+  depth, the wide atomic's order, the mesh shader's primitive id and triangle count, the fill rule (bottom-right), snapping down,
+  back faces kept (the last three caught only by the grid test, added for them), the merge leaving the pixels it read or the tiles'
+  marks, tiles not marked, tile quads half as wide: all caught; a new raster buffer not cleared once — not observable here (both
+  drivers hand out zeroed memory; the clear stays: Vulkan does not promise it).
+
+#### R8d as built
+
+- **What stands in for clusters where they are not drawn (decision).** Ray tracing (R10) needs triangles in acceleration structures;
+  clusters stream and change level every frame. Options: (a) **a proxy per virtualized mesh: an ordinary mesh of one level of its
+  clusters, made once by the bridge, linked to the virtualized mesh in the scene** — R10 builds its bottom-level structures from
+  ordinary meshes only; (b) acceleration structures over the resident clusters, rebuilt as pages stream — a build per page change,
+  and holes where pages are missing; (c) the coarsest level from the head alone — no reads, but far too coarse (the test torus's is
+  58 triangles, 0.38 m from the surface of a 0.35 m tube). Taken: (a), with (c) as its no-reader case.
+- **Asset library**: `decode_geometry_clusters(view, reader, clusters, weld)` → `GeometryTriangles` (positions, normals, texture
+  coordinates, indices; with `weld`, one vertex per position bits — clusters' borders decode to the same floats, so a closed
+  surface's welded level is closed) and `geometry_clusters_error(view, clusters)` (the largest simplification error behind them);
+  `export_geometry_gltf` now decodes through it. `FilesystemGeometryPageReader` (gfx.assets.geometry) reads page data in a mounted pack
+  (copies from a mapped pack, else positional aligned reads staged in memory that grows to the largest read), refusing page data
+  that is missing, compressed or of another size.
+- **Bridge**: `GeometryPageSource::proxy_mesh(geometry, mesh, maximum_triangles = DEFAULT_PROXY_TRIANGLES 4096, reader = null)` →
+  `GeometryProxy {vertices (MeshVertex), indices, level, error}`: the finest level of at most `maximum_triangles` (else the coarsest),
+  its pages read through the reader; without one, the finest such level the root pages hold alone.
+- **Scene**: `VirtualizedMeshDescription::proxy` (an ordinary mesh; a virtualized one is refused), `Scene::ray_tracing_mesh(mesh)` (an
+  ordinary mesh itself, a virtualized mesh's proxy, null without one); a proxy is not removed while it stands for a mesh.
+- **Tests**: `GeometryRendererTest.ProxiesAreClosedMeshesNearTheSurfaceWithinTheirBudgets` (both GPUs; a torus of 15 360 triangles in
+  9 levels): budgets 4096 and 512 read from the mapped pack → 3832 triangles at level 2 (error 5.5 mm) and 476 at level 5 (45 mm); the
+  same indices from memory and from the pack read unbuffered; the root pages alone → level 8, 58 triangles; each closed (every
+  directed edge has its single opposite), every vertex within its error of the torus, finer than the next; the scene's link,
+  refusal and removal order.
+- **Mutations** (7): proxies not welded, the error taken from the clusters' own groups, root pages required even with a reader,
+  twice the budget allowed, a virtualized mesh's ray-tracing mesh itself without a proxy, proxies removable while they stand for a
+  mesh — caught; welding on a hash match alone — equivalent in practice (no two positions of a mesh share an XXH64), kept as written.
+
+### R9 — virtual texturing in materials (started 2026-12-26)
+
+**Where the tiles come from (decision).** As with clusters (R8), the renderer may not depend on the asset library, whose virtual
+textures (GVTX heads, the VirtualTextureProvider's page table and pools) a material's sample must read. Options: (a) the renderer's
+resolve includes `gfx/assets/virtual_texture.glsl` — breaks the decoupling; (b) **the renderer defines a `VirtualTextureSource`
+interface (the page table and pools a frame reads, the feedback it writes) and samples through its own include, whose record layout
+the bridge `gfx::renderer_assets` maps onto the provider's page table**; (c) the renderer copies the page table into its own format
+each frame — a copy per frame of every entry. Taken: (b), the page table's words being GPU records described once (A25) so that the
+renderer's sampling and the provider's writing cannot disagree.
+
+**Plan.** R9a: material slots naming virtual textures (MaterialTexture's virtual reference: source texture index, layer), the
+resolve sampling them (trilinear, then **anisotropic**: samples along the footprint's major axis, each located in its own tile — the
+tiles' borders bound what hardware anisotropy may reach), feedback written by the resolve into a **combined feedback buffer** (one
+readback a frame with a region for texture tiles and one for geometry pages), the bridge's `VirtualTextureSource` over a
+VirtualTextureProvider; tests: resolve sampling against the CPU's sampling of the exported levels, feedback of both kinds in one
+frame. R9b: UDIM sets (a slot names a set of virtual textures indexed by the integer part of the texture coordinates). R9c: runtime
+virtual textures (tiles rendered on the GPU when requested, invalidated by region).

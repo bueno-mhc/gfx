@@ -2427,4 +2427,65 @@ geometry_records_glsl() -> std::string
     return text;
 }
 
+FilesystemGeometryPageReader::FilesystemGeometryPageReader(const VirtualFilesystem& filesystem,
+                                                           const GeometryView& view) noexcept
+    : m_filesystem{&filesystem}
+{
+    // The page data's stored range, kept only when its bytes are the page data's.
+    const std::optional<VirtualEntry> entry = filesystem.find(view.pages());
+    if (!entry || entry->size != view.pages_bytes() || !filesystem.stored_uncompressed(*entry))
+    {
+        return;
+    }
+    const std::optional<StoredRange> range = filesystem.stored_range(*entry);
+    if (range && range->end - range->first == view.pages_bytes())
+    {
+        m_range = range;
+    }
+}
+
+auto
+FilesystemGeometryPageReader::read(std::uint64_t offset,
+                                   std::span<std::byte> bytes) noexcept -> bool
+{
+    if (!m_range || offset > m_range->end - m_range->first || m_range->end - m_range->first - offset < bytes.size())
+    {
+        return false;
+    }
+    const std::uint64_t at = m_range->first + offset;
+    if (!m_range->mapped.empty())
+    {
+        if (at + bytes.size() > m_range->mapped.size())
+        {
+            return false;
+        }
+        std::ranges::copy(m_range->mapped.subspan(static_cast<std::size_t>(at), bytes.size()), bytes.begin());
+        return true;
+    }
+
+    // A positional read from and to multiples of the pack's alignment.
+    const std::uint64_t alignment = std::max<std::uint32_t>(m_range->alignment, 1);
+    const std::uint64_t begin = at / alignment * alignment;
+    const std::uint64_t length = align_up(at + bytes.size(), alignment) - begin;
+    try
+    {
+        if (m_staging.size() < length)
+        {
+            m_staging = AlignedBuffer(static_cast<std::size_t>(align_up(length, GEOMETRY_MAXIMUM_READ_ALIGNMENT)),
+                                      std::max<std::size_t>(static_cast<std::size_t>(alignment), GEOMETRY_MAXIMUM_READ_ALIGNMENT));
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+    const auto read = m_filesystem->io().read(m_range->file, begin, m_staging.bytes().first(static_cast<std::size_t>(length)));
+    if (!read || *read < (at - begin) + bytes.size())
+    {
+        return false;
+    }
+    std::ranges::copy(m_staging.bytes().subspan(static_cast<std::size_t>(at - begin), bytes.size()), bytes.begin());
+    return true;
+}
+
 } // namespace gfx::assets

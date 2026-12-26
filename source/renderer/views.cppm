@@ -142,6 +142,7 @@ struct ViewCounters
     std::uint32_t geometry_first_phase = 0;      ///< Clusters the first phase drew.
     std::uint32_t geometry_second_phase = 0;     ///< Clusters the second phase drew.
     std::uint32_t geometry_triangles = 0;        ///< Triangles of the clusters drawn.
+    std::uint32_t geometry_software = 0;         ///< Of the clusters drawn, those the software rasterizer drew.
 };
 
 /// @brief The exposure that maps a scene metered at @p ev100 (exposure value at ISO 100) to the output (Lagarde: 1 / (1.2 × 2^EV)).
@@ -162,6 +163,15 @@ struct RendererDescription
     std::uint32_t maximum_geometry_candidates = DEFAULT_MAXIMUM_GEOMETRY_CANDIDATES; ///< Clusters of virtualized geometry a view's selection holds.
     std::uint32_t cluster_triangles = DEFAULT_CLUSTER_TRIANGLES;     ///< Triangles of a cluster of virtualized geometry at most (up to
                                                                      ///< RENDERER_MAXIMUM_CLUSTER_TRIANGLES; the geometry's cooking).
+    bool geometry_mesh_shading = true;                               ///< Mesh shaders draw the clusters of virtualized geometry when the
+                                                                     ///< device enabled DeviceFeature::MESH_SHADER (else vertex pulling).
+    std::uint32_t software_rasterization_pixels = DEFAULT_SOFTWARE_RASTERIZATION_PIXELS; ///< Clusters of solid materials whose box spans
+                                                                     ///< at most this many pixels on a user view are rasterized in
+                                                                     ///< software (with 64-bit atomics when the device enabled
+                                                                     ///< DeviceFeature::SHADER_INTEGER64_ATOMICS and
+                                                                     ///< wide_software_rasterization); 0: never.
+    bool wide_software_rasterization = true;                         ///< The software rasterizer uses 64-bit atomics when the device
+                                                                     ///< enabled them (one pass; else two with 32-bit atomics).
     std::string_view debug_name = "renderer";                        ///< Prefix of its objects' names.
 };
 
@@ -187,6 +197,8 @@ struct RendererStatistics
     bool virtual_shadow_reset = false;      ///< The frame reset every level of the virtual shadow map (pages drawn again when needed).
     std::uint64_t virtual_shadow_resets = 0; ///< Frames that reset every level since the renderer was made.
     std::uint64_t virtual_shadow_level_resets = 0; ///< Levels reset alone (their depth range moved with the camera) since then.
+    bool geometry_mesh_shading = false;     ///< Mesh shaders draw the clusters of virtualized geometry (else vertex pulling).
+    bool wide_software_rasterization = false; ///< The software rasterizer uses 64-bit atomics (one pass; else two with 32-bit ones).
 };
 
 /// @brief What a frame's virtual shadow map did, read back from the GPU (VirtualShadowCounter order).

@@ -133,6 +133,7 @@ enum class RendererCounter : std::uint8_t
     GEOMETRY_FIRST_PHASE,      ///< Clusters drawn by the first phase (not hidden behind last frame's hierarchical depth).
     GEOMETRY_SECOND_PHASE,     ///< Clusters drawn by the second phase (retried against this frame's).
     GEOMETRY_TRIANGLES,        ///< Triangles of the clusters drawn.
+    GEOMETRY_SOFTWARE,         ///< Of the clusters drawn, those the software rasterizer drew (small on the view).
 };
 
 /// @brief How a material reflects light; the classification sorts tiles by it and shades each model with its own dispatch.
@@ -266,11 +267,34 @@ inline constexpr std::uint32_t RENDERER_GEOMETRY_CLUSTER_WORDS = 12;
 inline constexpr std::uint32_t RENDERER_CANDIDATE_HEADER_WORDS = 4;
 
 /// @brief Words of a view's geometry-cluster lists before their entries: the indirect draws of each phase's lists (four words each:
-///        vertices, instances, first vertex, first instance; the first phase's four lists, then the second phase's).
-inline constexpr std::uint32_t RENDERER_GEOMETRY_LIST_HEADER_WORDS = 32;
+///        vertices, instances, first vertex, first instance; the first phase's four lists, then the second phase's), from
+///        RENDERER_GEOMETRY_MESH_TASKS_WORD the same lists' mesh tasks (four words each: workgroups, 1, 1, unused), from
+///        RENDERER_GEOMETRY_SOFTWARE_WORD the software rasterizer's dispatch (its clusters, 1, 1, unused). The entries: each draw
+///        list's region (the capacity each), then the software list's.
+inline constexpr std::uint32_t RENDERER_GEOMETRY_LIST_HEADER_WORDS = 72;
+
+/// @brief The lists' header word where their mesh tasks' indirect arguments start.
+inline constexpr std::uint32_t RENDERER_GEOMETRY_MESH_TASKS_WORD = 32;
+
+/// @brief The lists' header word of the software rasterizer's indirect dispatch (a workgroup per cluster).
+inline constexpr std::uint32_t RENDERER_GEOMETRY_SOFTWARE_WORD = 64;
+
+/// @brief Clusters a view's software rasterizer draws at most (a dispatch's workgroups; past it, clusters go to the hardware).
+inline constexpr std::uint32_t RENDERER_MAXIMUM_SOFTWARE_CLUSTERS = 65535;
+
+/// @brief Default triangles of a virtualized mesh's ray-tracing proxy at most (gfx::renderer_assets: the finest level of its root pages
+///        within them).
+inline constexpr std::uint32_t DEFAULT_PROXY_TRIANGLES = 4096;
+
+/// @brief Default pixels a cluster's box spans at most on its view for the software rasterizer to draw it (0: never).
+inline constexpr std::uint32_t DEFAULT_SOFTWARE_RASTERIZATION_PIXELS = 32;
 
 /// @brief Words of a view's retried geometry clusters before their entries: their count, then the second phase's dispatch.
 inline constexpr std::uint32_t RENDERER_GEOMETRY_RETRY_HEADER_WORDS = 4;
+
+/// @brief Words of the virtual shadow map's cluster draws before the draws: each list's count (RENDERER_DRAW_LISTS words, then
+///        unused ones up to 16).
+inline constexpr std::uint32_t RENDERER_GEOMETRY_DRAW_HEADER_WORDS = 16;
 
 /// @brief Triangles of a cluster of virtualized geometry at most (each cluster's draw has three vertices per triangle of the
 ///        largest: those past its own are degenerate).
@@ -815,6 +839,7 @@ struct EnumerationTraits<renderer::RendererCounter>
         EnumeratorName{renderer::RendererCounter::GEOMETRY_FIRST_PHASE, "GEOMETRY_FIRST_PHASE"},
         EnumeratorName{renderer::RendererCounter::GEOMETRY_SECOND_PHASE, "GEOMETRY_SECOND_PHASE"},
         EnumeratorName{renderer::RendererCounter::GEOMETRY_TRIANGLES, "GEOMETRY_TRIANGLES"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_SOFTWARE, "GEOMETRY_SOFTWARE"},
     };
 };
 

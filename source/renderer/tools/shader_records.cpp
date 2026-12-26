@@ -73,7 +73,7 @@ records_glsl() -> std::string
     std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
                        "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
                        "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
-    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 109>{{
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 113>{{
              {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
              {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
              {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
@@ -90,6 +90,10 @@ records_glsl() -> std::string
              {"RENDERER_CANDIDATE_HEADER_WORDS", RENDERER_CANDIDATE_HEADER_WORDS},
              {"RENDERER_GEOMETRY_LIST_HEADER_WORDS", RENDERER_GEOMETRY_LIST_HEADER_WORDS},
              {"RENDERER_GEOMETRY_RETRY_HEADER_WORDS", RENDERER_GEOMETRY_RETRY_HEADER_WORDS},
+             {"RENDERER_GEOMETRY_DRAW_HEADER_WORDS", RENDERER_GEOMETRY_DRAW_HEADER_WORDS},
+             {"RENDERER_GEOMETRY_MESH_TASKS_WORD", RENDERER_GEOMETRY_MESH_TASKS_WORD},
+             {"RENDERER_GEOMETRY_SOFTWARE_WORD", RENDERER_GEOMETRY_SOFTWARE_WORD},
+             {"RENDERER_MAXIMUM_SOFTWARE_CLUSTERS", RENDERER_MAXIMUM_SOFTWARE_CLUSTERS},
              {"RENDERER_MAXIMUM_CLUSTER_TRIANGLES", RENDERER_MAXIMUM_CLUSTER_TRIANGLES},
              {"RENDERER_VISIBILITY_GEOMETRY_BIT", RENDERER_VISIBILITY_GEOMETRY_BIT},
              {"GPU_MESH_VIRTUALIZED", GPU_MESH_VIRTUALIZED},

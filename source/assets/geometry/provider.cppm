@@ -149,6 +149,25 @@ static_assert(std::ranges::all_of(GEOMETRY_TABLE_GPU_RECORDS, [](const GpuRecord
 
 // ================================================================================================= Descriptions
 
+/// @brief A GeometryPageReader over a virtualized geometry's page data in a mounted pack, stored uncompressed (as write_asset_pack()
+///        stores it): copies from a mapped pack, else positional reads of it (staged in memory that grows to the largest read). Every
+///        read fails when the page data is not mounted, is compressed, or is not of the size the head says. One thread at a time.
+class FilesystemGeometryPageReader final : public GeometryPageReader
+{
+public:
+    /// @brief Reads the page data @p view names, found in @p filesystem (both outlive the reader).
+    FilesystemGeometryPageReader(const VirtualFilesystem& filesystem,
+                                 const GeometryView& view) noexcept;
+
+    [[nodiscard]] auto read(std::uint64_t offset,
+                            std::span<std::byte> bytes) noexcept -> bool override;
+
+private:
+    const VirtualFilesystem* m_filesystem;
+    std::optional<StoredRange> m_range{};
+    AlignedBuffer m_staging{};
+};
+
 /// @brief How a GeometryPageProvider works.
 struct GeometryPageProviderDescription
 {

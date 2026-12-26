@@ -204,6 +204,8 @@ struct Scene::State
         std::uint32_t indices_planned{0};
         std::uint32_t index_count{0};
         std::uint32_t references{0};
+        MeshHandle proxy{};             // a virtualized mesh's ray-tracing proxy
+        std::uint32_t proxy_of{0};      // virtualized meshes this one is the proxy of
         std::string name{};
     };
 
@@ -695,6 +697,15 @@ Scene::add_virtualized_mesh(const VirtualizedMeshDescription& description) -> Me
     {
         problems.push_back(std::format("its mesh index {} is 2^24 or more", description.mesh));
     }
+    std::uint32_t proxy_slot = 0;
+    if (description.proxy.is_valid())
+    {
+        proxy_slot = state.resolve(state.meshes, description.proxy, OPERATION);
+        if ((state.meshes[proxy_slot].record.flags & GPU_MESH_VIRTUALIZED) != 0)
+        {
+            problems.push_back(std::format("its proxy '{}' is virtualized geometry (a proxy is an ordinary mesh)", state.meshes[proxy_slot].name));
+        }
+    }
     if (!problems.empty())
     {
         std::string text = std::format("virtualized mesh '{}' is refused:", description.debug_name);
@@ -726,6 +737,12 @@ Scene::add_virtualized_mesh(const VirtualizedMeshDescription& description) -> Me
     mesh.vertices_planned = 0;
     mesh.indices_planned = 0;
     mesh.references = 0;
+    mesh.proxy = description.proxy;
+    mesh.proxy_of = 0;
+    if (description.proxy.is_valid())
+    {
+        ++state.meshes[proxy_slot].proxy_of;
+    }
     mesh.name.assign(description.debug_name);
     state.mark_mesh(*slot);
     ++state.live_meshes;
@@ -745,9 +762,20 @@ Scene::remove_mesh(MeshHandle mesh)
                             std::format("mesh '{}' is drawn by {} instance(s)", record.name, record.references),
                             "remove the instances drawing it first");
     }
+    if (record.proxy_of != 0)
+    {
+        throw_invalid_usage(RendererSubsystem::SCENE, "Scene::remove_mesh",
+                            std::format("mesh '{}' is the ray-tracing proxy of {} virtualized mesh(es)", record.name, record.proxy_of),
+                            "remove the virtualized meshes it stands for first");
+    }
     if ((record.record.flags & GPU_MESH_VIRTUALIZED) != 0)
     {
         --state.live_virtualized_meshes;
+        if (record.proxy.is_valid())
+        {
+            --state.meshes[state.resolve(state.meshes, record.proxy, "Scene::remove_mesh")].proxy_of;
+        }
+        record.proxy = {};
     }
     else
     {
@@ -776,6 +804,14 @@ Scene::mesh_bounds(MeshHandle mesh) const -> MeshBounds
             .box_maximum = {.x = record.box_maximum[0], .y = record.box_maximum[1], .z = record.box_maximum[2]},
             .center = {.x = record.center[0], .y = record.center[1], .z = record.center[2]},
             .radius = record.radius};
+}
+
+auto
+Scene::ray_tracing_mesh(MeshHandle mesh) const -> MeshHandle
+{
+    State& state = *m_state;
+    const State::MeshSlot& record = state.meshes[state.resolve(state.meshes, mesh, "Scene::ray_tracing_mesh")];
+    return (record.record.flags & GPU_MESH_VIRTUALIZED) != 0 ? record.proxy : mesh;
 }
 
 auto

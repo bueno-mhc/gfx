@@ -12,7 +12,10 @@
 //   mode 2, first phase (or the single pass): each candidate in the frustum and facing the camera; with occlusion, tested against
 //           last frame's hierarchical depth seen through last frame's matrices: kept ones drawn now, hidden ones retried.
 //   mode 3, second phase: each retried cluster tested against this frame's hierarchical depth; kept ones drawn now.
-// A drawn candidate's reserved word records its phase (1 or 2: the CULLING_PHASE debug view).
+// A drawn candidate's reserved word records its phase (1 or 2: the CULLING_PHASE debug view). With SOFTWARE, a kept cluster of a
+// solid material whose box spans at most push.software_pixels pixels, wholly in front of the camera, goes to the software list
+// (rasterized after both phases, renderer_geometry_raster.glsl) instead of a draw list; each draw list's mesh tasks count its
+// clusters too (the mesh shading path draws them).
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 64) in;
@@ -32,13 +35,16 @@ layout(push_constant) uniform Push
     uint mode;
     uint capacity;       // candidates the buffer holds (each list's region too)
     uint cluster_triangles;
-    uint flags;          // TEST_DEPTH, FRUSTUM, BACKFACE, OCCLUSION
+    uint flags;          // TEST_DEPTH, FRUSTUM, BACKFACE, OCCLUSION, SHARED, SOFTWARE
+    uint software_pixels; // SOFTWARE: the box's span, in pixels, below which the software rasterizer draws a cluster
 } push;
 
 #define TEST_DEPTH 1u // mode 2: last frame's hierarchical depth is valid (test against it)
 #define FRUSTUM 2u    // frustum culling
 #define BACKFACE 4u   // backface culling
 #define OCCLUSION 8u  // two phases with occlusion (without last frame's depth, mode 2 retries every cluster)
+#define SHARED 16u    // the candidates are another view's (shadow cascades: the first view's): not cleared, their phase not written
+#define SOFTWARE 32u  // small clusters of solid materials to the software list
 
 float view_float(uint word)
 {
@@ -176,19 +182,75 @@ bool occluded(Model model, mat4 view_projection, vec3 center, float radius)
     return false;
 }
 
+// Whether the box around the sphere (`center`, `radius`, the mesh's space) placed by `model` lies wholly in front of the camera and
+// spans at most push.software_pixels pixels each way on the view (the software rasterizer then draws its cluster).
+bool software_sized(Model model, mat4 view_projection, vec3 center, float radius)
+{
+    vec2 low = vec2(3.402823466e38);
+    vec2 high = vec2(-3.402823466e38);
+    for (uint corner = 0u; corner < 8u; ++corner)
+    {
+        const vec3 local = center + vec3((corner & 1u) != 0u ? radius : -radius, (corner & 2u) != 0u ? radius : -radius, (corner & 4u) != 0u ? radius : -radius);
+        const vec3 world = apply_model(model, local);
+        const vec4 clip = view_projection[0] * world.x + view_projection[1] * world.y + view_projection[2] * world.z + view_projection[3];
+        if (!(clip.w > RENDERER_NEAR_W) || !(clip.z < clip.w))
+        {
+            return false; // behind or across the near plane: the hardware clips it
+        }
+        low = min(low, clip.xy / clip.w);
+        high = max(high, clip.xy / clip.w);
+    }
+    const vec2 span = (high - low) * 0.5 * vec2(float(view_uint(GFX_RENDERER_VIEW_WIDTH_WORD)), float(view_uint(GFX_RENDERER_VIEW_HEIGHT_WORD)));
+    return max(span.x, span.y) <= float(push.software_pixels);
+}
+
 uint list_word(uint phase, uint list)
 {
     return (phase * RENDERER_DRAW_LISTS + list) * 4u;
 }
 
-// Draws candidate `candidate` in list `list` of phase `phase` (0 or 1).
-void draw(uint phase, uint list, uint candidate, uint triangles)
+// Hands candidate `candidate` to the software rasterizer (false when its list is full or the candidate past what its payload holds:
+// the hardware draws it).
+bool rasterize_in_software(uint candidate, uint triangles)
 {
+    if (candidate >= (1u << 24u))
+    {
+        return false;
+    }
+    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_SOFTWARE_WORD + 3u], 1u);
+    if (index >= min(push.capacity, RENDERER_MAXIMUM_SOFTWARE_CLUSTERS))
+    {
+        return false;
+    }
+    gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_LIST_HEADER_WORDS + RENDERER_DRAW_LISTS * push.capacity + index] = candidate;
+    atomicAdd(gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_SOFTWARE_WORD], 1u);
+    count(COUNTER_GEOMETRY_SOFTWARE, 1u);
+    return true;
+}
+
+// Draws candidate `candidate` in list `list` of phase `phase` (0 or 1), or in software when `small`.
+void draw(uint phase, uint list, uint candidate, uint triangles, bool small)
+{
+    if (small && rasterize_in_software(candidate, triangles))
+    {
+        if ((push.flags & SHARED) == 0u)
+        {
+            gfx_renderer_words[nonuniformEXT(push.candidates)].words[RENDERER_CANDIDATE_HEADER_WORDS + candidate * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS +
+                                                                      GFX_RENDERER_GEOMETRY_CLUSTER_PHASE_WORD] = phase + 1u;
+        }
+        count(phase == 0u ? COUNTER_GEOMETRY_FIRST_PHASE : COUNTER_GEOMETRY_SECOND_PHASE, 1u);
+        count(COUNTER_GEOMETRY_TRIANGLES, triangles);
+        return;
+    }
     const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.lists)].words[list_word(phase, list) + 1u], 1u);
+    atomicAdd(gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_MESH_TASKS_WORD + list_word(phase, list)], 1u);
     const uint first = phase == 0u ? 0u : gfx_renderer_words[nonuniformEXT(push.lists)].words[list_word(0u, list) + 1u];
     gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_LIST_HEADER_WORDS + list * push.capacity + first + index] = candidate;
-    gfx_renderer_words[nonuniformEXT(push.candidates)].words[RENDERER_CANDIDATE_HEADER_WORDS + candidate * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS +
-                                                              GFX_RENDERER_GEOMETRY_CLUSTER_PHASE_WORD] = phase + 1u;
+    if ((push.flags & SHARED) == 0u)
+    {
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[RENDERER_CANDIDATE_HEADER_WORDS + candidate * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS +
+                                                                  GFX_RENDERER_GEOMETRY_CLUSTER_PHASE_WORD] = phase + 1u;
+    }
     count(phase == 0u ? COUNTER_GEOMETRY_FIRST_PHASE : COUNTER_GEOMETRY_SECOND_PHASE, 1u);
     count(COUNTER_GEOMETRY_TRIANGLES, triangles);
 }
@@ -209,7 +271,7 @@ void main()
     const uint invocation = gl_GlobalInvocationID.x;
     if (push.mode == 0u)
     {
-        if (invocation == 0u)
+        if (invocation == 0u && (push.flags & SHARED) == 0u)
         {
             gfx_renderer_words[nonuniformEXT(push.candidates)].words[0] = 0u;
         }
@@ -220,6 +282,14 @@ void main()
             gfx_renderer_words[nonuniformEXT(push.lists)].words[invocation * 4u + 1u] = 0u;
             gfx_renderer_words[nonuniformEXT(push.lists)].words[invocation * 4u + 2u] = 0u;
             gfx_renderer_words[nonuniformEXT(push.lists)].words[invocation * 4u + 3u] = list * push.capacity;
+            gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_MESH_TASKS_WORD + invocation * 4u] = 0u;
+            gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_MESH_TASKS_WORD + invocation * 4u + 1u] = 1u;
+            gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_MESH_TASKS_WORD + invocation * 4u + 2u] = 1u;
+            gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_MESH_TASKS_WORD + invocation * 4u + 3u] = 0u;
+        }
+        if (invocation < 4u)
+        {
+            gfx_renderer_words[nonuniformEXT(push.lists)].words[RENDERER_GEOMETRY_SOFTWARE_WORD + invocation] = invocation == 1u || invocation == 2u ? 1u : 0u;
         }
         if (invocation < RENDERER_GEOMETRY_RETRY_HEADER_WORDS)
         {
@@ -271,18 +341,24 @@ void main()
     {
         return;
     }
+    if ((view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_SHADOW) != 0u && ((instance.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_CASTS_NO_SHADOW) != 0u)
+    {
+        return; // a shadow cascade: the instance casts none
+    }
     const Model model = instance_model(instance);
     const GfxRendererMaterial material = load_material(push.materials, instance.material);
     const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
     const bool testable = ((instance.flags >> GPU_INSTANCE_FLAG_SHIFT) & INSTANCE_FLAG_NO_OCCLUSION_CULLING) == 0u;
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+    const bool small = (push.flags & SOFTWARE) != 0u && list < 2u && software_sized(model, view_projection, cluster.center, cluster.radius);
     if (push.mode == 3u)
     {
-        if (testable && occluded(model, load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD), cluster.center, cluster.radius))
+        if (testable && occluded(model, view_projection, cluster.center, cluster.radius))
         {
             count(COUNTER_GEOMETRY_OCCLUSION_CULLED, 1u);
             return;
         }
-        draw(1u, list, candidate, cluster.triangles);
+        draw(1u, list, candidate, cluster.triangles, small);
         return;
     }
     if ((push.flags & FRUSTUM) != 0u && !sphere_in_frustum(apply_model(model, cluster.center), cluster.radius * instance.maximum_scale))
@@ -314,5 +390,5 @@ void main()
         retry(candidate);
         return;
     }
-    draw(0u, list, candidate, cluster.triangles);
+    draw(0u, list, candidate, cluster.triangles, small);
 }

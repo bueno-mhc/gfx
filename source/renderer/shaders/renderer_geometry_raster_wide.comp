@@ -1,0 +1,8 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+// The software rasterizer with 64-bit atomics (devices with DeviceFeature::SHADER_INTEGER64_ATOMICS enabled): one maximum of depth and
+// payload a fragment (renderer_geometry_raster.glsl).
+#define GFX_RENDERER_RASTER_WIDE
+#include "renderer_geometry_raster.glsl"

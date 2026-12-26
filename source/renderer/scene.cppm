@@ -184,6 +184,8 @@ struct VirtualizedMeshDescription
     std::uint32_t geometry = 0;  ///< The geometry's index in its source (gfx::renderer_assets: its page-table index).
     std::uint32_t mesh = 0;      ///< The mesh in the geometry (below 2^24).
     MeshBounds bounds{};         ///< Its bounds in its space (instance culling, shadows' invalidation).
+    MeshHandle proxy{};          ///< An ordinary mesh standing in for it where clusters are not drawn (ray tracing, R10; null: none;
+                                 ///< gfx::renderer_assets' GeometryPageSource::proxy_mesh() makes one from the geometry's root pages).
     std::string_view debug_name{}; ///< Name in errors.
 };
 
@@ -304,8 +306,13 @@ public:
     /// @throws InvalidUsageError for bounds that are not finite or are inverted, a mesh index of 2^24 or more, or a full scene.
     auto add_virtualized_mesh(const VirtualizedMeshDescription& description) -> MeshHandle;
 
-    /// @brief Removes a mesh. @throws InvalidUsageError while instances draw it; InvalidHandleError for a removed mesh.
+    /// @brief Removes a mesh. @throws InvalidUsageError while instances draw it or it is a virtualized mesh's proxy;
+    ///        InvalidHandleError for a removed mesh.
     void remove_mesh(MeshHandle mesh);
+
+    /// @brief The mesh standing for @p mesh where clusters are not drawn (ray tracing): @p mesh itself when ordinary, its proxy when
+    ///        virtualized (null without one).
+    [[nodiscard]] auto ray_tracing_mesh(MeshHandle mesh) const -> MeshHandle;
 
     /// @brief The bounds of @p mesh.
     [[nodiscard]] auto mesh_bounds(MeshHandle mesh) const -> MeshBounds;

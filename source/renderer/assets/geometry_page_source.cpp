@@ -275,6 +275,98 @@ GeometryPageSource::mesh_description(assets::GeometryHandle geometry,
             .debug_name = state.name};
 }
 
+namespace
+{
+
+/// Page data no one reads: the proxies are made of root pages, which the head holds.
+class NoPageData final : public assets::GeometryPageReader
+{
+public:
+    [[nodiscard]] auto read(std::uint64_t /*offset*/,
+                            std::span<std::byte> /*bytes*/) noexcept -> bool override
+    {
+        return false;
+    }
+};
+
+} // namespace
+
+auto
+GeometryPageSource::proxy_mesh(assets::GeometryHandle geometry,
+                               std::uint32_t mesh,
+                               std::uint32_t maximum_triangles,
+                               assets::GeometryPageReader* data) const -> std::expected<GeometryProxy, assets::AssetError>
+{
+    const State& state = *m_state;
+    const auto found = std::ranges::find(state.geometries, geometry, &State::Geometry::handle);
+    if (found == state.geometries.end() || mesh >= found->view->mesh_count())
+    {
+        renderer::throw_invalid_usage(renderer::RendererSubsystem::GEOMETRY, "GeometryPageSource::proxy_mesh",
+                                      std::format("{} has no mesh {} (or is not this source's)", geometry, mesh),
+                                      "make proxies of meshes of geometries added through this source, below the geometry's mesh count");
+    }
+    const assets::GeometryView& view = *found->view;
+
+    // The mesh's coarsest level; then, from the finest, the first level within the triangles (held by root pages alone without a
+    // reader).
+    std::uint32_t coarsest = 0;
+    for (std::uint32_t group = 0; group < view.group_count(); ++group)
+    {
+        if (view.group(group).mesh == mesh)
+        {
+            coarsest = std::max(coarsest, view.group(group).level);
+        }
+    }
+    std::vector<std::uint32_t> clusters;
+    std::vector<std::uint32_t> chosen;
+    std::uint32_t chosen_level = coarsest;
+    for (std::uint32_t level = 0; level <= coarsest; ++level)
+    {
+        clusters.clear();
+        assets::select_geometry_level(view, mesh, level, clusters);
+        std::uint64_t triangles = 0;
+        bool rooted = true;
+        for (const std::uint32_t cluster : clusters)
+        {
+            const assets::GeometryCluster record = view.cluster(cluster);
+            triangles += record.triangles;
+            rooted = rooted && (data != nullptr || view.group(record.group).page < view.root_page_count());
+        }
+        if (rooted && (triangles <= maximum_triangles || level == coarsest))
+        {
+            chosen = clusters;
+            chosen_level = level;
+            break;
+        }
+    }
+
+    // Decoded with their vertices welded.
+    NoPageData none;
+    std::expected<assets::GeometryTriangles, assets::AssetError> triangles =
+        assets::decode_geometry_clusters(view, data != nullptr ? *data : none, chosen, true);
+    if (!triangles)
+    {
+        return std::unexpected(triangles.error());
+    }
+    GeometryProxy proxy{.indices = std::move(triangles->indices), .level = chosen_level, .error = assets::geometry_clusters_error(view, chosen)};
+    proxy.vertices.resize(triangles->positions.size());
+    for (std::size_t vertex = 0; vertex < proxy.vertices.size(); ++vertex)
+    {
+        const std::array<float, 3>& position = triangles->positions[vertex];
+        proxy.vertices[vertex].position = {.x = position[0], .y = position[1], .z = position[2]};
+        if (!triangles->normals.empty())
+        {
+            const std::array<float, 3>& normal = triangles->normals[vertex];
+            proxy.vertices[vertex].normal = {.x = normal[0], .y = normal[1], .z = normal[2]};
+        }
+        if (!triangles->uvs.empty())
+        {
+            proxy.vertices[vertex].uv = {.x = triangles->uvs[vertex][0], .y = triangles->uvs[vertex][1]};
+        }
+    }
+    return proxy;
+}
+
 void
 GeometryPageSource::update(RenderGraph& graph)
 {
