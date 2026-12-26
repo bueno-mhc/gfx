@@ -13,14 +13,15 @@ void main()
     vec4 shares = sample_level(FRAME.base_images.w, LINEAR_CLAMPED, base_uv(at), 0.0);
     // (At the window's edge the water ends where the far mesh ends it.)
     shares.w = mix(sample_level(FRAME.base_images.y, LINEAR_CLAMPED, base_uv(at), 0.0).z, shares.w, inside_window(at, 2.0));
+    // (Before the discard: their levels come from the neighboring pixels.)
+    const vec4 detail = texture(sampler2D(near_textures[FRAME.near_images.y], near_samplers[FRAME.samplers.z]), window_uv(at));
+    const vec4 first = texture(sampler2D(near_textures[FRAME.near_images.z], near_samplers[FRAME.samplers.y]), wind_first_uv(at));
+    const vec4 second = texture(sampler2D(near_textures[FRAME.near_images.z], near_samplers[FRAME.samplers.y]), wind_second_uv(at));
     if (shares.w <= 0.02)
     {
         discard;
     }
-    const vec4 detail = texture(sampler2D(near_textures[FRAME.near_images.y], near_samplers[FRAME.samplers.z]), window_uv(at));
-    const float depth = base.x - base.y;
-    const Wind wind = wind_from(texture(sampler2D(near_textures[FRAME.near_images.z], near_samplers[FRAME.samplers.y]), wind_first_uv(at)),
-                                texture(sampler2D(near_textures[FRAME.near_images.z], near_samplers[FRAME.samplers.y]), wind_second_uv(at)), wind_scale(depth));
+    const Wind wind = wind_from(first, second, wind_scale(base.x - base.y));
     Surface surface;
     surface.position = world_position;
     surface.slope = detail.xy + wind.slope;

@@ -827,6 +827,11 @@ TEST_P(GpuXpbdWaterTest, WhatCannotBeSimulatedIsRefused)
     refused([&] { (void)water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_FREE, .first = middle, .second = farther, .sponge_width = 2.0F}); }, "a sponge of 2 m");
     refused([&] { (void)water->add_boundary({.kind = WaterBoundaryKind::WEIR, .first = middle, .second = middle}); }, "a weir of no length");
     refused([&] { water->remove_boundary(WaterBoundaryHandle{}); }, "the water 'pond' has no such boundary");
+    const auto watch = [&water](const gpu::WaterFocus& focus) { water->set_focuses(std::span{&focus, 1}); };
+    refused([&] { watch({.center = middle, .radius = -1.0F}); }, "a focus of -1 m around (32, 32)");
+    refused([&] { watch({.center = {.x = std::numeric_limits<float>::infinity()}}); }, "a focus of 5 m around (inf, 0)");
+    const std::uint32_t coarsest = water->description().coarsest_level;
+    refused([&] { watch({.center = middle, .level = coarsest + 1}); }, std::format("a focus at level {}, the coarsest level being {}", coarsest + 1, coarsest));
 
     // A water dropped between steps leaves the world stepping; one that outlives its world says so.
     simulated->step(STEP);

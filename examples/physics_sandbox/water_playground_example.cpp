@@ -16,7 +16,8 @@
 //                             [--frames <count>] [--real-time] [--script] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 //                             [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
 //                             [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
-//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>]
+//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>] [--measure-after <frames>]
+//                             [--triangles <pixels>]
 //   --scene S      the playground (its stations, a few bodies) or the stress test (hundreds of bodies, four wave machines, posts,
 //                  a rain of things, the gate cycling by itself)
 //   --frames N     closes after N frames, one physics step per frame (the same frames on any machine)
@@ -37,6 +38,8 @@
 //   --ripples on|off  the window's own ripples (default: on with visual, off with simulated)
 //   --shot S       a short scripted scene seen from close by, without panel, for captures and measurements that compare: wade, swim,
 //                  splash (things thrown in), shore (the wave machine's waves on the beach), river
+//   --measure-after N  the frames and steps before those whose times are kept (default 120; 40 with --shot)
+//   --triangles P  the window's triangles have edges of about P pixels (NearWaterSettings::triangle_pixels)
 //   --size WxH     the window's size at first (default 1600x900)
 //   --fast N       with --frames or --script: N steps a frame, the frame drawn after the last (a run that does not wait for a
 //                  slow presentation)
@@ -173,7 +176,6 @@ enum class Shot : std::uint8_t
 };
 
 constexpr std::array<std::string_view, 5> SHOTS{"wade", "swim", "splash", "shore", "river"};
-constexpr std::uint64_t SHOT_FRAMES = 200; ///< Unless --frames asks for others.
 
 /// What the command line asks for.
 struct Options
@@ -184,6 +186,8 @@ struct Options
     std::optional<bool> ripples{};
     std::optional<Shot> shot{};
     gfx::Extent size = INITIAL_SIZE;
+    std::optional<std::uint64_t> measure_after{};
+    std::optional<float> triangle_pixels{};
     PlaygroundLayout layout = PlaygroundLayout::PLAYGROUND;
     std::optional<platform::PlatformBackendKind> backend{};
     std::optional<std::size_t> physical_device{};
@@ -206,7 +210,7 @@ struct Options
 constexpr std::string_view USAGE = "usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>] [--frames <count>] [--real-time] "
                                    "[--script] [--views <list>|all] [--no-panel] [--sub-steps <count>] [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] "
                                    "[--capture <file.ppm>] [--capture-frame <index>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] "
-                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>]";
+                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>]";
 
 /// The place of a name in a list, or std::nullopt after printing the names.
 template<class Enumeration, std::size_t Count>
@@ -296,6 +300,14 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--focus" && has_value)
         {
             options.focus = std::clamp(std::stof(arguments[++index]), 0.0F, 20.0F);
+        }
+        else if (argument == "--triangles" && has_value)
+        {
+            options.triangle_pixels = std::stof(arguments[++index]);
+        }
+        else if (argument == "--measure-after" && has_value)
+        {
+            options.measure_after = std::stoull(arguments[++index]);
         }
         else if (argument == "--size" && has_value)
         {
@@ -776,6 +788,23 @@ class PlaygroundShot
 public:
     static constexpr std::uint64_t SETTLED = 40; ///< Frames before anything moves.
 
+    /// The frames a shot takes, unless --frames asks for others: the last shows what it is about.
+    [[nodiscard]] static constexpr auto frames(Shot shot) -> std::uint64_t
+    {
+        switch (shot)
+        {
+            case Shot::SHORE:
+                return 480; // (the machine's waves reach the beach)
+            case Shot::SPLASH:
+                return 160;
+            case Shot::WADE:
+            case Shot::SWIM:
+            case Shot::RIVER:
+                break;
+        }
+        return 200;
+    }
+
     explicit PlaygroundShot(Shot shot)
         : m_shot{shot}
     {
@@ -933,7 +962,8 @@ run(Options options) -> int
     }
     if (options.shot)
     {
-        options.frames = options.frames.value_or(SHOT_FRAMES);
+        options.frames = options.frames.value_or(PlaygroundShot::frames(*options.shot));
+        options.measure_after = options.measure_after.value_or(PlaygroundShot::SETTLED);
         options.panel = false;
     }
     if (options.script)
@@ -1029,14 +1059,17 @@ run(Options options) -> int
                  playground.water().description().finest_cell_size * static_cast<float>(1U << playground.water().description().coarsest_level));
 
     PlaygroundPanel panel{.near_mode = options.near_mode,
-                          .near_settings = {.ripples = options.ripples.value_or(options.near_mode != NearMode::SIMULATED)},
+                          .near_settings = {.ripples = options.ripples.value_or(options.near_mode != NearMode::SIMULATED),
+                                            .triangle_pixels = options.triangle_pixels.value_or(NearWaterSettings{}.triangle_pixels)},
                           .shows_views = options.views != WaterDebugView::NONE, .views = options.views, .shown = options.panel};
     if (options.layout == PlaygroundLayout::STRESS)
     {
         panel.settings.discharge = FLOOD_DISCHARGE;
         panel.settings.waves = true;
     }
+    const std::uint64_t measured_after = options.measure_after.value_or(MEASURED_AFTER);
     WaterRecord record;
+    record.measure_after(measured_after);
     std::optional<PlaygroundScript> script{};
     if (options.script)
     {
@@ -1115,7 +1148,7 @@ run(Options options) -> int
                  .work = std::max(0.0, frame_seconds * 1000.0 - waited.display - waited.step - waited.gpu),
                  .drawing = drawn != nullptr ? drawn->milliseconds : 0.0};
         waited = {};
-        if (presented > MEASURED_AFTER)
+        if (presented > measured_after)
         {
             frame_milliseconds.push_back(static_cast<float>(frame_seconds * 1000.0));
             work_milliseconds.push_back(static_cast<float>(parts.work));
@@ -1383,7 +1416,7 @@ run(Options options) -> int
                                     .player = character.position(),
                                     .background = {view.background[0], view.background[1], view.background[2]},
                                     .seconds = time,
-                                    .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(repeats * panel.time_scale),
+                                    .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(static_cast<float>(repeats) * panel.time_scale),
                                     .bodies = bodies_in_water},
                                    near_settings, &drawing_timer);
                 view.timer = &drawing_timer;
@@ -1469,6 +1502,9 @@ run(Options options) -> int
                  work_high, display_middle, display_high, drawing_middle, drawing_high);
     std::println("the water around the player: {} ({} m cells at the finest{})", NEAR_MODES[std::to_underlying(options.near_mode)], playground.water().description().finest_cell_size,
                  options.near_mode == NearMode::OFF || options.near_mode == NearMode::SHADING ? "" : panel.near_settings.ripples ? ", ripples of its own" : ", no ripples of its own");
+    std::println("    {:.2f} million cells updated a step (at the median); {} patches of the window, {} ripple steps, {} bodies stirring them, in the last frame",
+                 static_cast<double>(middle_and_high(record.cell_updates()).first) * options.sub_steps * 1e-6, near_water.statistics().patches, near_water.statistics().ripple_steps,
+                 near_water.statistics().bodies);
     for (const auto& [name, milliseconds] : pass_milliseconds)
     {
         const auto [middle, high] = middle_and_high(milliseconds);

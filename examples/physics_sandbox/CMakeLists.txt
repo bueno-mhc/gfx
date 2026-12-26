@@ -16,8 +16,10 @@
 #   gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 #                        [--device <index>] [--threads <count>] [--frames <count>] [--fast <steps>] [--real-time] [--script]
 #                        [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
-#                        [--capture-frame <index>]
-#     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled)
+#                        [--capture-frame <index>] [--near off|shading|visual|simulated] [--refined <halvings>] [--ripples on|off]
+#                        [--shot wade|swim|splash|shore|river] [--size <width>x<height>]
+#     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled; the
+#     ways to show the water around the player: near_water.cppm, compared by compare_near_water.py)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -245,6 +247,19 @@ if(GFX_BUILD_TESTS)
                     TIMEOUT 900)
                 gfx_use_gpu_in_tests(WaterPlayground.${_gfx_backend})
             endif()
+        endforeach()
+        # The ways to show the water around the player that the scripts above do not take, each on the short scene that asks the
+        # most of it: things falling into cells refined around the player, waves running up the beach in the look alone.
+        add_test(NAME WaterPlayground.SimulatedNear
+                 COMMAND gfx_water_playground --near simulated --shot splash --frames 40 --fast 4 --size 960x540 ${_gfx_sandbox_validation})
+        add_test(NAME WaterPlayground.ShadedNear
+                 COMMAND gfx_water_playground --near shading --shot shore --frames 30 --fast 4 --size 960x540 ${_gfx_sandbox_validation})
+        foreach(_gfx_near IN ITEMS SimulatedNear ShadedNear)
+            set_tests_properties(WaterPlayground.${_gfx_near} PROPERTIES
+                ENVIRONMENT "${_gfx_sandbox_environment}"
+                LABELS example
+                TIMEOUT 900)
+            gfx_use_gpu_in_tests(WaterPlayground.${_gfx_near})
         endforeach()
         add_test(NAME WaterPlayground.Stress COMMAND gfx_water_playground --scene stress --frames 120 --fast 2 ${_gfx_sandbox_validation})
         set_tests_properties(WaterPlayground.Stress PROPERTIES

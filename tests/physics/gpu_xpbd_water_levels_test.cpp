@@ -379,6 +379,69 @@ TEST_P(GpuXpbdWaterLevelsTest, RegionsBoundariesAndShorelinesAreAsFineAsTheyAsk)
     EXPECT_GE(tile_at(water->read_tiles(), -19.0F, -19.0F)->level, 2U);
 }
 
+TEST_P(GpuXpbdWaterLevelsTest, FocusesKeepFineCellsWhereTheyAre)
+{
+    // A lake whose tiles are 8 m wide at level 0: fine around the place named, coarse elsewhere, not one bit of its water moved
+    // while the place wanders through it.
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    const gpu::WaterDescription description = lake("watched");
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    water->fill({.level = 2.0F});
+    run(*simulated, 3);
+    ASSERT_EQ(water->statistics().active_tiles, 1U);
+
+    // A level a step.
+    const std::array first{gpu::WaterFocus{.center = {.x = -20.0F, .z = -20.0F}, .radius = 3.0F}};
+    water->set_focuses(first);
+    for (std::uint32_t level = 3; level > 0; --level)
+    {
+        EXPECT_EQ(tile_at(water->read_tiles(), -20.0F, -20.0F)->level, level);
+        run(*simulated, 1);
+    }
+    run(*simulated, 1);
+    std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
+    expect_balanced(tiles);
+    EXPECT_EQ(tile_at(tiles, -20.0F, -20.0F)->level, 0U);
+    EXPECT_EQ(tile_at(tiles, -17.5F, -20.0F)->level, 0U) << "within the radius";
+    EXPECT_GE(tile_at(tiles, 20.0F, 20.0F)->level, 2U);
+
+    // It goes elsewhere, and asks for less there: the tiles it left are joined.
+    const std::array second{gpu::WaterFocus{.center = {.x = 20.0F, .z = 20.0F}, .radius = 1.0F, .level = 1}};
+    water->set_focuses(second);
+    for (std::uint32_t step = 0; step < 60; ++step)
+    {
+        run(*simulated, 1);
+        const gpu::WaterStatistics now = water->statistics();
+        ASSERT_EQ(now.maximum_speed, 0.0F) << "step " << step;
+        ASSERT_EQ(now.volume, 64.0 * 64.0 * 2.0) << "step " << step;
+    }
+    tiles = water->read_tiles();
+    expect_balanced(tiles);
+    EXPECT_GE(tile_at(tiles, -20.0F, -20.0F)->level, 2U);
+    EXPECT_EQ(tile_at(tiles, 20.0F, 20.0F)->level, 1U);
+
+    // None: the lake is whole again.
+    water->set_focuses({});
+    run(*simulated, 90);
+    EXPECT_EQ(water->statistics().active_tiles, 1U);
+}
+
+TEST_P(GpuXpbdWaterLevelsTest, FocusesGiveNoTilesToDryGround)
+{
+    // A pond on the left half, dry ground on the right: a focus there asks for nothing.
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("pond"));
+    water->set_bathymetry({.minimum_x = -33.0F, .minimum_z = -33.0F, .spacing = 33.0F, .count_x = 3, .count_z = 3, .heights = {-3.0F, 3.0F, 3.0F, -3.0F, 3.0F, 3.0F, -3.0F, 3.0F, 3.0F}});
+    water->fill({.level = -1.0F});
+    run(*simulated, 60);
+    const std::uint32_t before = water->statistics().active_tiles;
+    const std::array dry{gpu::WaterFocus{.center = {.x = 24.0F, .z = 0.0F}, .radius = 4.0F}};
+    water->set_focuses(dry);
+    run(*simulated, 6);
+    EXPECT_EQ(water->statistics().active_tiles, before);
+    EXPECT_EQ(tile_at(water->read_tiles(), 24.0F, 0.0F), nullptr);
+}
+
 TEST_P(GpuXpbdWaterLevelsTest, APoolWithoutRoomRefusesTilesAndKeepsTheWater)
 {
     // Room for 16 tiles where a fine region asks for 64: what fits is split, the rest refused; nothing moves in the lake.

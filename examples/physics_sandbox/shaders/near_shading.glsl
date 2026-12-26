@@ -39,10 +39,14 @@ vec3 solid_color(vec2 uv)
     return from_target(sample_level(FRAME.behind.x, LINEAR_CLAMPED, uv, 0.0).rgb);
 }
 
+vec3 from_clip(vec4 clip)
+{
+    return vec3(0.5 * clip.xy / clip.w + 0.5, clip.w);
+}
+
 vec3 on_screen(vec3 position)
 {
-    const vec4 clip = FRAME.view_projection * vec4(position, 1.0);
-    return vec3(0.5 * clip.xy / clip.w + 0.5, clip.w);
+    return from_clip(FRAME.view_projection * vec4(position, 1.0));
 }
 
 // Bubbles: how near the edge between two of them a place is (1 on it, 0 in a bubble's middle).
@@ -87,12 +91,15 @@ float carried_foam(vec2 at, vec2 velocity)
 // The solids a mirrored ray meets on the screen (w: 0 none).
 vec4 mirrored_solid(vec3 from, vec3 toward, float dither)
 {
+    // (The ray in clip space, where it is straight too.)
+    const vec4 start = FRAME.view_projection * vec4(from, 1.0);
+    const vec4 along_ray = FRAME.view_projection * vec4(toward, 0.0);
     float length_so_far = 0.12;
     float before = 0.0;
     for (int index = 0; index < MIRROR_STEPS; ++index)
     {
         const float along = length_so_far * (1.0 + 0.22 * dither);
-        const vec3 place = on_screen(from + toward * along);
+        const vec3 place = from_clip(start + along_ray * along);
         if (place.z <= FRAME.refracted.w || any(lessThan(place.xy, vec2(0.0))) || any(greaterThan(place.xy, vec2(1.0))))
         {
             return vec4(0.0);
@@ -107,7 +114,7 @@ vec4 mirrored_solid(vec3 from, vec3 toward, float dither)
             for (int half_step = 0; half_step < 5; ++half_step)
             {
                 const float middle = 0.5 * (low + high);
-                const vec3 at = on_screen(from + toward * middle);
+                const vec3 at = from_clip(start + along_ray * middle);
                 if (at.z > ahead_of(solid_depth(at.xy)))
                 {
                     high = middle;
@@ -117,7 +124,7 @@ vec4 mirrored_solid(vec3 from, vec3 toward, float dither)
                     low = middle;
                 }
             }
-            const vec3 at = on_screen(from + toward * high);
+            const vec3 at = from_clip(start + along_ray * high);
             const float behind = at.z - ahead_of(solid_depth(at.xy));
             if (behind < 0.12 + 0.05 * high)
             {

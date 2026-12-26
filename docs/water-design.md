@@ -1416,3 +1416,74 @@ stress test). What would go further is structural: fewer passes of a workgroup p
 the cells and the pressure each start with the same chain of dependent reads; the sums between them need every body's shares, so
 merging them means a body's workgroup writing its own cells' shares), or the coupling taken less often than every substep (a
 change of the model).
+
+### Follow-up after W8 (2026-12-26): the water around the player, finer than the simulation
+
+Asked by the user: "near player interactions [are] less visual than they should [be] ... I would prefer to have a highly tessellated
+render grid only near the player ... from either the fixed calculation size grid and a tessellation for visual only, or just
+tessellate near the player for both calculation and graphics ... test both approaches, profile them". Both are in the water
+playground, on the same drawing, chosen with `--near`:
+
+| `--near` | the simulation | what is drawn around the player |
+|---|---|---|
+| `off` | cells of 25 cm | its mesh, as W7 drew it |
+| `shading` | the same | its mesh in the near water's look (what the look alone gives and costs) |
+| **`visual`** (the default): approach A | **the same** | **a tessellated window of 16 m with ripples of its own** |
+| `simulated`: approach B | cells halved N times within a few meters of the player (`--refined`, default 2: 6.25 cm) | the window, over those cells (`--ripples on` adds its ripples) |
+
+```mermaid
+flowchart TB
+    subgraph step ["the world's step"]
+        water["the water's tiles<br/>(approach B: finer within the focus)"]
+    end
+    subgraph before ["before the scene's pass"]
+        base["the surface from above,<br/>a texel per cell's corner"]
+        extend["carried on under<br/>the ground beside it"]
+        ripples["ripples of the window<br/>(bodies press, waves run)"]
+        surface["heights and slopes,<br/>a texel per 3 cm"]
+        light["caustics"]
+        wind["the wind's waves"]
+    end
+    subgraph scene ["the scene"]
+        solids["solids, 4x MSAA"] --> behind["their color and depth, read"]
+        behind --> window["the window, tessellated"]
+        behind --> far["the other tiles"]
+        window --> spray["spray"]
+    end
+    water --> base --> extend --> surface
+    extend --> ripples --> surface
+    surface --> light --> window
+    surface --> window
+    wind --> window
+    wind --> far
+```
+
+**Decisions** (`examples/physics_sandbox/near_water.cppm`, its shaders `near_*`; the library gained only `Water::set_focuses()`):
+
+1. **The window** follows a place a little ahead of the player by whole steps of a cell, so that its texels and the simulation's corners
+   stay on the same places of the world and nothing swims. Its last 2 m go over into the far mesh: at its edge the surface is
+   the simulation's, straight between corners, shore included, and the far mesh leaves the window's inside out: no crack, no step.
+2. **The simulation's surface is smoothed, not only cut finer**: a cubic B-spline through the cells' corners. Triangles alone, however small,
+   show the 25 cm facets again in every reflection. Under the ground beside the water the surface goes on (`near_extend.comp`), so the
+   shore is where the drawn ground cuts it, at the texels' size, not a staircase of cells.
+3. **The GPU cuts the mesh** (tessellation shaders on patches of 1 m): an edge as many times as it is long on the screen
+   (`triangle_pixels`), never finer than the texels; an edge's cut depends on the edge alone, so its two patches agree; patches off the screen
+   are dropped. The slopes that shade come from the texels, so the triangles only carry the outline and the parallax: 10 pixels an
+   edge look as 6 do (0.8 % of the pixels differ by more than 8 of 255) and draw 19 % faster on the software driver.
+4. **Ripples of its own** (approach A's motion). Shallow water has one speed for every wave, `sqrt(g h)`: a body running through it leaves a
+   front, not a wake, and 25 cm cells hold no wave shorter than about a meter. The window has a second simulation, of what is missing: waves of
+   deep water, `w^2 = g k`, on its 512 × 512 texels (after Tessendorf's interactive waves), whose `|k|` is a kernel of 9 × 9 texels fitted
+   over the whole band the texels hold — never negative, at most 3.72 / texel, so a step of 1/60 s stays below the explicit step's limit (`w dt`
+   = 0.57 of 2). The bodies press on it by their own shapes (spheres, capsules, boxes, hulls... four places a texel) and drag it down as they
+   plunge; it is carried by the simulated current, slower over a shallow bed, faded within 2 m of the edge. **It is only seen**: the bodies
+   float on the physics' water, whose bits do not change.
+5. **What is seen**: refraction by the waves' slopes, of the solids already drawn (the scene's pass is cut in two: `SceneView::draw_over`), taken
+   back where it would show what stands in front; absorption by the way through the water; the light the waves gather on the bed (a grid of
+   the window's surface refracted onto it and added up); solids mirrored along the reflected ray on the screen, else a procedural sky with
+   clouds; the wind's waves on a repeating tile, whose steepness too small to see widens the sun's glitter instead of flickering; foam where the water falls,
+   runs up a shore or is stirred, in bubbles' threads that the current carries; drops thrown up by what falls in, flying by their age alone.
+6. **`Water::set_focuses()`** (approach B, the library): places with a radius and a level; the tiles that hold water there are split, a level a step,
+   and joined after they are left. Finer cells take more than their number: every update is as short as the finest cell asks.
+7. **One step a frame is compared**, water and drawing together: approach B moves the cost from the drawing to the physics.
+
+The figures, the pictures' verdict and what remains to be measured on the RTX 5060 are in [PERFORMANCE.md §13.2](PERFORMANCE.md).

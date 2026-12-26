@@ -47,7 +47,7 @@ struct NearWaterSettings
     float ripple_height = 1.0F;   ///< Scales the ripples shown.
     float foam = 1.0F;            ///< And the foam.
     float relief = 1.0F;          ///< How many times steeper the surface is shaded than it is.
-    float triangle_pixels = 6.0F; ///< The length on the screen the tessellation gives a triangle's edge.
+    float triangle_pixels = 10.0F; ///< The length on the screen the tessellation gives a triangle's edge (6 looks the same, 16 hardly less).
 
     bool operator==(const NearWaterSettings&) const = default;
 };

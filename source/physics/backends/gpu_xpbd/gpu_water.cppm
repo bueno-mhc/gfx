@@ -444,8 +444,8 @@ public:
     [[nodiscard]] auto coupling() const -> WaterCoupling;
 
     /// @brief Names the places whose water has finer cells from the next step on, instead of those named before (none: the water's
-    ///        own rules only). Tiles split at once where a focus comes, and are joined WaterDescription::coarsen_delay after it
-    ///        left. Every update of the water is as short as its finest cells ask, whatever their number: cells half as large
+    ///        own rules only). Tiles split a level a step where a focus comes, and are joined WaterDescription::coarsen_delay after
+    ///        it left. Every update of the water is as short as its finest cells ask, whatever their number: cells half as large
     ///        around a player take twice the updates everywhere.
     /// @throws PhysicsError for a place that is not finite, a radius that is negative or not finite, a level above the coarsest.
     void set_focuses(std::span<const WaterFocus> focuses);
