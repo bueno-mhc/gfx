@@ -45,6 +45,10 @@ public:
     ///        out of the lake back where it runs in.
     void update(const WaterSettings& settings);
 
+    /// @brief Between steps: gives the water its finest cells where an eye looks; they grow with the distance from there.
+    void seen_from(gfx::Vector3 eye,
+                   gfx::Vector3 forward);
+
     [[nodiscard]] auto water() noexcept -> gfx::physics::gpu_xpbd::Water&
     {
         return *m_water;

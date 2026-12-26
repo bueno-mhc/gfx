@@ -456,6 +456,13 @@ public:
         }
     }
 
+    /// Where the water is seen from: someone flies down the river and over the lake, and the finest cells go along.
+    [[nodiscard]] static auto eye(std::uint64_t frame) -> gfx::Vector3
+    {
+        const float along = std::lerp(WaterScene::meadow().x - 20.0F, 60.0F, static_cast<float>(frame) / static_cast<float>(FRAMES));
+        return {along, LAKE_LEVEL + 25.0F, WaterScene::river_center(along)};
+    }
+
     /// Between steps: what the step completed before frame @p frame shows.
     void observe(std::uint64_t frame,
                  const Scene& scene,
@@ -513,7 +520,7 @@ public:
         const float bottom = sunk != nullptr ? WaterScene::ground(sunk->current.position.x, sunk->current.position.z) : 0.0F;
         const double missing = record.unexplained() / water.volume;
         std::vector<ScriptCheck> checks;
-        checks.push_back({.description = "tiles of several levels, split and joined as the bodies and the flood go", .passed = record.levels() >= 3 && record.split() > 0 && record.joined() > 0 && water.refused_tiles == 0,
+        checks.push_back({.description = "tiles of several levels, split and joined as the bodies, the flood and who looks at them go", .passed = record.levels() >= 3 && record.split() > 0 && record.joined() > 0 && water.refused_tiles == 0,
                           .details = std::format("{} levels, {} split, {} joined, {} tiles at most", record.levels(), record.split(), record.joined(), record.most_tiles())});
         checks.push_back({.description = "every cell a number, none drained below nothing", .passed = record.non_finite() == 0 && record.clamped() == 0,
                           .details = std::format("{} and {} cells, {:.1f} m/s at most, {} replays", record.non_finite(), record.clamped(), record.fastest(), record.replays())});
@@ -740,6 +747,14 @@ run(Options options) -> int
             script->control(frame_index, scene, valley, panel);
         }
         valley.update(panel.settings);
+        if (script)
+        {
+            valley.seen_from(WaterScript::eye(frame_index), {0.0F, -1.0F, 0.0F});
+        }
+        else
+        {
+            valley.seen_from(view_camera->position(), view_camera->forward());
+        }
         valley.water().set_debug_enabled(panel.shows_views);
         valley.water().set_debug_view(every_view() & ~panel.views, false);
         valley.water().set_debug_view(panel.views, true);

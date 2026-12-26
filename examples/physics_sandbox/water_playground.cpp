@@ -413,14 +413,15 @@ WaterPlayground::pond_region(const gpu::WaterParameters& parameters) const -> gp
 auto
 WaterPlayground::reservoir_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
 {
-    // (Of cells of 25 cm: the gate closes their links.)
-    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters, .level = m_finer.refined};
+    // (Of cells of 25 cm where the distance to the player does not say: the gate closes their links.)
+    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters,
+            .level = m_finer.radius > 0.0F ? std::nullopt : std::optional{m_finer.refined}};
 }
 
 void
 WaterPlayground::make_water()
 {
-    // (Refined, the levels of the cells of 25 cm and more keep their place: only the player's focus asks for finer ones.)
+    // (Refined, the levels of the cells of 25 cm and more keep their place: only near the player are there finer ones.)
     const std::uint32_t refined = m_finer.refined;
     m_water = gpu::create_water(m_scene->world(), {.domain = {.minimum_x = WEST, .minimum_z = NORTH, .size_x = EAST - WEST, .size_z = SOUTH - NORTH},
                                                    .finest_cell_size = 0.25F / static_cast<float>(1U << refined),
@@ -428,6 +429,8 @@ WaterPlayground::make_water()
                                                    .shoreline_level = refined,
                                                    .body_level = refined,
                                                    .influence_cells = 8U << refined,
+                                                   .far_shoreline_level = refined + 1,
+                                                   .far_body_level = refined + 2,
                                                    .obstacle_layers = ~CHARACTER_LAYER,
                                                    .coupling = m_settings.coupling,
                                                    .maximum_tiles = refined == 0 ? 512U : 1024U,
@@ -468,11 +471,15 @@ WaterPlayground::make_water()
 }
 
 void
-WaterPlayground::focus_on(Vector3 at)
+WaterPlayground::seen_from(Vector3 at)
 {
-    if (m_finer.refined > 0)
+    // (The finest cells near the player, and those of 25 cm at least as far as without them.)
+    const WaterPoint place{.x = at.x, .z = at.z};
+    const std::array viewers{gpu::WaterViewer{.position = place, .radius = std::max(m_finer.radius, 0.1F), .level = m_finer.refined},
+                             gpu::WaterViewer{.position = place, .radius = std::max(m_finer.focus_radius, 0.1F)}};
+    if (m_finer.radius > 0.0F)
     {
-        m_water->set_focuses(std::array{gpu::WaterFocus{.center = {.x = at.x, .z = at.z}, .radius = m_finer.focus_radius}});
+        m_water->set_viewers(std::span{viewers}.first(m_finer.refined > 0 ? 2 : 1));
     }
 }
 

@@ -17,7 +17,7 @@
 //                             [--frames <count>] [--real-time] [--script] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 //                             [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
 //                             [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>]
-//                             [--focus <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river|mesh] [--size <width>x<height>] [--measure-after <frames>]
+//                             [--focus <meters>] [--finest-radius <meters>] [--ripples on|off] [--shot wade|swim|splash|shore|river|mesh|overview] [--size <width>x<height>] [--measure-after <frames>]
 //                             [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]
 //   --scene S      the playground (its stations, a few bodies) or the stress test (hundreds of bodies, four wave machines, posts,
 //                  a rain of things, the gate cycling by itself)
@@ -37,6 +37,8 @@
 //                  near water's look; visual (the default, but for the stress test: off), a finely tessellated window with ripples of
 //                  its own over the same simulation; simulated, that window over a simulation whose cells are finer around the player
 //                  (near_water.cppm)
+//   --finest-radius R  the simulation's cells of 25 cm reach R meters from the player (default 12), from there to twice as far they are
+//                  twice as large, and so on; 0: 25 cm wherever something moves or the water ends, however far
 //   --refined N    with simulated: the cells there halved N times (default 2: 6.25 cm), --focus R: within R meters (default 4)
 //   --ripples on|off  the window's own ripples (default: on with visual, off with simulated)
 //   --shot S       a short scripted scene seen from close by, without panel, for captures and measurements that compare: wade, swim,
@@ -187,9 +189,10 @@ enum class Shot : std::uint8_t
     SHORE,
     RIVER,
     MESH,
+    OVERVIEW,
 };
 
-constexpr std::array<std::string_view, 6> SHOTS{"wade", "swim", "splash", "shore", "river", "mesh"};
+constexpr std::array<std::string_view, 7> SHOTS{"wade", "swim", "splash", "shore", "river", "mesh", "overview"};
 
 /// What the command line asks for.
 struct Options
@@ -198,6 +201,7 @@ struct Options
     NearMode near_mode = NearMode::VISUAL; ///< and what it is for the scene played.
     std::uint32_t refined = 2;
     float focus = 4.0F;
+    float finest_radius = 12.0F;
     std::optional<bool> ripples{};
     std::optional<Shot> shot{};
     gfx::Extent size = INITIAL_SIZE;
@@ -226,8 +230,8 @@ struct Options
 
 constexpr std::string_view USAGE = "usage: gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--device <index>] [--threads <count>] [--frames <count>] [--real-time] "
                                    "[--script] [--views <list>|all] [--no-panel] [--sub-steps <count>] [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] "
-                                   "[--capture <file.ppm>] [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] "
-                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river|mesh] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]";
+                                   "[--capture <file.ppm>] [--capture-frame <index>] [--capture-every <frames>] [--fast <steps>] [--near off|shading|visual|simulated] [--refined <halvings>] [--focus <meters>] [--finest-radius <meters>] "
+                                   "[--ripples on|off] [--shot wade|swim|splash|shore|river|mesh|overview] [--size <width>x<height>] [--measure-after <frames>] [--triangles <pixels>] [--mesh hidden|drawn|alone|simulated]";
 
 /// The place of a name in a list, or std::nullopt after printing the names.
 template<class Enumeration, std::size_t Count>
@@ -322,6 +326,10 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         else if (argument == "--refined" && has_value)
         {
             options.refined = std::clamp(static_cast<std::uint32_t>(std::stoul(arguments[++index])), 1U, 3U);
+        }
+        else if (argument == "--finest-radius" && has_value)
+        {
+            options.finest_radius = std::clamp(std::stof(arguments[++index]), 0.0F, 200.0F);
         }
         else if (argument == "--focus" && has_value)
         {
@@ -603,8 +611,8 @@ playground_panel(gfx::ui::UiFrame& frame,
         {
             static_cast<void>(frame.checkbox("hold the cutting (T)", panel.near_settings.hold_cutting));
             frame.item_tooltip("the window stays cut for the view it had: turn the camera, or go back with the wheel, to look at it");
-            frame.text_unformatted("cuts a meter: blue 2, cyan 4, green 8, yellow 16, red 32; white: patches;");
-            frame.text_unformatted("orange: the simulation's cells of 25 cm (darker: larger, pink: finer)");
+            frame.text_unformatted("triangles of: gray 2 m, violet 1 m, blue 50 cm, cyan 25 cm,");
+            frame.text_unformatted("green 12 cm, yellow 6 cm, red 3 cm; white: the window's patches");
         }
         if (panel.near_mode != NearMode::OFF)
         {
@@ -619,6 +627,7 @@ playground_panel(gfx::ui::UiFrame& frame,
             static_cast<void>(frame.slider("ripples' height", panel.near_settings.ripple_height, 0.0F, 3.0F, "{:.2f}"));
             static_cast<void>(frame.slider("foam", panel.near_settings.foam, 0.0F, 2.0F, "{:.2f}"));
             static_cast<void>(frame.slider("pixels of a triangle", panel.near_settings.triangle_pixels, 2.0F, 40.0F, "{:.0f}"));
+            static_cast<void>(frame.slider("triangles a meter beside you", panel.near_settings.sides_a_meter, 0.0F, 32.0F, "{:.0f}"));
         }
         for (const auto& [name, milliseconds] : panel.passes)
         {
@@ -845,6 +854,8 @@ public:
                 return 160;
             case Shot::MESH:
                 return HELD_AFTER + 160; // (the camera backs away, then stays)
+            case Shot::OVERVIEW:
+                return 260;
             case Shot::WADE:
             case Shot::SWIM:
             case Shot::RIVER:
@@ -866,6 +877,7 @@ public:
         {
             case Shot::WADE:
             case Shot::MESH:
+            case Shot::OVERVIEW:
                 return on_ground(-6.0F, 11.5F);
             case Shot::SWIM:
                 return on_ground(-6.0F, 2.0F);
@@ -941,6 +953,14 @@ public:
                 panel.near_settings.mesh = panel.near_settings.mesh == NearMesh::HIDDEN ? NearMesh::DRAWN : panel.near_settings.mesh;
                 break;
             }
+            case Shot::OVERVIEW:
+                // From high above, the character running into the pond: the finest triangles go along with them.
+                camera.set_angles(0.35F, -0.72F);
+                camera.set_distance(38.0F);
+                commands.move = moving ? gfx::Vector2{.x = 0.25F, .y = 1.0F} : gfx::Vector2{};
+                commands.run = true;
+                panel.near_settings.mesh = panel.near_settings.mesh == NearMesh::HIDDEN ? NearMesh::DRAWN : panel.near_settings.mesh;
+                break;
         }
     }
 
@@ -1101,7 +1121,7 @@ run(Options options) -> int
                 }};
     gpu::GpuWorldServices& services = *gpu::gpu_world_services(scene.world());
     const std::optional<PlaygroundShot> shot = options.shot ? std::optional{PlaygroundShot{*options.shot}} : std::nullopt;
-    WaterPlayground playground{scene, options.layout, {.refined = options.near_mode == NearMode::SIMULATED ? options.refined : 0U, .focus_radius = options.focus}};
+    WaterPlayground playground{scene, options.layout, {.refined = options.near_mode == NearMode::SIMULATED ? options.refined : 0U, .focus_radius = options.focus, .radius = options.finest_radius}};
     playground.water().set_rendering(true);
     WaterCharacter character{scene, shot ? shot->start() : WaterPlayground::start()};
     playground.set_character(character.body());
@@ -1346,7 +1366,7 @@ run(Options options) -> int
                 last_thrown = playground.throw_object(panel.chosen, hand, throwing + gfx::Vector3{character.velocity().x, 0.0F, character.velocity().z});
             }
             playground.update(panel.settings);
-            playground.focus_on(character.position());
+            playground.seen_from(character.position());
             water.set_debug_enabled(panel.shows_views);
             water.set_debug_view(every_view() & ~panel.views, false);
             water.set_debug_view(panel.views, true);

@@ -2637,13 +2637,22 @@ Original hard requirements (from the user's initial specification):
   (the simulation's surface from above, a texel per cell corner) → near_extend (under the shore) → near_ripple_sources/near_ripples (512²
   texels of 1/32 m, w² = g k, 9 × 9 kernel, bodies press with their shapes; only seen) → near_surface (cubic B-spline + ripples) →
   near_caustics → tessellated patches of 1 m (near_patch.*, `triangle_pixels` 10) + near_far (the other tiles, same look) + near_spray).
-  **Library**: `Water::set_focuses(span<const WaterFocus{center, radius, level}>)` (tiles holding water there split a level a step, joined
-  coarsen_delay after). `--refined N`, `--focus R`, `--ripples on|off`, `--shot wade|swim|splash|shore|river|mesh` (short scenes from close by),
-  `--mesh drawn|alone|simulated` (key M: the triangles as lines, colored by their cuts; key T holds the cut), `--capture-every N`, `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
-  player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.Focuses…  × 2.
+  **User (2026-12-26)**: "the meshes are in a type of quadtree, very dense near the player and lower resolution distan[t] from it. Do all simulations
+  work like that? ... It should" → **every water names its viewers**. Library: `Water::set_viewers(span<const WaterViewer{position, radius 12 m,
+  level 0}>)`: cells of `level` within radius, a level more each time the distance doubles (nearest viewer); far shorelines/boundaries/obstacles ≤
+  `WaterDescription::far_shoreline_level` (1), bodies ≤ `far_body_level` (2), regions naming a level keep it; no viewers = W3's rules, same bits
+  (asked by the user: far impacts do reach the player; a plunging body (`WATER_PLUNGE_SPEED` 1.5 m/s vertical, `WaterTrigger::plunges`) lands in
+  `body_level` cells anywhere: crest 60 m away of a 2 m block: 23.5 mm uniform, 10.8 without that rule, 13.2 with it) (`State::levels_at(place)` → {water, shoreline, bodies}; `WaterQuadtree::cover/join_idle` take level functions). Playground: `seen_from(player)`,
+  81 → 39 tiles; valley: `WaterScene::seen_from(eye, forward)`. The window's cut also has a floor by the distance to the player
+  (`sides_a_meter` 32, halved each doubling, ≥ 4). `--finest-radius R` (0 = the old uniform cells), `--refined N`, `--focus R`, `--ripples on|off`,
+  `--shot wade|swim|splash|shore|river|mesh|overview` (short scenes from close by; overview = the whole tree from high up),
+  `--mesh drawn|alone|simulated` (key M: the triangles as lines, one scale of colors by size, near_mesh_color.glsl; key T holds the cut), `--capture-every N`, `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
+  player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.{CellsGrowWithTheDistanceToTheViewers, ShorelinesAndBodiesFar…,
+  RiversFar…, ASplashFarAwayReachesTheViewer, ViewersGiveNoTilesToDryGround}.
   Built and measured in a Linux container on a software Vulkan driver (llvmpipe): **no RTX 5060 figures yet**. Gotchas: the llvmpipe
   timestamps of single graphics passes do not hold their rasterization (compare whole frames); `texture()` after a `discard` has no
-  derivatives (sample first); narrow folded caustic triangles leave beads (read the image through its mips).
+  derivatives (sample first); narrow folded caustic triangles leave beads (read the image through its mips); an "Illegal instruction" in
+  llvmpipe = its shader cache comes from another host's CPU (new MESA_SHADER_CACHE_DIR).
 - **Bridge `gfx.platform.graphics`** (P5; `source/platform_graphics/`, target `gfx::platform_graphics`,
   re-exports gfx + gfx.platform, built with the platform library): `swapchain_description_for(window, base)`,
   constexpr `requires_swapchain_recreation(event, window)` / `(status)`, **`WindowSwapchain`** (owns swapchain

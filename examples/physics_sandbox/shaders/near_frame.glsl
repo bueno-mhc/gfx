@@ -27,7 +27,8 @@ struct NearFrame
     uvec4 behind;       // sampled: the solids' color and depth; whether the target encodes sRGB itself; whether they are there
     uvec4 samplers;     // linear clamped, linear repeated (mips, anisotropic), linear clamped (mips, anisotropic), -
     mat4 cut_projection; // the view the window is cut for: the camera's, or the one held (NearWaterSettings::hold_cutting),
-    vec4 cut_eye;        // and its eye
+    vec4 cut_eye;        // its eye,
+    vec4 player;         // and who the window is around: xy their place, z: the fewest edges a meter anywhere, w: those within a meter
     vec4 wind[NEAR_WAVES]; // x, y: the waves' periods over the tile along x and z, z: height, w: phase
 };
 

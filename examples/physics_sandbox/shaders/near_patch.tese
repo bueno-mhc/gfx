@@ -18,4 +18,5 @@ void main()
     world_position = vec3(at.x, height, at.y);
     cuts_a_side = max(gl_TessLevelInner[0], gl_TessLevelInner[1]);
     gl_Position = FRAME.view_projection * vec4(world_position, 1.0);
+    gl_Position.z *= 1.0 + push.f; // (its lines: nearer by that share, over the triangles themselves; reversed depth)
 }

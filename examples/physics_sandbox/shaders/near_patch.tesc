@@ -1,6 +1,7 @@
 #version 460
-// How finely each patch is cut: every triangle's edge as long on the screen as asked, never finer than the surface's texels;
-// patches no pixel shows, none. An edge's cut depends on the edge alone: its two patches agree, and no crack opens.
+// How finely each patch is cut: every triangle's edge as long on the screen as asked, and the shorter the nearer the player
+// whatever the camera shows, never finer than the surface's texels; patches no pixel shows, none. An edge's cut depends on the edge
+// alone: its two patches agree, and no crack opens.
 #extension GL_GOOGLE_include_directive : require
 #include "near_frame.glsl"
 
@@ -16,8 +17,10 @@ float height_at(vec2 at)
 float cuts(vec3 first, vec3 second)
 {
     const float away = max(distance(0.5 * (first + second), FRAME.cut_eye.xyz) - 0.25 * distance(first, second), 0.3);
-    const float finest = distance(first.xz, second.xz) * FRAME.window.w / FRAME.window.z;
-    return clamp(distance(first, second) * FRAME.target.z / away / FRAME.target.w, 1.0, min(finest, 64.0));
+    const float side = distance(first.xz, second.xz);
+    const float finest = side * FRAME.window.w / FRAME.window.z;
+    const float around = side * max(FRAME.player.z, FRAME.player.w / max(distance(0.5 * (first.xz + second.xz), FRAME.player.xy), 1.0));
+    return clamp(max(distance(first, second) * FRAME.target.z / away / FRAME.target.w, FRAME.player.w > 0.0 ? around : 0.0), 1.0, min(finest, 64.0));
 }
 
 bool is_seen(vec2 low, vec2 high, float lowest, float highest)

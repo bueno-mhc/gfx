@@ -36,6 +36,7 @@ constexpr std::uint32_t NONE = 0xFFFFFFFFU;
 constexpr std::uint32_t DROPS = 96;           ///< Of a splash.
 constexpr std::size_t MOST_SPLASHES = 96;     ///< At once (the oldest goes).
 constexpr double SPLASH_SECONDS = 1.3;        ///< That its drops fly.
+constexpr float COMMON_CELL = 0.25F;          ///< The simulation's finest cells around the window: no triangle of it is larger.
 constexpr float SNAP = 0.25F;                 ///< The window moves by whole steps of it (or of the cell, when larger).
 
 /// A frame, as the shaders read it (near_frame.glsl).
@@ -59,9 +60,10 @@ struct NearFrame
     std::array<std::uint32_t, 4> samplers{};
     std::array<float, 16> cut_projection{};
     std::array<float, 4> cut_eye{};
+    std::array<float, 4> player{};
     std::array<std::array<float, 4>, WAVES> wind{};
 };
-static_assert(sizeof(NearFrame) == 128 + 14 * 16 + 80 + WAVES * 16);
+static_assert(sizeof(NearFrame) == 128 + 15 * 16 + 80 + WAVES * 16);
 
 /// A piece of a body that presses on the ripples (near_ripple_sources.comp).
 struct NearBody
@@ -484,12 +486,8 @@ NearWater::NearWater(gfx::Device& device,
                                                                       .color_blend = over,
                                                                       .debug_name = "near water: spray"}});
 
-    // The triangles as lines, a little toward the eye (reversed depth) so that they win over themselves filled.
-    constexpr gfx::RasterizationState LINES{.polygon_mode = gfx::PolygonMode::LINE,
-                                            .cull_mode = gfx::CullMode::NONE,
-                                            .depth_bias = true,
-                                            .depth_bias_constant = 2.0F,
-                                            .depth_bias_slope = 1.0F};
+    // The triangles as lines (their shaders bring them nearer: a bias by the slope would draw those seen edge-on through bodies).
+    constexpr gfx::RasterizationState LINES{.polygon_mode = gfx::PolygonMode::LINE, .cull_mode = gfx::CullMode::NONE};
     state.window_mesh_pipeline = device.create_graphics_pipeline({.vertex_shader = module(shaders::near_patch_vert),
                                                                   .fragment_shader = module(shaders::near_mesh_window_frag),
                                                                   .tessellation_control_shader = module(shaders::near_patch_tesc),
@@ -757,6 +755,7 @@ NearWater::prepare(gfx::GraphicsRecorder& recorder,
     {
         frame.cut_projection = frame.view_projection;
         frame.cut_eye = frame.eye;
+        frame.player = {view.player.x, view.player.z, 1.0F / COMMON_CELL, settings.sides_a_meter};
     }
     frame.light = {light.x, light.y, light.z, view.light_strength};
     frame.refracted = {-light.x / beside * sine, -std::sqrt(1.0F - sine * sine), -light.z / beside * sine, view.near_plane};
@@ -932,6 +931,7 @@ NearWater::State::draw_lines(gfx::RenderingCommands& commands)
     }
     NearPush constants = push();
     constants.b = mesh == NearMesh::ALONE ? 1U : 0U;
+    constants.f = 0.012F; // (of their distance)
     const bool window = window_drawn && mesh != NearMesh::SIMULATED;
     if (shown.tile_count > 0)
     {

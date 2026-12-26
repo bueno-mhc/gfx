@@ -13,7 +13,8 @@ layout(location = 4) out float cell_size; // (for near_mesh_far.frag)
 void main()
 {
     // push: a the tiles, b their vertices, c whether the near water is drawn, e the height of the waves the cells are shown through
-    // (near_mesh_far.frag, 0 otherwise).
+    // (near_mesh_far.frag, 0 otherwise),
+    // f how much nearer its lines are.
     const GfxWaterTile tile = gfx_water_tile(push.a, gl_InstanceIndex);
     const GfxWaterVertex vertex = gfx_water_vertex(push.b, tile, gl_VertexIndex);
     world_position = vertex.position;
@@ -30,6 +31,7 @@ void main()
         const vec4 nearer = FRAME.view_projection * vec4(vertex.position + to_eye * min(push.e / max(abs(to_eye.y), 0.05 * away), 0.5), 1.0);
         gl_Position.z = nearer.z / nearer.w * gl_Position.w;
     }
+    gl_Position.z *= 1.0 + push.f; // (its lines, as near_patch.tese has them)
 
     // (A tile inside the window whole: none of it is drawn.)
     const vec2 low = tile.minimum - FRAME.window.xy - 0.5;

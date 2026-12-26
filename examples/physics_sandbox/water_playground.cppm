@@ -82,11 +82,13 @@ struct DensityBlock
     float size = 0.0F;    ///< Its edge, in meters.
 };
 
-/// How finely the playground's water is simulated around its player (WaterPlayground::focus_on()).
+/// How finely the playground's water is simulated around its player (WaterPlayground::seen_from()).
 struct PlaygroundWater
 {
-    std::uint32_t refined = 0;  ///< Cells halved so many times there (0: 25 cm, as wherever something moves; 1: 12.5 cm, 2: 6.25 cm),
-    float focus_radius = 4.0F;  ///< within so many meters.
+    std::uint32_t refined = 0; ///< Cells halved so many times there (0: 25 cm; 1: 12.5 cm, 2: 6.25 cm),
+    float focus_radius = 4.0F; ///< within so many meters.
+    float radius = 12.0F;      ///< Cells of 25 cm (or finer) within so many meters of the player, twice as large each time the distance
+                               ///< doubles from there. 0: 25 cm wherever something moves or the water ends, however far.
 };
 
 /// The playground: its ground, its water, its stations and what floats. Made in a scene whose world is the GPU backend's;
@@ -120,8 +122,8 @@ public:
         return *m_water;
     }
 
-    /// @brief The water around @p at is simulated finely from the next step on (PlaygroundWater; nothing when it refines nothing).
-    void focus_on(gfx::Vector3 at);
+    /// @brief The water's cells grow with the distance to @p at from the next step on (PlaygroundWater).
+    void seen_from(gfx::Vector3 at);
 
     [[nodiscard]] auto layout() const noexcept -> PlaygroundLayout
     {

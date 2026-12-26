@@ -1,15 +1,17 @@
 """The ways the water playground shows the water around the player, side by side: pictures and what each costs on this machine.
 
 Plays the same short scenes (gfx_water_playground --shot) once per way and round, one after another, then writes to --output:
-a picture of each (PNG) and one of its triangles (unless --no-mesh), the program's own output of each run, and comparison.md: per scene, the water's GPU time a step, the
-drawing's GPU time a frame, their sum, and the drawing's passes, as medians of the rounds' medians.
+a picture of each (PNG), one of its triangles and one of them all from high up (unless --no-mesh), the program's own output of each run,
+and comparison.md: per scene, the water's GPU time a step, the drawing's GPU time a frame, their sum, and the drawing's passes, as
+medians of the rounds' medians.
 
     python examples/physics_sandbox/compare_near_water.py [--build] [--program <gfx_water_playground>] [--output near_water_comparison]
-        [--ways off,shading,visual,simulated-1,simulated-2,both-1] [--shots wade,swim,splash,shore,river] [--rounds 3]
+        [--ways uniform,off,shading,visual,simulated-1,simulated-2,both-1] [--shots wade,swim,splash,shore,river] [--rounds 3]
         [--size 1920x1080] [--frames <count>] [--device <index>] [--no-mesh]
 
 --build builds the profile preset's playground first (its CMake and compilers are those of the preset). The ways:
-    off          the simulation's cells as they are, in the look the playground had
+    uniform      as it was: the look the playground had, the simulation's cells of 25 cm wherever something happens, however far
+    off          that look, the simulation's cells growing with the distance to the player (as in every way below)
     shading      the same mesh in the near water's look: what the look alone gives and costs
     visual       approach A: a finely tessellated window with ripples of its own, the simulation unchanged
     simulated-N  approach B: the cells around the player halved N times, the window drawn without ripples of its own
@@ -28,6 +30,7 @@ import sys
 import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+OVERVIEW = "overview"  # the shot from high up
 WATER = re.compile(r"^GPU: water ([0-9.]+) ms a step \(95 %: ([0-9.]+)\), whole steps ([0-9.]+) ms")
 DRAWN = re.compile(r"drawn in ([0-9.]+) ms of GPU \(95 %: ([0-9.]+)\)")
 TILES = re.compile(r"^water: .* in ([0-9]+) tiles \(([0-9]+) at most, ([0-9]+) finest now.* ([0-9]+) updates a substep at most, ([0-9]+) replays; ([+-][0-9.]+) l")
@@ -51,11 +54,13 @@ class Run:
 
 def arguments_of(way: str) -> list[str]:
     """The playground's options of a way."""
+    if way == "uniform":
+        return ["--near", "off", "--finest-radius", "0"]
     if way in ("off", "shading", "visual"):
         return ["--near", way]
     match = re.fullmatch(r"(simulated|both)-([1-3])", way)
     if match is None:
-        raise SystemExit(f"no way is named {way!r}: off, shading, visual, simulated-1..3 or both-1..3")
+        raise SystemExit(f"no way is named {way!r}: uniform, off, shading, visual, simulated-1..3 or both-1..3")
     return ["--near", "simulated", "--refined", match.group(2), "--ripples", "on" if match.group(1) == "both" else "off"]
 
 
@@ -121,6 +126,10 @@ def report(runs: dict[tuple[str, str], list[Run]], shots: list[str], ways: list[
             if (options.output / f"{shot}_{way}_mesh.png").is_file():
                 lines += ["", f"![{shot}, {way}, its triangles]({shot}_{way}_mesh.png)"]
         lines.append("")
+    seen = [way for way in ways if (options.output / f"{OVERVIEW}_{way}_mesh.png").is_file()]
+    if seen:
+        lines += ["## The mesh from above", "", "Triangles of gray 2 m, violet 1 m, blue 50 cm, cyan 25 cm, green 12 cm, yellow 6 cm, red 3 cm.", ""]
+        lines += [line for way in seen for line in (f"{way}:", "", f"![from above, {way}]({OVERVIEW}_{way}_mesh.png)", "")]
     return "\n".join(lines)
 
 
@@ -129,7 +138,7 @@ def main() -> int:
     parser.add_argument("--build", action="store_true", help="configure and build the profile preset's playground first")
     parser.add_argument("--program", type=pathlib.Path, help="the playground (default: the profile build's)")
     parser.add_argument("--output", type=pathlib.Path, default=pathlib.Path("near_water_comparison"))
-    parser.add_argument("--ways", default="off,shading,visual,simulated-1,simulated-2,both-1")
+    parser.add_argument("--ways", default="uniform,off,shading,visual,simulated-1,simulated-2,both-1")
     parser.add_argument("--shots", default="wade,swim,splash,shore,river")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--size", default="1920x1080")
@@ -183,11 +192,11 @@ def main() -> int:
     if not runs:
         return 1
 
-    # The triangles: the window's as the GPU cuts them, and for approach B the simulation's cells.
-    for shot, way in [] if options.no_mesh else runs:
+    # The triangles: the window's as the GPU cuts them, and for approach B the simulation's cells; then all of them from high up.
+    for shot, way in [] if options.no_mesh else [*runs, *((OVERVIEW, way) for way in ways)]:
         picture = (options.output / f"{shot}_{way}_mesh.ppm").resolve()
-        command = [str(program), "--shot", shot, *commands[way], "--mesh", "simulated" if way.startswith("simulated") else "drawn", "--size", options.size, "--capture", str(picture)]
-        command += ["--frames", str(options.frames)] if options.frames is not None else []
+        command = [str(program), "--shot", shot, *commands[way], "--mesh", "simulated" if way.startswith("simulated") and shot != OVERVIEW else "drawn", "--size", options.size, "--capture", str(picture)]
+        command += ["--frames", str(options.frames)] if options.frames is not None and shot != OVERVIEW else ["--frames", "60"] if shot == OVERVIEW else []
         command += ["--device", str(options.device)] if options.device is not None else []
         try:
             subprocess.run(command, cwd=options.output, capture_output=True, timeout=options.timeout, check=True)

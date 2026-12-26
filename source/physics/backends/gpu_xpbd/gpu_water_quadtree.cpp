@@ -303,11 +303,11 @@ WaterQuadtree::follow_fronts()
 
 auto
 WaterQuadtree::count_cover(const TilePlace& place,
-                           std::uint32_t finest_level,
+                           const std::function<std::uint32_t(const TilePlace&)>& finest,
                            const std::function<TileCover(const TilePlace&)>& classify) const -> std::uint32_t
 {
     const TileCover wanted = classify(place);
-    if (wanted != TileCover::PARTLY || place.level <= finest_level)
+    if (wanted != TileCover::PARTLY || place.level <= finest(place))
     {
         return wanted == TileCover::SKIP ? 0 : 1;
     }
@@ -315,14 +315,14 @@ WaterQuadtree::count_cover(const TilePlace& place,
     for (std::uint32_t index = 0; index < 4; ++index)
     {
         const TilePlace inner = child(place, index);
-        count += exists(inner) ? count_cover(inner, finest_level, classify) : 0U;
+        count += exists(inner) ? count_cover(inner, finest, classify) : 0U;
     }
     return count;
 }
 
 void
 WaterQuadtree::cover_leaf(const TilePlace& place,
-                          std::uint32_t finest_level,
+                          const std::function<std::uint32_t(const TilePlace&)>& finest,
                           const std::function<TileCover(const TilePlace&)>& classify)
 {
     const TileCover wanted = classify(place);
@@ -330,7 +330,7 @@ WaterQuadtree::cover_leaf(const TilePlace& place,
     {
         return;
     }
-    if (wanted == TileCover::WHOLE || place.level <= finest_level)
+    if (wanted == TileCover::WHOLE || place.level <= finest(place))
     {
         (void)activate(place);
         return;
@@ -340,7 +340,7 @@ WaterQuadtree::cover_leaf(const TilePlace& place,
     {
         if (const TilePlace inner = child(place, index); exists(inner))
         {
-            cover_leaf(inner, finest_level, classify);
+            cover_leaf(inner, finest, classify);
         }
     }
     join_inactive(child(place, 0));
@@ -375,20 +375,22 @@ WaterQuadtree::for_each_inactive(const std::function<void(const TilePlace&)>& fu
 }
 
 void
-WaterQuadtree::cover(std::uint32_t finest_level,
+WaterQuadtree::cover(const std::function<std::uint32_t(const TilePlace&)>& finest,
                      const std::function<TileCover(const TilePlace&)>& classify)
 {
     // The finest level the pool has room for.
+    std::uint32_t finest_level = 0;
+    const std::function<std::uint32_t(const TilePlace&)> limited = [&](const TilePlace& place) { return std::max(finest_level, finest(place)); };
     for (; finest_level < m_coarsest_level; ++finest_level)
     {
         std::uint64_t needed = 0;
-        for_each_inactive([&](const TilePlace& place) { needed += count_cover(place, std::min(finest_level, place.level), classify); });
+        for_each_inactive([&](const TilePlace& place) { needed += count_cover(place, limited, classify); });
         if (needed <= free_slots())
         {
             break;
         }
     }
-    for_each_inactive([&](const TilePlace& place) { cover_leaf(place, std::min(finest_level, place.level), classify); });
+    for_each_inactive([&](const TilePlace& place) { cover_leaf(place, limited, classify); });
 }
 
 auto
@@ -504,7 +506,7 @@ WaterQuadtree::split_needed()
 
 void
 WaterQuadtree::join_idle(std::uint32_t delay_steps,
-                         std::uint32_t shoreline_level)
+                         const std::function<std::uint32_t(const TilePlace&)>& shoreline)
 {
     for (const std::uint32_t slot : m_active)
     {
@@ -543,7 +545,7 @@ WaterQuadtree::join_idle(std::uint32_t delay_steps,
             sources[index] = found;
         }
         // (Dry tiles are dropped, not joined, unless water is expected there.)
-        if (!idle || (!wet && !expected) || (wet && dry && shoreline_level <= first.place.level))
+        if (!idle || (!wet && !expected) || (wet && dry && shoreline(outer) <= first.place.level))
         {
             continue;
         }

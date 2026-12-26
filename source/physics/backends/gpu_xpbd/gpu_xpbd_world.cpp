@@ -2051,7 +2051,9 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
             const float fall = falls ? 0.5F * gravity * record.configuration.gravity_scale * ahead * ahead : 0.0F;
             const Vector3 goes_to = entry.center + entry.linear_velocity * ahead - Vector3{0.0F, fall, 0.0F};
             const Vector3 radius{m_body_radii[slot], m_body_radii[slot], m_body_radii[slot]};
-            triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius, .maximum = component_maximum(entry.center, goes_to) + radius});
+            triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius,
+                                .maximum = component_maximum(entry.center, goes_to) + radius,
+                                .plunges = std::abs(entry.linear_velocity.y) > WATER_PLUNGE_SPEED});
         }
         water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity,
                           {.triggers = triggers,

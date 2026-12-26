@@ -379,66 +379,270 @@ TEST_P(GpuXpbdWaterLevelsTest, RegionsBoundariesAndShorelinesAreAsFineAsTheyAsk)
     EXPECT_GE(tile_at(water->read_tiles(), -19.0F, -19.0F)->level, 2U);
 }
 
-TEST_P(GpuXpbdWaterLevelsTest, FocusesKeepFineCellsWhereTheyAre)
+TEST_P(GpuXpbdWaterLevelsTest, CellsGrowWithTheDistanceToTheViewers)
 {
-    // A lake whose tiles are 8 m wide at level 0: fine around the place named, coarse elsewhere, not one bit of its water moved
-    // while the place wanders through it.
+    // A lake of 256 m x 256 m, its tiles 8 m wide at level 0, 64 m at level 3: finest around the one who sees it, a level more
+    // each time the distance doubles, not one bit of its water moved while they walk through it.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const gpu::WaterDescription description = lake("watched");
+    gpu::WaterDescription description = lake("seen");
+    description.domain = {.minimum_x = -128.0F, .minimum_z = -128.0F, .size_x = 256.0F, .size_z = 256.0F};
     const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
     water->fill({.level = 2.0F});
     run(*simulated, 3);
-    ASSERT_EQ(water->statistics().active_tiles, 1U);
+    ASSERT_EQ(water->statistics().active_tiles, 16U);
 
     // A level a step.
-    const std::array first{gpu::WaterFocus{.center = {.x = -20.0F, .z = -20.0F}, .radius = 3.0F}};
-    water->set_focuses(first);
+    constexpr float RADIUS = 12.0F;
+    const auto look_from = [&water](float x, float z) {
+        const gpu::WaterViewer viewer{.position = {.x = x, .z = z}, .radius = RADIUS};
+        water->set_viewers(std::span{&viewer, 1});
+    };
+    look_from(-60.0F, -60.0F);
     for (std::uint32_t level = 3; level > 0; --level)
     {
-        EXPECT_EQ(tile_at(water->read_tiles(), -20.0F, -20.0F)->level, level);
+        EXPECT_EQ(tile_at(water->read_tiles(), -60.0F, -60.0F)->level, level);
         run(*simulated, 1);
     }
-    run(*simulated, 1);
-    std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
-    expect_balanced(tiles);
-    EXPECT_EQ(tile_at(tiles, -20.0F, -20.0F)->level, 0U);
-    EXPECT_EQ(tile_at(tiles, -17.5F, -20.0F)->level, 0U) << "within the radius";
-    EXPECT_GE(tile_at(tiles, 20.0F, 20.0F)->level, 2U);
 
-    // It goes elsewhere, and asks for less there: the tiles it left are joined.
-    const std::array second{gpu::WaterFocus{.center = {.x = 20.0F, .z = 20.0F}, .radius = 1.0F, .level = 1}};
-    water->set_focuses(second);
-    for (std::uint32_t step = 0; step < 60; ++step)
+    // As fine as its distance asks, and no finer than twice that (what the balance and its three brothers need).
+    const auto expect_by_distance = [&](float x, float z) {
+        const std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
+        expect_balanced(tiles);
+        std::array<std::uint32_t, 4> found{};
+        for (const gpu::WaterTileContents& tile : tiles)
+        {
+            const float size = tile.cell_size * static_cast<float>(WATER_TILE_CELLS);
+            const float away = std::hypot(std::max({tile.minimum_x - x, x - tile.minimum_x - size, 0.0F}), std::max({tile.minimum_z - z, z - tile.minimum_z - size, 0.0F}));
+            const std::uint32_t wanted = away <= RADIUS ? 0U : away <= 2.0F * RADIUS ? 1U : away <= 4.0F * RADIUS ? 2U : 3U;
+            EXPECT_LE(tile.level, wanted) << "at " << tile.minimum_x << ", " << tile.minimum_z << ", " << away << " m away";
+            if (tile.level < 3)
+            {
+                // (Some tile of the four that would be joined is as near as a tile of this level may be.)
+                const float outer = 2.0F * size;
+                const float low_x = -128.0F + outer * std::floor((tile.minimum_x + 128.0F) / outer);
+                const float low_z = -128.0F + outer * std::floor((tile.minimum_z + 128.0F) / outer);
+                const float around = std::hypot(std::max({low_x - x, x - low_x - outer, 0.0F}), std::max({low_z - z, z - low_z - outer, 0.0F}));
+                EXPECT_LE(around, RADIUS * static_cast<float>(1U << tile.level) + outer) << "level " << tile.level << " at " << tile.minimum_x << ", " << tile.minimum_z;
+            }
+            ++found[tile.level];
+        }
+        for (const std::uint32_t count : found)
+        {
+            EXPECT_GT(count, 0U);
+        }
+    };
+    run(*simulated, 30);
+    expect_by_distance(-60.0F, -60.0F);
+    const std::uint32_t settled = water->statistics().active_tiles;
+
+    // They walk through it: fine tiles come along, and what they left is joined.
+    for (std::uint32_t step = 0; step < 240; ++step)
     {
+        look_from(-60.0F + 0.5F * static_cast<float>(step), -60.0F + 0.4F * static_cast<float>(step));
         run(*simulated, 1);
         const gpu::WaterStatistics now = water->statistics();
         ASSERT_EQ(now.maximum_speed, 0.0F) << "step " << step;
-        ASSERT_EQ(now.volume, 64.0 * 64.0 * 2.0) << "step " << step;
+        ASSERT_EQ(now.volume, 256.0 * 256.0 * 2.0) << "step " << step;
     }
-    tiles = water->read_tiles();
+    run(*simulated, 40);
+    expect_by_distance(-60.0F + 0.5F * 239.0F, -60.0F + 0.4F * 239.0F);
+    EXPECT_LT(water->statistics().active_tiles, 2 * settled);
+
+    // A second one asks for less far away: the nearest counts.
+    const std::array both{gpu::WaterViewer{.position = {.x = 60.0F, .z = 36.0F}, .radius = RADIUS}, gpu::WaterViewer{.position = {.x = -100.0F, .z = -100.0F}, .radius = 4.0F, .level = 1}};
+    water->set_viewers(both);
+    run(*simulated, 60);
+    const std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
     expect_balanced(tiles);
-    EXPECT_GE(tile_at(tiles, -20.0F, -20.0F)->level, 2U);
-    EXPECT_EQ(tile_at(tiles, 20.0F, 20.0F)->level, 1U);
+    EXPECT_EQ(tile_at(tiles, -100.0F, -100.0F)->level, 1U);
+    EXPECT_EQ(tile_at(tiles, 60.0F, 36.0F)->level, 0U);
 
     // None: the lake is whole again.
-    water->set_focuses({});
+    water->set_viewers({});
     run(*simulated, 90);
-    EXPECT_EQ(water->statistics().active_tiles, 1U);
+    EXPECT_EQ(water->statistics().active_tiles, 16U);
 }
 
-TEST_P(GpuXpbdWaterLevelsTest, FocusesGiveNoTilesToDryGround)
+TEST_P(GpuXpbdWaterLevelsTest, ShorelinesAndBodiesFarFromTheViewersHaveCoarserCells)
 {
-    // A pond on the left half, dry ground on the right: a focus there asks for nothing.
+    // A lake between two hills, a crate afloat near each end of it. Without a viewer every shore and both crates have the finest
+    // cells; seen from one end, those of the other are coarser, and there is as much water as before.
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    gpu::WaterDescription description = lake("two ends");
+    description.domain = {.minimum_x = -128.0F, .minimum_z = -32.0F, .size_x = 256.0F, .size_z = 64.0F};
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    water->set_bathymetry({.minimum_x = -130.0F, .minimum_z = -33.0F, .spacing = 65.0F, .count_x = 5, .count_z = 2, .heights = {6.0F, -2.0F, -2.0F, -2.0F, 6.0F, 6.0F, -2.0F, -2.0F, -2.0F, 6.0F}});
+    water->fill({.level = 0.0F});
+    std::array<std::unique_ptr<RigidBody>, 2> crates{};
+    std::array<std::unique_ptr<Collider>, 2> hulls{};
+    for (std::size_t index = 0; index < crates.size(); ++index)
+    {
+        crates[index] = simulated->create_rigid_body({.pose = {.position = {index == 0 ? -40.0F : 40.0F, 0.0F, 0.0F}}});
+        hulls[index] = crates[index]->add_collider({.shape = make_shape(BoxShape{.half_extents = {0.4F, 0.4F, 0.4F}}), .density = 500.0F});
+    }
+    run(*simulated, 60);
+    const auto finest_near = [&water](float from, float to) {
+        std::uint32_t finest = 9;
+        for (const gpu::WaterTileContents& tile : water->read_tiles())
+        {
+            finest = tile.minimum_x < to && tile.minimum_x + tile.cell_size * static_cast<float>(WATER_TILE_CELLS) > from ? std::min(finest, tile.level) : finest;
+        }
+        return finest;
+    };
+    constexpr float SHORE = 81.0F; ///< Where the bed is at the surface.
+    EXPECT_EQ(finest_near(-SHORE, -SHORE + 1.0F), 0U);
+    EXPECT_EQ(finest_near(SHORE - 1.0F, SHORE), 0U);
+    EXPECT_EQ(finest_near(39.0F, 41.0F), 0U);
+    const gpu::WaterStatistics before = water->statistics();
+
+    const gpu::WaterViewer viewer{.position = {.x = -SHORE, .z = 0.0F}, .radius = 12.0F};
+    water->set_viewers({&viewer, 1});
+    double dropped = 0.0;
+    for (std::uint32_t step = 0; step < 120; ++step)
+    {
+        run(*simulated, 1);
+        const gpu::WaterStatistics now = water->statistics();
+        dropped += now.dropped_volume;
+        ASSERT_EQ(now.refused_tiles, 0U) << "step " << step;
+        ASSERT_EQ(now.clamped_cells, 0U) << "step " << step;
+        ASSERT_NEAR(now.volume + dropped, before.volume, 1e-6 * before.volume) << "step " << step;
+    }
+    const std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
+    expect_balanced(tiles);
+    EXPECT_EQ(tile_at(tiles, -SHORE + 0.5F, 0.0F)->level, 0U);
+    EXPECT_EQ(finest_near(SHORE - 1.0F, SHORE), description.far_shoreline_level);
+    EXPECT_EQ(finest_near(39.0F, 41.0F), description.far_body_level);
+    EXPECT_LT(water->statistics().active_tiles, 2 * before.active_tiles / 3);
+    EXPECT_LT(water->statistics().maximum_speed, 0.5F) << "a shore made coarser hardly moves its water";
+
+    // The far crate floats on its coarse cells as the near one does on fine ones.
+    for (const std::unique_ptr<RigidBody>& crate : crates)
+    {
+        EXPECT_NEAR(crate->state().pose.position.y, 0.0F, 0.05F) << crate->state().pose.position.x;
+    }
+}
+
+TEST_P(GpuXpbdWaterLevelsTest, RiversFarFromTheViewersKeepTheirDischarge)
+{
+    // A canal of 8 m, fed at one end and open at the other, seen from far away: its cells are half a meter wide, and what runs in
+    // is what is there and what ran out.
+    const std::unique_ptr<PhysicsWorld> simulated = world();
+    gpu::WaterDescription description = lake("far canal");
+    description.domain = {.minimum_x = 0.0F, .minimum_z = -8.0F, .size_x = 32.0F, .size_z = 16.0F};
+    description.parameters.manning_coefficient = 0.03F;
+    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    // (A bed of 1 in 100, banks of 45 degrees.)
+    water->set_bathymetry({.minimum_x = -1.0F, .minimum_z = -8.0F, .spacing = 4.0F, .count_x = 10, .count_z = 5, .heights = [] {
+        std::vector<float> heights;
+        for (const float bank : {4.0F, 0.0F, 0.0F, 0.0F, 4.0F})
+        {
+            for (std::uint32_t x = 0; x < 10; ++x)
+            {
+                heights.push_back(bank - 0.04F * static_cast<float>(x));
+            }
+        }
+        return heights;
+    }()});
+    const gpu::WaterViewer viewer{.position = {.x = 16.0F, .z = 400.0F}, .radius = 12.0F};
+    water->set_viewers({&viewer, 1});
+    constexpr float DISCHARGE = 6.0F; ///< In m3/s.
+    (void)water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {.x = 0.0F, .z = -3.0F}, .second = {.x = 0.0F, .z = 3.0F}, .discharge = DISCHARGE});
+    (void)water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_FREE, .first = {.x = 32.0F, .z = -5.0F}, .second = {.x = 32.0F, .z = 5.0F}});
+    double given = 0.0;
+    double dropped = 0.0;
+    double last_second = 0.0;
+    constexpr std::uint32_t STEPS = 2400;
+    for (std::uint32_t step = 0; step < STEPS; ++step)
+    {
+        run(*simulated, 1);
+        const gpu::WaterStatistics now = water->statistics();
+        given += now.boundary_volume;
+        dropped += now.dropped_volume;
+        last_second += step + 60 >= STEPS ? now.boundary_volume : 0.0;
+        ASSERT_EQ(now.level_tiles[0], 0U) << "step " << step;
+        ASSERT_EQ(now.clamped_cells, 0U) << "step " << step;
+        ASSERT_NEAR(now.volume + dropped, given, 1e-4 * DISCHARGE) << "step " << step;
+    }
+    EXPECT_GT(water->statistics().volume, 50.0);
+    EXPECT_NEAR(last_second, 0.0, 0.05 * DISCHARGE) << "as much runs out as runs in";
+    expect_balanced(water->read_tiles());
+}
+
+TEST_P(GpuXpbdWaterLevelsTest, ASplashFarAwayReachesTheViewer)
+{
+    // A block of 2 m falls into a pond 60 m from the one who looks. It lands in the finest cells; its wave then runs through larger
+    // ones and arrives when it does through the finest ones everywhere, lower by what they cannot hold.
+    constexpr float VIEWER = -50.0F;
+    constexpr float SPLASH = 10.0F;
+    constexpr std::uint32_t STEPS = 900; ///< (Before the first wave thrown back by a wall is there.)
+    struct Arrival
+    {
+        float crest = 0.0F;        ///< The highest surface where the viewer is, in m,
+        std::uint32_t arrived = 0; ///< and the first step it stood at half that height.
+        std::uint32_t tiles = 0;   ///< In the end.
+        std::uint32_t landed = 9;  ///< The level of the cells the block fell into.
+    };
+    const auto drop = [&](bool seen) {
+        const std::unique_ptr<PhysicsWorld> simulated = world();
+        gpu::WaterDescription description = lake("far splash");
+        description.domain = {.minimum_x = -64.0F, .minimum_z = -32.0F, .size_x = 128.0F, .size_z = 64.0F};
+        const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+        water->fill({.level = 2.0F});
+        if (seen)
+        {
+            const gpu::WaterViewer viewer{.position = {.x = VIEWER, .z = 0.0F}, .radius = 12.0F};
+            water->set_viewers({&viewer, 1});
+        }
+        else
+        {
+            (void)water->add_region({.parameters = description.parameters, .level = 0});
+        }
+        run(*simulated, 60);
+        const std::unique_ptr<RigidBody> block = simulated->create_rigid_body({.pose = {.position = {SPLASH, 4.5F, 0.0F}}});
+        const std::unique_ptr<Collider> hull = block->add_collider({.shape = make_shape(BoxShape{.half_extents = {1.0F, 1.0F, 1.0F}}), .density = 700.0F});
+        Arrival arrival{};
+        std::vector<float> heights;
+        for (std::uint32_t step = 0; step < STEPS; ++step)
+        {
+            const gpu::WaterSampleTicket ticket = water->request_samples(std::array{WaterPoint{.x = VIEWER, .z = 0.0F}, WaterPoint{.x = SPLASH, .z = 0.0F}});
+            run(*simulated, 1);
+            const std::optional<std::vector<gpu::WaterSample>> found = water->samples(ticket);
+            heights.push_back(found ? found->front().surface - 2.0F : 0.0F);
+            if (arrival.landed == 9 && found && block->state().pose.position.y < 3.0F)
+            {
+                arrival.landed = found->back().level;
+            }
+        }
+        arrival.crest = std::ranges::max(heights);
+        arrival.arrived = static_cast<std::uint32_t>(std::ranges::find_if(heights, [&](float height) { return height >= 0.5F * arrival.crest; }) - heights.begin());
+        arrival.tiles = water->statistics().active_tiles;
+        EXPECT_NEAR(water->statistics().volume, 128.0 * 64.0 * 2.0, 1e-6 * 128.0 * 64.0 * 2.0);
+        std::println("{}: a crest of {:.1f} mm, there after {:.2f} s; {} tiles", seen ? "cells by the distance" : "the finest cells everywhere", 1000.0F * arrival.crest,
+                     static_cast<float>(arrival.arrived) * STEP, arrival.tiles);
+        return arrival;
+    };
+    const Arrival finest = drop(false);
+    const Arrival seen = drop(true);
+    EXPECT_EQ(seen.landed, 0U);
+    EXPECT_NEAR(static_cast<float>(seen.arrived) * STEP, static_cast<float>(finest.arrived) * STEP, 0.3F);
+    EXPECT_GT(seen.crest, 0.45F * finest.crest);
+    EXPECT_LE(seen.crest, 1.01F * finest.crest);
+    EXPECT_LT(seen.tiles, finest.tiles / 2);
+}
+
+TEST_P(GpuXpbdWaterLevelsTest, ViewersGiveNoTilesToDryGround)
+{
+    // A pond on the left half, dry ground on the right: who stands there asks for nothing.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("pond"));
     water->set_bathymetry({.minimum_x = -33.0F, .minimum_z = -33.0F, .spacing = 33.0F, .count_x = 3, .count_z = 3, .heights = {-3.0F, 3.0F, 3.0F, -3.0F, 3.0F, 3.0F, -3.0F, 3.0F, 3.0F}});
     water->fill({.level = -1.0F});
     run(*simulated, 60);
     const std::uint32_t before = water->statistics().active_tiles;
-    const std::array dry{gpu::WaterFocus{.center = {.x = 24.0F, .z = 0.0F}, .radius = 4.0F}};
-    water->set_focuses(dry);
-    run(*simulated, 6);
-    EXPECT_EQ(water->statistics().active_tiles, before);
+    const gpu::WaterViewer dry{.position = {.x = 24.0F, .z = 0.0F}, .radius = 4.0F};
+    water->set_viewers({&dry, 1});
+    run(*simulated, 60);
+    EXPECT_LE(water->statistics().active_tiles, before);
     EXPECT_EQ(tile_at(water->read_tiles(), 24.0F, 0.0F), nullptr);
 }
 
