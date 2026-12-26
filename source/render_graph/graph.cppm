@@ -513,6 +513,15 @@ public:
     /// @brief Waits until the GPU finished every frame executed so far (shutdown, read backs in tests).
     void wait_idle();
 
+    /// @brief The last frame whose GPU work finished (0 before any frame was executed): what its passes wrote to host-visible
+    ///        buffers can be read. Frames finish in order.
+    [[nodiscard]] auto completed_frame() const -> std::uint64_t;
+
+    /// @brief Waits until the GPU finished frame @p frame (at once when it did, or when no frame up to it was executed): what
+    ///        execute() waits for before reusing a frame slot, for objects outside the graph that frames in flight read (a
+    ///        streaming provider's page-table copy rewritten every frames-in-flight frames).
+    void wait_for_frame(std::uint64_t frame);
+
     /// @brief The last compiled plan as a Mermaid flowchart: passes by queue (culled ones dashed), resources with their
     ///        lifetimes and heap places, accesses, barrier counts.
     [[nodiscard]] auto mermaid() const -> std::string;

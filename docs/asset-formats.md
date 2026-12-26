@@ -373,7 +373,7 @@ The head, little-endian. A 128-byte header:
 | Offset | Type | Field |
 |---|---|---|
 | 0 | char[4] | magic `GGEO` |
-| 4 | u16 | version (1) |
+| 4 | u16 | version (2; version 1, whose clusters have no backface cone, is still read) |
 | 6 | u8 | hierarchy width (2 to 8) |
 | 7 | u8 | compression (`CompressionKind`: `NONE` 0, `ZSTD` 1, `LZ4` 2) |
 | 8 | u8 | attributes (`GeometryAttribute`: `NORMAL` 1, `UV0` 2) |
@@ -407,7 +407,12 @@ build does not know is refused), offset in the head (u32), bytes (u32) — and t
 - `GROUPS` (2), 32 bytes a group: center (f32 × 3), radius (f32), error (f32, +infinity terminal), first cluster (u32), page
   (u32), cluster count (u8) | level (u8, 0 finest) << 8 | mesh (u16) << 16.
 - `CLUSTERS` (3), 32 bytes a cluster, group after group: its culling sphere's center (f32 × 3) and radius (f32), the group it
-  refines (u32, `0xFFFFFFFF` none), its group (u32), triangles (u16), vertices (u16), reserved (u32).
+  refines (u32, `0xFFFFFFFF` none), its group (u32), triangles (u16), vertices (u16), its backface cone (u32; version 2, 0 in
+  version 1): the axis's x, y, z as snorm8 in bits 0-7, 8-15, 16-23 and the cutoff as snorm8 in bits 24-31 (value / 127),
+  meshoptimizer's `meshopt_computeClusterBounds()` over the decoded positions, quantized conservatively. Seen from a point p, the
+  cluster is wholly back-facing when dot(center − p, axis) ≥ cutoff × |center − p| + radius (along a direction d: when
+  dot(d, axis) ≥ cutoff × |d|); 0 (no cone) and a cutoff of 127 (normals over more than a hemisphere) never cull.
+  `validate_geometry()` checks that every triangle's normal lies within the cone.
 - `PAGES` (4), 48 bytes a page: offset of its stored bytes (u64: within the `ROOT_PAGES` section for a root page, within the
   page data otherwise), bytes stored (u32), bytes encoded (u32: once decompressed), bytes decoded (u32: the GPU layout),
   checksum (u32: low 32 bits of the XXH3-64 of the stored bytes), first group, groups, first cluster, clusters, first

@@ -54,6 +54,7 @@ struct BuiltCluster
     float radius = 0.0F;
     std::vector<std::uint32_t> vertices{}; // the mesh's vertices it uses
     std::vector<std::uint8_t> triangles{}; // three local indices a triangle
+    std::uint32_t cone = 0;                // its backface cone (gfx_cluster_lod_cone())
 };
 
 /// A group as built.
@@ -414,6 +415,12 @@ build_mesh(const GeometryMeshSource& source,
     if (mesh.error)
     {
         return;
+    }
+
+    // Each cluster's backface cone, from the positions shaders decode.
+    for (BuiltCluster& cluster : mesh.clusters)
+    {
+        cluster.cone = gfx_cluster_lod_cone(positions.data(), vertex_count, cluster.vertices.data(), cluster.triangles.data(), cluster.triangles.size() / 3);
     }
 
     // Monotonic spheres and errors: a group's sphere contains, and its error is above, those of every group its clusters were
@@ -1115,7 +1122,8 @@ cook_geometry(std::span<const GeometryMeshSource> meshes,
                 .refined = cluster.refined < 0 ? GEOMETRY_NO_GROUP : global_group[order[index].mesh][static_cast<std::size_t>(cluster.refined)],
                 .group = index,
                 .triangles = static_cast<std::uint32_t>(cluster.triangles.size() / 3),
-                .vertices = static_cast<std::uint32_t>(cluster.vertices.size())});
+                .vertices = static_cast<std::uint32_t>(cluster.vertices.size()),
+                .cone = cluster.cone});
             cluster_sources.push_back(ClusterSource{.mesh = order[index].mesh, .local = local});
         }
     }

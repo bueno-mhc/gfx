@@ -93,6 +93,8 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_visibility.vert
         shaders/renderer_visibility.frag
         shaders/renderer_visibility_masked.frag
+        shaders/renderer_geometry.vert
+        shaders/renderer_geometry_cull.comp
         shaders/renderer_shadow_masked.frag
         shaders/renderer_virtual_mark.comp
         shaders/renderer_virtual_pages.comp
@@ -116,3 +118,11 @@ set(GFX_RENDERER_FORBIDDEN_DEPENDENCIES
     CACHE INTERNAL "Targets the renderer must not depend on")
 gfx_require_decoupled(gfx_renderer FORBIDDEN ${GFX_RENDERER_FORBIDDEN_DEPENDENCIES})
 gfx_require_decoupled(gfx_renderer_records FORBIDDEN ${GFX_RENDERER_FORBIDDEN_DEPENDENCIES} gfx_render_graph gfx_camera)
+
+# Bridges (render-design.md §1), each built when the library it bridges to is.
+if(TARGET gfx_assets_graphics)
+    option(GFX_BUILD_RENDERER_ASSETS "Build gfx::renderer_assets, the renderer's bridge to the asset manager (virtualized geometry)" ON)
+    if(GFX_BUILD_RENDERER_ASSETS)
+        add_subdirectory(assets)
+    endif()
+endif()

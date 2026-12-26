@@ -287,6 +287,7 @@ struct Scene::State
     std::vector<CasterChange> caster_changes{};  // the last upload's (reserved: RENDERER_VIRTUAL_INVALIDATIONS)
     bool casters_everything{false};
     std::uint32_t live_meshes{0};
+    std::uint32_t live_virtualized_meshes{0};
     std::uint32_t live_materials{0};
     std::uint32_t live_instances{0};
     std::uint32_t live_lights{0};
@@ -678,6 +679,60 @@ Scene::add_mesh(const MeshDescription& description) -> MeshHandle
     return State::make<MeshTag>(*slot, mesh.generation);
 }
 
+auto
+Scene::add_virtualized_mesh(const VirtualizedMeshDescription& description) -> MeshHandle
+{
+    constexpr std::string_view OPERATION = "Scene::add_virtualized_mesh";
+    State& state = *m_state;
+    const MeshBounds& bounds = description.bounds;
+    std::vector<std::string> problems{};
+    if (!finite(bounds.box_minimum) || !finite(bounds.box_maximum) || !finite(bounds.center) || !std::isfinite(bounds.radius) || bounds.radius < 0.0F
+        || bounds.box_minimum.x > bounds.box_maximum.x || bounds.box_minimum.y > bounds.box_maximum.y || bounds.box_minimum.z > bounds.box_maximum.z)
+    {
+        problems.emplace_back("its bounds are not finite, or its box is inverted, or its radius negative");
+    }
+    if (description.mesh >= (1U << 24U))
+    {
+        problems.push_back(std::format("its mesh index {} is 2^24 or more", description.mesh));
+    }
+    if (!problems.empty())
+    {
+        std::string text = std::format("virtualized mesh '{}' is refused:", description.debug_name);
+        for (const std::string& problem : problems)
+        {
+            text += std::format(" {};", problem);
+        }
+        text.pop_back();
+        throw_invalid_usage(RendererSubsystem::SCENE, OPERATION, std::move(text), "give the bounds of the geometry's mesh (GeometryView::mesh()'s box)");
+    }
+    const std::optional<std::uint32_t> slot = state.mesh_slots.acquire();
+    if (!slot)
+    {
+        throw_invalid_usage(RendererSubsystem::SCENE, OPERATION, std::format("the scene holds its {} meshes already", state.description.maximum_meshes),
+                            "remove meshes no longer drawn, or raise SceneDescription::maximum_meshes");
+    }
+    State::MeshSlot& mesh = state.meshes[*slot];
+    mesh.live = true;
+    mesh.generation = next_generation(mesh.generation);
+    mesh.record = GpuMesh{.center = {bounds.center.x, bounds.center.y, bounds.center.z},
+                          .radius = bounds.radius,
+                          .box_minimum = {bounds.box_minimum.x, bounds.box_minimum.y, bounds.box_minimum.z},
+                          .flags = GPU_MESH_VIRTUALIZED | description.mesh << 8U,
+                          .box_maximum = {bounds.box_maximum.x, bounds.box_maximum.y, bounds.box_maximum.z},
+                          .virtualized_geometry = description.geometry};
+    mesh.index_count = 0;
+    mesh.vertices = {};
+    mesh.indices = {};
+    mesh.vertices_planned = 0;
+    mesh.indices_planned = 0;
+    mesh.references = 0;
+    mesh.name.assign(description.debug_name);
+    state.mark_mesh(*slot);
+    ++state.live_meshes;
+    ++state.live_virtualized_meshes;
+    return State::make<MeshTag>(*slot, mesh.generation);
+}
+
 void
 Scene::remove_mesh(MeshHandle mesh)
 {
@@ -690,10 +745,17 @@ Scene::remove_mesh(MeshHandle mesh)
                             std::format("mesh '{}' is drawn by {} instance(s)", record.name, record.references),
                             "remove the instances drawing it first");
     }
-    state.vertex_ranges.release(record.record.first_vertex, record.record.vertex_count);
-    state.index_ranges.release(record.record.first_index, record.index_count);
-    state.used_vertices -= record.record.vertex_count;
-    state.used_indices -= record.index_count;
+    if ((record.record.flags & GPU_MESH_VIRTUALIZED) != 0)
+    {
+        --state.live_virtualized_meshes;
+    }
+    else
+    {
+        state.vertex_ranges.release(record.record.first_vertex, record.record.vertex_count);
+        state.index_ranges.release(record.record.first_index, record.index_count);
+        state.used_vertices -= record.record.vertex_count;
+        state.used_indices -= record.index_count;
+    }
     std::erase(state.pending_meshes, slot);
     std::erase(state.dirty_meshes, slot);
     record.dirty = false;
@@ -720,7 +782,8 @@ auto
 Scene::mesh_resident(MeshHandle mesh) const -> bool
 {
     State& state = *m_state;
-    return state.meshes[state.resolve(state.meshes, mesh, "Scene::mesh_resident")].record.index_count != 0;
+    const GpuMesh& record = state.meshes[state.resolve(state.meshes, mesh, "Scene::mesh_resident")].record;
+    return record.index_count != 0 || (record.flags & GPU_MESH_VIRTUALIZED) != 0;
 }
 
 namespace
@@ -1718,6 +1781,7 @@ Scene::statistics() const noexcept -> SceneStatistics
 {
     const State& state = *m_state;
     return {.meshes = state.live_meshes,
+            .virtualized_meshes = state.live_virtualized_meshes,
             .meshes_pending = static_cast<std::uint32_t>(state.pending_meshes.size()),
             .materials = state.live_materials,
             .instances = state.live_instances,

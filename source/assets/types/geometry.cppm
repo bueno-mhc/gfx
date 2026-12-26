@@ -81,6 +81,10 @@ struct GeometryCluster
     std::uint32_t group = 0;                    ///< Its group.
     std::uint32_t triangles = 0;                ///< Its triangles.
     std::uint32_t vertices = 0;                 ///< Its vertices.
+    std::uint32_t cone = 0;                     ///< Its backface cone (format version 2; 0: none, never culled): the axis's x, y, z
+                                                ///< snorm8 in bits 0-7, 8-15, 16-23, the cutoff's snorm8 in bits 24-31 (conservative:
+                                                ///< seen from a point p, the cluster is wholly back-facing when
+                                                ///< dot(center - p, axis) >= cutoff × |center - p| + radius).
 
     [[nodiscard]] auto operator==(const GeometryCluster&) const -> bool = default;
 };
@@ -536,6 +540,7 @@ inline constexpr std::array GEOMETRY_CLUSTER_FIELDS{
     GpuRecordField{.name = "group", .offset = 20, .description = "its group"},
     GpuRecordField{.name = "triangles", .offset = 24, .shift = 0, .bits = 16, .description = "its triangles"},
     GpuRecordField{.name = "vertices", .offset = 24, .shift = 16, .bits = 16, .description = "its vertices"},
+    GpuRecordField{.name = "cone", .offset = 28, .description = "its backface cone: axis snorm8 x, y, z, cutoff snorm8 (0: none)"},
 };
 
 /// @brief Fields of a page record.

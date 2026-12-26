@@ -42,6 +42,7 @@ enum class RendererSubsystem : std::uint8_t
     LIGHTS, ///< Lights and their photometric profiles.
     SKY,    ///< The sky: the atmosphere, the sun, the environment lighting and reflection probes.
     SHADOWS, ///< Shadows: cascaded and virtual shadow maps, contact shadows.
+    GEOMETRY, ///< Virtualized geometry and the sources selecting its clusters (gfx::renderer_assets).
 };
 
 /// @brief What a view writes into its color: the shaded scene or one of the debug views.
@@ -69,6 +70,8 @@ enum class DebugView : std::uint8_t
     SHADOW_CASCADES,    ///< A color per shadow cascade each pixel reads (dark: in shadow; gray: beyond the cascades).
     SHADOW_FACTOR,      ///< The shadowed light's visibility at each pixel, gray (white: lit), contact shadows included.
     SHADOW_PAGES,       ///< Virtual shadow maps: a color per virtual page each pixel reads (red: drawn this frame; gray: none).
+    GEOMETRY_CLUSTERS,  ///< Virtualized geometry: a color per cluster (traditional meshes: a color per instance, darker).
+    GEOMETRY_LEVELS,    ///< Virtualized geometry: a color per level of detail drawn, green (finest) to red (coarsest); traditional meshes gray.
 };
 
 /// @brief How the shadowed light's shadows are drawn (render-design.md A28).
@@ -123,6 +126,13 @@ enum class RendererCounter : std::uint8_t
     STANDARD_TILES,     ///< Classification tiles holding metallic-roughness pixels.
     CLUSTER_LIGHTS,     ///< Light references the clusters list (the directional lights' list included).
     CLUSTER_OVERFLOWS,  ///< Clusters that dropped lights past RENDERER_CLUSTER_LIGHTS.
+    GEOMETRY_CANDIDATES,       ///< Clusters of virtualized geometry the selection chose (also those past the candidates' capacity).
+    GEOMETRY_FRUSTUM_CULLED,   ///< Candidate clusters outside the view volume.
+    GEOMETRY_BACKFACE_CULLED,  ///< Candidate clusters facing wholly away from the camera (their backface cones).
+    GEOMETRY_OCCLUSION_CULLED, ///< Candidate clusters hidden behind the hierarchical depth (both phases' tests failed).
+    GEOMETRY_FIRST_PHASE,      ///< Clusters drawn by the first phase (not hidden behind last frame's hierarchical depth).
+    GEOMETRY_SECOND_PHASE,     ///< Clusters drawn by the second phase (retried against this frame's).
+    GEOMETRY_TRIANGLES,        ///< Triangles of the clusters drawn.
 };
 
 /// @brief How a material reflects light; the classification sorts tiles by it and shades each model with its own dispatch.
@@ -244,10 +254,43 @@ inline constexpr std::uint32_t RENDERER_DRAW_WORDS = 5;
 inline constexpr std::uint32_t RENDERER_DRAW_LISTS = 4;
 
 /// @brief Words of a view's counters: RendererCounter, then the draw lists' counts from RENDERER_LIST_COUNTERS.
-inline constexpr std::uint32_t RENDERER_COUNTER_WORDS = 24;
+inline constexpr std::uint32_t RENDERER_COUNTER_WORDS = 32;
 
 /// @brief First counter word of the draw lists' counts: the first phase's RENDERER_DRAW_LISTS, then the second phase's.
-inline constexpr std::uint32_t RENDERER_LIST_COUNTERS = 16;
+inline constexpr std::uint32_t RENDERER_LIST_COUNTERS = 24;
+
+/// @brief Words of a cluster of virtualized geometry as a selection writes it for the renderer (GpuGeometryCluster).
+inline constexpr std::uint32_t RENDERER_GEOMETRY_CLUSTER_WORDS = 12;
+
+/// @brief Words before a candidate list's clusters: the clusters appended (word 0, also past the capacity), then three unused.
+inline constexpr std::uint32_t RENDERER_CANDIDATE_HEADER_WORDS = 4;
+
+/// @brief Words of a view's geometry-cluster lists before their entries: the indirect draws of each phase's lists (four words each:
+///        vertices, instances, first vertex, first instance; the first phase's four lists, then the second phase's).
+inline constexpr std::uint32_t RENDERER_GEOMETRY_LIST_HEADER_WORDS = 32;
+
+/// @brief Words of a view's retried geometry clusters before their entries: their count, then the second phase's dispatch.
+inline constexpr std::uint32_t RENDERER_GEOMETRY_RETRY_HEADER_WORDS = 4;
+
+/// @brief Triangles of a cluster of virtualized geometry at most (each cluster's draw has three vertices per triangle of the
+///        largest: those past its own are degenerate).
+inline constexpr std::uint32_t RENDERER_MAXIMUM_CLUSTER_TRIANGLES = 256;
+
+/// @brief Bit of a visibility buffer's first word marking a cluster of virtualized geometry (the rest: its candidate plus one;
+///        without it: the instance plus one).
+inline constexpr std::uint32_t RENDERER_VISIBILITY_GEOMETRY_BIT = 0x80000000U;
+
+/// @brief Default candidate clusters a view holds (a selection's clusters past it are dropped and counted).
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_GEOMETRY_CANDIDATES = 1U << 17U;
+
+/// @brief Default triangles of a cluster at most (the geometry's cooking: GEOMETRY_CLUSTER_TRIANGLES).
+inline constexpr std::uint32_t DEFAULT_CLUSTER_TRIANGLES = 128;
+
+/// @brief Default error, in pixels, a view's virtualized geometry may show (its levels of detail chosen by it).
+inline constexpr float DEFAULT_GEOMETRY_PIXEL_ERROR = 1.0F;
+
+/// @brief A mesh's record flag: virtualized geometry (drawn as the clusters a VirtualGeometrySource selects, not by its indices).
+inline constexpr std::uint32_t GPU_MESH_VIRTUALIZED = 1U;
 
 /// @brief Invocations of a culling workgroup (an instance each).
 inline constexpr std::uint32_t RENDERER_CULLING_WORKGROUP = 64;
@@ -665,6 +708,7 @@ struct EnumerationTraits<renderer::RendererSubsystem>
         EnumeratorName{renderer::RendererSubsystem::LIGHTS, "LIGHTS"},
         EnumeratorName{renderer::RendererSubsystem::SKY, "SKY"},
         EnumeratorName{renderer::RendererSubsystem::SHADOWS, "SHADOWS"},
+        EnumeratorName{renderer::RendererSubsystem::GEOMETRY, "GEOMETRY"},
     };
 };
 
@@ -695,6 +739,8 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::SHADOW_CASCADES, "SHADOW_CASCADES"},
         EnumeratorName{renderer::DebugView::SHADOW_FACTOR, "SHADOW_FACTOR"},
         EnumeratorName{renderer::DebugView::SHADOW_PAGES, "SHADOW_PAGES"},
+        EnumeratorName{renderer::DebugView::GEOMETRY_CLUSTERS, "GEOMETRY_CLUSTERS"},
+        EnumeratorName{renderer::DebugView::GEOMETRY_LEVELS, "GEOMETRY_LEVELS"},
     };
 };
 
@@ -762,6 +808,13 @@ struct EnumerationTraits<renderer::RendererCounter>
         EnumeratorName{renderer::RendererCounter::STANDARD_TILES, "STANDARD_TILES"},
         EnumeratorName{renderer::RendererCounter::CLUSTER_LIGHTS, "CLUSTER_LIGHTS"},
         EnumeratorName{renderer::RendererCounter::CLUSTER_OVERFLOWS, "CLUSTER_OVERFLOWS"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_CANDIDATES, "GEOMETRY_CANDIDATES"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_FRUSTUM_CULLED, "GEOMETRY_FRUSTUM_CULLED"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_BACKFACE_CULLED, "GEOMETRY_BACKFACE_CULLED"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_OCCLUSION_CULLED, "GEOMETRY_OCCLUSION_CULLED"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_FIRST_PHASE, "GEOMETRY_FIRST_PHASE"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_SECOND_PHASE, "GEOMETRY_SECOND_PHASE"},
+        EnumeratorName{renderer::RendererCounter::GEOMETRY_TRIANGLES, "GEOMETRY_TRIANGLES"},
     };
 };
 

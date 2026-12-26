@@ -65,3 +65,13 @@ unsigned long long gfx_cluster_lod_local_indices(unsigned int* vertices,
                                                  unsigned char* triangles,
                                                  const unsigned int* indices,
                                                  unsigned long long index_count);
+
+/// A cluster's backface cone (meshoptimizer's meshopt_computeClusterBounds(), its conservative 8-bit form) packed in a word: the
+/// axis's x, y, z snorm8 in bits 0-7, 8-15, 16-23 and the cutoff's snorm8 in bits 24-31 (docs/asset-formats.md "Virtualized
+/// geometry"). @p positions holds three floats per mesh vertex (@p vertex_count of them); the cluster's triangles are
+/// @p vertices[@p triangles[i]] (three local indices a triangle, @p triangle_count triangles).
+unsigned int gfx_cluster_lod_cone(const float* positions,
+                                  unsigned long long vertex_count,
+                                  const unsigned int* vertices,
+                                  const unsigned char* triangles,
+                                  unsigned long long triangle_count);

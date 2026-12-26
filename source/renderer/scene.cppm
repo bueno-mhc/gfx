@@ -176,10 +176,22 @@ struct MeshBounds
     float radius = 0.0F;   ///< Radius of the bounding sphere.
 };
 
+/// @brief Describes a mesh of virtualized geometry (render-design.md R8): a mesh of a geometry whose clusters a
+///        VirtualGeometrySource selects each frame (gfx::renderer_assets: a GeometryPageProvider's geometry), with its bounds. Its
+///        instances are drawn cluster by cluster, from the source's buffers; the scene holds none of its triangles.
+struct VirtualizedMeshDescription
+{
+    std::uint32_t geometry = 0;  ///< The geometry's index in its source (gfx::renderer_assets: its page-table index).
+    std::uint32_t mesh = 0;      ///< The mesh in the geometry (below 2^24).
+    MeshBounds bounds{};         ///< Its bounds in its space (instance culling, shadows' invalidation).
+    std::string_view debug_name{}; ///< Name in errors.
+};
+
 /// @brief What a scene holds.
 struct SceneStatistics
 {
     std::uint32_t meshes = 0;           ///< Live meshes.
+    std::uint32_t virtualized_meshes = 0; ///< Live meshes of virtualized geometry (among the meshes).
     std::uint32_t meshes_pending = 0;   ///< Meshes whose geometry is not uploaded whole yet.
     std::uint32_t materials = 0;        ///< Live materials.
     std::uint32_t instances = 0;        ///< Live instances.
@@ -286,6 +298,11 @@ public:
     /// @throws InvalidUsageError for an empty mesh, an index count not a multiple of 3, an index past the vertices, a position
     ///         that is not finite, or a full pool (meshes, vertices or indices).
     auto add_mesh(const MeshDescription& description) -> MeshHandle;
+
+    /// @brief Adds a mesh of virtualized geometry (drawn from the clusters a VirtualGeometrySource selects; the renderer draws none
+    ///        without one). Removed by remove_mesh().
+    /// @throws InvalidUsageError for bounds that are not finite or are inverted, a mesh index of 2^24 or more, or a full scene.
+    auto add_virtualized_mesh(const VirtualizedMeshDescription& description) -> MeshHandle;
 
     /// @brief Removes a mesh. @throws InvalidUsageError while instances draw it; InvalidHandleError for a removed mesh.
     void remove_mesh(MeshHandle mesh);

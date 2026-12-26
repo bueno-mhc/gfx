@@ -103,3 +103,28 @@ gfx_cluster_lod_local_indices(unsigned int* vertices,
 {
     return clodLocalIndices(vertices, triangles, indices, static_cast<size_t>(index_count));
 }
+
+unsigned int
+gfx_cluster_lod_cone(const float* positions,
+                     unsigned long long vertex_count,
+                     const unsigned int* vertices,
+                     const unsigned char* triangles,
+                     unsigned long long triangle_count)
+{
+    // The cluster's triangles as indices of the mesh's vertices (a cluster has at most 256 triangles).
+    unsigned int indices[3 * 256];
+    if (triangle_count == 0 || triangle_count > 256)
+    {
+        return 0;
+    }
+    for (unsigned long long index = 0; index < 3 * triangle_count; ++index)
+    {
+        indices[index] = vertices[triangles[index]];
+    }
+    const meshopt_Bounds bounds = meshopt_computeClusterBounds(indices, static_cast<size_t>(3 * triangle_count), positions,
+                                                               static_cast<size_t>(vertex_count), 3 * sizeof(float));
+    return static_cast<unsigned int>(static_cast<unsigned char>(bounds.cone_axis_s8[0]))
+           | static_cast<unsigned int>(static_cast<unsigned char>(bounds.cone_axis_s8[1])) << 8U
+           | static_cast<unsigned int>(static_cast<unsigned char>(bounds.cone_axis_s8[2])) << 16U
+           | static_cast<unsigned int>(static_cast<unsigned char>(bounds.cone_cutoff_s8)) << 24U;
+}

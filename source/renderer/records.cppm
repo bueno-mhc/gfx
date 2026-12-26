@@ -86,9 +86,29 @@ struct GpuMesh
     std::array<float, 3> center{};           ///< Center of the bounding sphere, in the mesh's space.
     float radius = 0.0F;                     ///< Radius of the bounding sphere.
     std::array<float, 3> box_minimum{};      ///< Smallest corner of the bounding box.
-    std::uint32_t reserved0 = 0;             ///< Unused (0).
+    std::uint32_t flags = 0;                 ///< GPU_MESH_* bits (0–7); virtualized geometry: its mesh in the geometry (8–31).
     std::array<float, 3> box_maximum{};      ///< Largest corner of the bounding box.
-    std::uint32_t reserved1 = 0;             ///< Unused (0).
+    std::uint32_t virtualized_geometry = 0;  ///< Virtualized geometry: the geometry's index in its VirtualGeometrySource.
+};
+
+/// @brief A cluster of virtualized geometry (RENDERER_GEOMETRY_CLUSTER_WORDS words), as a VirtualGeometrySource's selection writes
+///        it for the renderer: where its vertices and triangles are, its culling sphere and backface cone. Its vertices are words of
+///        a buffer: a position (three floats, the mesh's space), then an octahedral unit normal (two snorm16, x low; when the normal
+///        bit is set), then texture coordinates (two halves, u low; when the texture-coordinates bit is set); its triangles a word
+///        each, three 8-bit indices of its vertices (bits 0–7, 8–15, 16–23).
+struct GpuGeometryCluster
+{
+    std::uint32_t instance = 0;       ///< The instance's slot.
+    std::uint32_t vertex_buffer = 0;  ///< Bindless storage index of the buffer holding its vertices and triangles.
+    std::uint32_t vertices_word = 0;  ///< Its first vertex's word in that buffer.
+    std::uint32_t triangles_word = 0; ///< Its first triangle's word in that buffer.
+    std::uint32_t counts = 0;         ///< Triangles (bits 0–8), vertices (9–17), words of a vertex (18–21), a normal word (bit 22), a
+                                      ///< texture-coordinates word (bit 23), its level of detail (24–31, 0 the finest).
+    std::uint32_t cone = 0;           ///< Its backface cone: the axis's x, y, z snorm8 (bits 0–23), the cutoff's snorm8 (24–31); 0: none.
+    std::uint32_t identity = 0;       ///< A number naming it (the debug views' colors).
+    std::uint32_t phase = 0;          ///< The culling phase that drew it (1 or 2; written by the renderer's culling: the selection writes 0).
+    std::array<float, 3> center{};    ///< Its culling sphere's center (the mesh's space).
+    float radius = 0.0F;              ///< Its culling sphere's radius.
 };
 
 /// @brief A material's texture slot (RENDERER_TEXTURE_SLOT_WORDS words): the image and sampler by their bindless indices, and the
@@ -298,6 +318,7 @@ static_assert(sizeof(GpuShadowCascade) == RENDERER_SHADOW_CASCADE_WORDS * 4);
 static_assert(sizeof(GpuVirtualShadow) == RENDERER_VIRTUAL_SHADOW_WORDS * 4);
 static_assert(sizeof(GpuVirtualShadowLevel) == RENDERER_VIRTUAL_LEVEL_WORDS * 4);
 static_assert(sizeof(GpuMesh) == RENDERER_MESH_WORDS * 4);
+static_assert(sizeof(GpuGeometryCluster) == RENDERER_GEOMETRY_CLUSTER_WORDS * 4);
 static_assert(sizeof(GpuTextureSlot) == RENDERER_TEXTURE_SLOT_WORDS * 4);
 static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
 static_assert(sizeof(GpuInstance) == RENDERER_INSTANCE_WORDS * 4);
@@ -328,7 +349,28 @@ inline constexpr std::array MESH_FIELDS{
     GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 16, .description = "bounding sphere's center"},
     GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 28, .description = "bounding sphere's radius"},
     GpuRecordField{.name = "box_minimum", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "bounding box's smallest corner"},
+    GpuRecordField{.name = "flags", .offset = 44, .shift = 0, .bits = 8, .description = "GPU_MESH_* bits"},
+    GpuRecordField{.name = "virtualized_mesh", .offset = 44, .shift = 8, .bits = 24, .description = "virtualized geometry: its mesh in the geometry"},
     GpuRecordField{.name = "box_maximum", .type = GpuFieldType::FLOAT_3, .offset = 48, .description = "bounding box's largest corner"},
+    GpuRecordField{.name = "virtualized_geometry", .offset = 60, .description = "virtualized geometry: the geometry's index in its source"},
+};
+
+inline constexpr std::array GEOMETRY_CLUSTER_FIELDS{
+    GpuRecordField{.name = "instance", .offset = 0, .description = "the instance's slot"},
+    GpuRecordField{.name = "vertex_buffer", .offset = 4, .description = "bindless storage index of its vertices' and triangles' buffer"},
+    GpuRecordField{.name = "vertices_word", .offset = 8, .description = "its first vertex's word"},
+    GpuRecordField{.name = "triangles_word", .offset = 12, .description = "its first triangle's word"},
+    GpuRecordField{.name = "triangles", .offset = 16, .shift = 0, .bits = 9, .description = "its triangles"},
+    GpuRecordField{.name = "vertices", .offset = 16, .shift = 9, .bits = 9, .description = "its vertices"},
+    GpuRecordField{.name = "stride", .offset = 16, .shift = 18, .bits = 4, .description = "words of a vertex"},
+    GpuRecordField{.name = "has_normal", .offset = 16, .shift = 22, .bits = 1, .description = "a normal word after the position"},
+    GpuRecordField{.name = "has_uv", .offset = 16, .shift = 23, .bits = 1, .description = "a texture-coordinates word after it"},
+    GpuRecordField{.name = "level", .offset = 16, .shift = 24, .bits = 8, .description = "its level of detail (0: the finest)"},
+    GpuRecordField{.name = "cone", .offset = 20, .description = "backface cone: axis snorm8 x, y, z, cutoff snorm8 (0: none)"},
+    GpuRecordField{.name = "identity", .offset = 24, .description = "a number naming it"},
+    GpuRecordField{.name = "phase", .offset = 28, .description = "the culling phase that drew it (1, 2; 0: not drawn)"},
+    GpuRecordField{.name = "center", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "its culling sphere's center"},
+    GpuRecordField{.name = "radius", .type = GpuFieldType::FLOAT, .offset = 44, .description = "its culling sphere's radius"},
 };
 
 inline constexpr std::array TEXTURE_SLOT_FIELDS{
@@ -463,6 +505,8 @@ inline constexpr std::array LIGHT_FIELDS{
 
 inline constexpr GpuRecordLayout VERTEX{.name = "renderer_vertex", .bytes = sizeof(GpuVertex), .fields = VERTEX_FIELDS, .description = "A vertex of the geometry pool"};
 inline constexpr GpuRecordLayout MESH{.name = "renderer_mesh", .bytes = sizeof(GpuMesh), .fields = MESH_FIELDS, .description = "A mesh's record"};
+inline constexpr GpuRecordLayout GEOMETRY_CLUSTER{.name = "renderer_geometry_cluster", .bytes = sizeof(GpuGeometryCluster), .fields = GEOMETRY_CLUSTER_FIELDS,
+                                                  .description = "A cluster of virtualized geometry a selection chose"};
 inline constexpr GpuRecordLayout TEXTURE_SLOT{.name = "renderer_texture_slot", .bytes = sizeof(GpuTextureSlot), .fields = TEXTURE_SLOT_FIELDS,
                                               .description = "A material's texture slot"};
 inline constexpr GpuRecordLayout MATERIAL{.name = "renderer_material", .bytes = sizeof(GpuMaterial), .fields = MATERIAL_FIELDS,
@@ -534,7 +578,7 @@ inline constexpr GpuRecordLayout SHADOW_CASCADE{.name = "renderer_shadow_cascade
                                                 .description = "A shadow cascade's record (after the shadows' record)"};
 
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE,
+inline constexpr std::array ALL{VERTEX, MESH, GEOMETRY_CLUSTER, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, SHADOW, SHADOW_CASCADE,
                                 VIRTUAL_SHADOW, VIRTUAL_SHADOW_LEVEL};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
@@ -570,7 +614,24 @@ static_assert(mirrors(VERTEX, std::array{MemberOffset{"position", offsetof(GpuVe
 static_assert(mirrors(MESH, std::array{MemberOffset{"first_index", offsetof(GpuMesh, first_index)}, MemberOffset{"index_count", offsetof(GpuMesh, index_count)},
                                        MemberOffset{"first_vertex", offsetof(GpuMesh, first_vertex)}, MemberOffset{"vertex_count", offsetof(GpuMesh, vertex_count)},
                                        MemberOffset{"center", offsetof(GpuMesh, center)}, MemberOffset{"radius", offsetof(GpuMesh, radius)},
-                                       MemberOffset{"box_minimum", offsetof(GpuMesh, box_minimum)}, MemberOffset{"box_maximum", offsetof(GpuMesh, box_maximum)}}));
+                                       MemberOffset{"box_minimum", offsetof(GpuMesh, box_minimum)}, MemberOffset{"box_maximum", offsetof(GpuMesh, box_maximum)},
+                                       MemberOffset{"flags", offsetof(GpuMesh, flags)}, MemberOffset{"virtualized_mesh", offsetof(GpuMesh, flags) + 1},
+                                       MemberOffset{"virtualized_geometry", offsetof(GpuMesh, virtualized_geometry)}}));
+static_assert(mirrors(GEOMETRY_CLUSTER, std::array{MemberOffset{"instance", offsetof(GpuGeometryCluster, instance)},
+                                                   MemberOffset{"vertex_buffer", offsetof(GpuGeometryCluster, vertex_buffer)},
+                                                   MemberOffset{"vertices_word", offsetof(GpuGeometryCluster, vertices_word)},
+                                                   MemberOffset{"triangles_word", offsetof(GpuGeometryCluster, triangles_word)},
+                                                   MemberOffset{"triangles", offsetof(GpuGeometryCluster, counts)},
+                                                   MemberOffset{"vertices", offsetof(GpuGeometryCluster, counts) + 1},
+                                                   MemberOffset{"stride", offsetof(GpuGeometryCluster, counts) + 2},
+                                                   MemberOffset{"has_normal", offsetof(GpuGeometryCluster, counts) + 2},
+                                                   MemberOffset{"has_uv", offsetof(GpuGeometryCluster, counts) + 2},
+                                                   MemberOffset{"level", offsetof(GpuGeometryCluster, counts) + 3},
+                                                   MemberOffset{"cone", offsetof(GpuGeometryCluster, cone)},
+                                                   MemberOffset{"identity", offsetof(GpuGeometryCluster, identity)},
+                                                   MemberOffset{"phase", offsetof(GpuGeometryCluster, phase)},
+                                                   MemberOffset{"center", offsetof(GpuGeometryCluster, center)},
+                                                   MemberOffset{"radius", offsetof(GpuGeometryCluster, radius)}}));
 static_assert(mirrors(TEXTURE_SLOT, std::array{MemberOffset{"image_index", offsetof(GpuTextureSlot, image_index)},
                                                MemberOffset{"sampler_index", offsetof(GpuTextureSlot, sampler_index)},
                                                MemberOffset{"transform_u", offsetof(GpuTextureSlot, transform_u)},

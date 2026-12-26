@@ -144,6 +144,34 @@ TEST_P(RenderGraphGpuTest, TimingsNameEveryPassOnceItsFrameIsRead)
     EXPECT_GT(graph.statistics().history_memory_bytes, 0U);
 }
 
+TEST_P(RenderGraphGpuTest, TheCompletedFrameFollowsTheGpuAndWaitsReachIt)
+{
+    // Before any frame nothing is complete; a frame waited for is complete and so are those before it (frames finish in order);
+    // waiting for a frame not executed yet waits for the last one executed; after wait_idle() the last frame is complete.
+    make_readbacks(FRAMES);
+    RenderGraph graph{*m_device, {.frames_in_flight = 2}};
+    EXPECT_EQ(graph.completed_frame(), 0U);
+    graph.wait_for_frame(3);
+    std::uint64_t last = 0;
+    for (std::uint32_t index = 0; index < FRAMES; ++index)
+    {
+        last = m_timeline->begin_frame();
+        graph.begin_frame(last);
+        declare_frame(graph, *m_readbacks[index]);
+        graph.execute({.frame_signal = m_timeline->frame_signal()});
+        EXPECT_LE(graph.completed_frame(), last);
+        if (index >= 2)
+        {
+            graph.wait_for_frame(last - 1);
+            EXPECT_GE(graph.completed_frame(), last - 1) << "frame " << last - 1 << " was waited for";
+        }
+    }
+    graph.wait_for_frame(last + 10);
+    EXPECT_EQ(graph.completed_frame(), last) << "a wait past the frames executed waits for the last";
+    graph.wait_idle();
+    EXPECT_EQ(graph.completed_frame(), last);
+}
+
 TEST_P(RenderGraphGpuTest, FramesAlternatingBetweenTopologiesKeepEachPlanAndItsTransients)
 {
     // Three topologies in an irregular order, twice: each compiled once; each frame in flight makes each plan's transients, again

@@ -54,6 +54,7 @@ layout(push_constant) uniform Push
     uint shadow_map;          // sampled array: a depth layer per cascade (cascades); sampled: the physical pool (virtual)
     uint shadow_sampler;      // a comparison sampler (GREATER_OR_EQUAL: 1 where the point is at least as near the light)
     uint virtual_pages;       // the virtual shadow map's page table (virtual)
+    uint candidates;          // the selection's clusters of virtualized geometry (valid when some were drawn)
 } push;
 
 #define CLUSTER_COUNT (RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES)
@@ -71,10 +72,15 @@ vec3 view_vector3(uint word)
 // The shading model of pixel `pixel`: background where the visibility buffer holds nothing, else its material's.
 uint pixel_model(uvec2 pixel)
 {
-    const uint instance = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).x;
+    uint instance = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).x;
     if (instance == 0u)
     {
         return SHADING_MODEL_BACKGROUND;
+    }
+    if ((instance & RENDERER_VISIBILITY_GEOMETRY_BIT) != 0u)
+    {
+        instance = load_word(push.candidates, RENDERER_CANDIDATE_HEADER_WORDS + ((instance & ~RENDERER_VISIBILITY_GEOMETRY_BIT) - 1u) * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS +
+                                                  GFX_RENDERER_GEOMETRY_CLUSTER_INSTANCE_WORD) + 1u;
     }
     const uint material = load_word(push.instances, (instance - 1u) * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MATERIAL_WORD);
     return material_shading_model(push.materials, material);

@@ -124,7 +124,7 @@ constexpr std::size_t CLUSTER_REFINED = offset_of(GEOMETRY_CLUSTER_RECORD, "refi
 constexpr std::size_t CLUSTER_GROUP = offset_of(GEOMETRY_CLUSTER_RECORD, "group");
 constexpr std::size_t CLUSTER_TRIANGLE_COUNT = offset_of(GEOMETRY_CLUSTER_RECORD, "triangles");
 constexpr std::size_t CLUSTER_VERTEX_COUNT = offset_of(GEOMETRY_CLUSTER_RECORD, "vertices");
-constexpr std::size_t CLUSTER_RESERVED = 28;
+constexpr std::size_t CLUSTER_CONE = offset_of(GEOMETRY_CLUSTER_RECORD, "cone");
 static_assert(packed_as(GEOMETRY_CLUSTER_RECORD, "triangles", 0, 16) && packed_as(GEOMETRY_CLUSTER_RECORD, "vertices", 16, 16));
 
 // Page record fields (the offset is a 64-bit value in two words).
@@ -524,6 +524,7 @@ write_geometry_head(const GeometryHeadDescription& description) -> std::expected
         store_little_endian(out, at + CLUSTER_GROUP, cluster.group);
         store_little_endian(out, at + CLUSTER_TRIANGLE_COUNT, static_cast<std::uint16_t>(cluster.triangles));
         store_little_endian(out, at + CLUSTER_VERTEX_COUNT, static_cast<std::uint16_t>(cluster.vertices));
+        store_little_endian(out, at + CLUSTER_CONE, cluster.cone);
     }
 
     // Pages and their dependencies.
@@ -788,7 +789,7 @@ GeometryView::parse(std::span<const std::byte> head) noexcept -> std::expected<G
             const GeometryCluster cluster = view.cluster(cluster_index);
             if (!finite_sphere(cluster.sphere) || cluster.group != index || (cluster.refined != GEOMETRY_NO_GROUP && cluster.refined >= view.m_group_count)
                 || cluster.triangles == 0 || cluster.triangles > view.m_cluster_triangles || cluster.vertices < 3
-                || cluster.vertices > MAXIMUM_GEOMETRY_CLUSTER_TRIANGLES || load<std::uint32_t>(head, view.m_offsets[3] + std::size_t{cluster_index} * GEOMETRY_CLUSTER_BYTES + CLUSTER_RESERVED) != 0)
+                || cluster.vertices > MAXIMUM_GEOMETRY_CLUSTER_TRIANGLES || (version < 2 && cluster.cone != 0))
             {
                 return corrupt("a virtualized geometry's cluster record is out of range");
             }
@@ -923,7 +924,8 @@ GeometryView::cluster(std::uint32_t index) const noexcept -> GeometryCluster
                            .refined = load<std::uint32_t>(m_head, at + CLUSTER_REFINED),
                            .group = load<std::uint32_t>(m_head, at + CLUSTER_GROUP),
                            .triangles = load<std::uint16_t>(m_head, at + CLUSTER_TRIANGLE_COUNT),
-                           .vertices = load<std::uint16_t>(m_head, at + CLUSTER_VERTEX_COUNT)};
+                           .vertices = load<std::uint16_t>(m_head, at + CLUSTER_VERTEX_COUNT),
+                           .cone = load<std::uint32_t>(m_head, at + CLUSTER_CONE)};
 }
 
 auto
@@ -1637,6 +1639,51 @@ validate_geometry(const GeometryView& view,
                 if (distance(position, cluster.sphere.center) > static_cast<double>(cluster.sphere.radius) + tolerance)
                 {
                     if (!report(std::format("cluster {}: vertex {} lies outside its sphere", record.first_cluster + index, vertex)))
+                    {
+                        return problems;
+                    }
+                    break;
+                }
+            }
+
+            // Its backface cone holds every triangle's normal: seen along any direction the cone culls, each triangle faces away
+            // (the axis as decoded, of length L: the culled directions are within asin(cutoff / L) of the axis's complement).
+            if (cluster.cone == 0)
+            {
+                continue;
+            }
+            const auto snorm8 = [](std::uint32_t bits) { return static_cast<double>(static_cast<std::int8_t>(static_cast<std::uint8_t>(bits))) / 127.0; };
+            const std::array<double, 3> axis{snorm8(cluster.cone), snorm8(cluster.cone >> 8U), snorm8(cluster.cone >> 16U)};
+            const double cutoff = snorm8(cluster.cone >> 24U);
+            const double axis_length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+            if (!(axis_length > 0.0) || cutoff >= axis_length)
+            {
+                continue;
+            }
+            const double widest = std::asin(std::max(cutoff, 0.0) / axis_length);
+            const auto first_triangle = load<std::uint32_t>(*decoded, layout.clusters + std::size_t{index} * 16U + 8U);
+            for (std::uint32_t triangle = 0; triangle < cluster.triangles; ++triangle)
+            {
+                const auto word = load<std::uint32_t>(*decoded, layout.triangles + std::size_t{first_triangle + triangle} * 4U);
+                std::array<std::array<double, 3>, 3> corners{};
+                for (std::uint32_t corner = 0; corner < 3; ++corner)
+                {
+                    const std::uint32_t local = (word >> (8U * corner)) & 0xFFU;
+                    const std::array<float, 3> position = load_vector(*decoded, layout.vertices + std::size_t{first_vertex + local} * stride);
+                    corners[corner] = {position[0], position[1], position[2]};
+                }
+                const std::array<double, 3> u{corners[1][0] - corners[0][0], corners[1][1] - corners[0][1], corners[1][2] - corners[0][2]};
+                const std::array<double, 3> v{corners[2][0] - corners[0][0], corners[2][1] - corners[0][1], corners[2][2] - corners[0][2]};
+                const std::array<double, 3> normal{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+                const double length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+                if (!(length > 0.0))
+                {
+                    continue;
+                }
+                const double cosine = (normal[0] * axis[0] + normal[1] * axis[1] + normal[2] * axis[2]) / (length * axis_length);
+                if (std::acos(std::clamp(cosine, -1.0, 1.0)) > widest + 1e-3)
+                {
+                    if (!report(std::format("cluster {}: triangle {} faces outside its backface cone", record.first_cluster + index, triangle)))
                     {
                         return problems;
                     }

@@ -36,6 +36,7 @@ layout(push_constant) uniform Push
     uint tiles;          // indirect dispatches, then tile lists
     uint counters;
     uint tile_count;     // tiles of the view (each list's capacity)
+    uint candidates;     // the selection's clusters of virtualized geometry (valid when some were drawn)
 } push;
 
 shared uint g_models;
@@ -103,22 +104,74 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
         }
         return SHADING_MODEL_BACKGROUND;
     }
-    const uint instance_slot = visibility.x - 1u;
+    // A mesh's triangle (the instance plus one), or a cluster's of virtualized geometry (its candidate plus one, marked).
+    const bool geometry = (visibility.x & RENDERER_VISIBILITY_GEOMETRY_BIT) != 0u;
     const uint triangle = visibility.y;
+    GfxRendererGeometryCluster cluster;
+    uint instance_slot = visibility.x - 1u;
+    if (geometry)
+    {
+        cluster = load_geometry_cluster(push.candidates, (visibility.x & ~RENDERER_VISIBILITY_GEOMETRY_BIT) - 1u);
+        instance_slot = cluster.instance;
+    }
     const GfxRendererInstance instance = load_instance(push.instances, instance_slot);
     const Model model = instance_model(instance);
-    const GfxRendererMesh mesh = load_mesh(push.meshes, instance.mesh);
     const GfxRendererMaterial material = load_material(push.materials, instance.material);
 
-    // The triangle's corners, projected as the visibility pass projected them.
+    // The triangle's corners (the mesh's space, then projected as the visibility pass projected them) and attributes; a cluster's
+    // tangent is its triangle's own, from its positions and texture coordinates (the bitangent's sign as the scene's tangents).
     const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
-    uint corner_vertices[3];
+    vec3 locals[3];
+    vec3 normals[3];
+    vec2 uvs[3];
+    vec4 tangents[3];
+    if (geometry)
+    {
+        const uvec3 corners = geometry_triangle(cluster, triangle);
+        for (uint corner = 0u; corner < 3u; ++corner)
+        {
+            locals[corner] = geometry_position(cluster, corners[corner]);
+            normals[corner] = geometry_normal(cluster, corners[corner]);
+            uvs[corner] = geometry_uv(cluster, corners[corner]);
+        }
+        const vec3 e1 = locals[1] - locals[0];
+        const vec3 e2 = locals[2] - locals[0];
+        const vec2 d1 = uvs[1] - uvs[0];
+        const vec2 d2 = uvs[2] - uvs[0];
+        const float area = d1.x * d2.y - d2.x * d1.y;
+        const vec3 face = cross(e1, e2);
+        vec3 tangent = abs(area) > 1e-20 ? (e1 * d2.y - e2 * d1.y) / area : vec3(0.0);
+        const vec3 increasing_v = abs(area) > 1e-20 ? (e2 * d1.x - e1 * d2.x) / area : vec3(0.0);
+        const vec3 face_normal = length(face) > 0.0 ? normalize(face) : vec3(0.0, 0.0, 1.0);
+        tangent -= face_normal * dot(face_normal, tangent);
+        if (!(length(tangent) > 1e-12))
+        {
+            tangent = abs(face_normal.x) > 0.9 ? cross(face_normal, vec3(0.0, 1.0, 0.0)) : cross(face_normal, vec3(1.0, 0.0, 0.0));
+        }
+        tangent = normalize(tangent);
+        const float sign = dot(cross(face_normal, tangent), increasing_v) > 0.0 ? -1.0 : 1.0;
+        for (uint corner = 0u; corner < 3u; ++corner)
+        {
+            tangents[corner] = vec4(tangent, sign);
+        }
+    }
+    else
+    {
+        const GfxRendererMesh mesh = load_mesh(push.meshes, instance.mesh);
+        for (uint corner = 0u; corner < 3u; ++corner)
+        {
+            const uint vertex = load_word(push.indices, mesh.first_index + triangle * 3u + corner) + mesh.first_vertex;
+            locals[corner] = load_position(push.vertices, vertex);
+            normals[corner] = load_normal(push.vertices, vertex);
+            uvs[corner] = load_uv(push.vertices, vertex);
+            tangents[corner] = load_tangent(push.vertices, vertex);
+        }
+    }
     vec4 clip[3];
     vec3 world[3];
     for (uint corner = 0u; corner < 3u; ++corner)
     {
-        corner_vertices[corner] = load_word(push.indices, mesh.first_index + triangle * 3u + corner) + mesh.first_vertex;
-        world[corner] = apply_model(model, load_position(push.vertices, corner_vertices[corner]));
+        world[corner] = apply_model(model, locals[corner]);
         clip[corner] = view_projection[0] * world[corner].x + view_projection[1] * world[corner].y + view_projection[2] * world[corner].z + view_projection[3];
     }
     const vec2 point = (vec2(pixel) + 0.5) / vec2(width, height) * 2.0 - 1.0;
@@ -127,15 +180,6 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
 
     // Interpolated attributes and their changes one pixel across and down.
     const vec3 position = world[0] * lambda.x + world[1] * lambda.y + world[2] * lambda.z;
-    vec3 normals[3];
-    vec2 uvs[3];
-    vec4 tangents[3];
-    for (uint corner = 0u; corner < 3u; ++corner)
-    {
-        normals[corner] = load_normal(push.vertices, corner_vertices[corner]);
-        uvs[corner] = load_uv(push.vertices, corner_vertices[corner]);
-        tangents[corner] = load_tangent(push.vertices, corner_vertices[corner]);
-    }
     const vec3 local_normal = normals[0] * lambda.x + normals[1] * lambda.y + normals[2] * lambda.z;
     vec3 normal = normalize(apply_model_to_normal(model, local_normal));
     const vec3 normal_x = normalize(apply_model_to_normal(model, local_normal + normals[0] * weights.ddx.x + normals[1] * weights.ddx.y + normals[2] * weights.ddx.z));
@@ -208,7 +252,7 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
         }
         else if (debug_view == DEBUG_VIEW_TRIANGLES)
         {
-            color = hash_color(instance_slot * 7919u + triangle);
+            color = hash_color((geometry ? cluster.identity : instance_slot) * 7919u + triangle);
         }
         else if (debug_view == DEBUG_VIEW_BARYCENTRICS)
         {
@@ -217,7 +261,8 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
         else if (debug_view == DEBUG_VIEW_CULLING_PHASE)
         {
             const bool history = (view_uint(GFX_RENDERER_VIEW_FLAGS_WORD) & GPU_VIEW_HISTORY_VALID) != 0u;
-            const bool first_phase = history && (load_word(push.previous_bits, instance_slot >> 5u) & (1u << (instance_slot & 31u))) != 0u;
+            const bool first_phase = geometry ? cluster.phase == 1u
+                                              : history && (load_word(push.previous_bits, instance_slot >> 5u) & (1u << (instance_slot & 31u))) != 0u;
             color = first_phase ? vec3(0.15, 0.75, 0.2) : vec3(0.95, 0.5, 0.1);
             color *= 0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0);
         }
@@ -247,6 +292,19 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
         else if (debug_view == DEBUG_VIEW_OCCLUSION)
         {
             color = vec3(occlusion);
+        }
+        else if (debug_view == DEBUG_VIEW_GEOMETRY_CLUSTERS)
+        {
+            // A color per cluster, shaded; meshes darker, a color per instance.
+            color = geometry ? hash_color(cluster.identity) : hash_color(instance_slot) * 0.35;
+            color *= 0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0);
+        }
+        else if (debug_view == DEBUG_VIEW_GEOMETRY_LEVELS)
+        {
+            // Green (the finest level) through yellow to red (level 7 and coarser), shaded; meshes gray.
+            const float coarseness = geometry ? min(float(cluster.level) / 7.0, 1.0) : 0.0;
+            color = geometry ? vec3(min(2.0 * coarseness, 1.0), min(2.0 - 2.0 * coarseness, 1.0), 0.1) : vec3(0.35);
+            color *= 0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0);
         }
         store_color(pixel, color);
     }

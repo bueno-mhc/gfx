@@ -1236,3 +1236,81 @@ pixel when its taps share a page, fewer taps or half-resolution contact shadows 
 **Test counts.** 2538 tests (22 new in R7: renderer CPU 6 (R7a), renderer GPU 3 × 2 (R7a) and 4 × 2 (R7b), renderer allocation
 1 × 2 (R7b)). Full runs: Debug 2538/2538 (898 s); Release 2537/2538 — `Gpu/GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0`
 timed out under the full load, as in every run since R3, and passes alone (49 s).
+
+### R8 — virtualized geometry in the renderer (in progress, 2026-12-25)
+
+**Where the clusters come from (decision).** The renderer may not depend on the asset library (§1), whose format (GGEO heads, the
+GeometryPageProvider's page table and pool) the hierarchy traversal reads. Options: (a) the renderer's shaders include
+`gfx/assets/geometry.glsl` — breaks the decoupling; (b) **the renderer defines a `VirtualGeometrySource` interface whose passes,
+declared into the renderer's graph, write the renderer's own cluster candidate records; the bridge `gfx::renderer_assets` (started
+now, its geometry part; meshes, materials and textures follow in R13) implements it over a GeometryPageProvider** — the renderer
+culls, draws and shades clusters from its own records only; (c) the renderer keeps its own copy of every resident page — twice the
+memory and the uploads. Taken: (b).
+
+**Plan.** R8a: virtualized meshes, candidates, one selection per user view, the renderer's cluster culling (frustum, backface cone,
+two-phase occlusion), vertex pulling, the resolve from the pool with implicit tangents, debug views; GGEO version 2 with backface
+cones; the bridge's GPU traversal and feedback. R8b: clusters in cascades and virtual shadow maps. R8c: mesh shaders where offered,
+the software rasterizer for tiny triangles. R8d: ray-tracing proxies.
+
+#### R8a as built
+
+- **GGEO version 2** (assets): `GeometryCluster::cone` in the word version 1 reserved — meshoptimizer's `meshopt_computeClusterBounds`
+  cone, axis and cutoff as signed 8-bit values (`gfx_cluster_lod_cone()` in cluster_lod.cpp); 0 = no cone. `validate_geometry()`
+  checks every triangle of a coned cluster faces within its cone; `parse()` refuses cones in a version-1 head (version 1 is still
+  read). The sidecar settings text names the format version, so derived-data caches recook geometry. Test
+  `GeometryCookTest.ClustersCarryBackfaceConesHoldingEveryTriangle` (a negated cone is found; version 1 with cones refused).
+- **Renderer records**: `GpuMesh::flags` (bits 0–7 `GPU_MESH_VIRTUALIZED`, bits 8–31 the geometry's mesh) and
+  `virtualized_geometry` in the two words R4 reserved; `GpuGeometryCluster` (12 words: instance, vertex buffer, vertices and
+  triangles words, packed counts — triangles 9 bits, vertices 9, stride 4, has-normal, has-UV, level 8 —, cone, identity, phase,
+  sphere in the mesh's space), described once and generated into `gfx/renderer/records.glsl` like the others. Counters 32 words
+  (`RENDERER_LIST_COUNTERS` 24): `GEOMETRY_CANDIDATES`, `_FRUSTUM_CULLED`, `_BACKFACE_CULLED`, `_OCCLUSION_CULLED`, `_FIRST_PHASE`,
+  `_SECOND_PHASE`, `_TRIANGLES`. Debug views `GEOMETRY_CLUSTERS` (a color per cluster, meshes darker) and `GEOMETRY_LEVELS` (green
+  to red by level, meshes gray). `RendererSubsystem::GEOMETRY`.
+- **Scene**: `Scene::add_virtualized_mesh(VirtualizedMeshDescription{geometry, mesh, bounds})` — a mesh record without vertices;
+  instances reference it like any mesh (the instance culling draws nothing for it: no indices). `SceneStatistics::virtualized_meshes`.
+- **Views**: `ViewDescription::geometry_pixel_error` (default `DEFAULT_GEOMETRY_PIXEL_ERROR` 1); `RendererDescription::
+  maximum_geometry_candidates` (2^17) and `cluster_triangles` (128: the vertex count drawn per cluster instance);
+  `Renderer::set_virtual_geometry_source()`. Per user view with virtualized meshes: a clear pass (candidates, four draw lists × two
+  phases, the retry list), the source's selection (`VirtualGeometrySelection`: constants, instances, meshes, candidates, view word,
+  slots, capacity, lod_scale = cot(fovy/2) × height / 2 / pixel error — **orthographic views count as cot 1**, a deviation —, near
+  distance, frame), an arguments pass, cluster culling phase 1 (`renderer_geometry_cull.comp`: frustum by the sphere × the instance's
+  largest scale; backface cone tested in the mesh's space with the camera brought in by the model's inverse — exact for any affine
+  map of positive determinant —, not for double-sided materials; occlusion against **last frame's** hierarchical depth through last
+  frame's model and view-projection, hidden clusters into the retry list; no previous pyramid → every testable cluster retried), the
+  instances' phase 1, the visibility pass (instance draws, then per list a non-indexed instanced draw: an instance per cluster, a vertex
+  per corner of the largest cluster, corners past the cluster's triangles degenerate), the depth pyramid into a graph history
+  (`… depth pyramid`), phase 2 (instances, then retried clusters against this frame's pyramid), the second visibility pass. The
+  visibility buffer's first word is (candidate | `RENDERER_VISIBILITY_GEOMETRY_BIT`) + 1, the second gl_PrimitiveID (the triangle in
+  the cluster). The resolve reads the cluster's triangle from the pool (positions, octahedral normals, half-float UVs) with an
+  **implicit per-triangle tangent** (Lengyel, bitangent sign by the scene's generated-tangent convention); the shade pass maps
+  cluster pixels to their instance.
+- **Bridge `gfx::renderer_assets`** (source/renderer/assets, option `GFX_BUILD_RENDERER_ASSETS`, built when gfx::assets_graphics is;
+  gfx_require_decoupled; the renderer's import scan excludes it): `GeometryPageSource : VirtualGeometrySource` over a
+  GeometryPageProvider + GraphicsGpuSink. add/remove_geometry, `mesh_description(geometry, mesh)`, `update(RenderGraph&)` (waits for
+  the frame that last read the page-table copy this update rewrites — `RenderGraph::wait_for_frame()`, new —, hands the provider
+  the feedback of frames `RenderGraph::completed_frame()` (new) says finished, updates the provider), `declare_selection()`:
+  `geometry_selection.comp` (includes the asset manager's and the renderer's GLSL) — clear, roots of every live virtualized
+  instance, a pass per hierarchy level over three rotating node lists (read, written, cleared), then the groups: pages wanted
+  reported once a frame through the page table's marks, the clusters of the cut (`gfx/assets/geometry.glsl`'s decisions, the CPU's
+  operation for operation) written as candidates. Feedback buffers per frame (+1), copied after each view's selection into a host
+  buffer, read when finished. Pass names formatted into stack buffers (the graph copies them): no allocation.
+- **Fixed while testing**: second-phase cluster draws started at the first phase's entries (their first instance is now the list's
+  start plus the first phase's count, set by the second phase's pass); the bridge's passes declared read-modify-write accesses with
+  `write()`, which this graph treats as discarding — the clear pass was culled and nothing was selected (now `read_write()`); **found
+  by a mutation the tests first missed**: a hierarchy level whose node list is empty dispatched no workgroup, so its first invocation
+  never cleared the stale list and two levels later the stale nodes were walked again (43 of 93 clusters drawn twice once the
+  hierarchy had six levels) — a cleared list now dispatches one workgroup; the cut test uses a torus whose hierarchy has at least five
+  levels, the culling test raises the camera every other pair of frames so that both phases draw into one list.
+- **Mutations** (scratchpad r8_mutate.py, 12): clusters of pages not resident drawn; pages not reported; stale node lists not
+  cleared; empty levels dispatching nothing; the camera not brought into the geometry's space; levels not recorded; the frustum
+  sphere shrunk; backface cones reversed; double-sided materials cone-culled; second-phase draws starting at the first phase's
+  entries; retried clusters dropped; triangles past a cluster's count drawn — all caught.
+- **Tests**: `gfx_renderer_geometry_gpu_tests` (both GPUs, synchronization validation): `TheSelectionIsTheCpusCutForEachFramesResidency`
+  (three instances, a pool of half the pages, the camera swinging: every frame the candidates are exactly the CPU's
+  `select_geometry_clusters()` for the frame's page-table copy, instance by instance, and the counter agrees),
+  `ACameraInsideAClosedSurfaceSeesNoHoleWhilePagesStream` (inside a double-sided torus's tube, a pool of a third of the pages: no
+  background pixel in any frame), `CulledClustersShowWhatUnculledClustersShowAndTheCountersCountTheDropped` (same frames, culling on
+  and off: same cluster colors and depths; frustum, backface and occlusion counters non-zero; every candidate drawn or dropped once),
+  `StreamedGeometryMatchesItsReferencePictures` (references `virtual_geometry_shaded`, `virtual_geometry_levels`);
+  `gfx_renderer_geometry_allocation_tests` (60 steady frames, pages streaming: 0 allocations); `RenderGraphGpuTest.
+  TheCompletedFrameFollowsTheGpuAndWaitsReachIt`; references for the two new debug views.

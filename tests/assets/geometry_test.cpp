@@ -621,6 +621,63 @@ TEST(GeometryCookTest, SpheresAndErrorsAreMonotonicAndViolationsAreFound)
     EXPECT_TRUE(std::ranges::any_of(problems, [](const std::string& problem) { return problem.contains("is not covered"); })) << problems.size();
 }
 
+TEST(GeometryCookTest, ClustersCarryBackfaceConesHoldingEveryTriangle)
+{
+    const TestMesh mesh = torus(96, 48);
+    const std::array sources{mesh.source()};
+    const Cooked cooked = cook(sources, SMALL);
+    ASSERT_TRUE(cooked.view.valid());
+    const GeometryView& view = cooked.view;
+
+    // A smooth surface: most clusters have a cone narrow enough to cull (a cutoff below 127), and every cone holds its triangles'
+    // normals (the validator checks each triangle).
+    std::uint32_t culling = 0;
+    for (std::uint32_t index = 0; index < view.cluster_count(); ++index)
+    {
+        const std::uint32_t cone = view.cluster(index).cone;
+        culling += cone != 0 && (cone >> 24U) != 127U ? 1U : 0U;
+    }
+    EXPECT_GT(culling, view.cluster_count() * 3 / 4) << view.cluster_count();
+    MemoryGeometryPageReader valid_reader{cooked.geometry.pages};
+    const std::vector<std::string> valid = validate_geometry(view, valid_reader);
+    EXPECT_TRUE(valid.empty()) << (valid.empty() ? std::string{} : valid.front());
+
+    // A cone turned away from its triangles (its axis negated, its cutoff kept), in the head and its footer: the validator names it.
+    std::uint32_t victim = 0;
+    while (victim < view.cluster_count() && ((view.cluster(victim).cone >> 24U) == 127U || view.cluster(victim).cone == 0))
+    {
+        ++victim;
+    }
+    ASSERT_LT(victim, view.cluster_count());
+    const std::uint32_t cone = view.cluster(victim).cone;
+    std::uint32_t turned = cone & 0xFF000000U;
+    for (std::uint32_t axis = 0; axis < 3; ++axis)
+    {
+        const auto value = static_cast<std::int8_t>(static_cast<std::uint8_t>(cone >> (8U * axis)));
+        turned |= std::uint32_t{static_cast<std::uint8_t>(static_cast<std::int8_t>(-std::max<int>(value, -127)))} << (8U * axis);
+    }
+    std::vector<std::byte> head = cooked.geometry.head;
+    std::vector<std::byte> data = cooked.geometry.pages;
+    const std::size_t at = view.section(GeometrySection::CLUSTERS).first + std::size_t{victim} * GEOMETRY_CLUSTER_BYTES + 28;
+    store_little_endian(std::span{head}, at, turned);
+    store_little_endian(std::span{data}, static_cast<std::size_t>(view.footer_offset()) + at, turned);
+    const std::expected<GeometryView, AssetError> parsed = GeometryView::parse(head);
+    ASSERT_TRUE(parsed);
+    MemoryGeometryPageReader reader{data};
+    const std::vector<std::string> problems = validate_geometry(*parsed, reader);
+    EXPECT_TRUE(std::ranges::any_of(problems, [](const std::string& problem) { return problem.contains("backface cone"); })) << problems.size();
+
+    // A version 1 head (which had no cones) with a cone where it reserved the word is refused.
+    std::vector<std::byte> version_1 = cooked.geometry.head;
+    store_little_endian(std::span{version_1}, 4, std::uint16_t{1});
+    EXPECT_FALSE(GeometryView::parse(version_1));
+    for (std::uint32_t index = 0; index < view.cluster_count(); ++index)
+    {
+        store_little_endian(std::span{version_1}, view.section(GeometrySection::CLUSTERS).first + std::size_t{index} * GEOMETRY_CLUSTER_BYTES + 28, std::uint32_t{0});
+    }
+    EXPECT_TRUE(GeometryView::parse(version_1)) << "version 1 without cones is still read";
+}
+
 // ================================================================================================= Determinism
 
 TEST(GeometryCookTest, TheSameBytesOnOneThreadAndEight)

@@ -1014,8 +1014,8 @@ inline constexpr std::array<char, 4> GEOMETRY_MAGIC{'G', 'G', 'E', 'O'};
 /// @brief Magic of the trailer ending a virtualized geometry's page data ("GGEF": its footer, a copy of the head, before it).
 inline constexpr std::array<char, 4> GEOMETRY_FOOTER_MAGIC{'G', 'G', 'E', 'F'};
 
-/// @brief Version of the virtualized-geometry format.
-inline constexpr std::uint16_t GEOMETRY_FORMAT_VERSION = 1;
+/// @brief Version of the virtualized-geometry format (2: each cluster's backface cone in the word version 1 reserved).
+inline constexpr std::uint16_t GEOMETRY_FORMAT_VERSION = 2;
 
 /// @brief Bytes of a virtualized geometry's header.
 inline constexpr std::uint32_t GEOMETRY_HEADER_BYTES = 128;

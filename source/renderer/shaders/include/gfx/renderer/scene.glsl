@@ -215,6 +215,48 @@ vec2 load_uv(uint vertices, uint vertex)
     return unpackHalf2x16(load_word(vertices, vertex * GFX_RENDERER_VERTEX_WORDS + GFX_RENDERER_VERTEX_UV_WORD));
 }
 
+// ------------------------------------------------------------------------------------------------------------ virtualized geometry
+
+// Cluster `cluster` of a candidate list (VirtualGeometrySelection's layout).
+GfxRendererGeometryCluster load_geometry_cluster(uint candidates, uint cluster)
+{
+    return gfx_load_renderer_geometry_cluster(candidates, RENDERER_CANDIDATE_HEADER_WORDS + cluster * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS);
+}
+
+// Vertex `vertex` of a cluster: its position (three floats in the mesh's space).
+vec3 geometry_position(GfxRendererGeometryCluster cluster, uint vertex)
+{
+    const uint word = cluster.vertices_word + vertex * cluster.stride;
+    return uintBitsToFloat(uvec3(load_word(cluster.vertex_buffer, word), load_word(cluster.vertex_buffer, word + 1u), load_word(cluster.vertex_buffer, word + 2u)));
+}
+
+// Vertex `vertex` of a cluster: its unit normal ((0, 0, 1) when the cluster's vertices have none).
+vec3 geometry_normal(GfxRendererGeometryCluster cluster, uint vertex)
+{
+    if (cluster.has_normal == 0u)
+    {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    return decode_octahedral(load_word(cluster.vertex_buffer, cluster.vertices_word + vertex * cluster.stride + 3u));
+}
+
+// Vertex `vertex` of a cluster: its texture coordinates ((0, 0) when the cluster's vertices have none).
+vec2 geometry_uv(GfxRendererGeometryCluster cluster, uint vertex)
+{
+    if (cluster.has_uv == 0u)
+    {
+        return vec2(0.0);
+    }
+    return unpackHalf2x16(load_word(cluster.vertex_buffer, cluster.vertices_word + vertex * cluster.stride + 3u + cluster.has_normal));
+}
+
+// Triangle `triangle` of a cluster: its three vertices (indices into the cluster's).
+uvec3 geometry_triangle(GfxRendererGeometryCluster cluster, uint triangle)
+{
+    const uint word = load_word(cluster.vertex_buffer, cluster.triangles_word + triangle);
+    return uvec3(word & 0xFFu, (word >> 8u) & 0xFFu, (word >> 16u) & 0xFFu);
+}
+
 // ------------------------------------------------------------------------------------------------------------ helpers
 
 // A 32-bit integer hash (lowbias32): the same bits on every GPU.

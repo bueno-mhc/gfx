@@ -1479,6 +1479,26 @@ RenderGraph::wait_idle()
     }
 }
 
+auto
+RenderGraph::completed_frame() const -> std::uint64_t
+{
+    if (m_state->execution == nullptr || m_state->execution->last_submitted_frame == 0)
+    {
+        return 0;
+    }
+    return std::min(m_state->execution->frame_timeline->value(), m_state->execution->last_submitted_frame);
+}
+
+void
+RenderGraph::wait_for_frame(std::uint64_t frame)
+{
+    if (m_state->execution == nullptr || m_state->execution->last_submitted_frame == 0 || frame == 0)
+    {
+        return;
+    }
+    (void)m_state->execution->frame_timeline->wait(std::min(frame, m_state->execution->last_submitted_frame));
+}
+
 // ------------------------------------------------------------------------------------------------- PassContext
 
 PassContext::PassContext(RenderGraphState& state,

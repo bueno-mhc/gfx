@@ -1,0 +1,249 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// GeometryPageSource's selection of the clusters of virtualized geometry a view draws (render-design.md R8): each live instance of
+// a virtualized mesh, its geometry's hierarchy traversed from the camera brought into the geometry's space (the instance's model
+// inverted; a uniform scale divides distances and errors alike, so the level-of-detail scale stays and the near distance is
+// divided by the largest scale), level after level, and the clusters of its cut (gfx/assets/geometry.glsl's decisions, the CPU's
+// select_geometry_clusters() operation for operation) written as the renderer's candidates. Pages whose groups are too coarse are
+// reported once a frame (the page table's marks) to the frame's feedback.
+//   mode 0, clear: the lists' counts and dispatches; with `feedback_reset`, the feedback's header (the frame's first view).
+//   mode 1, start: an invocation per instance slot: a live virtualized mesh's root node into node list 0.
+//   mode 2, nodes: an invocation per node of the source list (dispatched by its count): children holding something to draw go to
+//           the destination node list, or their groups to the group list; the stale list (read two levels before) is cleared.
+//   mode 3, groups: an invocation per group (dispatched by its count): its page reported when wanted; a resident group's clusters
+//           drawn by the cut become candidates.
+// A list's arguments are {count, workgroups, 1, 1}: a cleared list dispatches one workgroup and an append adds one after every 64th
+// entry, so a list's dispatch is ready when the pass filling it ends — and never empty: a level's first invocation clears the stale
+// list even when the level has no node (else two levels later the stale list's nodes were walked again, their clusters drawn
+// twice). Entries are (instance slot, node or group) pairs in the scratch buffer: three node lists, then
+// the group list, `list_capacity` entries each (appends past it are dropped and counted).
+#include "gfx/renderer/scene.glsl"
+#include "gfx/assets/geometry.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push
+{
+    uint constants;        // the renderer's frame constants
+    uint view_word;        // the view's first word in them
+    uint instances;        // the renderer's instance records
+    uint meshes;           // the renderer's mesh records
+    uint candidates;       // the renderer's candidates (count, then GpuGeometryCluster records)
+    uint scratch;          // the lists' entries
+    uint source_arguments; // mode 2: the read list's {count, workgroups, 1, 1}
+    uint destination_arguments; // mode 1 and 2: the written node list's
+    uint stale_arguments;  // mode 2: the list cleared
+    uint group_arguments;  // the group list's
+    uint table;            // the page table's copy of this frame
+    uint feedback;         // the frame's feedback buffer
+    uint marks;            // a word per page-table word: the frame each page was last reported in
+    uint frame;            // the frame (above 0)
+    uint mode;
+    uint instance_slots;
+    uint capacity;         // candidates the renderer's buffer holds
+    uint list_capacity;    // entries of each list
+    float lod_scale;
+    float near_distance;
+    uint source_list;      // mode 2: the read node list (0 to 2)
+    uint destination_list; // mode 1 and 2: the written node list
+    uint feedback_reset;   // mode 0: reset the feedback's header (the frame's first view)
+    uint arguments_0;      // mode 0: the three node lists' arguments
+    uint arguments_1;
+    uint arguments_2;
+    uint feedback_capacity; // mode 0: entries the feedback buffer holds
+} push;
+
+#define GROUP_LIST 3u
+
+uint list_word(uint list, uint index)
+{
+    return (list * push.list_capacity + index) * 2u;
+}
+
+// Appends (a, b) to list `list` whose arguments are `arguments`.
+void append(uint arguments, uint list, uint a, uint b)
+{
+    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(arguments)].words[0], 1u);
+    if (index >= push.list_capacity)
+    {
+        return;
+    }
+    if (index % 64u == 63u)
+    {
+        atomicAdd(gfx_renderer_words[nonuniformEXT(arguments)].words[1], 1u);
+    }
+    gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(list, index)] = a;
+    gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(list, index) + 1u] = b;
+}
+
+void clear_arguments(uint arguments)
+{
+    gfx_renderer_words[nonuniformEXT(arguments)].words[0] = 0u;
+    gfx_renderer_words[nonuniformEXT(arguments)].words[1] = 1u;
+    gfx_renderer_words[nonuniformEXT(arguments)].words[2] = 1u;
+    gfx_renderer_words[nonuniformEXT(arguments)].words[3] = 1u;
+}
+
+// The geometry instance `slot` draws (live false when it draws none: not live, not virtualized, or its geometry not in the table),
+// and its mesh.
+GfxGeometry instance_geometry(uint slot, out uint mesh)
+{
+    GfxGeometry geometry;
+    geometry.live = false;
+    mesh = 0u;
+    const GfxRendererInstance instance = load_instance(push.instances, slot);
+    if ((instance.flags & GPU_INSTANCE_LIVE) == 0u)
+    {
+        return geometry;
+    }
+    const GfxRendererMesh record = load_mesh(push.meshes, instance.mesh);
+    if ((record.flags & GPU_MESH_VIRTUALIZED) == 0u)
+    {
+        return geometry;
+    }
+    mesh = record.virtualized_mesh;
+    return gfx_geometry(push.table, record.virtualized_geometry);
+}
+
+// The view in the geometry's space of instance `slot`: the camera brought in by the model's inverse.
+GfxGeometryView instance_view(GfxGeometry geometry, uint slot)
+{
+    const GfxRendererInstance instance = load_instance(push.instances, slot);
+    const vec3 a = instance.model_0.xyz;
+    const vec3 b = instance.model_1.xyz;
+    const vec3 c = instance.model_2.xyz;
+    const mat3 linear = mat3(vec3(a.x, b.x, c.x), vec3(a.y, b.y, c.y), vec3(a.z, b.z, c.z));
+    const float determinant = dot(cross(a, b), c);
+    const mat3 inverse = transpose(mat3(cross(linear[1], linear[2]), cross(linear[2], linear[0]), cross(linear[0], linear[1]))) / determinant;
+    const vec3 camera = load_vector3(push.constants, push.view_word + GFX_RENDERER_VIEW_CAMERA_POSITION_WORD);
+    const vec3 local = inverse * (camera - vec3(instance.model_0.w, instance.model_1.w, instance.model_2.w));
+    return gfx_geometry_view(geometry, local, push.lod_scale, push.near_distance / instance.maximum_scale);
+}
+
+void main()
+{
+    const uint invocation = gl_GlobalInvocationID.x;
+    if (push.mode == 0u)
+    {
+        if (invocation == 0u)
+        {
+            clear_arguments(push.arguments_0);
+            clear_arguments(push.arguments_1);
+            clear_arguments(push.arguments_2);
+            clear_arguments(push.group_arguments);
+            if (push.feedback_reset != 0u)
+            {
+                gfx_geometry_feedback_buffers[nonuniformEXT(push.feedback)].appended = 0u;
+                gfx_geometry_feedback_buffers[nonuniformEXT(push.feedback)].capacity = push.feedback_capacity;
+            }
+        }
+        return;
+    }
+    if (push.mode == 1u)
+    {
+        if (invocation >= push.instance_slots)
+        {
+            return;
+        }
+        uint mesh;
+        const GfxGeometry geometry = instance_geometry(invocation, mesh);
+        if (geometry.live)
+        {
+            append(push.destination_arguments, push.destination_list, invocation, gfx_geometry_root_node(geometry, mesh));
+        }
+        return;
+    }
+    if (push.mode == 2u)
+    {
+        if (invocation == 0u)
+        {
+            clear_arguments(push.stale_arguments);
+        }
+        if (invocation >= min(gfx_renderer_words[nonuniformEXT(push.source_arguments)].words[0], push.list_capacity))
+        {
+            return;
+        }
+        const uint slot = gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(push.source_list, invocation)];
+        const uint node = gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(push.source_list, invocation) + 1u];
+        uint mesh;
+        const GfxGeometry geometry = instance_geometry(slot, mesh);
+        if (!geometry.live)
+        {
+            return;
+        }
+        const GfxGeometryView view = instance_view(geometry, slot);
+        for (uint child_slot = 0u; child_slot < geometry.width; ++child_slot)
+        {
+            const GfxGeometryChild child = gfx_geometry_child(geometry, node, child_slot);
+            if (gfx_geometry_child_coarse_enough(child, view))
+            {
+                continue;
+            }
+            if (child.kind == GFX_GEOMETRY_CHILD_NODE)
+            {
+                append(push.destination_arguments, push.destination_list, slot, child.index);
+                continue;
+            }
+            for (uint group = child.index; group < child.index + child.count; ++group)
+            {
+                append(push.group_arguments, GROUP_LIST, slot, group);
+            }
+        }
+        return;
+    }
+
+    // Groups: feedback, then the clusters of the cut.
+    if (invocation >= min(gfx_renderer_words[nonuniformEXT(push.group_arguments)].words[0], push.list_capacity))
+    {
+        return;
+    }
+    const uint slot = gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(GROUP_LIST, invocation)];
+    const uint group_index = gfx_renderer_words[nonuniformEXT(push.scratch)].words[list_word(GROUP_LIST, invocation) + 1u];
+    uint mesh;
+    const GfxGeometry geometry = instance_geometry(slot, mesh);
+    if (!geometry.live)
+    {
+        return;
+    }
+    const GfxGeometryView view = instance_view(geometry, slot);
+    const GfxGeometryGroup group = gfx_geometry_group(geometry, group_index);
+    if (!gfx_geometry_group_wanted(group, view))
+    {
+        return;
+    }
+    gfx_geometry_feedback(push.feedback, push.marks, push.frame, geometry, group.page);
+    if (!gfx_geometry_resident(geometry, group.page))
+    {
+        return;
+    }
+    for (uint cluster = group.first_cluster; cluster < group.first_cluster + group.cluster_count; ++cluster)
+    {
+        const GfxGeometryCluster record = gfx_geometry_cluster(geometry, cluster);
+        if (!gfx_geometry_cluster_drawn(geometry, record, view))
+        {
+            continue;
+        }
+        const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.candidates)].words[0], 1u);
+        if (index >= push.capacity)
+        {
+            continue;
+        }
+        const GfxGeometryClusterData data = gfx_geometry_cluster_data(geometry, cluster);
+        const uint has_normal = (geometry.attributes & GFX_GEOMETRY_ATTRIBUTE_NORMAL) != 0u ? 1u : 0u;
+        const uint has_uv = (geometry.attributes & GFX_GEOMETRY_ATTRIBUTE_UV0) != 0u ? 1u : 0u;
+        const uint word = RENDERER_CANDIDATE_HEADER_WORDS + index * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_INSTANCE_WORD] = slot;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_VERTEX_BUFFER_WORD] = geometry.pool;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_VERTICES_WORD_WORD] = data.vertices_word;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_TRIANGLES_WORD_WORD] = data.triangles_word;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_TRIANGLES_WORD] =
+            data.triangles | (data.vertices << 9u) | (data.stride_words << 18u) | (has_normal << 22u) | (has_uv << 23u) | (min(group.level, 255u) << 24u);
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_CONE_WORD] = record.cone;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_IDENTITY_WORD] = geometry.index * 0x9E3779B1u ^ cluster;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_PHASE_WORD] = 0u;
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_CENTER_WORD] = floatBitsToUint(record.center.x);
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_CENTER_WORD + 1u] = floatBitsToUint(record.center.y);
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_CENTER_WORD + 2u] = floatBitsToUint(record.center.z);
+        gfx_renderer_words[nonuniformEXT(push.candidates)].words[word + GFX_RENDERER_GEOMETRY_CLUSTER_RADIUS_WORD] = floatBitsToUint(record.radius);
+    }
+}

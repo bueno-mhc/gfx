@@ -14,6 +14,7 @@ add_dependencies(gfx_renderer_tests gfx_renderer_shader_records_glsl)
 add_test(NAME RendererDecoupling.SourcesImportOnlyCoreGraphicsRenderGraphAndCamera
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/renderer
                  "-DALLOWED=gfx.core;gfx.enums;gfx.errors;gfx.handles;gfx.interface;gfx.render_graph;gfx.camera;gfx.renderer"
+                 -DEXCLUDE=assets
                  -P ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 
 # On every GPU of the machine with the validation layers and synchronization validation: culling, the visibility buffer and the
@@ -39,4 +40,30 @@ if(GFX_BACKEND_VULKAN AND TARGET gfx_platform)
         target_compile_definitions(${_gfx_target} PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
         target_include_directories(${_gfx_target} PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
     endforeach()
+
+    # Virtualized geometry (render-design.md R8): toruses cooked by gfx::asset_import, streamed by a GeometryPageProvider and drawn
+    # through gfx::renderer_assets's GeometryPageSource, on every GPU with synchronization validation.
+    if(TARGET gfx_renderer_assets AND TARGET gfx_asset_import)
+        gfx_add_test(gfx_renderer_geometry_gpu_tests
+            SOURCES geometry_gpu_test.cpp ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cpp
+            MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}
+            MODULES ${PROJECT_SOURCE_DIR}/examples/render_graph/common/image.cppm ${PROJECT_SOURCE_DIR}/tests/assets/assets_test_support.cppm
+            LIBRARIES gfx::renderer_assets gfx::asset_import gfx::gfx gfx::platform
+            GPU_TESTS ^Gpu/)
+        target_compile_definitions(gfx_renderer_geometry_gpu_tests PRIVATE
+            GFX_RENDERER_TEST_REFERENCES="${CMAKE_CURRENT_SOURCE_DIR}/references"
+            GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+        target_include_directories(gfx_renderer_geometry_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+
+        # Steady frames streaming and drawing virtualized geometry allocate nothing (replaces the global operator new).
+        gfx_add_test(gfx_renderer_geometry_allocation_tests
+            SOURCES geometry_allocation_test.cpp
+            MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}
+            MODULES ${PROJECT_SOURCE_DIR}/tests/assets/assets_test_support.cppm
+            LIBRARIES gfx::renderer_assets gfx::asset_import gfx::gfx
+            GPU_TESTS ^Gpu/)
+        target_compile_definitions(gfx_renderer_geometry_allocation_tests PRIVATE
+            GFX_TEST_VULKAN_LAYER_DIRECTORY="${GFX_VULKAN_VALIDATION_LAYER_DIRECTORY}")
+        target_include_directories(gfx_renderer_geometry_allocation_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests/graphics/vulkan)
+    endif()
 endif()

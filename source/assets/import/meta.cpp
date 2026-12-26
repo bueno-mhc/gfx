@@ -1018,11 +1018,12 @@ settings_text(const AssetMeta& meta,
             text += std::format("collision={};", meta.scene_collision ? to_string(*meta.scene_collision) : std::string_view{"NONE"});
             if (meta.scene_geometry)
             {
-                // The GUID too: each virtualized geometry names its page data by a GUID derived from it.
+                // The GUID too: each virtualized geometry names its page data by a GUID derived from it; the format's version (a
+                // new version is cooked again).
                 const SceneGeometrySettings& geometry = *meta.scene_geometry;
-                text += std::format("geometry=minimum_triangles:{},cluster_triangles:{},position_bits:{},page_bytes:{},hierarchy_width:{},compression:{},"
+                text += std::format("geometry=format:{},minimum_triangles:{},cluster_triangles:{},position_bits:{},page_bytes:{},hierarchy_width:{},compression:{},"
                                     "compression_level:{},codec:{},normal_weight:{},uv_weight:{};guid={};",
-                                    geometry.minimum_triangles, geometry.cook.cluster_triangles, geometry.cook.position_bits, geometry.cook.page_bytes,
+                                    GEOMETRY_FORMAT_VERSION, geometry.minimum_triangles, geometry.cook.cluster_triangles, geometry.cook.position_bits, geometry.cook.page_bytes,
                                     geometry.cook.hierarchy_width, to_string(geometry.cook.compression), geometry.cook.compression_level,
                                     to_string(geometry.cook.codec), geometry.cook.normal_weight, geometry.cook.uv_weight, meta.guid);
             }

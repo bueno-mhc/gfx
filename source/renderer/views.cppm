@@ -21,6 +21,13 @@
 /// graph the application executes. It needs indirect draws with a count read from a buffer and a first instance
 /// (DeviceFeature::DRAW_INDIRECT_COUNT, MULTI_DRAW_INDIRECT, DRAW_INDIRECT_FIRST_INSTANCE) and the primitive id in fragment
 /// shaders (DeviceFeature::GEOMETRY_SHADER); a device without them is refused with a BackendCapabilityError.
+///
+/// Virtualized geometry (render-design.md R8): meshes added by Scene::add_virtualized_mesh() are drawn as clusters a
+/// VirtualGeometrySource selects for each view (gfx::renderer_assets selects them from a GeometryPageProvider's streamed pages: the
+/// renderer does not depend on the asset library). The renderer culls each candidate cluster (frustum, backface cone, and two
+/// phases of occlusion: last frame's hierarchical depth seen through last frame's matrices, then this frame's for those it hid),
+/// draws the visible ones by vertex pulling (an instance per cluster) into the same visibility buffer, and resolves them as it
+/// resolves meshes, with tangents made per triangle from its texture coordinates.
 export module gfx.renderer:views;
 
 import std;
@@ -49,7 +56,44 @@ struct ViewDescription
     Vector3 ambient{.x = 0.2F, .y = 0.22F, .z = 0.25F};    ///< Uniform ambient radiance lighting every surface (linear; R6's sky replaces it).
     Vector3 background{.x = 0.18F, .y = 0.22F, .z = 0.3F}; ///< Radiance where nothing is drawn (linear).
     float exposure = 1.0F;                     ///< Exposure before tonemapping (SHADED): exposure_from_ev100() for physical light units.
+    float geometry_pixel_error = DEFAULT_GEOMETRY_PIXEL_ERROR; ///< Virtualized geometry: the error (pixels) its levels of detail may show.
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
+};
+
+/// @brief What a VirtualGeometrySource's selection for one view reads and writes, on the frame's graph.
+struct VirtualGeometrySelection
+{
+    render_graph::GraphBuffer constants{};  ///< The frame's constants (the view's GpuView at view_word: camera, frustum, matrices).
+    render_graph::GraphBuffer instances{};  ///< The instances' records (GpuInstance; RENDERER_INSTANCE_WORDS each).
+    render_graph::GraphBuffer meshes{};     ///< The meshes' records (GpuMesh; virtualized ones carry their geometry and mesh).
+    render_graph::GraphBuffer candidates{}; ///< Where the selected clusters go: word 0 counts them (cleared to 0 by the renderer; count
+                                            ///< every cluster, also past the capacity), GpuGeometryCluster records from word
+                                            ///< RENDERER_CANDIDATE_HEADER_WORDS. The selection's passes read-write it.
+    std::uint32_t view_word = 0;            ///< The view's first word in constants.
+    std::uint32_t instance_slots = 0;       ///< Instance slots in use (the instances to look at).
+    std::uint32_t capacity = 0;             ///< Clusters the candidates hold.
+    std::uint32_t view_height = 0;          ///< The view's height in pixels.
+    float lod_scale = 0.0F;                 ///< An error e at distance d is small enough when e × lod_scale ≤ d (from the view's
+                                            ///< projection, height and geometry_pixel_error).
+    float near_distance = 0.0F;             ///< Distances below it count as it (the view's near plane).
+    std::uint64_t frame = 0;                ///< The graph's frame.
+    std::string_view name{};                ///< The view's name (prefix of the selection's pass names).
+};
+
+/// @brief Selects, each frame and for each view, the clusters of virtualized geometry the renderer culls and draws: every cluster of
+///        each live instance of a virtualized mesh fine enough for the view at its level of detail (the cut), whether in the view's
+///        frustum or not (shadows and captures draw them too). gfx::renderer_assets's GeometryPageSource selects them from a
+///        GeometryPageProvider. The source's buffers holding the clusters' vertices are read by the renderer's passes through their
+///        bindless indices: their uploads must be finished (or waited for by the frame's execution) when the frame runs.
+class VirtualGeometrySource
+{
+public:
+    virtual ~VirtualGeometrySource() = default;
+
+    /// @brief Declares on @p graph the passes writing @p selection's candidates (between the renderer's clearing of them and its
+    ///        culling); returns the candidates as its last pass left them (the version the renderer's culling reads).
+    virtual auto declare_selection(render_graph::RenderGraph& graph,
+                                   const VirtualGeometrySelection& selection) -> render_graph::GraphBuffer = 0;
 };
 
 /// @brief What a view's passes produced this frame, on the frame's graph.
@@ -71,6 +115,10 @@ struct ViewOutputs
     render_graph::GraphBuffer visibility_bits{};     ///< One bit per instance slot: visible at the end of the frame (occlusion culling only).
     render_graph::GraphTexture sky_view{};           ///< The sky-view table around its camera (physical skies; else invalid).
     render_graph::GraphTexture aerial_perspective{}; ///< The aerial perspective volume of its view (physical skies with it; else invalid).
+    render_graph::GraphBuffer geometry_candidates{}; ///< Virtualized geometry: the selection's clusters (VirtualGeometrySelection's
+                                                     ///< layout; invalid when nothing selected clusters).
+    render_graph::GraphBuffer geometry_lists{};      ///< Virtualized geometry: the indirect draws (RENDERER_GEOMETRY_LIST_HEADER_WORDS),
+                                                     ///< then the clusters each list drew (candidate indices; a list's capacity each).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).
@@ -87,6 +135,13 @@ struct ViewCounters
     std::uint32_t cluster_overflows = 0;  ///< Clusters that dropped lights.
     std::array<std::uint32_t, RENDERER_DRAW_LISTS> first_phase_lists{};  ///< The first phase's draws per list (solid, solid double-sided, masked, masked double-sided).
     std::array<std::uint32_t, RENDERER_DRAW_LISTS> second_phase_lists{}; ///< The second phase's.
+    std::uint32_t geometry_candidates = 0;       ///< Clusters of virtualized geometry the selection chose (also past the capacity).
+    std::uint32_t geometry_frustum_culled = 0;   ///< Of them, outside the view volume.
+    std::uint32_t geometry_backface_culled = 0;  ///< Of them, facing wholly away.
+    std::uint32_t geometry_occlusion_culled = 0; ///< Of them, hidden behind the hierarchical depth.
+    std::uint32_t geometry_first_phase = 0;      ///< Clusters the first phase drew.
+    std::uint32_t geometry_second_phase = 0;     ///< Clusters the second phase drew.
+    std::uint32_t geometry_triangles = 0;        ///< Triangles of the clusters drawn.
 };
 
 /// @brief The exposure that maps a scene metered at @p ev100 (exposure value at ISO 100) to the output (Lagarde: 1 / (1.2 × 2^EV)).
@@ -104,6 +159,9 @@ struct RendererDescription
     std::uint32_t frames_in_flight = DEFAULT_RENDERER_FRAMES_IN_FLIGHT; ///< The render graph's frames in flight (counters are kept per frame in flight).
     std::uint64_t record_upload_bytes = DEFAULT_RECORD_UPLOAD_BYTES; ///< Scene records a frame uploads at most.
     std::uint64_t geometry_upload_bytes = DEFAULT_GEOMETRY_UPLOAD_BYTES; ///< Mesh geometry a frame uploads at most.
+    std::uint32_t maximum_geometry_candidates = DEFAULT_MAXIMUM_GEOMETRY_CANDIDATES; ///< Clusters of virtualized geometry a view's selection holds.
+    std::uint32_t cluster_triangles = DEFAULT_CLUSTER_TRIANGLES;     ///< Triangles of a cluster of virtualized geometry at most (up to
+                                                                     ///< RENDERER_MAXIMUM_CLUSTER_TRIANGLES; the geometry's cooking).
     std::string_view debug_name = "renderer";                        ///< Prefix of its objects' names.
 };
 
@@ -178,6 +236,10 @@ public:
 
     /// @brief A view's description.
     [[nodiscard]] auto view(ViewHandle view) const -> const ViewDescription&;
+
+    /// @brief Sets what selects the clusters of virtualized meshes (nullptr: they are not drawn). The source must outlive the frames
+    ///        declared with it.
+    void set_virtual_geometry_source(VirtualGeometrySource* source) noexcept;
 
     /// @brief Declares the frame on @p graph (between its begin_frame and execute): the scene's uploads, then every view's passes.
     ///        The scene must not change between this call and the graph's execution.
