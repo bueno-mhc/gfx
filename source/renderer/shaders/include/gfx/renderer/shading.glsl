@@ -2,6 +2,8 @@
 // double precision there): GGX, height-correlated Smith visibility, Schlick's Fresnel, the DFG table (looked up bilinearly by
 // hand), multiple-scattering compensation, Lambert scaled by the specular albedo's complement, specular anti-aliasing, the lights
 // (punctual exactly; spheres, tubes, rectangles and disks approximated) with IES profiles, and the clusters lights are listed in.
+// The extended materials' lobes (render-design.md R12b: clearcoat, sheen, anisotropy, iridescence) are always declared; a shader
+// defining RENDERER_EXTENDED_SHADING before including this file shades with them (Lobes carries them, shade_lobes() adds them).
 // Include gfx/renderer/scene.glsl first.
 #ifndef GFX_RENDERER_SHADING_GLSL
 #define GFX_RENDERER_SHADING_GLSL
@@ -95,6 +97,134 @@ float antialiased_roughness(float perceptual_roughness, float variation)
     return sqrt(sqrt(clamp(alpha * alpha + kernel, 0.0, 1.0)));
 }
 
+// ------------------------------------------------------------------------------- extended materials (render-design.md R12b)
+// Clearcoat, sheen, anisotropy and iridescence (glTF's KHR_materials_* extensions), operation by operation as gfx.renderer:shading
+// computes them on the CPU. Always compiled; the shade pass uses them in its EXTENDED pipeline only (RENDERER_EXTENDED_SHADING).
+
+// Charlie's sheen distribution for the cosine n_dot_h and the sheen's α.
+float sheen_distribution(float n_dot_h, float alpha)
+{
+    const float inverse = 1.0 / alpha;
+    const float sine_squared = max(1.0 - n_dot_h * n_dot_h, 0.0);
+    return (2.0 + inverse) * pow(sine_squared, 0.5 * inverse) / (2.0 * RENDERER_PI);
+}
+
+// Neubelt and Pettineo's sheen visibility.
+float sheen_visibility(float n_dot_v, float n_dot_l)
+{
+    return 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v));
+}
+
+// The sheen lobe's directional albedo (white sheen color) on a midpoint grid of RENDERER_SHEEN_ALBEDO_STEPS² cells in (n·l, φ)
+// (gfx.renderer:shading's sheen_albedo()).
+float sheen_albedo_integrate(float n_dot_v, float perceptual_roughness)
+{
+    const float clamped = max(perceptual_roughness, RENDERER_MINIMUM_ROUGHNESS);
+    const float alpha = clamped * clamped;
+    const vec3 view = vec3(sqrt(max(1.0 - n_dot_v * n_dot_v, 0.0)), 0.0, n_dot_v);
+    float sum = 0.0;
+    for (uint row = 0u; row < RENDERER_SHEEN_ALBEDO_STEPS; ++row)
+    {
+        const float n_dot_l = (float(row) + 0.5) / float(RENDERER_SHEEN_ALBEDO_STEPS);
+        const float sine = sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+        float row_sum = 0.0;
+        for (uint column = 0u; column < RENDERER_SHEEN_ALBEDO_STEPS; ++column)
+        {
+            const float phi = 2.0 * RENDERER_PI * (float(column) + 0.5) / float(RENDERER_SHEEN_ALBEDO_STEPS);
+            const vec3 half_vector = normalize(view + vec3(sine * cos(phi), sine * sin(phi), n_dot_l));
+            row_sum += sheen_distribution(half_vector.z, alpha) * sheen_visibility(n_dot_v, n_dot_l) * n_dot_l;
+        }
+        sum += row_sum;
+    }
+    return min(sum * (2.0 * RENDERER_PI) / float(RENDERER_SHEEN_ALBEDO_STEPS * RENDERER_SHEEN_ALBEDO_STEPS), 1.0);
+}
+
+// The sheen albedo at a view cosine and a sheen roughness: the DFG table's blue channel, interpolated bilinearly.
+float sheen_albedo_lookup(uint table, float n_dot_v, float perceptual_roughness)
+{
+    const float last = float(RENDERER_DFG_SIZE - 1u);
+    const float x = clamp(n_dot_v, 0.0, 1.0) * last;
+    const float y = clamp(perceptual_roughness, 0.0, 1.0) * last;
+    const uint column = min(uint(x), RENDERER_DFG_SIZE - 2u);
+    const uint row = min(uint(y), RENDERER_DFG_SIZE - 2u);
+    const float s = x - float(column);
+    const float t = y - float(row);
+    const float a00 = texelFetch(gfx_sampled_images[nonuniformEXT(table)], ivec2(column, row), 0).z;
+    const float a10 = texelFetch(gfx_sampled_images[nonuniformEXT(table)], ivec2(column + 1u, row), 0).z;
+    const float a01 = texelFetch(gfx_sampled_images[nonuniformEXT(table)], ivec2(column, row + 1u), 0).z;
+    const float a11 = texelFetch(gfx_sampled_images[nonuniformEXT(table)], ivec2(column + 1u, row + 1u), 0).z;
+    return mix(mix(a00, a10, s), mix(a01, a11, s), t);
+}
+
+// The anisotropic GGX distribution (components of the half vector along the tangent, the bitangent and the normal).
+float anisotropic_distribution(float t_dot_h, float b_dot_h, float n_dot_h, float alpha_t, float alpha_b)
+{
+    const float a2 = alpha_t * alpha_b;
+    const vec3 f = vec3(alpha_b * t_dot_h, alpha_t * b_dot_h, a2 * n_dot_h);
+    const float w2 = a2 / dot(f, f);
+    return a2 * w2 * w2 / RENDERER_PI;
+}
+
+// The anisotropic height-correlated Smith visibility (the view's and the light's components along tangent, bitangent, normal).
+float anisotropic_visibility(vec3 view, vec3 light, float alpha_t, float alpha_b)
+{
+    const float toward_view = light.z * length(vec3(alpha_t * view.x, alpha_b * view.y, view.z));
+    const float toward_light = view.z * length(vec3(alpha_t * light.x, alpha_b * light.y, light.z));
+    return 0.5 / (toward_view + toward_light);
+}
+
+float clearcoat_fresnel(float cosine)
+{
+    return RENDERER_CLEARCOAT_F0 + (1.0 - RENDERER_CLEARCOAT_F0) * schlick_weight(cosine);
+}
+
+// The eye's three CIE XYZ curves' response to a path difference (nanometers) with a phase shift per curve, in linear BT.709.
+vec3 film_sensitivity(float path_difference, vec3 shift)
+{
+    const float phase = 2.0 * RENDERER_PI * path_difference * 1.0e-9;
+    const vec3 value = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    const vec3 position = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    const vec3 variance = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    vec3 xyz = value * sqrt(2.0 * RENDERER_PI * variance) * cos(position * phase + shift) * exp(-phase * phase * variance);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * RENDERER_PI * 4.5282e+09) * cos(2.2399e+06 * phase + shift.x) * exp(-4.5282e+09 * phase * phase);
+    xyz /= 1.0685e-7;
+    return vec3(3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z, -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
+                0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z);
+}
+
+// A thin film's reflectance (Belcour and Barla 2017; gfx.renderer:shading's thin_film_fresnel()).
+vec3 thin_film_fresnel(float film_ior, float thickness, float cosine, vec3 base_f0)
+{
+    const float ior = 1.0 + (film_ior - 1.0) * smoothstep(0.0, 0.03, thickness / 1000.0);
+    const float sine_squared = (1.0 / ior) * (1.0 / ior) * (1.0 - cosine * cosine);
+    const float cosine_squared = 1.0 - sine_squared;
+    if (cosine_squared < 0.0)
+    {
+        return vec3(1.0);
+    }
+    const float film_cosine = sqrt(cosine_squared);
+    const float r0 = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0));
+    const float r12 = r0 + (1.0 - r0) * schlick_weight(cosine);
+    const float t121 = 1.0 - r12;
+    const float phi21 = RENDERER_PI - (ior < 1.0 ? RENDERER_PI : 0.0);
+    const vec3 root = sqrt(clamp(base_f0, 0.0, 0.9999));
+    const vec3 base_ior = (1.0 + root) / (1.0 - root);
+    const vec3 r1 = ((base_ior - ior) / (base_ior + ior)) * ((base_ior - ior) / (base_ior + ior));
+    const vec3 r23 = r1 + (1.0 - r1) * schlick_weight(film_cosine);
+    const vec3 phi = vec3(phi21) + vec3(base_ior.x < ior ? RENDERER_PI : 0.0, base_ior.y < ior ? RENDERER_PI : 0.0, base_ior.z < ior ? RENDERER_PI : 0.0);
+    const vec3 r123 = clamp(r12 * r23, 0.0, 0.9999);
+    const vec3 rs = t121 * t121 * r23 / (1.0 - r123);
+    const float path_difference = 2.0 * ior * thickness * film_cosine;
+    vec3 reflectance = r12 + rs;
+    vec3 amplitude = rs - t121;
+    for (uint order = 1u; order <= 2u; ++order)
+    {
+        amplitude *= sqrt(r123);
+        reflectance += amplitude * 2.0 * film_sensitivity(float(order) * path_difference, float(order) * phi);
+    }
+    return max(reflectance, vec3(0.0));
+}
+
 // A surface's parameters (the material's values with its textures applied).
 struct Surface
 {
@@ -115,6 +245,26 @@ struct Lobes
     vec3 diffuse_color;
     float alpha;
     float n_dot_v;
+#ifdef RENDERER_EXTENDED_SHADING
+    float alpha_t;               // along the anisotropy's tangent (alpha when isotropic)
+    float alpha_b;               // along its bitangent (alpha)
+    vec3 tangent;
+    vec3 bitangent;
+    vec3 iridescent_fresnel;     // the film's reflectance at the view
+    float iridescence;
+    float clearcoat;
+    float clearcoat_alpha;
+    vec3 clearcoat_normal;
+    float clearcoat_n_dot_v;
+    float clearcoat_albedo;      // the coat's directional albedo at the view × its factor (F0 RENDERER_CLEARCOAT_F0)
+    float clearcoat_attenuation; // what the coat lets through: 1 − its albedo (OpenPBR's albedo scaling)
+    vec3 sheen_color;
+    float sheen_roughness;       // perceptual
+    float sheen_alpha;
+    float sheen_maximum;         // the sheen color's largest channel (0: no sheen)
+    float sheen_view_albedo;     // the sheen's albedo at the view
+    uint table;                  // the DFG table (its sheen channel, looked up at each light)
+#endif
 };
 
 Lobes surface_lobes(Surface surface, vec2 dfg, float n_dot_v)
@@ -130,6 +280,129 @@ Lobes surface_lobes(Surface surface, vec2 dfg, float n_dot_v)
     return lobes;
 }
 
+#ifdef RENDERER_EXTENDED_SHADING
+// An extended surface's parameters (the material's extension values with their textures applied; render-design.md R12b).
+struct ExtendedSurface
+{
+    float clearcoat;             // the coat's factor (0: none)
+    float clearcoat_roughness;   // perceptual
+    vec3 clearcoat_normal;
+    vec3 sheen_color;            // linear (0: no sheen)
+    float sheen_roughness;       // perceptual
+    float anisotropy;            // strength in [0, 1] (0: isotropic)
+    vec3 anisotropy_tangent;     // the lobe's stretch, perpendicular to the normal
+    float iridescence;           // the film's factor (0: none)
+    float iridescence_ior;
+    float iridescence_thickness; // nanometers
+};
+
+// The lobes of an extended surface: the base's (its specular albedo mixed toward the film's reflectance by the iridescence), the
+// anisotropic roughness and frame, the coat's and the sheen's (gfx.renderer:shading's functions; `table` the DFG table).
+Lobes extended_lobes(Surface surface, ExtendedSurface extended, vec2 dfg, float n_dot_v, vec3 normal, vec3 view, uint table)
+{
+    Lobes lobes;
+    lobes.f0 = surface.dielectric_f0 + (surface.base_color - surface.dielectric_f0) * surface.metallic;
+    lobes.f90 = vec3(surface.dielectric_f90 + (1.0 - surface.dielectric_f90) * surface.metallic);
+    lobes.compensation = 1.0 + lobes.f0 * (1.0 / (dfg.x + dfg.y) - 1.0);
+    lobes.iridescence = extended.iridescence;
+    lobes.iridescent_fresnel = extended.iridescence > 0.0 ? thin_film_fresnel(extended.iridescence_ior, extended.iridescence_thickness, n_dot_v, lobes.f0)
+                                                          : vec3(0.0);
+    lobes.specular_albedo = mix(lobes.f0 * dfg.x + lobes.f90 * dfg.y, lobes.iridescent_fresnel * (dfg.x + dfg.y), lobes.iridescence) * lobes.compensation;
+    lobes.diffuse_color = surface.base_color * (1.0 - surface.metallic) * max(1.0 - lobes.specular_albedo, vec3(0.0));
+    lobes.alpha = alpha_of(surface.roughness);
+    lobes.n_dot_v = n_dot_v;
+    lobes.alpha_t = lobes.alpha + (1.0 - lobes.alpha) * extended.anisotropy * extended.anisotropy;
+    lobes.alpha_b = lobes.alpha;
+    lobes.tangent = extended.anisotropy_tangent;
+    lobes.bitangent = cross(normal, extended.anisotropy_tangent);
+    lobes.clearcoat = extended.clearcoat;
+    lobes.clearcoat_alpha = alpha_of(extended.clearcoat_roughness);
+    lobes.clearcoat_normal = extended.clearcoat_normal;
+    lobes.clearcoat_n_dot_v = max(dot(extended.clearcoat_normal, view), RENDERER_MINIMUM_COSINE);
+    const vec2 coat_dfg = dfg_lookup(table, lobes.clearcoat_n_dot_v, extended.clearcoat_roughness);
+    lobes.clearcoat_albedo = extended.clearcoat * (RENDERER_CLEARCOAT_F0 * coat_dfg.x + coat_dfg.y);
+    lobes.clearcoat_attenuation = 1.0 - lobes.clearcoat_albedo;
+    lobes.sheen_color = extended.sheen_color;
+    lobes.sheen_roughness = extended.sheen_roughness;
+    const float sheen_clamped = max(extended.sheen_roughness, RENDERER_MINIMUM_ROUGHNESS);
+    lobes.sheen_alpha = sheen_clamped * sheen_clamped;
+    lobes.sheen_maximum = max(max(extended.sheen_color.r, extended.sheen_color.g), extended.sheen_color.b);
+    lobes.sheen_view_albedo = lobes.sheen_maximum > 0.0 ? sheen_albedo_lookup(table, n_dot_v, extended.sheen_roughness) : 0.0;
+    lobes.table = table;
+    return lobes;
+}
+
+// What the sheen leaves of the layers below it for a light at the cosine `n_dot_l`: 1 − max(sheen color) × max(E(n·v), E(n·l))
+// (KHR_materials_sheen's albedo scaling).
+float sheen_scaling(Lobes lobes, float n_dot_l)
+{
+    if (lobes.sheen_maximum <= 0.0)
+    {
+        return 1.0;
+    }
+    return 1.0 - lobes.sheen_maximum * max(lobes.sheen_view_albedo, sheen_albedo_lookup(lobes.table, n_dot_l, lobes.sheen_roughness));
+}
+
+// The radiance an extended surface reflects toward `view` (the arguments as for the standard surface's shade_lobes below): the
+// diffuse lobe and the sheen from the diffuse direction, the base's specular lobe (anisotropic, its Fresnel mixed toward the film's)
+// from the specular direction, both scaled by what the sheen leaves; all of it under the coat, whose lobe (its own normal and
+// roughness, widened as the base's) is added from the specular direction.
+vec3 shade_lobes(Lobes lobes, vec3 normal, vec3 view, vec3 diffuse_direction, vec3 diffuse_illuminance, vec3 specular_direction,
+                 vec3 specular_illuminance, float specular_alpha, float normalization)
+{
+    vec3 radiance = vec3(0.0);
+    const float diffuse_cosine = dot(normal, diffuse_direction);
+    if (diffuse_cosine > 0.0)
+    {
+        radiance = lobes.diffuse_color / RENDERER_PI * diffuse_cosine * diffuse_illuminance * sheen_scaling(lobes, diffuse_cosine);
+        if (lobes.sheen_maximum > 0.0)
+        {
+            const vec3 sheen_half = normalize(view + diffuse_direction);
+            radiance += lobes.sheen_color * (sheen_distribution(clamp(dot(normal, sheen_half), 0.0, 1.0), lobes.sheen_alpha) *
+                                             sheen_visibility(lobes.n_dot_v, diffuse_cosine) * diffuse_cosine) *
+                        diffuse_illuminance;
+        }
+    }
+    const float n_dot_l = dot(normal, specular_direction);
+    const vec3 half_vector = normalize(view + specular_direction);
+    const float v_dot_h = clamp(dot(view, half_vector), 0.0, 1.0);
+    const float widening = specular_alpha - lobes.alpha;
+    if (n_dot_l > 0.0)
+    {
+        const float n_dot_h = clamp(dot(normal, half_vector), 0.0, 1.0);
+        float lobe;
+        if (lobes.alpha_t != lobes.alpha_b)
+        {
+            const float alpha_t = min(lobes.alpha_t + widening, 1.0);
+            const float alpha_b = min(lobes.alpha_b + widening, 1.0);
+            const vec3 view_frame = vec3(dot(lobes.tangent, view), dot(lobes.bitangent, view), lobes.n_dot_v);
+            const vec3 light_frame = vec3(dot(lobes.tangent, specular_direction), dot(lobes.bitangent, specular_direction), n_dot_l);
+            lobe = anisotropic_distribution(dot(lobes.tangent, half_vector), dot(lobes.bitangent, half_vector), n_dot_h, alpha_t, alpha_b) *
+                   anisotropic_visibility(view_frame, light_frame, alpha_t, alpha_b) * (lobes.alpha_t * lobes.alpha_b / (alpha_t * alpha_b));
+        }
+        else
+        {
+            lobe = ggx_distribution(n_dot_h, specular_alpha) * smith_visibility(lobes.n_dot_v, n_dot_l, specular_alpha) * normalization;
+        }
+        const vec3 fresnel = mix(lobes.f0 + (lobes.f90 - lobes.f0) * schlick_weight(v_dot_h), lobes.iridescent_fresnel, lobes.iridescence);
+        radiance += lobe * fresnel * lobes.compensation * n_dot_l * specular_illuminance * sheen_scaling(lobes, n_dot_l);
+    }
+    radiance *= lobes.clearcoat_attenuation;
+    if (lobes.clearcoat > 0.0)
+    {
+        const float coat_n_dot_l = dot(lobes.clearcoat_normal, specular_direction);
+        if (coat_n_dot_l > 0.0)
+        {
+            const float coat_alpha = clamp(lobes.clearcoat_alpha + widening, 0.0, 1.0);
+            const float ratio = lobes.clearcoat_alpha / coat_alpha;
+            const float coat_n_dot_h = clamp(dot(lobes.clearcoat_normal, half_vector), 0.0, 1.0);
+            radiance += lobes.clearcoat * ggx_distribution(coat_n_dot_h, coat_alpha) * smith_visibility(lobes.clearcoat_n_dot_v, coat_n_dot_l, coat_alpha) *
+                        clearcoat_fresnel(v_dot_h) * coat_n_dot_l * ratio * ratio * specular_illuminance;
+        }
+    }
+    return radiance;
+}
+#else
 // The radiance reflected toward `view`: the diffuse lobe lit by `diffuse_illuminance` (perpendicular to `diffuse_direction`),
 // the specular lobe by `specular_illuminance` along `specular_direction` with roughness `specular_alpha` and an energy
 // normalization (area lights' representative points; both the same for punctual lights).
@@ -150,6 +423,7 @@ vec3 shade_lobes(Lobes lobes, vec3 normal, vec3 view, vec3 diffuse_direction, ve
     }
     return radiance;
 }
+#endif
 
 // A punctual light's distance falloff with its range: 1 / d² windowed by (1 − (d / range)⁴)².
 float distance_falloff(float distance_squared, float range)

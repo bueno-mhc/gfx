@@ -79,6 +79,8 @@ enum class DebugView : std::uint8_t
                         ///< covers it, or without a tracer).
     TRANSPARENCY_LAYERS, ///< The transparency layers covering each pixel (gray: none; blue, green, yellow, orange, red: one to five and more)
                          ///< over the shaded picture's gray (render-design.md R12a).
+    MATERIAL_EXTENSIONS, ///< The material extensions each pixel uses, shaded (render-design.md R12b): clearcoat red, sheen green, anisotropy
+                         ///< blue, iridescence yellow, mixed by their factors over gray (no extension).
 };
 
 /// @brief How the shadowed light's shadows are drawn (render-design.md A28).
@@ -191,6 +193,7 @@ enum class RendererCounter : std::uint8_t
     BACKGROUND_TILES,   ///< Classification tiles holding background pixels (ShadingModel order from here: BACKGROUND_TILES + model).
     UNLIT_TILES,        ///< Classification tiles holding unlit pixels.
     STANDARD_TILES,     ///< Classification tiles holding metallic-roughness pixels.
+    EXTENDED_TILES,     ///< Classification tiles holding pixels of extended materials (clearcoat, sheen, anisotropy, iridescence).
     CLUSTER_LIGHTS,     ///< Light references the clusters list (the directional lights' list included).
     CLUSTER_OVERFLOWS,  ///< Clusters that dropped lights past RENDERER_CLUSTER_LIGHTS.
     GEOMETRY_CANDIDATES,       ///< Clusters of virtualized geometry the selection chose (also those past the candidates' capacity).
@@ -210,6 +213,8 @@ enum class ShadingModel : std::uint8_t
     BACKGROUND, ///< No surface: the view's background (pixels no instance covers; not a material's model).
     UNLIT,      ///< The base color and emission as they are (KHR_materials_unlit).
     STANDARD,   ///< Metallic-roughness: GGX specular with multiple-scattering compensation and energy-preserving diffuse.
+    EXTENDED,   ///< STANDARD with glTF's clearcoat, sheen, anisotropy or iridescence (render-design.md R12b): the scene gives it to STANDARD
+                ///< materials that use one of them — not a material description's value.
 };
 
 /// @brief How a material's opacity is used (glTF's alpha modes).
@@ -235,6 +240,35 @@ enum class TextureSlot : std::uint8_t
     NORMAL,             ///< Tangent-space normal (linear, [0, 1] encoding), X and Y scaled by the normal scale.
     OCCLUSION,          ///< Ambient occlusion in red (linear), blended by the occlusion strength.
     EMISSIVE,           ///< Emitted color (sRGB): multiplies the emissive factor.
+};
+
+/// @brief A material's texture slots of glTF's KHR_materials_* extensions (render-design.md R12b), in the order of the assets'
+///        MaterialTexture from its SPECULAR on; each multiplies its factor.
+enum class ExtensionTextureSlot : std::uint8_t
+{
+    SPECULAR,              ///< KHR_materials_specular: the factor in alpha (linear).
+    SPECULAR_COLOR,        ///< KHR_materials_specular: the color (sRGB).
+    CLEARCOAT,             ///< KHR_materials_clearcoat: the factor in red (linear).
+    CLEARCOAT_ROUGHNESS,   ///< KHR_materials_clearcoat: the roughness in green (linear).
+    CLEARCOAT_NORMAL,      ///< KHR_materials_clearcoat: the coat's tangent-space normal (linear, [0, 1] encoding).
+    SHEEN_COLOR,           ///< KHR_materials_sheen: the color (sRGB).
+    SHEEN_ROUGHNESS,       ///< KHR_materials_sheen: the roughness in alpha (linear).
+    TRANSMISSION,          ///< KHR_materials_transmission: the factor in red (linear; with R12b2's transmission).
+    THICKNESS,             ///< KHR_materials_volume: the thickness in green (linear; with R12b2's transmission).
+    ANISOTROPY,            ///< KHR_materials_anisotropy: the direction in red and green ([0, 1] encoding of [−1, 1]), the strength in blue.
+    IRIDESCENCE,           ///< KHR_materials_iridescence: the factor in red (linear).
+    IRIDESCENCE_THICKNESS, ///< KHR_materials_iridescence: the film's thickness in green, between its minimum (0) and maximum (1).
+};
+
+/// @brief The extensions a material record uses (its extension block's lobes and slots; render-design.md R12b). Bitmask.
+enum class MaterialExtension : std::uint32_t
+{
+    NONE = 0,              ///< None: the record's extension block is not read.
+    SPECULAR = 1U << 0,    ///< KHR_materials_specular's textures (the factor and color without textures are the core record's F0, F90).
+    CLEARCOAT = 1U << 1,   ///< A clearcoat.
+    SHEEN = 1U << 2,       ///< A sheen.
+    ANISOTROPY = 1U << 3,  ///< An anisotropic specular lobe.
+    IRIDESCENCE = 1U << 4, ///< A thin film over the base.
 };
 
 /// @brief Where a frame's geometry copy goes (GeometryCopy).
@@ -321,8 +355,14 @@ inline constexpr std::uint32_t RENDERER_VERTEX_WORDS = 6;
 /// @brief Words of a mesh's record (GpuMesh).
 inline constexpr std::uint32_t RENDERER_MESH_WORDS = 16;
 
-/// @brief Words of a material's record (GpuMaterial).
-inline constexpr std::uint32_t RENDERER_MATERIAL_WORDS = 64;
+/// @brief Words of a material's record (GpuMaterial): RENDERER_MATERIAL_EXTENSION_WORD words, then its extension block.
+inline constexpr std::uint32_t RENDERER_MATERIAL_WORDS = 192;
+
+/// @brief Word of a material's record where its extension block starts (GpuMaterialExtension; render-design.md R12b).
+inline constexpr std::uint32_t RENDERER_MATERIAL_EXTENSION_WORD = 64;
+
+/// @brief Word of the extension block where its texture slots start (ExtensionTextureSlot order).
+inline constexpr std::uint32_t RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD = 32;
 
 /// @brief Words of a material's texture slot (GpuTextureSlot).
 inline constexpr std::uint32_t RENDERER_TEXTURE_SLOT_WORDS = 8;
@@ -355,7 +395,7 @@ inline constexpr std::uint32_t RENDERER_LIST_COUNTERS = 24;
 inline constexpr std::uint32_t RENDERER_TRANSPARENT_LISTS = 2;
 
 /// @brief First counter word of the transparent lists' counts (between RendererCounter and RENDERER_LIST_COUNTERS).
-inline constexpr std::uint32_t RENDERER_TRANSPARENT_LIST_COUNTERS = 20;
+inline constexpr std::uint32_t RENDERER_TRANSPARENT_LIST_COUNTERS = 22;
 
 /// @brief The most transparency layers a view peels (render-design.md R12a).
 inline constexpr std::uint32_t RENDERER_MAXIMUM_TRANSPARENCY_LAYERS = 8;
@@ -607,6 +647,20 @@ inline constexpr std::uint32_t MAXIMUM_IES_KEYWORDS = 64;
 /// @brief Texture slots of a material (TextureSlot).
 inline constexpr std::uint32_t MATERIAL_TEXTURE_SLOTS = 5;
 
+/// @brief Texture slots of a material's extensions (ExtensionTextureSlot).
+inline constexpr std::uint32_t MATERIAL_EXTENSION_TEXTURE_SLOTS = 12;
+
+/// @brief The clearcoat's reflectance at normal incidence (KHR_materials_clearcoat: a dielectric of index of refraction 1.5).
+inline constexpr double RENDERER_CLEARCOAT_F0 = 0.04;
+
+/// @brief Steps along each axis (the light's cosine, its azimuth) of the grid the sheen albedo table sums the sheen lobe on.
+inline constexpr std::uint32_t RENDERER_SHEEN_ALBEDO_STEPS = 64;
+
+/// @brief KHR_materials_iridescence's defaults: the film's index of refraction and its thickness range (nanometers).
+inline constexpr float DEFAULT_IRIDESCENCE_IOR = 1.3F;
+inline constexpr float DEFAULT_IRIDESCENCE_THICKNESS_MINIMUM = 100.0F;
+inline constexpr float DEFAULT_IRIDESCENCE_THICKNESS_MAXIMUM = 400.0F;
+
 /// @brief A material texture naming no virtual texture (VirtualTextureReference).
 inline constexpr std::uint32_t NO_VIRTUAL_TEXTURE = 0xFFFFFFFFU;
 
@@ -629,7 +683,7 @@ inline constexpr std::uint32_t GPU_VIEW_HISTORY_VALID = 1U;
 inline constexpr std::uint32_t GPU_VIEW_ORTHOGRAPHIC = 2U;
 
 /// @brief Shading models the classification sorts tiles into (ShadingModel, BACKGROUND included).
-inline constexpr std::uint32_t RENDERER_SHADING_MODELS = 3;
+inline constexpr std::uint32_t RENDERER_SHADING_MODELS = 4;
 
 /// @brief Words before a view's tile lists: an indirect dispatch (x, y, z) per shading model.
 inline constexpr std::uint32_t RENDERER_TILE_HEADER_WORDS = 16;
@@ -658,8 +712,14 @@ inline constexpr Format RENDERER_EMISSIVE_FORMAT = Format::R16G16B16A16_SFLOAT;
 /// @brief The thin G-buffer's dielectric F0 (color) and F90.
 inline constexpr Format RENDERER_SPECULAR_FORMAT = Format::R16G16B16A16_SFLOAT;
 
-/// @brief The DFG table (red: the specular albedo's F0 part, green: its F90 part).
+/// @brief The DFG table (red: the specular albedo's F0 part, green: its F90 part; blue: the sheen lobe's albedo, render-design.md R12b).
 inline constexpr Format RENDERER_DFG_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief The G-buffer's material extensions at the pixels of extended materials (render-design.md R12b): the sheen's color and
+///        roughness (unorm8 × 4); the clearcoat's factor and roughness, the anisotropy's strength, the iridescence's factor (unorm8 × 4);
+///        the clearcoat normal (octahedral snorm12 × 2, bits 0–23) and the film's thickness's low byte (half float); the anisotropy's
+///        tangent (octahedral snorm12 × 2) and the thickness's high byte.
+inline constexpr Format RENDERER_EXTENSION_FORMAT = Format::R32G32B32A32_UINT;
 
 /// @brief The display-referred output (sRGB-encoded values).
 inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
@@ -1262,6 +1322,7 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::SCREEN_SPACE_REFLECTIONS, "SCREEN_SPACE_REFLECTIONS"},
         EnumeratorName{renderer::DebugView::PROBE_VOLUMES, "PROBE_VOLUMES"},
         EnumeratorName{renderer::DebugView::TRANSPARENCY_LAYERS, "TRANSPARENCY_LAYERS"},
+        EnumeratorName{renderer::DebugView::MATERIAL_EXTENSIONS, "MATERIAL_EXTENSIONS"},
     };
 };
 
@@ -1414,6 +1475,7 @@ struct EnumerationTraits<renderer::RendererCounter>
         EnumeratorName{renderer::RendererCounter::BACKGROUND_TILES, "BACKGROUND_TILES"},
         EnumeratorName{renderer::RendererCounter::UNLIT_TILES, "UNLIT_TILES"},
         EnumeratorName{renderer::RendererCounter::STANDARD_TILES, "STANDARD_TILES"},
+        EnumeratorName{renderer::RendererCounter::EXTENDED_TILES, "EXTENDED_TILES"},
         EnumeratorName{renderer::RendererCounter::CLUSTER_LIGHTS, "CLUSTER_LIGHTS"},
         EnumeratorName{renderer::RendererCounter::CLUSTER_OVERFLOWS, "CLUSTER_OVERFLOWS"},
         EnumeratorName{renderer::RendererCounter::GEOMETRY_CANDIDATES, "GEOMETRY_CANDIDATES"},
@@ -1436,6 +1498,7 @@ struct EnumerationTraits<renderer::ShadingModel>
         EnumeratorName{renderer::ShadingModel::BACKGROUND, "BACKGROUND"},
         EnumeratorName{renderer::ShadingModel::UNLIT, "UNLIT"},
         EnumeratorName{renderer::ShadingModel::STANDARD, "STANDARD"},
+        EnumeratorName{renderer::ShadingModel::EXTENDED, "EXTENDED"},
     };
 };
 
@@ -1470,6 +1533,39 @@ struct EnumerationTraits<renderer::TextureSlot>
         EnumeratorName{renderer::TextureSlot::NORMAL, "NORMAL"},
         EnumeratorName{renderer::TextureSlot::OCCLUSION, "OCCLUSION"},
         EnumeratorName{renderer::TextureSlot::EMISSIVE, "EMISSIVE"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ExtensionTextureSlot>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ExtensionTextureSlot::SPECULAR, "SPECULAR"},
+        EnumeratorName{renderer::ExtensionTextureSlot::SPECULAR_COLOR, "SPECULAR_COLOR"},
+        EnumeratorName{renderer::ExtensionTextureSlot::CLEARCOAT, "CLEARCOAT"},
+        EnumeratorName{renderer::ExtensionTextureSlot::CLEARCOAT_ROUGHNESS, "CLEARCOAT_ROUGHNESS"},
+        EnumeratorName{renderer::ExtensionTextureSlot::CLEARCOAT_NORMAL, "CLEARCOAT_NORMAL"},
+        EnumeratorName{renderer::ExtensionTextureSlot::SHEEN_COLOR, "SHEEN_COLOR"},
+        EnumeratorName{renderer::ExtensionTextureSlot::SHEEN_ROUGHNESS, "SHEEN_ROUGHNESS"},
+        EnumeratorName{renderer::ExtensionTextureSlot::TRANSMISSION, "TRANSMISSION"},
+        EnumeratorName{renderer::ExtensionTextureSlot::THICKNESS, "THICKNESS"},
+        EnumeratorName{renderer::ExtensionTextureSlot::ANISOTROPY, "ANISOTROPY"},
+        EnumeratorName{renderer::ExtensionTextureSlot::IRIDESCENCE, "IRIDESCENCE"},
+        EnumeratorName{renderer::ExtensionTextureSlot::IRIDESCENCE_THICKNESS, "IRIDESCENCE_THICKNESS"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::MaterialExtension>
+{
+    static constexpr bool IS_BITMASK = true;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::MaterialExtension::SPECULAR, "SPECULAR"},
+        EnumeratorName{renderer::MaterialExtension::CLEARCOAT, "CLEARCOAT"},
+        EnumeratorName{renderer::MaterialExtension::SHEEN, "SHEEN"},
+        EnumeratorName{renderer::MaterialExtension::ANISOTROPY, "ANISOTROPY"},
+        EnumeratorName{renderer::MaterialExtension::IRIDESCENCE, "IRIDESCENCE"},
     };
 };
 
@@ -1514,6 +1610,8 @@ static_assert(verify<renderer::ShadingModel>(), "EnumerationTraits<ShadingModel>
 static_assert(verify<renderer::AlphaMode>(), "EnumerationTraits<AlphaMode>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::TextureCoordinates>(), "EnumerationTraits<TextureCoordinates>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::TextureSlot>(), "EnumerationTraits<TextureSlot>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::ExtensionTextureSlot>(), "EnumerationTraits<ExtensionTextureSlot>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::MaterialExtension>(), "EnumerationTraits<MaterialExtension>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::GeometryTarget>(), "EnumerationTraits<GeometryTarget>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::LightKind>(), "EnumerationTraits<LightKind>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::TraceMethod>(), "EnumerationTraits<TraceMethod>::NAMES is out of sync with the enumeration");

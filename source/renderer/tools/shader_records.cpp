@@ -73,12 +73,14 @@ records_glsl() -> std::string
     std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
                        "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
                        "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
-    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 141>{{
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 144>{{
              {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
              {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
              {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
              {"RENDERER_TEXTURE_SLOT_WORDS", RENDERER_TEXTURE_SLOT_WORDS},
              {"RENDERER_MATERIAL_TEXTURES_WORD", RENDERER_MATERIAL_TEXTURES_WORD},
+             {"RENDERER_MATERIAL_EXTENSION_WORD", RENDERER_MATERIAL_EXTENSION_WORD},
+             {"RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD", RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD},
              {"RENDERER_INSTANCE_WORDS", RENDERER_INSTANCE_WORDS},
              {"RENDERER_VIEW_WORDS", RENDERER_VIEW_WORDS},
              {"RENDERER_LIGHT_WORDS", RENDERER_LIGHT_WORDS},
@@ -129,6 +131,7 @@ records_glsl() -> std::string
              {"RENDERER_DEBUG_DEPTH_LEVEL", RENDERER_DEBUG_DEPTH_LEVEL},
              {"RENDERER_DFG_SIZE", RENDERER_DFG_SIZE},
              {"RENDERER_DFG_SAMPLES", RENDERER_DFG_SAMPLES},
+             {"RENDERER_SHEEN_ALBEDO_STEPS", RENDERER_SHEEN_ALBEDO_STEPS},
              {"RENDERER_CLUSTER_COLUMNS", RENDERER_CLUSTER_COLUMNS},
              {"RENDERER_CLUSTER_ROWS", RENDERER_CLUSTER_ROWS},
              {"RENDERER_CLUSTER_SLICES", RENDERER_CLUSTER_SLICES},
@@ -280,6 +283,7 @@ records_glsl() -> std::string
     define(text, "RENDERER_NEAR_W", static_cast<double>(RENDERER_NEAR_W));
     define(text, "RENDERER_MINIMUM_ROUGHNESS", RENDERER_MINIMUM_ROUGHNESS);
     define(text, "RENDERER_MINIMUM_COSINE", RENDERER_MINIMUM_COSINE);
+    define(text, "RENDERER_CLEARCOAT_F0", RENDERER_CLEARCOAT_F0);
     define(text, "RENDERER_MINIMUM_LIGHT_DISTANCE", RENDERER_MINIMUM_LIGHT_DISTANCE);
     define(text, "RENDERER_SPECULAR_ANTIALIASING_VARIANCE", RENDERER_SPECULAR_ANTIALIASING_VARIANCE);
     define(text, "RENDERER_SPECULAR_ANTIALIASING_THRESHOLD", RENDERER_SPECULAR_ANTIALIASING_THRESHOLD);
@@ -291,6 +295,8 @@ records_glsl() -> std::string
     define_enumerators<ShadingModel>(text, "SHADING_MODEL");
     define_enumerators<AlphaMode>(text, "ALPHA_MODE");
     define_enumerators<TextureSlot>(text, "TEXTURE_SLOT");
+    define_enumerators<ExtensionTextureSlot>(text, "EXTENSION_SLOT");
+    define_enumerators<MaterialExtension>(text, "MATERIAL_EXTENSION");
     define_enumerators<LightKind>(text, "LIGHT_KIND");
     // The depth-of-field gather's disk: the CPU's floats, shortest decimals that read back to them.
     text += "\nconst vec2 RENDERER_DEPTH_OF_FIELD_DISK[RENDERER_DEPTH_OF_FIELD_SAMPLES] = vec2[](";

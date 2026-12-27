@@ -86,8 +86,40 @@ struct MaterialTexture
                                                                ///< color, which the visibility pass tests with the mesh's coordinates).
 };
 
-/// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit and
-///        KHR_texture_transform; the other extensions arrive with R12's extended materials).
+/// @brief KHR_materials_clearcoat: a clear dielectric layer (F0 RENDERER_CLEARCOAT_F0) over the material (render-design.md R12b).
+struct ClearcoatDescription
+{
+    float factor = 0.0F;       ///< How much coat, in [0, 1] (0: none); ExtensionTextureSlot::CLEARCOAT's red multiplies it.
+    float roughness = 0.0F;    ///< Its perceptual roughness in [0, 1]; CLEARCOAT_ROUGHNESS's green multiplies it.
+    float normal_scale = 1.0F; ///< Scales CLEARCOAT_NORMAL's X and Y (without that map the coat follows the geometric normal).
+};
+
+/// @brief KHR_materials_sheen: a velvet-like retroreflective layer (Charlie's distribution) over the material.
+struct SheenDescription
+{
+    Vector3 color{};        ///< Its linear color, each channel in [0, 1] (black: none); SHEEN_COLOR's color multiplies it.
+    float roughness = 0.0F; ///< Its perceptual roughness in [0, 1]; SHEEN_ROUGHNESS's alpha multiplies it.
+};
+
+/// @brief KHR_materials_anisotropy: the specular lobe stretched along a direction of the tangent plane.
+struct AnisotropyDescription
+{
+    float strength = 0.0F; ///< In [0, 1] (0: isotropic); ANISOTROPY's blue multiplies it.
+    float rotation = 0.0F; ///< Radians counter-clockwise from the tangent (ANISOTROPY's red and green give the direction; else the tangent).
+};
+
+/// @brief KHR_materials_iridescence: a thin film over the base whose interference colors its reflections.
+struct IridescenceDescription
+{
+    float factor = 0.0F;                                          ///< In [0, 1] (0: none); IRIDESCENCE's red multiplies it.
+    float ior = DEFAULT_IRIDESCENCE_IOR;                          ///< The film's index of refraction, at least 1.
+    float thickness_minimum = DEFAULT_IRIDESCENCE_THICKNESS_MINIMUM; ///< Its thickness (nm) where IRIDESCENCE_THICKNESS's green is 0.
+    float thickness_maximum = DEFAULT_IRIDESCENCE_THICKNESS_MAXIMUM; ///< Where it is 1, or the thickness without that texture.
+};
+
+/// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit,
+///        _clearcoat, _sheen, _anisotropy, _iridescence and KHR_texture_transform; render-design.md R12b). A STANDARD material using
+///        a clearcoat, a sheen, anisotropy or iridescence is shaded by the EXTENDED model; UNLIT materials ignore those.
 struct MaterialDescription
 {
     ShadingModel shading_model = ShadingModel::STANDARD;            ///< STANDARD or UNLIT.
@@ -105,6 +137,12 @@ struct MaterialDescription
     float specular_factor = 1.0F;                                    ///< KHR_materials_specular's factor, in [0, 1].
     Vector3 specular_color{.x = 1.0F, .y = 1.0F, .z = 1.0F};         ///< KHR_materials_specular's color.
     std::array<MaterialTexture, MATERIAL_TEXTURE_SLOTS> textures{};  ///< By TextureSlot.
+    ClearcoatDescription clearcoat{};                                ///< KHR_materials_clearcoat.
+    SheenDescription sheen{};                                        ///< KHR_materials_sheen.
+    AnisotropyDescription anisotropy{};                              ///< KHR_materials_anisotropy.
+    IridescenceDescription iridescence{};                            ///< KHR_materials_iridescence.
+    std::array<MaterialTexture, MATERIAL_EXTENSION_TEXTURE_SLOTS> extension_textures{}; ///< By ExtensionTextureSlot (read at the mesh's
+                                                                     ///< coordinates; TRANSMISSION and THICKNESS arrive with R12b2).
 };
 
 /// @brief A directional light's shadows (render-design.md R7), drawn by one of two methods:
@@ -607,6 +645,9 @@ public:
 
     /// @brief The GPU record of @p material.
     [[nodiscard]] auto material_record(MaterialHandle material) const -> GpuMaterial;
+
+    /// @brief Live materials shaded by the EXTENDED model (while there is one, views keep a G-buffer of material extensions).
+    [[nodiscard]] auto extended_materials() const noexcept -> std::uint32_t;
 
     /// @brief The GPU record of @p light relative to @p origin as this frame uploads it.
     [[nodiscard]] auto light_record(LightHandle light,

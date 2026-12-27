@@ -33,6 +33,7 @@ struct LitReadback
     std::vector<std::uint32_t> clusters{};    // (LIT_CLUSTER_COUNT + 1) lists of RENDERER_CLUSTER_WORDS
     std::vector<std::uint32_t> tiles{};       // header, then the tile lists
     std::vector<float> dfg{};                 // RGBA per entry, RENDERER_DFG_SIZE²
+    std::vector<std::uint32_t> extension{};   // four words per pixel: the material extensions (empty: the view had none)
     std::vector<std::byte> output{};          // RGBA8, display-referred
 
     [[nodiscard]] auto pixel(std::uint32_t x,
@@ -80,6 +81,7 @@ public:
         m_clusters = buffer(std::uint64_t{LIT_CLUSTER_COUNT + 1} * RENDERER_CLUSTER_WORDS * 4, "test: clusters");
         m_tiles = buffer((RENDERER_TILE_HEADER_WORDS + RENDERER_SHADING_MODELS * tiles) * 4, "test: tiles");
         m_dfg = buffer(std::uint64_t{RENDERER_DFG_SIZE} * RENDERER_DFG_SIZE * 8, "test: DFG table");
+        m_extension = buffer(pixels * 16, "test: material extensions");
     }
 
     /// Declares the copies of @p outputs into the read-back buffers.
@@ -102,7 +104,7 @@ public:
         };
         struct Read
         {
-            std::array<Copy, 9> images{};
+            std::array<Copy, 10> images{};
             GraphBuffer clusters{};
             GraphBuffer clusters_copy{};
             GraphBuffer tiles{};
@@ -110,6 +112,7 @@ public:
             std::uint64_t clusters_size{0};
             std::uint64_t tiles_size{0};
         };
+        m_extension_read = outputs.material_extensions.is_valid();
         graph.add_transfer_pass<Read>(
             "test: read the lighting back",
             [&](PassBuilder& pass, Read& data)
@@ -134,6 +137,13 @@ public:
                                           .aspects = aspects,
                                           .extent = extent};
                 }
+                if (outputs.material_extensions.is_valid())
+                {
+                    pass.read(outputs.material_extensions, ResourceState::TRANSFER_SOURCE);
+                    data.images[images.size()] = {.source = outputs.material_extensions,
+                                                  .destination = pass.write(import(*m_extension), ResourceState::TRANSFER_DESTINATION),
+                                                  .extent = m_extent};
+                }
                 data.clusters = outputs.clusters;
                 data.tiles = outputs.tiles;
                 pass.read(outputs.clusters, ResourceState::TRANSFER_SOURCE);
@@ -147,6 +157,10 @@ public:
             {
                 for (const Copy& copy : data.images)
                 {
+                    if (!copy.source.is_valid())
+                    {
+                        continue;
+                    }
                     const std::array region{BufferImageCopyRegion{.image_subresource = {.aspects = copy.aspects}, .image_extent = copy.extent}};
                     recorder.copy_image_to_buffer(context.image(copy.source), ImageLayout::TRANSFER_SOURCE, context.buffer(copy.destination), region);
                 }
@@ -195,6 +209,10 @@ public:
         copy(*m_clusters, readback.clusters, m_clusters->size() / 4);
         copy(*m_tiles, readback.tiles, m_tiles->size() / 4);
         readback.dfg = halves(*m_dfg, std::size_t{RENDERER_DFG_SIZE} * RENDERER_DFG_SIZE * 4);
+        if (m_extension_read)
+        {
+            copy(*m_extension, readback.extension, pixels * 4);
+        }
         return readback;
     }
 
@@ -211,6 +229,8 @@ private:
     std::unique_ptr<Buffer> m_clusters{};
     std::unique_ptr<Buffer> m_tiles{};
     std::unique_ptr<Buffer> m_dfg{};
+    std::unique_ptr<Buffer> m_extension{};
+    bool m_extension_read{false};
 };
 
 /// Copies a one-layer texture of the frame's graph (level 0) into a host buffer.

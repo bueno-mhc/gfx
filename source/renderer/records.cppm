@@ -144,6 +144,29 @@ struct GpuTextureSlot
     std::array<float, 3> transform_v{0.0F, 1.0F, 0.0F};     ///< d, e, f.
 };
 
+/// @brief A material's extension block (RENDERER_MATERIAL_WORDS − RENDERER_MATERIAL_EXTENSION_WORD words; render-design.md R12b): the
+///        values of glTF's KHR_materials_specular textures, _clearcoat, _sheen, _anisotropy and _iridescence, read only for the
+///        extensions the material's flags name (zero otherwise).
+struct GpuMaterialExtension
+{
+    std::array<float, 3> specular_color{1.0F, 1.0F, 1.0F}; ///< KHR_materials_specular's color (linear).
+    float specular_reflectance = 0.04F;                    ///< ((ior − 1) / (ior + 1))²: F0 = min(reflectance × color, 1) × factor.
+    float clearcoat = 0.0F;                                ///< The coat's factor.
+    float clearcoat_roughness = 0.0F;                      ///< The coat's perceptual roughness.
+    float clearcoat_normal_scale = 1.0F;                   ///< Scales the coat's normal map's X and Y.
+    float sheen_roughness = 0.0F;                          ///< The sheen's perceptual roughness.
+    std::array<float, 3> sheen_color{};                    ///< The sheen's color (linear).
+    float anisotropy = 0.0F;                               ///< The anisotropy's strength in [0, 1].
+    float anisotropy_cosine = 1.0F;                        ///< Cosine of the anisotropy's rotation (counter-clockwise from the tangent).
+    float anisotropy_sine = 0.0F;                          ///< Its sine.
+    float iridescence = 0.0F;                              ///< The film's factor.
+    float iridescence_ior = DEFAULT_IRIDESCENCE_IOR;       ///< The film's index of refraction.
+    float iridescence_thickness_minimum = DEFAULT_IRIDESCENCE_THICKNESS_MINIMUM; ///< Its thickness where the thickness texture reads 0 (nm).
+    float iridescence_thickness_maximum = DEFAULT_IRIDESCENCE_THICKNESS_MAXIMUM; ///< Where it reads 1, or with no texture (nm).
+    std::array<std::uint32_t, 14> reserved{};              ///< Unused (0): R12b2's transmission and volume.
+    std::array<GpuTextureSlot, MATERIAL_EXTENSION_TEXTURE_SLOTS> textures{}; ///< By ExtensionTextureSlot.
+};
+
 /// @brief A material's record (RENDERER_MATERIAL_WORDS words): the values the resolve and the visibility pass read, derived by the
 ///        Scene from a MaterialDescription.
 struct GpuMaterial
@@ -158,12 +181,14 @@ struct GpuMaterial
     std::array<float, 3> dielectric_f0{0.04F, 0.04F, 0.04F};  ///< Reflectance at normal incidence of the non-metallic part.
     float dielectric_f90 = 1.0F;                              ///< Reflectance at grazing incidence of the non-metallic part.
     std::uint32_t flags = 0;                                  ///< ShadingModel (bits 0–7), AlphaMode (8–15), double-sided (bit 16),
-                                                              ///< the slots read at the world's x and z (bits 17–21, by TextureSlot).
+                                                              ///< the slots read at the world's x and z (bits 17–21, by TextureSlot),
+                                                              ///< the MaterialExtension bits (22–29).
     float ior = 1.5F;                                         ///< Index of refraction (dielectric_f0 is derived from it).
     float specular_factor = 1.0F;                             ///< KHR_materials_specular's factor (dielectric_f90).
     std::uint32_t reserved0 = 0;                              ///< Unused (0).
     std::array<GpuTextureSlot, MATERIAL_TEXTURE_SLOTS> textures{}; ///< By TextureSlot.
     std::array<std::uint32_t, 4> reserved1{};                 ///< Unused (0).
+    GpuMaterialExtension extension{};                         ///< The extension block (from RENDERER_MATERIAL_EXTENSION_WORD).
 };
 
 /// @brief An instance's record (RENDERER_INSTANCE_WORDS words). The model matrices are relative to the frame's origin, three
@@ -379,6 +404,8 @@ static_assert(sizeof(GpuInstance) == RENDERER_INSTANCE_WORDS * 4);
 static_assert(sizeof(GpuView) == RENDERER_VIEW_WORDS * 4);
 static_assert(sizeof(GpuLight) == RENDERER_LIGHT_WORDS * 4);
 static_assert(offsetof(GpuMaterial, textures) == RENDERER_MATERIAL_TEXTURES_WORD * 4);
+static_assert(offsetof(GpuMaterial, extension) == RENDERER_MATERIAL_EXTENSION_WORD * 4);
+static_assert(offsetof(GpuMaterialExtension, textures) == RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD * 4);
 static_assert(std::is_trivially_copyable_v<GpuInstance> && std::is_trivially_copyable_v<GpuView> && std::is_trivially_copyable_v<GpuMaterial> &&
               std::is_trivially_copyable_v<GpuLight>);
 
@@ -448,8 +475,26 @@ inline constexpr std::array MATERIAL_FIELDS{
     GpuRecordField{.name = "alpha_mode", .offset = 64, .shift = 8, .bits = 8, .description = "AlphaMode"},
     GpuRecordField{.name = "double_sided", .offset = 64, .shift = 16, .bits = 1, .description = "drawn from both sides"},
     GpuRecordField{.name = "world_mapped", .offset = 64, .shift = 17, .bits = 5, .description = "the slots read at the world's x and z, by TextureSlot"},
+    GpuRecordField{.name = "extensions", .offset = 64, .shift = 22, .bits = 8, .description = "MaterialExtension"},
     GpuRecordField{.name = "ior", .type = GpuFieldType::FLOAT, .offset = 68, .description = "index of refraction"},
     GpuRecordField{.name = "specular_factor", .type = GpuFieldType::FLOAT, .offset = 72, .description = "KHR_materials_specular factor"},
+};
+
+inline constexpr std::array MATERIAL_EXTENSION_FIELDS{
+    GpuRecordField{.name = "specular_color", .type = GpuFieldType::FLOAT_3, .offset = 0, .description = "KHR_materials_specular color"},
+    GpuRecordField{.name = "specular_reflectance", .type = GpuFieldType::FLOAT, .offset = 12, .description = "((ior - 1) / (ior + 1))^2"},
+    GpuRecordField{.name = "clearcoat", .type = GpuFieldType::FLOAT, .offset = 16, .description = "the coat's factor"},
+    GpuRecordField{.name = "clearcoat_roughness", .type = GpuFieldType::FLOAT, .offset = 20, .description = "the coat's roughness"},
+    GpuRecordField{.name = "clearcoat_normal_scale", .type = GpuFieldType::FLOAT, .offset = 24, .description = "the coat's normal map scale"},
+    GpuRecordField{.name = "sheen_roughness", .type = GpuFieldType::FLOAT, .offset = 28, .description = "the sheen's roughness"},
+    GpuRecordField{.name = "sheen_color", .type = GpuFieldType::FLOAT_3, .offset = 32, .description = "the sheen's color"},
+    GpuRecordField{.name = "anisotropy", .type = GpuFieldType::FLOAT, .offset = 44, .description = "the anisotropy's strength"},
+    GpuRecordField{.name = "anisotropy_cosine", .type = GpuFieldType::FLOAT, .offset = 48, .description = "cosine of its rotation"},
+    GpuRecordField{.name = "anisotropy_sine", .type = GpuFieldType::FLOAT, .offset = 52, .description = "sine of its rotation"},
+    GpuRecordField{.name = "iridescence", .type = GpuFieldType::FLOAT, .offset = 56, .description = "the film's factor"},
+    GpuRecordField{.name = "iridescence_ior", .type = GpuFieldType::FLOAT, .offset = 60, .description = "the film's index of refraction"},
+    GpuRecordField{.name = "iridescence_thickness_minimum", .type = GpuFieldType::FLOAT, .offset = 64, .description = "thickness at 0 (nm)"},
+    GpuRecordField{.name = "iridescence_thickness_maximum", .type = GpuFieldType::FLOAT, .offset = 68, .description = "thickness at 1 (nm)"},
 };
 
 inline constexpr std::array INSTANCE_FIELDS{
@@ -593,6 +638,9 @@ inline constexpr GpuRecordLayout TEXTURE_SLOT{.name = "renderer_texture_slot", .
                                               .description = "A material's texture slot"};
 inline constexpr GpuRecordLayout MATERIAL{.name = "renderer_material", .bytes = sizeof(GpuMaterial), .fields = MATERIAL_FIELDS,
                                           .description = "A material's record (texture slots from GFX_RENDERER_MATERIAL_TEXTURES_WORD)"};
+inline constexpr GpuRecordLayout MATERIAL_EXTENSION{.name = "renderer_material_extension", .bytes = sizeof(GpuMaterialExtension),
+                                                    .fields = MATERIAL_EXTENSION_FIELDS,
+                                                    .description = "A material's extension block (texture slots from GFX_RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD)"};
 inline constexpr GpuRecordLayout INSTANCE{.name = "renderer_instance", .bytes = sizeof(GpuInstance), .fields = INSTANCE_FIELDS, .description = "An instance's record"};
 inline constexpr GpuRecordLayout VIEW{.name = "renderer_view", .bytes = sizeof(GpuView), .fields = VIEW_FIELDS, .description = "A view's constants"};
 inline constexpr GpuRecordLayout LIGHT{.name = "renderer_light", .bytes = sizeof(GpuLight), .fields = LIGHT_FIELDS, .description = "A light's record"};
@@ -662,7 +710,7 @@ inline constexpr GpuRecordLayout SHADOW_CASCADE{.name = "renderer_shadow_cascade
                                                 .description = "A shadow cascade's record (after the shadows' record)"};
 
 /// @brief Every record, in the order the GLSL declares them.
-inline constexpr std::array ALL{VERTEX, MESH, GEOMETRY_CLUSTER, TEXTURE_SLOT, MATERIAL, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, PROBE_VOLUME, SHADOW, SHADOW_CASCADE,
+inline constexpr std::array ALL{VERTEX, MESH, GEOMETRY_CLUSTER, TEXTURE_SLOT, MATERIAL, MATERIAL_EXTENSION, INSTANCE, VIEW, LIGHT, ATMOSPHERE, REFLECTION_PROBE, PROBE_VOLUME, SHADOW, SHADOW_CASCADE,
                                 VIRTUAL_SHADOW, VIRTUAL_SHADOW_LEVEL};
 
 /// @brief A field's name and the byte offset of the C++ member it mirrors.
@@ -728,8 +776,23 @@ static_assert(mirrors(MATERIAL, std::array{MemberOffset{"base_color", offsetof(G
                                            MemberOffset{"dielectric_f90", offsetof(GpuMaterial, dielectric_f90)},
                                            MemberOffset{"shading_model", offsetof(GpuMaterial, flags)}, MemberOffset{"alpha_mode", offsetof(GpuMaterial, flags) + 1},
                                            MemberOffset{"double_sided", offsetof(GpuMaterial, flags) + 2},
-                                           MemberOffset{"world_mapped", offsetof(GpuMaterial, flags) + 2}, MemberOffset{"ior", offsetof(GpuMaterial, ior)},
+                                           MemberOffset{"world_mapped", offsetof(GpuMaterial, flags) + 2},
+                                           MemberOffset{"extensions", offsetof(GpuMaterial, flags) + 2}, MemberOffset{"ior", offsetof(GpuMaterial, ior)},
                                            MemberOffset{"specular_factor", offsetof(GpuMaterial, specular_factor)}}));
+static_assert(mirrors(MATERIAL_EXTENSION, std::array{MemberOffset{"specular_color", offsetof(GpuMaterialExtension, specular_color)},
+                                                     MemberOffset{"specular_reflectance", offsetof(GpuMaterialExtension, specular_reflectance)},
+                                                     MemberOffset{"clearcoat", offsetof(GpuMaterialExtension, clearcoat)},
+                                                     MemberOffset{"clearcoat_roughness", offsetof(GpuMaterialExtension, clearcoat_roughness)},
+                                                     MemberOffset{"clearcoat_normal_scale", offsetof(GpuMaterialExtension, clearcoat_normal_scale)},
+                                                     MemberOffset{"sheen_roughness", offsetof(GpuMaterialExtension, sheen_roughness)},
+                                                     MemberOffset{"sheen_color", offsetof(GpuMaterialExtension, sheen_color)},
+                                                     MemberOffset{"anisotropy", offsetof(GpuMaterialExtension, anisotropy)},
+                                                     MemberOffset{"anisotropy_cosine", offsetof(GpuMaterialExtension, anisotropy_cosine)},
+                                                     MemberOffset{"anisotropy_sine", offsetof(GpuMaterialExtension, anisotropy_sine)},
+                                                     MemberOffset{"iridescence", offsetof(GpuMaterialExtension, iridescence)},
+                                                     MemberOffset{"iridescence_ior", offsetof(GpuMaterialExtension, iridescence_ior)},
+                                                     MemberOffset{"iridescence_thickness_minimum", offsetof(GpuMaterialExtension, iridescence_thickness_minimum)},
+                                                     MemberOffset{"iridescence_thickness_maximum", offsetof(GpuMaterialExtension, iridescence_thickness_maximum)}}));
 static_assert(mirrors(INSTANCE, std::array{MemberOffset{"model_0", offsetof(GpuInstance, model)}, MemberOffset{"model_1", offsetof(GpuInstance, model) + 16},
                                            MemberOffset{"model_2", offsetof(GpuInstance, model) + 32},
                                            MemberOffset{"previous_model_0", offsetof(GpuInstance, previous_model)},

@@ -122,6 +122,7 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_dfg.comp
         shaders/renderer_resolve.comp
         shaders/renderer_shade.comp
+        shaders/renderer_shade_extended.comp
         shaders/renderer_output.comp
         shaders/renderer_temporal.comp
         shaders/renderer_exposure.comp

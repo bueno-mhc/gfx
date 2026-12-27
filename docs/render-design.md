@@ -2453,3 +2453,112 @@ ALayerIsShadedAsTheSameSurfaceOpaque on the Intel GPU —, the shared-mutex timi
 ran; this phase changes no physics or water code, and the suites ran again on the tree merged with main.
 
 **On the tree merged with main** (8a3a44f and 255832d: the water's simulation `gfx::water` and its drawing `gfx::water_renderer`, 2809 tests), alone on the GPUs: Release 2698 passed and 111 skipped, none failed (14 min); Debug 2807 of 2809 (25 min) — the two were GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth's timeouts beside the whole suite, as in every full run since R3; alone they pass (51 and 60 s).
+
+#### R12b1 as built (2026-12-27)
+
+R12b is split in two committed steps: **R12b1** the layered material models that change how a surface reflects (clearcoat, sheen,
+anisotropy, iridescence) and KHR_materials_specular's textures (this one), **R12b2** the ones that let light through it (transmission,
+volume, dispersion: they need the scene behind a surface, which the transparency layers give).
+
+**Decisions (options and recommendation taken).**
+- *Where the extension values live.* (1) A separate extension table with its own capacity and scatter; (2) **the material record grown
+  to 192 words, its 64 core words unchanged and a 128-word extension block after them (`RENDERER_MATERIAL_EXTENSION_WORD` 64), read only
+  for the extensions its `extensions` flag bits name (recommended, taken)** — one record, one upload path, about 2 MiB at 4096 materials.
+- *How the shading finds them.* (1) Branches in the STANDARD pipeline (every standard pixel pays the registers and the code); (2) **a
+  GPU-only shading model EXTENDED, classified into its own tiles and shaded by a second SPIR-V module of the same shade pass
+  (`renderer_shade_extended.comp` = `renderer_shade.glsl` with `RENDERER_EXTENDED_SHADING`) (recommended, taken)** — the standard
+  pipeline's code is unchanged. A STANDARD material using a clearcoat, a sheen, anisotropy or iridescence is EXTENDED in its record;
+  descriptions cannot ask for EXTENDED; UNLIT materials ignore their extensions; specular textures keep a material STANDARD (they only
+  change the G-buffer's F0 and F90).
+- *The G-buffer.* **One RGBA32_UINT target (`RENDERER_EXTENSION_FORMAT`), written only at extended pixels and declared only while the
+  scene holds a live extended material (`Scene::extended_materials()`)** (recommended over a target always present: scenes without the
+  models pay nothing). Words: x = sheen color + sheen roughness (unorm8 × 4), y = coat factor, coat roughness, anisotropy strength,
+  iridescence factor (unorm8 × 4), z = the coat's normal (two 12-bit octahedral snorms) | the film thickness's half-float low byte << 24,
+  w = the anisotropy's tangent (likewise) | its high byte << 24; the film's index is read from the record in the shade pass.
+- *Push constants.* ShadePush was at the 128-byte limit: the comparison sampler moved to specialization constant 7 (`SHADOW_SAMPLER`),
+  freeing the word for `extension`.
+- *Coat energy.* glTF's suggested implementation lets 1 − c·F_c(n_c·v) of the light through the coat; under a white furnace a rough
+  coat then lost up to 76 % of the light at grazing angles (measured: the coat's albedo there is far below the Fresnel it takes).
+  **Taken: OpenPBR's albedo scaling** — the layers below keep 1 − c·E_c(n_c·v), E_c the coat's directional albedo (the DFG table at the
+  coat's roughness, F0 `RENDERER_CLEARCOAT_F0` 0.04) — exact in the furnace, as the sheen's.
+- *Sheen.* Charlie's distribution with Neubelt's visibility (Filament's choice; Estevez–Kulla's Λ visibility was tried on the CPU and
+  also integrates above 1 for smooth sheens at grazing views: 2.6 at n·v = 0.05, sheen roughness 0.1); the albedo E in the DFG table's
+  blue channel (summed on a 64 × 64 midpoint grid by the table pass, as `shading::sheen_albedo()` on the CPU), **clamped at 1** so the
+  layers below never get a negative share; the layers below keep 1 − max(sheen color)·max(E(n·v), E(n·l)) per light and
+  1 − max·E(n·v) of the environment.
+
+**As built.**
+- *Scene.* `ClearcoatDescription`, `SheenDescription`, `AnisotropyDescription`, `IridescenceDescription`, `MaterialDescription::
+  extension_textures` (12 slots by `ExtensionTextureSlot`; TRANSMISSION and THICKNESS refused until R12b2; extension textures follow the
+  mesh's coordinates — WORLD_XZ refused); every value checked with the others; `GpuMaterialExtension` (specular color and reflectance,
+  coat, sheen, anisotropy strength and its rotation's cosine and sine, iridescence factor, index, thickness range, 12 texture slots);
+  enums `MaterialExtension` (bitmask: SPECULAR, CLEARCOAT, SHEEN, ANISOTROPY, IRIDESCENCE), `ShadingModel::EXTENDED`,
+  `RendererCounter::EXTENDED_TILES`, `DebugView::MATERIAL_EXTENSIONS`, `RENDERER_SHADING_MODELS` 4; the generated include has the
+  extension record's loader and the new constants.
+- *Resolve.* Specular textures: F0 = min(reflectance × color × color texel, 1) × factor × factor texel's alpha, F90 = factor × alpha.
+  Extended pixels: every extension texture read at the mesh's coordinates; the coat's normal map in the mesh's tangent frame scaled by
+  `normal_scale` (without one the coat follows the geometric normal); the coat's roughness gets the same specular anti-aliasing as the
+  base's; the anisotropy direction (texture red-green, (1, 0) without one) turned by its rotation, made perpendicular to the shading
+  normal; the film's thickness from the thickness texture's green between the range (the maximum without one).
+- *Shade (EXTENDED).* `extended_lobes()`: the base's specular albedo mixed toward the film's reflectance by the iridescence factor
+  (Belcour–Barla evaluated at n·v), αt = α + (1 − α)s², αb = α, the coat's attenuation and albedo, the sheen's view albedo.
+  `shade_lobes()`: diffuse × the sheen's per-light scaling, plus the sheen lobe from the diffuse direction; the specular lobe
+  (anisotropic GGX with Heitz's visibility, widened by the light's size on both axes with their normalization, or isotropic) with its
+  Fresnel mixed toward the film's, × the sheen's scaling; all of it × the coat's attenuation, plus the coat's GGX lobe (its own normal
+  and roughness, widened as the base's). Environment: the base's terms × the sheen's view scaling, plus the sheen's albedo × the
+  irradiance, all × the coat's attenuation, plus the coat's reflection of the environment along its own normal at its own roughness
+  (specular occlusion with its own α); an anisotropic lobe reflects the environment along its bent normal; emission under the coat.
+- *Table pass.* The DFG table's blue channel holds the sheen albedo (`sheen_albedo_entry()`).
+- *Transparency layers.* A layer's resolve writes its own extension target when the view has one; the layer's shade runs the EXTENDED
+  pipeline on its EXTENDED tiles.
+- *Outputs.* `ViewOutputs::material_extensions` (invalid while the scene holds no extended material).
+- *Debug view* MATERIAL_EXTENSIONS: gray tinted by each extension's factor (coat red, sheen green, anisotropy blue, iridescence yellow).
+
+**Deviations.** For area lights the coat takes the base's representative point (its half vector from the base's specular direction);
+the sheen's environment light is the irradiance (no Charlie-prefiltered cube); the film is evaluated with the base's mixed F0 at n·v
+(not per light); screen-space and traced reflections replace the coat's environment reflection too; extension textures cannot be
+world-mapped; the film's index fades over its first 30 nm (the paper's form) and the interfaces' product is not floored at 1e-5 (the
+sample viewer's floor left 0.006 of extra reflectance on a film of no thickness); the renderer_assets bridge has no MaterialAsset →
+MaterialDescription mapping (it never had one: applications fill descriptions from MaterialAsset v2's fields).
+
+**Tests.**
+- CPU (`shading_test.cpp`, 6): the sheen and anisotropic distributions integrate to 1 over projected half vectors; isotropic
+  anisotropic lobes are GGX's; the sheen albedo's grid against a finer one, within [0, 1]; a film of no thickness reflects the base's F0
+  and thick films color within [0, 1]; the coat's Fresnel; materials with extensions become EXTENDED, are checked whole (every problem in
+  one message), keep specular-only materials STANDARD, and are counted through adds, updates and removals.
+- GPU (`lighting_gpu_test.cpp`, `ExtendedMaterialTest`, 7 × 2 GPUs, synchronization validation on): **every extended pixel against the
+  CPU's shading of its read-back G-buffer and material extensions** (4816 pixels, every value within 1 % — largest 0.10 % on both GPUs;
+  1659 pixels with a coat, 2344 a sheen, 1060 anisotropy, 908 iridescence, under directional lights with and without a disk, points with
+  and without a radius and a spot); a white furnace of sheened and coated white bases (1 within 4.9e-4); specular textures in the
+  G-buffer's F0 and F90 (the material STANDARD, no extension target); the extension target appearing and disappearing with the scene's
+  extended materials; transparent coated layers shaded with their coat (928 pixels, every one brighter than without it); the pictures
+  `references/extended_materials.png` and `extended_materials_debug.png`; the measurement below. `LightingTest.TheDfgTableMatchesThe
+  CpusIntegration` also checks the sheen channel (largest difference 4.9e-4); the tiles test's scene has a coated sphere (EXTENDED tiles);
+  `RendererTest.EveryDebugView` has the new view (`references/material_extensions.png`); the renderer's post-processing allocation test
+  draws extended materials opaque and transparent (0 allocations a frame). The anisotropy's rotation: the directions the resolve wrote
+  for a sphere turned by 0.6 and π/2 radians make those angles with the unturned ones at every pixel (cosines within 1.1e-3).
+
+**Mutations** (scratchpad r12b_mutate.py; each listed test must fail): 23, all caught. Caught: the sheen table not clamped, read from
+the wrong channel, not written; no sheen scaling under lights or of the ambient; the sheen lobe without its visibility; the anisotropic
+roughness axes swapped, the widening's normalization dropped; the film ignored by the specular lobe, its second order dropped, its
+thickness's high byte dropped; the coat letting everything through, its lobe not widened, its ambient reflection forgotten, emission not
+under it; the specular texture's factor and color ignored; the anisotropy's rotation ignored; the coat's factor written as the sheen's;
+the layers without their extension target; the EXTENDED tiles shaded by the standard module; extensions keeping materials STANDARD;
+extended materials not counted at removal. Found by the first run: the scene had no emissive extended material and the pictures'
+tolerance did not see a turned anisotropy on two small spheres — the coated sphere now emits and the rotation test was added; two
+mutations left a variable unused (-Werror) and were rewritten. The white furnace cannot see which sheen albedo or which shading module is
+used (with albedo scaling every white layered base reflects 1): those mutations are judged by the per-pixel test.
+
+**Measurements.** The extended scene at 1920 × 1080 (`TheExtendedShadingIsMeasured`, Release), GPU time of the resolve and shade passes
+with the extensions / with the same spheres STANDARD (no extension target, no EXTENDED tiles):
+
+| Pass | Intel UHD | RTX 5060 |
+|---|---|---|
+| resolve | 29.45 / 26.24 ms | 1.02 / 1.10 ms |
+| shade | 17.13 / 12.33 ms | 0.55 / 0.55 ms |
+
+The extended pixels cost the Intel GPU 4.8 ms more shading (the film's interference and the sheen's table lookups per light) and 3.2 ms
+more resolving (twelve extension slots read, a fourth G-buffer target); on the RTX 5060 they cost nothing measurable.
+
+**Test counts.** 2831 (+ 22: 6 CPU tests, 8 GPU tests × 2 GPUs). Debug 2831 of 2831 (38 min); Release 2720 passed and 111 skipped, none
+failed (32 min).
