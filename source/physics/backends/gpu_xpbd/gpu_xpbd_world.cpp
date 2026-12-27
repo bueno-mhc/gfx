@@ -2118,6 +2118,8 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         {
             (void)m_water_forces.reserve(m_device, recorder, std::max(body_count, 1U), 0, m_retired);
             (void)m_water_torques.reserve(m_device, recorder, std::max(body_count, 1U), 0, m_retired);
+            (void)m_water_answers.reserve(m_device, recorder, std::max(body_count, 1U), 0, m_retired);
+            m_water_answer_upload.reserve(m_device, std::max(body_count, 1U) * sizeof(float), m_retired);
         }
         for (GpuArray& backup : m_backups)
         {
@@ -2166,6 +2168,7 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
         .soft_bodies = m_soft_bodies.soft_bodies().index(),
         .water_forces = m_waters.empty() ? INVALID_BINDLESS_INDEX : m_water_forces.index(),
         .water_torques = m_waters.empty() ? INVALID_BINDLESS_INDEX : m_water_torques.index(),
+        .water_answers = m_waters.empty() ? INVALID_BINDLESS_INDEX : m_water_answers.index(),
     };
     std::memcpy(m_parameters.bytes().data(), &parameters, sizeof(parameters));
     m_parameters.buffer().flush_mapped_range();
@@ -2192,6 +2195,22 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     {
         // (The bodies in no water feel none; those in one: what its last substep wrote.)
         clear_water_forces();
+
+        // The mass of water that moves with a body is the constraints' to push, too: known from the last step, the same through this one.
+        m_water_answer_list.assign(body_count, 1.0F);
+        for (const water::WaterBody& body : m_water_bodies)
+        {
+            float added_mass = 0.0F;
+            for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
+            {
+                added_mass += water->moving_water(body);
+            }
+            m_water_answer_list[body.slot] = 1.0F / (1.0F + added_mass * body.inverse_mass);
+        }
+        std::memcpy(m_water_answer_upload.bytes().data(), m_water_answer_list.data(), m_water_answer_list.size() * sizeof(float));
+        m_water_answer_upload.buffer().flush_mapped_range();
+        const std::array copies{BufferCopyRegion{.size = m_water_answer_list.size() * sizeof(float)}};
+        recorder.copy_buffer(m_water_answer_upload.buffer().handle(), m_water_answers.buffer().handle(), copies);
     }
     const std::uint32_t parameters_index = m_parameters.index();
     const auto pass = [&recorder, parameters_index](ComputePipelineHandle pipeline, std::uint32_t count) {

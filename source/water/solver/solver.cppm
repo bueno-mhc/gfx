@@ -218,6 +218,9 @@ public:
     /// The slots of the bodies the last completed step had in the water (a water that goes wakes them).
     [[nodiscard]] auto coupled_bodies() const -> std::vector<std::uint32_t>;
 
+    /// The mass of this water that moved with @p body in the last completed step, in kg (0: it was not in it).
+    [[nodiscard]] auto moving_water(const WaterBody& body) const noexcept -> float;
+
     /// The uploads and the edits' passes, the summaries cleared (@p replay: the edits were made by the first attempt); its
     /// bodies are in @p arrays.
     void record_begin(ComputeRecorder& recorder,

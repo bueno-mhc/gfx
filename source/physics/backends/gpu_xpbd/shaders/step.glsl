@@ -37,7 +37,7 @@ struct StepParameters
     uint soft_bodies;           // the soft bodies' settings (GpuSoftBody: two vectors each)
     uint water_forces;          // what the water does to the bodies in the substep (INVALID_INDEX: there is none),
     uint water_torques;
-    uint reserved_0;
+    uint water_answers;         // and, a float per body, how much less each answers its contacts and joints for the water that moves with it
 };
 
 // GpuBodyPatch in gpu_resources.cppm.

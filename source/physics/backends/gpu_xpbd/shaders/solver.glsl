@@ -371,7 +371,9 @@ vec4 node_orientation(uint node)
     return is_particle(node) ? vec4(0.0, 0.0, 0.0, 1.0) : gpu_vectors[PARAMETERS.body_orientations].values[node];
 }
 
-// The body that moves through constraints: awake and dynamic (asleep and other bodies keep still: infinite mass).
+// The body that moves through constraints: awake and dynamic (asleep and other bodies keep still: infinite mass). In water it is as heavy
+// as it is with the water that moves with it: a contact pushes both (water_couple.comp has taken that water into account in what
+// else moves it, so the constraints are all that is left).
 struct Body
 {
     vec3 center;
@@ -427,6 +429,12 @@ Body load_body(uint slot)
     body.moves = body_is_dynamic_awake(flags);
     body.inverse_mass = body.moves ? body_freedom(flags, false) * center.w : vec3(0.0);
     body.inverse_inertia = body.moves ? world_inverse_inertia(slot, flags, orientation) : mat3(0.0);
+    if (body.moves && PARAMETERS.water_answers != INVALID_INDEX)
+    {
+        const float answer = uintBitsToFloat(gpu_words[PARAMETERS.water_answers].words[slot]);
+        body.inverse_mass *= answer;
+        body.inverse_inertia *= answer;
+    }
     body.displacement = gpu_vectors[PARAMETERS.body_displacements].values[slot].xyz;
     body.rotation = gpu_vectors[PARAMETERS.body_rotations].values[slot].xyz;
     body.linear_velocity = gpu_vectors[PARAMETERS.body_linear_velocities].values[slot].xyz;

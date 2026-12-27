@@ -1665,7 +1665,8 @@ flowchart TB
   colliders (`bake_bathymetry()`), so what bodies land on and what the water runs over agree.
 - **Bodies and water act on each other**: a body takes room from the cells under it (they rise, and what must leave, leaves), gets
   the weight of what it displaces, across the surface's slope, its drag facet by facet and the push of the waves it makes; the
-  water takes the opposite of the drag. The forces enter `xpbd_integrate` with the others; masses stay the bodies' own.
+  water takes the opposite of the drag. The forces enter `xpbd_integrate` with the others; the contact
+  and joint solver takes a body in water as heavier by the water that moves with it.
 - **Bodies simulated on the CPU** float the same way (the second diagram below). Every `PhysicsWorld` takes a **`Fluid`**
   (`add_fluid()`): `SteppedWorld` calls it in each step, once the edits are in the records and before the backend gets them, and its
   forces follow as edits, which every backend applies already; the mass of water that moves with a body too: the body is heavier by it

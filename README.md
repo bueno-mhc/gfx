@@ -1842,8 +1842,7 @@ int main()
 `gpu_xpbd::create_water()` makes them), inside the world's substeps and on its arrays. In any other world they are a **fluid of the
 world** (`PhysicsWorld::add_fluid()`), which every backend has to take, an application's own too: in each step the world gives the
 waters its bodies, waits for the GPU, and gives the bodies the waters' forces. `PhysicsWorldDescription::asynchronous_stepping`
-keeps that wait off the application's threads. Nothing else changes from backend to backend, but for one known fault: in a GPU world a raft
-with a heavy load on it lies too deep ([water-design.md, G4](docs/water-design.md#g4-as-built-2026-12-27)); in the others it does not.
+keeps that wait off the application's threads. Nothing else changes from backend to backend.
 
 With an engine that is no `PhysicsWorld`, the application does the same by hand:
 

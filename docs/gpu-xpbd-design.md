@@ -1387,6 +1387,21 @@ conformance test executables were added in G9).
 comment of `source/physics/enums.cppm` changed): Debug 1453 of 1453 (980 s, 4 skipped), Release 1453 of 1453 (968 s, 19
 skipped).
 
+### Fix after G10: a body in water is heavier to its contacts and joints (2026-12-27)
+
+**Found** by the water's work on bodies of every backend ([water-design.md §G5](water-design.md#g5-the-gpu-backends-loaded-rafts-2026-12-27)),
+corrected at the user's request: a raft with a load on it lay far too deep in a GPU world's water, and a foam one lost its load. The
+water's passes slow a body for the water that moves with it (added mass), but only against the forces they know of; the contact
+and joint solver, which comes after them, pushed the bare mass.
+
+**Fix**: `load_body()` (`solver.glsl`) multiplies a rigid body's inverse mass and inverse inertia by `water_answers[slot]` =
+1 / (1 + m_added / m), written by the CPU before each step from what the waters read back after the last one
+(`WaterSolver::moving_water()`, summed over the world's waters) and the same through the step and its replays. Every pass of the solver reads its bodies
+through that function, so the projections, the warm start, the velocity pass, the shares of the mass splitting and the joints agree on it.
+`xpbd_integrate` keeps the bare mass: the water's force was made for it. `GpuStepParameters::water_answers` takes the word that was
+reserved; it is INVALID_INDEX in a world without water, whose bits do not change, nor do those of bodies that touch nothing or are
+out of the water (compared by hash on both GPUs, in both solver modes). The figures, the tests and the cost are in the water's document.
+
 ### Fix after G10: fast bodies passing corners and spheres (2026-12-17)
 
 **Found** while writing the replay test of "pairs searched within their own motion" (below), corrected at the user's request

@@ -1,7 +1,7 @@
 // WorldWaters (gfx.water.physics, docs/water-design.md G): waters in physics worlds of every backend - Box3D, the reference
 // backend, the GPU's own - on each GPU of the machine with the Vulkan validation layers. The same lines for each: balls float as
 // deep as Archimedes says, a dense one sinks, a crate goes with a river, what a boat loses comes back as waves that rock another;
-// a raft carries its load, foam lies on the water; they sleep and wake with it; the world's rocks and gates stand in it; the same
+// rafts carry their loads and lean toward them, a buoy holds what hangs under it, foam lies on the water; they sleep and wake with it; the world's rocks and gates stand in it; the same
 // steps give the same bits.
 #include "vulkan_test.hpp"
 
@@ -166,13 +166,15 @@ protected:
         return GetParam().backend == PhysicsBackendKind::GPU_XPBD;
     }
 
-    [[nodiscard]] auto world(PhysicsWorldDescription description = {}) -> std::unique_ptr<PhysicsWorld>
+    /// @param jacobi A GPU world solves its contacts in one set, instead of color by color.
+    [[nodiscard]] auto world(PhysicsWorldDescription description = {},
+                             [[maybe_unused]] bool jacobi = false) -> std::unique_ptr<PhysicsWorld>
     {
         description.gravity = {.y = -GRAVITY};
 #if GFX_TEST_GPU_XPBD
         if (on_the_gpu())
         {
-            return gpu_xpbd::create_physics_world(description, *m_device);
+            return gpu_xpbd::create_physics_world(description, *m_device, {.solver_mode = jacobi ? GpuSolverMode::JACOBI : GpuSolverMode::GRAPH_COLORING});
         }
 #endif
         return create_physics_world(description, GetParam().backend);
@@ -346,40 +348,102 @@ TEST_P(WaterPhysicsTest, RaftsCarryTheirLoadsAsDeepAsArchimedesSays)
 {
     // Two rafts of 2 m x 0.5 m x 2 m: one of 600 kg with a block of 400 kg on it, one of foam, 100 kg, with ten times its weight.
     // Each displaces the weight of both. (The water moving with a raft must know its load.)
-    if (on_the_gpu())
+    // Whichever way a GPU world solves its contacts.
+    for (const bool jacobi : on_the_gpu() ? std::vector{false, true} : std::vector{false})
     {
-        GTEST_SKIP() << "a GPU world's added mass leaves the contacts' forces out (docs/water-design.md G4)";
+        const std::unique_ptr<PhysicsWorld> simulated = world({}, jacobi);
+        WorldWaters waters{*simulated, *m_device};
+        const std::unique_ptr<Water> water = waters.create_water(lake("rafts", 24.0F));
+        open_sides(*water, 24.0F);
+        water->fill({.level = 0.0F});
+        struct Loaded
+        {
+            float x = 0.0F;
+            float raft_density = 0.0F;
+            float load_density = 0.0F; ///< (Of a block of 0.4 m³.)
+            Thing raft{};
+            Thing load{};
+        };
+        std::array<Loaded, 2> rafts{Loaded{.x = -4.0F, .raft_density = 300.0F, .load_density = 1000.0F}, Loaded{.x = 4.0F, .raft_density = 50.0F, .load_density = 2500.0F}};
+        for (Loaded& loaded : rafts)
+        {
+            loaded.raft = put(*simulated, box(1.0F, 0.25F, 1.0F), loaded.raft_density, {.pose = {.position = {loaded.x, 0.1F, 0.0F}}, .allow_sleep = false});
+            loaded.load = put(*simulated, box(0.5F, 0.2F, 0.5F), loaded.load_density, {.pose = {.position = {loaded.x, 0.56F, 0.0F}}, .allow_sleep = false});
+        }
+        run(*simulated, 1200);
+        for (const Loaded& loaded : rafts)
+        {
+            const float displaced = (2.0F * loaded.raft_density + 0.4F * loaded.load_density) / WATER_DENSITY;
+            ASSERT_TRUE(in_water(*water, loaded.raft).has_value());
+            const WaterBodyState state = *in_water(*water, loaded.raft);
+            RecordProperty(std::format("displaced_{}{}", loaded.raft_density, jacobi ? "_jacobi" : ""), std::format("{} m3, {} m3 expected", state.submerged_volume, displaced));
+            EXPECT_NEAR(state.submerged_volume, displaced, 0.02F) << loaded.raft_density << (jacobi ? " (Jacobi)" : "");
+            EXPECT_NEAR(state.surface - (loaded.raft.position().y - 0.25F), 0.25F * displaced, 0.01F) << loaded.raft_density << (jacobi ? " (Jacobi)" : "");
+            EXPECT_NEAR(loaded.load.position().y - loaded.raft.position().y, 0.45F, 0.02F) << "the load is not on its raft";
+            EXPECT_LT(length(loaded.raft.velocity()), 0.03F) << loaded.raft_density << (jacobi ? " (Jacobi)" : "");
+        }
     }
-    const std::unique_ptr<PhysicsWorld> simulated = world();
-    WorldWaters waters{*simulated, *m_device};
-    const std::unique_ptr<Water> water = waters.create_water(lake("rafts", 24.0F));
-    open_sides(*water, 24.0F);
-    water->fill({.level = 0.0F});
-    struct Loaded
+}
+
+TEST_P(WaterPhysicsTest, ALoadBesideTheMiddleTiltsItsRaft)
+{
+    // The raft of 600 kg with its 400 kg a quarter of a meter from the middle: it leans until the weight of both is above the middle of the
+    // water it displaces. (The water that moves with a raft turns with it, too.)
+    for (const bool jacobi : on_the_gpu() ? std::vector{false, true} : std::vector{false})
     {
-        float x = 0.0F;
-        float raft_density = 0.0F;
-        float load_density = 0.0F; ///< (Of a block of 0.4 m³.)
-        Thing raft{};
-        Thing load{};
-    };
-    std::array<Loaded, 2> rafts{Loaded{.x = -4.0F, .raft_density = 300.0F, .load_density = 1000.0F}, Loaded{.x = 4.0F, .raft_density = 50.0F, .load_density = 2500.0F}};
-    for (Loaded& loaded : rafts)
-    {
-        loaded.raft = put(*simulated, box(1.0F, 0.25F, 1.0F), loaded.raft_density, {.pose = {.position = {loaded.x, 0.1F, 0.0F}}, .allow_sleep = false});
-        loaded.load = put(*simulated, box(0.5F, 0.2F, 0.5F), loaded.load_density, {.pose = {.position = {loaded.x, 0.56F, 0.0F}}, .allow_sleep = false});
+        const std::unique_ptr<PhysicsWorld> simulated = world({}, jacobi);
+        WorldWaters waters{*simulated, *m_device};
+        const std::unique_ptr<Water> water = waters.create_water(lake("leaning raft", 16.0F));
+        open_sides(*water, 16.0F);
+        water->fill({.level = 0.0F});
+        const Thing raft = put(*simulated, box(1.0F, 0.25F, 1.0F), 300.0F, {.pose = {.position = {0.0F, 0.1F, 0.0F}}, .allow_sleep = false});
+        const Thing load = put(*simulated, box(0.5F, 0.2F, 0.5F), 1000.0F, {.pose = {.position = {0.25F, 0.56F, 0.0F}}, .allow_sleep = false});
+        run(*simulated, 1200);
+
+        // In the raft's frame, from the middle of its bottom, with t the slope and d = 0.25 m the draught of a level raft: the water displaced
+        // has its middle L² t / (12 d) aside and d / 2 + L² t² / (24 d) up; the weight, 0.4 of the load's place aside and 0.43 m up.
+        const Quaternion orientation = raft.body->state().pose.orientation;
+        const float aside = rotate(conjugate(orientation), load.position() - raft.position()).x;
+        float slope = 0.0F;
+        for (int round = 0; round < 30; ++round)
+        {
+            slope = 0.4F * aside / (4.0F / 3.0F - (0.43F - 0.125F - 2.0F / 3.0F * slope * slope));
+        }
+        const Vector3 deck = rotate(orientation, Vector3{1.0F, 0.0F, 0.0F});
+        RecordProperty(jacobi ? "slope_jacobi" : "slope", std::format("{}, {} expected, the load {} m aside", -deck.y / deck.x, slope, aside));
+        EXPECT_NEAR(aside, 0.25F, 0.03F) << (jacobi ? "(Jacobi)" : "");
+        EXPECT_NEAR(-deck.y / deck.x, slope, 0.005F) << (jacobi ? "(Jacobi)" : "");
+        EXPECT_LT(length(raft.velocity()), 0.03F) << (jacobi ? "(Jacobi)" : "");
     }
-    run(*simulated, 1200);
-    for (const Loaded& loaded : rafts)
+}
+
+TEST_P(WaterPhysicsTest, ABuoyHoldsWhatHangsUnderIt)
+{
+    // A buoy of 50 kg with an iron ball of 261 kg under water on a rod below it: it displaces its own weight and that of the ball less the
+    // water the ball displaces. (What pulls on it is a joint: that, too, moves the water that moves with it.)
+    for (const bool jacobi : on_the_gpu() ? std::vector{false, true} : std::vector{false})
     {
-        const float displaced = (2.0F * loaded.raft_density + 0.4F * loaded.load_density) / WATER_DENSITY;
-        ASSERT_TRUE(in_water(*water, loaded.raft).has_value());
-        const WaterBodyState state = *in_water(*water, loaded.raft);
-        RecordProperty(std::format("displaced_{}", loaded.raft_density), std::format("{} m3, {} m3 expected", state.submerged_volume, displaced));
-        EXPECT_NEAR(state.submerged_volume, displaced, 0.02F) << loaded.raft_density;
-        EXPECT_NEAR(state.surface - (loaded.raft.position().y - 0.25F), 0.25F * displaced, 0.01F) << loaded.raft_density;
-        EXPECT_NEAR(loaded.load.position().y - loaded.raft.position().y, 0.45F, 0.02F) << "the load is not on its raft";
-        EXPECT_LT(length(loaded.raft.velocity()), 0.03F) << loaded.raft_density;
+        const std::unique_ptr<PhysicsWorld> simulated = world({}, jacobi);
+        WorldWaters waters{*simulated, *m_device};
+        // (Another water of the world, which it is not in, comes first.)
+        WaterDescription other = lake("beside the buoy's", 8.0F);
+        other.domain.minimum_x = 40.0F;
+        const std::unique_ptr<Water> beside = waters.create_water(other);
+        const std::unique_ptr<Water> water = waters.create_water(lake("buoy", 16.0F, 4.0F));
+        open_sides(*water, 16.0F);
+        water->fill({.level = 0.0F});
+        const Thing buoy = put(*simulated, box(0.5F, 0.25F, 0.5F), 100.0F, {.pose = {.position = {0.0F, 0.05F, 0.0F}}, .allow_sleep = false});
+        const Thing iron = put(*simulated, ball(0.2F), 7800.0F, {.pose = {.position = {0.0F, -1.45F, 0.0F}}, .allow_sleep = false});
+        const auto rod = simulated->create_joint(DistanceJointDescription{.first = buoy.body->handle(), .second = iron.body->handle(), .length = 1.5F});
+        run(*simulated, 1200);
+        const float ball_volume = 4.0F / 3.0F * PI * 0.2F * 0.2F * 0.2F;
+        const float displaced = 0.05F + ball_volume * 6.8F;
+        ASSERT_TRUE(in_water(*water, buoy).has_value());
+        const WaterBodyState state = *in_water(*water, buoy);
+        RecordProperty(jacobi ? "buoy_jacobi" : "buoy", std::format("{} m3, {} m3 expected", state.submerged_volume, displaced));
+        EXPECT_NEAR(state.submerged_volume, displaced, 0.01F) << (jacobi ? "(Jacobi)" : "");
+        EXPECT_NEAR(distance(buoy.position(), iron.position()), 1.5F, 0.01F) << (jacobi ? "(Jacobi)" : "");
+        EXPECT_LT(length(buoy.velocity()), 0.05F) << (jacobi ? "(Jacobi)" : "");
     }
 }
 

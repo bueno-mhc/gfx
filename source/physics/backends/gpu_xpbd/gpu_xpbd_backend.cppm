@@ -627,6 +627,10 @@ private:
     std::vector<std::uint32_t> m_water_wakes{};        ///< Slots of sleeping bodies the waters wake.
     GpuArray m_water_forces{"water forces", sizeof(GpuVector)}; ///< What the waters do to each body in a substep.
     GpuArray m_water_torques{"water torques", sizeof(GpuVector)};
+    std::vector<float> m_water_answer_list{};          ///< How much less each body slot answers its constraints for the water that moved
+                                                       ///< with it in the last step (1: none did).
+    HostBuffer m_water_answer_upload{"water answers upload", MemoryLocation::HOST_UPLOAD, BufferUsage::TRANSFER_SOURCE};
+    GpuArray m_water_answers{"water answers", sizeof(float)};
 
     // The broad phase PhysicsWorld::broad_phase() shows; the collider trees read back for it.
     GpuBroadPhase m_broad_phase{*this};

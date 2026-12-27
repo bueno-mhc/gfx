@@ -418,6 +418,7 @@ struct BodyLoad
     BodyName body{};
     Vector3 force{};
     Vector3 torque{};
+    float added_mass = 0.0F;
 };
 
 // ===================================================================================================== checks
@@ -3197,6 +3198,14 @@ WaterSolver::coupled_bodies() const -> std::vector<std::uint32_t>
     return m_state->loads | std::views::transform(&BodyLoad::slot) | std::ranges::to<std::vector>();
 }
 
+auto
+WaterSolver::moving_water(const WaterBody& body) const noexcept -> float
+{
+    const std::vector<BodyLoad>& loads = m_state->loads;
+    const auto last = std::ranges::lower_bound(loads, body.slot, {}, &BodyLoad::slot);
+    return last != loads.end() && last->slot == body.slot && last->body == name_of(body) ? last->added_mass : 0.0F;
+}
+
 void
 WaterSolver::record_begin(ComputeRecorder& recorder,
                           bool replay,
@@ -3438,7 +3447,7 @@ WaterSolver::complete_step()
     for (std::size_t index = 0; index < state.body_read.size(); ++index)
     {
         const GpuWaterBodyResult& result = state.body_read[index];
-        state.loads.push_back({.slot = state.body_data[index].slot, .body = state.body_names[index], .force = result.force, .torque = result.torque});
+        state.loads.push_back({.slot = state.body_data[index].slot, .body = state.body_names[index], .force = result.force, .torque = result.torque, .added_mass = result.added_mass});
         if (result.volume > 0.0F)
         {
             bodies.push_back({.body = state.body_names[index].body,

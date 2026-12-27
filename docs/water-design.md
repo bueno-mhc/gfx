@@ -983,7 +983,8 @@ flowchart LR
    Coefficients by shape (sphere 0.47, capsule 0.8, cylinder 0.9, cone 0.6, box 1.05, hull 0.9) and areas from the facets, half
    ahead and half behind; below 0.1 m/s it falls linearly. It is the only thing that carries a body with a current.
 6. **Added mass** (sphere 0.5, capsule 0.7, cylinder 0.8, cone 0.6, box 0.7, hull 0.65 of the submerged volume's water) scales the
-   body's answer to every force, the water's and the others', through the forces (§0 row 16): the bodies' masses stay theirs.
+   body's answer to every force, the water's and the others', through the forces (§0 row 16): the bodies' masses stay theirs. (What
+   contacts and joints do to a body was forgotten here: G5.)
 7. **The room is the body's, not the cells'**: the columns go along the body's own axes and are scaled so that they hold its
    submerged volume; each gives to the four cells around it, bounded by the surface and the ground there, in steps of 2⁻¹² m: the
    same in both tiles of a seam, and no water made or lost. It raises the surface, not `h`: the water that has to leave, leaves by
@@ -1776,18 +1777,14 @@ same digits but the last):
 | Draught of a ball of 1 m across, 100 kg/m³ | 0.1958 m | 0.1959 | 0.1959 | 0.1959 |
 | 500 kg/m³ | 0.5000 m | 0.5002 | 0.5002 | 0.5002 |
 | 900 kg/m³ | 0.8042 m | 0.8045 | 0.8045 | 0.8045 |
-| A crate let go at rest in a river of 1.5 m/s, after 17 s | 1.5 m/s 1.445 | 1.445 | 1.445 |
+| A crate let go at rest in a river of 1.5 m/s, after 17 s | 1.5 m/s | 1.445 | 1.445 | 1.445 |
 | A boat stopping: what it lost and what the water gained, kg m/s | equal | 2274.8, 2273.9 | 2274.8, 2273.9 | 2274.7, 2273.9 |
 | Its waves rock a ball 8 m aside by | | 3.6 cm | 3.6 cm | 3.6 cm |
-| A raft of 600 kg with 400 kg on it displaces | 1 m³ 1.0005 | 1.0003 | **1.878** |
-| One of foam, 100 kg, with 1 000 kg on it | 1.1 m³ 1.1006 | 1.1006 | not measured |
+| A raft of 600 kg with 400 kg on it displaces | 1 m³ | 1.0005 | 1.0003 | 1.0004 (was 1.878) |
+| One of foam, 100 kg, with 1 000 kg on it | 1.1 m³ | 1.1006 | 1.1006 | 1.1007 (its load fell off) |
 | Foam 2 cm thick, put on the water, rises to | | 1.8 cm | 1.8 cm | 1.8 cm |
 
-**The GPU backend's loaded raft lies too deep** (its deck 22 cm lower, still, on both GPUs). That is not from this work: its bits did not
-change. Its coupling gives the added mass's reaction from the gravity, the applied forces and the water alone; what the load does to the
-raft comes from the contact solver afterwards, which knows only the raft's own mass. A body with nothing on it floats right (the table). The
-cure is likely the one above, the added mass in the solver's inverse masses: a change of its bits, so a work of its own. Until then
-`WaterPhysicsTest.RaftsCarryTheirLoadsAsDeepAsArchimedesSays` is skipped for GPU worlds.
+**The GPU backend's loaded rafts lay too deep** when this was built; G5 is their cure, and the table has the figures after it.
 
 What it costs (Release, a lake of 128 m, bodies spread over it, 4 substeps, median of 3 s; `StepPhase::WATER` is the time inside
 the step, waiting included):
@@ -1803,7 +1800,7 @@ Getting the bodies to the GPU and back, and waiting, costs the step 0.2 to 1.4 m
 for the engine: nothing one can measure); a GPU world's water
 takes the same GPU time as these. Bodies are what costs here: they keep the tiles at the finest cells and each has its own passes.
 
-GPU XPBD worlds give **the same bits as before**: the tiles, bodies, figures and views of four scenes (a valley, obstacles, bodies on fine
+GPU XPBD worlds give **the same bits as before** this work (G5 then changed those of bodies that touch something in the water): the tiles, bodies, figures and views of four scenes (a valley, obstacles, bodies on fine
 and on coarse levels) hashed by the program of §F's split, before and after, on both GPUs. Its tests did not change.
 
 Tests: `FluidConformanceTest` (8 scenarios on every backend and GPU configuration, with fluids that compute on the CPU: the contract
@@ -1811,3 +1808,37 @@ alone), `WaterFloatingTest` (7 on each GPU: the simulation's bodies without a ph
 (`WaterPhysicsTest`, `WaterFluidTest`: the figures above and how a ball let go under water starts to rise, on Box3D, the reference and the GPU backend, on each GPU), and the renderer's
 (a body no physics world knows makes ripples and drops too). Twenty-one changes that each break one line of this work (contacts not told, an impact
 told, loads of the last substep only, locks forgotten, the added mass kept from the world…) are each caught by at least one of them.
+
+### G5. The GPU backend's loaded rafts (2026-12-27)
+
+In a GPU world a raft of 600 kg with 400 kg on it lay 22 cm too deep, still, on both GPUs; one of foam lost its load altogether.
+**Cause**: `water_couple` slows what it knows of (gravity, the application's forces, its own) for the water that moves with the body and
+gives the rest as a force on the body's bare mass. The contact and joint solver comes after it and knew that bare mass only: a load
+pushed 600 kg down where it should have pushed 600 kg and some 700 kg of water with them, so each substep the load won a little.
+
+**Cure**: the solver takes a body in water as heavier by that water, as the CPU backends do since item 7 above. `load_body()` in
+`solver.glsl`, which every pass of the solver reads its bodies through, multiplies the inverse mass and the inverse inertia by
+1 / (1 + m_added / m) (`water_answers`, a float per body, 1 outside the water). Nothing else changes: the integration keeps the bare mass,
+because the force it gets was made for that. The mass is the one the last step read back, summed over the world's waters, and stays the same
+through a step: the first step of a body in the water still solves with the bare mass, and a body that sleeps keeps its figure (the
+water finds what it does to sleepers, too).
+
+| On the RTX 5060 (the Intel GPU: within 0.0005 of these) | Known | Before | Before, Jacobi | After | After, Jacobi |
+|---|---|---|---|---|---|
+| The raft of 600 kg with 400 kg displaces | 1 m³ | 1.8781 | 1.8748 | 1.0004 | 1.0004 |
+| One of foam, 100 kg, with 1 000 kg | 1.1 m³ | 0.100, its load sunk | 0.100, its load sunk | 1.1007 | 1.1007 |
+| A buoy of 50 kg with 261 kg of iron on a rod below it | 0.2779 m³ | 0.5 (all of it under) | 0.5 | 0.2779 | 0.2780 |
+| The slope of the first raft, its load 25 cm from the middle | 0.0970 | 0.391 | 0.391 | 0.0970 | 0.0970 |
+
+**Bits.** Unchanged, by hashes of the bodies after 180 steps on both GPUs and in both solver modes: worlds without water; bodies out of the
+water, in a world that has one, even beside loaded rafts; bodies that float free. **Changed**: bodies in the water that touch something or
+are held by a joint, and through the waves they make, what else floats in the same water.
+
+**Cost**: none one can measure. The playground's stress test (900 bodies, about 540 in the water, 1 000 steps, Release, RTX 5060, six runs each,
+in turn): the water 1.02 ms a step before, 1.00 after (medians of the runs'), whole steps 4.81 and 4.84. On the Intel GPU the water took 10.3 to 10.4 ms
+in two runs each; its whole steps swing between 15 and 25 ms from run to run, before and after.
+
+Tests: `WaterPhysicsTest.RaftsCarryTheirLoadsAsDeepAsArchimedesSays` runs in GPU worlds, too, in both solver modes;
+`ABuoyHoldsWhatHangsUnderIt` (a joint's pull, and a second water in the world) and `ALoadBesideTheMiddleTiltsItsRaft` (the slope from statics, for the
+inertia) are new, on every backend. Without the cure all three fail on both GPUs; at least one of them does with only the mass, only the
+inertia or only the world's first water taken into account. No other test had to change.

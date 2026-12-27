@@ -69,7 +69,8 @@ struct GpuStepParameters
     std::uint32_t soft_bodies = 0;                 ///< and the soft bodies' settings (GpuSoftBody).
     std::uint32_t water_forces = INVALID_BINDLESS_INDEX; ///< What the water does to the bodies in the substep (invalid: no water),
     std::uint32_t water_torques = INVALID_BINDLESS_INDEX; ///< and its torques.
-    std::uint32_t reserved = 0;                    ///< (Alignment.)
+    std::uint32_t water_answers = INVALID_BINDLESS_INDEX; ///< And how much less each body answers its contacts and joints for the
+                                                   ///< water that moves with it (a float each: 1 outside the water).
 };
 static_assert(sizeof(GpuStepParameters) == 128 && offsetof(GpuStepParameters, body_count) == 16 && offsetof(GpuStepParameters, body_centers) == 32 &&
               offsetof(GpuStepParameters, body_patches) == 76 && offsetof(GpuStepParameters, sleep_timers) == 88 &&
