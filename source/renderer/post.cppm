@@ -120,4 +120,24 @@ using LinearColor = std::array<float, 3>;
                                  float to_light,
                                  float to_dark) noexcept -> float;
 
+/// @brief A lens's focal length from a camera's @p vertical_field_of_view (radians) and its sensor's @p sensor_height (meters): the
+///        sensor's half height over the tangent of half the angle (render-design.md R11c).
+[[nodiscard]] auto focal_length(float vertical_field_of_view,
+                                float sensor_height) noexcept -> float;
+
+/// @brief The thin lens's circle of confusion scale: f² / (N (F − f)) × @p pixels_per_meter (the shown picture's height over the
+///        sensor's), the radius in pixels of a point infinitely far (renderer_depth_of_field.comp's push constant).
+[[nodiscard]] auto circle_of_confusion_scale(float focal_length,
+                                             float f_number,
+                                             float focus_distance,
+                                             float pixels_per_meter) noexcept -> float;
+
+/// @brief The signed circle of confusion, in pixels, of a point at @p distance meters (at least RENDERER_DEPTH_OF_FIELD_FAR: the
+///        background): @p scale × (distance − @p focus_distance) / distance (negative in front of the focus), clamped to
+///        ±@p maximum_radius — renderer_depth_of_field.comp's mode 0 operation for operation.
+[[nodiscard]] auto circle_of_confusion(float distance,
+                                       float scale,
+                                       float focus_distance,
+                                       float maximum_radius) noexcept -> float;
+
 } // namespace gfx::renderer

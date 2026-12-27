@@ -724,6 +724,50 @@ inline constexpr std::uint32_t DEFAULT_MAXIMUM_GRADING_LUTS = 2;
 /// @brief Seconds between frames until Renderer::set_frame_time() says otherwise (automatic exposure's adaptation).
 inline constexpr float DEFAULT_FRAME_SECONDS = 1.0F / 60.0F;
 
+/// @brief Depth of field (render-design.md R11c): the side of the tiles whose largest circle of confusion sets each pixel's kernel
+///        (from the 3 × 3 tiles around it), in shown pixels. At least the largest radius: every sample within it lies in those tiles.
+inline constexpr std::uint32_t RENDERER_DEPTH_OF_FIELD_TILE = 32;
+
+/// @brief Samples of the depth-of-field gather besides the pixel itself (a Vogel disk: depth_of_field_disk()).
+inline constexpr std::uint32_t RENDERER_DEPTH_OF_FIELD_SAMPLES = 48;
+
+/// @brief A sample is in front of a pixel when nearer than the pixel's distance less this fraction of it.
+inline constexpr float RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN = 0.02F;
+
+/// @brief The distance standing for the background (nothing drawn, or past it) in depth of field and motion blur, meters.
+inline constexpr float RENDERER_DEPTH_OF_FIELD_FAR = 1.0e30F;
+
+/// @brief The largest circle of confusion a view may ask for, pixels (its radius).
+inline constexpr float RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS = 32.0F;
+
+/// @brief Circles of confusion are clamped to this radius by default, pixels.
+inline constexpr float DEFAULT_DEPTH_OF_FIELD_RADIUS = 16.0F;
+
+/// @brief A camera's sensor height by default (full frame), meters: with the vertical field of view, the lens's focal length.
+inline constexpr float DEFAULT_SENSOR_HEIGHT = 0.024F;
+
+/// @brief The distance in focus by default, meters.
+inline constexpr float DEFAULT_FOCUS_DISTANCE = 10.0F;
+
+/// @brief Format of the circles of confusion (signed radius in shown pixels, linear distance in meters).
+inline constexpr Format RENDERER_CIRCLE_OF_CONFUSION_FORMAT = Format::R32G32_SFLOAT;
+
+/// @brief Motion blur (render-design.md R11c): the side of the tiles whose longest motion sets each pixel's direction (from the 3 × 3
+///        tiles around it), in shown pixels. At least the largest radius.
+inline constexpr std::uint32_t RENDERER_MOTION_BLUR_TILE = 32;
+
+/// @brief Samples along the dominant motion, the pixel itself the middle one (N + 1 a power of two: the sample positions are exact).
+inline constexpr std::uint32_t RENDERER_MOTION_BLUR_SAMPLES = 15;
+
+/// @brief Motion blur's soft depth comparisons fall from 1 to 0 over this fraction of the pixel's distance.
+inline constexpr float RENDERER_MOTION_BLUR_DEPTH_EXTENT = 0.02F;
+
+/// @brief The longest half streak a view may ask for, pixels.
+inline constexpr float RENDERER_MAXIMUM_MOTION_BLUR_RADIUS = 32.0F;
+
+/// @brief Half streaks are clamped to this length by default, pixels.
+inline constexpr float DEFAULT_MOTION_BLUR_RADIUS = 16.0F;
+
 /// @brief Words of the atmosphere's record (GpuAtmosphere), after the views' constants.
 inline constexpr std::uint32_t RENDERER_ATMOSPHERE_WORDS = 64;
 

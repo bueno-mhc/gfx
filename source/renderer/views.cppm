@@ -73,6 +73,26 @@ struct LensDescription
     float grain = 0.0F;                ///< Film grain's relative amplitude, in [0, 1] (a new pattern each frame; 0: none).
 };
 
+/// @brief Depth of field (render-design.md R11c): a thin lens focused at a distance blurs every point by its circle of confusion.
+struct DepthOfFieldDescription
+{
+    float f_number = 0.0F;                                 ///< The aperture's f-number (2.8: wide open; 0: no depth of field, no pass).
+    float focus_distance = DEFAULT_FOCUS_DISTANCE;         ///< Meters from the camera to the plane in focus (beyond the focal length).
+    float sensor_height = DEFAULT_SENSOR_HEIGHT;           ///< The sensor's height, meters: with the camera's vertical field of view,
+                                                           ///< the lens's focal length (sensor_height / 2 / tan(fov / 2)).
+    float maximum_radius = DEFAULT_DEPTH_OF_FIELD_RADIUS;  ///< Circles of confusion clamped to this radius, pixels (1 to
+                                                           ///< RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS).
+};
+
+/// @brief Motion blur (render-design.md R11c): what moves smears over the shutter's time.
+struct MotionBlurDescription
+{
+    float shutter = 0.0F;                               ///< The fraction of the frame the shutter is open, in [0, 1] (0.5: a 180°
+                                                        ///< shutter; 0: no motion blur, no pass).
+    float maximum_radius = DEFAULT_MOTION_BLUR_RADIUS;  ///< Half streaks clamped to this length, pixels (1 to
+                                                        ///< RENDERER_MAXIMUM_MOTION_BLUR_RADIUS).
+};
+
 /// @brief What the view's output encodes for (render-design.md R11b).
 struct DisplayDescription
 {
@@ -118,6 +138,8 @@ struct ViewDescription
     GradingLutHandle grading{};                                              ///< The scene's grading LUT the exposed color goes through
                                                                              ///< (SHADED views, once uploaded; null: none).
     DisplayDescription display{};                                            ///< What the output encodes for.
+    DepthOfFieldDescription depth_of_field{};                                ///< Depth of field (SHADED views with a perspective camera).
+    MotionBlurDescription motion_blur{};                                     ///< Motion blur (SHADED views).
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -243,6 +265,11 @@ struct ViewOutputs
     render_graph::GraphTexture temporal{};           ///< Temporal anti-aliasing's output (the view's extent), RENDERER_TEMPORAL_FORMAT
                                                      ///< (invalid without it).
     Extent render_extent{};                          ///< The extent the view rendered at (the G-buffer's, the color's).
+    render_graph::GraphTexture circles_of_confusion{}; ///< Depth of field: each shown pixel's signed circle of confusion (pixels; negative in
+                                                     ///< front of the focus) and linear distance (meters), RENDERER_CIRCLE_OF_CONFUSION_FORMAT,
+                                                     ///< valid in the shown corner (invalid without depth of field).
+    render_graph::GraphTexture depth_of_field{};     ///< Depth of field's color, RENDERER_TEMPORAL_FORMAT, the shown corner (invalid: none).
+    render_graph::GraphTexture motion_blur{};        ///< Motion blur's color, RENDERER_TEMPORAL_FORMAT, the shown corner (invalid: none).
 };
 
 /// @brief A view's counters of one frame (RendererCounter).

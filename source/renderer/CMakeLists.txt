@@ -126,6 +126,8 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_temporal.comp
         shaders/renderer_exposure.comp
         shaders/renderer_bloom.comp
+        shaders/renderer_depth_of_field.comp
+        shaders/renderer_motion_blur.comp
         shaders/renderer_atmosphere.comp
         shaders/renderer_environment.comp
         shaders/renderer_irradiance.comp

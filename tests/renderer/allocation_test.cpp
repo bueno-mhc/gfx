@@ -188,9 +188,9 @@ TEST_P(RendererAllocationTest, TemporalFramesWhoseRenderScaleChangesEveryFrameAl
 
 TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
 {
-    // The post chain (render-design.md R11b): automatic exposure, bloom, a grading LUT, vignetting, chromatic aberration and grain on a
-    // temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a second view with PBR Neutral on
-    // SRGB. The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
+    // The post chain (render-design.md R11b, R11c): depth of field, motion blur, automatic exposure, bloom, a grading LUT, vignetting,
+    // chromatic aberration and grain on a temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a
+    // second view with PBR Neutral on SRGB. The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
@@ -211,6 +211,8 @@ TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
         view.lens = {.vignette = 0.2F, .chromatic_aberration = 1.5F, .grain = 0.05F};
         view.grading = lut;
         view.display = {.encoding = encoding};
+        view.depth_of_field = {.f_number = 2.0F, .focus_distance = 5.0F};
+        view.motion_blur = {.shutter = 0.5F};
         return view;
     };
     const ViewHandle hdr = renderer.add_view(view_at(0, SCALES[0], OutputEncoding::HDR10, Tonemapper::AGX));

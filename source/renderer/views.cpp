@@ -627,6 +627,54 @@ struct BloomPush
     std::uint32_t mode{0};
 };
 
+// The tile passes of depth of field and motion blur run a workgroup of 8 × 8 a tile, each invocation a block of the tile.
+static_assert(RENDERER_DEPTH_OF_FIELD_TILE % 8 == 0 && RENDERER_MOTION_BLUR_TILE % 8 == 0);
+static_assert(RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS <= static_cast<float>(RENDERER_DEPTH_OF_FIELD_TILE));
+static_assert(RENDERER_MAXIMUM_MOTION_BLUR_RADIUS <= static_cast<float>(RENDERER_MOTION_BLUR_TILE));
+
+// renderer_depth_of_field.comp's push constants.
+struct DepthOfFieldPush
+{
+    std::uint32_t color{0};
+    std::uint32_t depth{0};
+    std::uint32_t circles{0};
+    std::uint32_t tiles{0};
+    std::uint32_t output_image{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t render_width{0};
+    std::uint32_t render_height{0};
+    float depth_a{0.0F};
+    float depth_b{0.0F};
+    float depth_c{0.0F};
+    float depth_e{0.0F};
+    float circle_scale{0.0F};
+    float focus{0.0F};
+    float maximum_radius{0.0F};
+    std::uint32_t mode{0};
+};
+
+// renderer_motion_blur.comp's push constants.
+struct MotionBlurPush
+{
+    std::uint32_t color{0};
+    std::uint32_t motion{0};
+    std::uint32_t depth{0};
+    std::uint32_t tiles{0};
+    std::uint32_t output_image{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t render_width{0};
+    std::uint32_t render_height{0};
+    float depth_a{0.0F};
+    float depth_b{0.0F};
+    float depth_c{0.0F};
+    float depth_e{0.0F};
+    float velocity_scale{0.0F};
+    float maximum_radius{0.0F};
+    std::uint32_t mode{0};
+};
+
 // renderer_temporal.comp's push constants.
 struct TemporalPush
 {
@@ -798,6 +846,11 @@ enum class ViewName : std::uint8_t
     EXPOSURE_HISTOGRAM,
     EXPOSURE,
     EXPOSURE_HISTORY,
+    CIRCLES_OF_CONFUSION,
+    DEPTH_OF_FIELD_TILES,
+    DEPTH_OF_FIELD,
+    MOTION_BLUR_TILES,
+    MOTION_BLUR,
     COUNT,
 };
 
@@ -853,6 +906,8 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> temporal{};
     std::unique_ptr<ComputePipeline> exposure{};
     std::unique_ptr<ComputePipeline> bloom{};
+    std::unique_ptr<ComputePipeline> depth_of_field{};
+    std::unique_ptr<ComputePipeline> motion_blur{};
     std::unique_ptr<ComputePipeline> lights_cull{};
     std::unique_ptr<ComputePipeline> dfg{};
     std::array<std::unique_ptr<ComputePipeline>, RENDERER_SHADING_MODELS> shade{};
@@ -1352,7 +1407,7 @@ struct Renderer::State : private HandleIssuer
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
             "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur", "path tracing",
             "path accumulation", "temporal anti-aliasing", "temporal history", "clear exposure histogram", "exposure histogram", "exposure",
-            "exposure history"};
+            "exposure history", "circles of confusion", "depth of field tiles", "depth of field", "motion blur tiles", "motion blur"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1441,6 +1496,34 @@ struct Renderer::State : private HandleIssuer
               description.display.peak_luminance <= PQ_MAXIMUM_LUMINANCE))
         {
             problem(std::format("its display needs a positive paper white and a peak luminance from it to {} cd/m²", PQ_MAXIMUM_LUMINANCE));
+        }
+        // Depth of field and motion blur (render-design.md R11c).
+        const DepthOfFieldDescription& lens_blur = description.depth_of_field;
+        if (!(std::isfinite(lens_blur.f_number) && lens_blur.f_number >= 0.0F))
+        {
+            problem("its depth of field needs an f-number of 0 (none) or more");
+        }
+        else if (lens_blur.f_number > 0.0F)
+        {
+            const auto* const perspective = std::get_if<camera::PerspectiveProjection>(&description.camera.projection);
+            if (perspective == nullptr)
+            {
+                problem("its depth of field needs a perspective camera (a lens)");
+            }
+            else if (!finite({lens_blur.focus_distance, lens_blur.sensor_height, lens_blur.maximum_radius}) || !(lens_blur.sensor_height > 0.0F) ||
+                     !(lens_blur.focus_distance > focal_length(perspective->vertical_field_of_view, lens_blur.sensor_height)) ||
+                     !(lens_blur.maximum_radius >= 1.0F && lens_blur.maximum_radius <= RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS))
+            {
+                problem(std::format("its depth of field needs a positive sensor height, a focus distance beyond the focal length and a maximum "
+                                    "radius of 1 to {} pixels",
+                                    RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS));
+            }
+        }
+        const MotionBlurDescription& streaks = description.motion_blur;
+        if (!(std::isfinite(streaks.shutter) && streaks.shutter >= 0.0F && streaks.shutter <= 1.0F) ||
+            !(std::isfinite(streaks.maximum_radius) && streaks.maximum_radius >= 1.0F && streaks.maximum_radius <= RENDERER_MAXIMUM_MOTION_BLUR_RADIUS))
+        {
+            problem(std::format("its motion blur needs a shutter in [0, 1] and a maximum radius of 1 to {} pixels", RENDERER_MAXIMUM_MOTION_BLUR_RADIUS));
         }
         if (!problems.empty())
         {
@@ -4964,9 +5047,228 @@ struct Renderer::State : private HandleIssuer
 
         // The post chain (render-design.md R11b) works on the color the output shows: the temporal output (the view's extent), else
         // the color (its render extent's corner). SHADED views only: debug views show their values.
-        const GraphTexture shown = temporal_output.is_valid() ? temporal_output : color;
+        GraphTexture shown = temporal_output.is_valid() ? temporal_output : color;
         const Extent shown_extent = temporal_output.is_valid() ? output_extent : extent;
         const bool post = view.debug_view == DebugView::SHADED;
+
+        // Depth of field and motion blur (render-design.md R11c) on the shown color, in its corner of view-sized images; the depth and
+        // the motion vectors are the render extent's (a shown pixel reads the render pixel under it). Linear distances from the
+        // projection's z and w rows: (depth × a + b) / (depth × c + e), the signs chosen so the denominator is positive.
+        const std::array<float, 4> distance_rows = [&]
+        {
+            const Matrix4 projection = camera::projection_matrix(relative_camera(camera_world(view), view.camera.orientation, view.camera.projection));
+            std::array<float, 4> rows{-projection.columns[3].w, projection.columns[3].z, -projection.columns[2].w, projection.columns[2].z};
+            if (rows[2] * 0.5F + rows[3] < 0.0F)
+            {
+                for (float& value : rows)
+                {
+                    value = -value;
+                }
+            }
+            return rows;
+        }();
+        GraphTexture circles{};
+        GraphTexture focused{};
+        if (post && view.depth_of_field.f_number > 0.0F)
+        {
+            const DepthOfFieldDescription& lens_blur = view.depth_of_field;
+            const auto& perspective = std::get<camera::PerspectiveProjection>(view.camera.projection);
+            const float focal = focal_length(perspective.vertical_field_of_view, lens_blur.sensor_height);
+            const DepthOfFieldPush base{.width = shown_extent.width,
+                                        .height = shown_extent.height,
+                                        .render_width = extent.width,
+                                        .render_height = extent.height,
+                                        .depth_a = distance_rows[0],
+                                        .depth_b = distance_rows[1],
+                                        .depth_c = distance_rows[2],
+                                        .depth_e = distance_rows[3],
+                                        .circle_scale = circle_of_confusion_scale(focal, lens_blur.f_number, lens_blur.focus_distance,
+                                                                                  static_cast<float>(shown_extent.height) / lens_blur.sensor_height),
+                                        .focus = lens_blur.focus_distance,
+                                        .maximum_radius = lens_blur.maximum_radius};
+            const std::uint32_t tiles_wide = groups(shown_extent.width, RENDERER_DEPTH_OF_FIELD_TILE);
+            const std::uint32_t tiles_high = groups(shown_extent.height, RENDERER_DEPTH_OF_FIELD_TILE);
+            struct Circles
+            {
+                GraphTexture depth{};
+                GraphTexture circles{};
+                DepthOfFieldPush push{};
+            };
+            const Circles& measured = graph.add_compute_pass<Circles>(
+                slot.names[std::to_underlying(ViewName::CIRCLES_OF_CONFUSION)],
+                [&](PassBuilder& pass, Circles& data)
+                {
+                    data.depth = geometry.depth;
+                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.circles = pass.write(pass.create_texture({.format = RENDERER_CIRCLE_OF_CONFUSION_FORMAT,
+                                                                   .size = output_size,
+                                                                   .debug_name = "renderer: circles of confusion"}),
+                                              ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = base;
+                    data.push.mode = 0;
+                },
+                [this](const Circles& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    DepthOfFieldPush push = data.push;
+                    push.depth = context.sampled_index(data.depth).value();
+                    push.circles = context.storage_index(data.circles).value();
+                    recorder.bind_pipeline(depth_of_field->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            struct Tiles
+            {
+                GraphTexture circles{};
+                GraphTexture tiles{};
+                DepthOfFieldPush push{};
+            };
+            const Tiles& reduced = graph.add_compute_pass<Tiles>(
+                slot.names[std::to_underlying(ViewName::DEPTH_OF_FIELD_TILES)],
+                [&](PassBuilder& pass, Tiles& data)
+                {
+                    data.circles = measured.circles;
+                    pass.read(measured.circles, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.tiles = pass.write(pass.create_texture({.format = Format::R32_SFLOAT,
+                                                                 .size = TextureSize::absolute(tiles_wide, tiles_high),
+                                                                 .debug_name = "renderer: depth of field tiles"}),
+                                            ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = base;
+                    data.push.mode = 1;
+                },
+                [this](const Tiles& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    DepthOfFieldPush push = data.push;
+                    push.circles = context.sampled_index(data.circles).value();
+                    push.tiles = context.storage_index(data.tiles).value();
+                    recorder.bind_pipeline(depth_of_field->handle());
+                    recorder.push_constants(push);
+                    // A workgroup a tile.
+                    recorder.dispatch(groups(push.width, RENDERER_DEPTH_OF_FIELD_TILE), groups(push.height, RENDERER_DEPTH_OF_FIELD_TILE));
+                });
+            struct Gather
+            {
+                GraphTexture color{};
+                GraphTexture circles{};
+                GraphTexture tiles{};
+                GraphTexture output{};
+                DepthOfFieldPush push{};
+            };
+            const Gather& gathered = graph.add_compute_pass<Gather>(
+                slot.names[std::to_underlying(ViewName::DEPTH_OF_FIELD)],
+                [&](PassBuilder& pass, Gather& data)
+                {
+                    data.color = shown;
+                    pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(0));
+                    data.circles = measured.circles;
+                    pass.read(measured.circles, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.tiles = reduced.tiles;
+                    pass.read(reduced.tiles, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.output = pass.write(pass.create_texture({.format = RENDERER_TEMPORAL_FORMAT, .size = output_size, .debug_name = "renderer: depth of field"}),
+                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = base;
+                    data.push.mode = 2;
+                },
+                [this](const Gather& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    DepthOfFieldPush push = data.push;
+                    push.color = context.sampled_index(data.color, TextureRange::mip(0)).value();
+                    push.circles = context.sampled_index(data.circles).value();
+                    push.tiles = context.sampled_index(data.tiles).value();
+                    push.output_image = context.storage_index(data.output).value();
+                    recorder.bind_pipeline(depth_of_field->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            circles = measured.circles;
+            focused = gathered.output;
+            shown = focused;
+        }
+        GraphTexture blurred{};
+        if (post && view.motion_blur.shutter > 0.0F)
+        {
+            const MotionBlurPush base{.width = shown_extent.width,
+                                      .height = shown_extent.height,
+                                      .render_width = extent.width,
+                                      .render_height = extent.height,
+                                      .depth_a = distance_rows[0],
+                                      .depth_b = distance_rows[1],
+                                      .depth_c = distance_rows[2],
+                                      .depth_e = distance_rows[3],
+                                      .velocity_scale = view.motion_blur.shutter * 0.5F * static_cast<float>(shown_extent.width) /
+                                                        static_cast<float>(extent.width),
+                                      .maximum_radius = view.motion_blur.maximum_radius};
+            const std::uint32_t tiles_wide = groups(shown_extent.width, RENDERER_MOTION_BLUR_TILE);
+            const std::uint32_t tiles_high = groups(shown_extent.height, RENDERER_MOTION_BLUR_TILE);
+            struct Tiles
+            {
+                GraphTexture motion{};
+                GraphTexture tiles{};
+                MotionBlurPush push{};
+            };
+            const Tiles& reduced = graph.add_compute_pass<Tiles>(
+                slot.names[std::to_underlying(ViewName::MOTION_BLUR_TILES)],
+                [&](PassBuilder& pass, Tiles& data)
+                {
+                    data.motion = geometry.motion;
+                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.tiles = pass.write(pass.create_texture({.format = Format::R32G32_SFLOAT,
+                                                                 .size = TextureSize::absolute(tiles_wide, tiles_high),
+                                                                 .debug_name = "renderer: motion blur tiles"}),
+                                            ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = base;
+                    data.push.mode = 0;
+                },
+                [this](const Tiles& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    MotionBlurPush push = data.push;
+                    push.motion = context.sampled_index(data.motion).value();
+                    push.tiles = context.storage_index(data.tiles).value();
+                    recorder.bind_pipeline(motion_blur->handle());
+                    recorder.push_constants(push);
+                    // A workgroup a tile.
+                    recorder.dispatch(groups(push.width, RENDERER_MOTION_BLUR_TILE), groups(push.height, RENDERER_MOTION_BLUR_TILE));
+                });
+            struct Gather
+            {
+                GraphTexture color{};
+                GraphTexture motion{};
+                GraphTexture depth{};
+                GraphTexture tiles{};
+                GraphTexture output{};
+                MotionBlurPush push{};
+            };
+            const Gather& gathered = graph.add_compute_pass<Gather>(
+                slot.names[std::to_underlying(ViewName::MOTION_BLUR)],
+                [&](PassBuilder& pass, Gather& data)
+                {
+                    data.color = shown;
+                    pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(0));
+                    data.motion = geometry.motion;
+                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.depth = geometry.depth;
+                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.tiles = reduced.tiles;
+                    pass.read(reduced.tiles, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.output = pass.write(pass.create_texture({.format = RENDERER_TEMPORAL_FORMAT, .size = output_size, .debug_name = "renderer: motion blur"}),
+                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = base;
+                    data.push.mode = 1;
+                },
+                [this](const Gather& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    MotionBlurPush push = data.push;
+                    push.color = context.sampled_index(data.color, TextureRange::mip(0)).value();
+                    push.motion = context.sampled_index(data.motion).value();
+                    push.depth = context.sampled_index(data.depth).value();
+                    push.tiles = context.sampled_index(data.tiles).value();
+                    push.output_image = context.storage_index(data.output).value();
+                    recorder.bind_pipeline(motion_blur->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            blurred = gathered.output;
+            shown = blurred;
+        }
 
         // Automatic exposure: the shown color's histogram of log2 luminance, then the metered EV100, adapted from last frame's.
         GraphBuffer exposure_buffer{};
@@ -5317,7 +5619,10 @@ struct Renderer::State : private HandleIssuer
                                    .path_samples = path_samples,
                                    .motion = geometry.motion,
                                    .temporal = temporal_output,
-                                   .render_extent = extent};
+                                   .render_extent = extent,
+                                   .circles_of_confusion = circles,
+                                   .depth_of_field = focused,
+                                   .motion_blur = blurred};
         slot.declared = true;
 
         // This frame's camera and render extent are the next frame's previous.
@@ -5397,6 +5702,8 @@ Renderer::Renderer(Device& device,
     state.temporal = compute(shaders::renderer_temporal_comp, "renderer: temporal anti-aliasing");
     state.exposure = compute(shaders::renderer_exposure_comp, "renderer: exposure");
     state.bloom = compute(shaders::renderer_bloom_comp, "renderer: bloom");
+    state.depth_of_field = compute(shaders::renderer_depth_of_field_comp, "renderer: depth of field");
+    state.motion_blur = compute(shaders::renderer_motion_blur_comp, "renderer: motion blur");
     state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
     state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
     state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");

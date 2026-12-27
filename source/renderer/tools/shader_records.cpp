@@ -246,6 +246,13 @@ records_glsl() -> std::string
     define(text, "RENDERER_TEMPORAL_RESAMPLED_BLEND", static_cast<double>(RENDERER_TEMPORAL_RESAMPLED_BLEND));
     define(text, "PQ_MAXIMUM_LUMINANCE", static_cast<double>(PQ_MAXIMUM_LUMINANCE));
     define(text, "SCRGB_REFERENCE_WHITE", static_cast<double>(SCRGB_REFERENCE_WHITE));
+    define(text, "RENDERER_DEPTH_OF_FIELD_TILE", RENDERER_DEPTH_OF_FIELD_TILE);
+    define(text, "RENDERER_DEPTH_OF_FIELD_SAMPLES", RENDERER_DEPTH_OF_FIELD_SAMPLES);
+    define(text, "RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN", static_cast<double>(RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN));
+    define(text, "RENDERER_DEPTH_OF_FIELD_FAR", static_cast<double>(RENDERER_DEPTH_OF_FIELD_FAR));
+    define(text, "RENDERER_MOTION_BLUR_TILE", RENDERER_MOTION_BLUR_TILE);
+    define(text, "RENDERER_MOTION_BLUR_SAMPLES", RENDERER_MOTION_BLUR_SAMPLES);
+    define(text, "RENDERER_MOTION_BLUR_DEPTH_EXTENT", static_cast<double>(RENDERER_MOTION_BLUR_DEPTH_EXTENT));
     define(text, "RENDERER_PROBE_MISS", static_cast<double>(RENDERER_PROBE_MISS));
     define(text, "RENDERER_PROBE_VOLUME_WORDS", RENDERER_PROBE_VOLUME_WORDS);
     define(text, "GPU_PROBE_VOLUME_LIVE", GPU_PROBE_VOLUME_LIVE);
@@ -280,6 +287,14 @@ records_glsl() -> std::string
     define_enumerators<AlphaMode>(text, "ALPHA_MODE");
     define_enumerators<TextureSlot>(text, "TEXTURE_SLOT");
     define_enumerators<LightKind>(text, "LIGHT_KIND");
+    // The depth-of-field gather's disk: the CPU's floats, shortest decimals that read back to them.
+    text += "\nconst vec2 RENDERER_DEPTH_OF_FIELD_DISK[RENDERER_DEPTH_OF_FIELD_SAMPLES] = vec2[](";
+    const auto disk = depth_of_field_disk();
+    for (std::size_t index = 0; index < disk.size(); ++index)
+    {
+        std::format_to(std::back_inserter(text), "{}\n    vec2({}, {})", index == 0 ? "" : ",", disk[index][0], disk[index][1]);
+    }
+    text += ");\n";
     text += gpu_record_glsl(records::ALL, "GFX_RENDERER_WORD");
     text += "\n#endif\n";
     return text;
