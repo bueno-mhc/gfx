@@ -1324,6 +1324,36 @@ other, above).
 
 ---
 
+### Follow-up after PH8: fluids, what bodies float in whatever simulates them (2026-12-27, for the water)
+
+The water moved the bodies of GPU XPBD worlds only (water-design.md §F). The user asked that whatever engine is a backend be
+**forced to make its bodies float**. So it is an operation of the interface, `PhysicsWorld::add_fluid(shared_ptr<Fluid>)`, pure virtual
+as every other: a world that lacks it does not compile, the default body throws `BackendCapabilityError` (`PhysicsCapability::WATER`),
+and the conformance suite (`FluidConformanceTest`) runs every backend with fluids written on the CPU. The physics library knows
+nothing of water: a `Fluid` is told a step and gives forces (water-design.md §G has what the water makes of it).
+
+- **`SteppedWorld` implements it for every backend**, as it steps the soft bodies of those that have none. In a step, once the edits are
+  in the records and before the backend gets them, each fluid's `act()` sees the step (`FluidStep`: every body with its state, mass, locks;
+  every collider; the gravity) and appends `FluidLoad`s. They follow the application's edits as `ApplyForce`, `ApplyTorque`,
+  `SetBodyMassProperties` and `SetBodyAwake`, which `apply()` handles already: Box3D, the reference and the GPU backend needed no line.
+- **What moves with a body** (`FluidLoad::added_mass`: the water a hull drags along) makes it heavier for the backend during the step, its
+  inertia in proportion and its weight as it was, so that its contacts and joints push that too. Its record is put back when the step is
+  over: `mass_properties()` stays the body's own. (Given as a force instead, from the contacts of the last step, a load ten times as
+  heavy as its raft made it bob ever higher.)
+- **What the backends alone knew**, the framework now adds up for the fluids: the forces and impulses recorded for the step (a force
+  at a point is a force and a torque; an impulse is in the velocities the fluid finds).
+- **What contacts and joints do** is found after the fluids acted. The framework measures it for the bodies a fluid acted on,
+  m (v₁ − v₀)/Δt less the gravity and what was applied (the angular part likewise), and tells what both of the last two steps had in
+  common, axis by axis: a load that rests counts, an impact does not push twice.
+- **Sleep**: a load on a sleeping body is ignored unless it says to wake it; the bodies asleep when a fluid goes are woken. A force on
+  an awake body does not keep it from falling asleep on any backend.
+- **The layout number** of a step is another when a body or a collider was made, destroyed or changed: a fluid that keeps lists of them
+  compares one number a step.
+- **A fluid that throws** stops its step before the backend hears of it; its edits are kept for the next step. (Handing them to the
+  backend at once, the first version, lost them on the GPU backend, whose `apply()` expects its `simulate()`: found by the suite.)
+  With it, the edits of a step that failed *in* a backend are no longer applied a second time two steps later.
+- `StepPhase::WATER` is the time the fluids took; `StepStatistics::edits` counts the application's only.
+
 ## C. The API as proposed (for validation, not final code)
 
 ### C1. Enumerations (excerpt of `source/physics/enums.cppm`)

@@ -1,6 +1,6 @@
 # gfx physics: shallow water on the GPU, coupled to GPU XPBD — architecture, decisions and plan
 
-Status: **built: W1 to W8, 2026-12-19 and 20** (a library of its own since 2026-12-27: §F), then a third-person playground and a stress test (§E, "Follow-up after W8"; how to use it: the [README](../README.md#water-on-the-gpu), how it is
+Status: **built: W1 to W8, 2026-12-19 and 20** (a library of its own since 2026-12-27: §F; the bodies of any physics world float in it: §G), then a third-person playground and a stress test (§E, "Follow-up after W8"; how to use it: the [README](../README.md#water-on-the-gpu), how it is
 made: [architecture.md §8.7](architecture.md#87-water), what it costs: [PERFORMANCE.md §13](PERFORMANCE.md#13-water-on-the-gpu-2026-12-20)).
 Accepted 2026-12-19: every answer of §D as recommended. The user, the same day: "Always accept everything as
 recommended. After each step, commit the changes and proceed. Do not wait for user input. Register every important decision
@@ -1644,3 +1644,169 @@ flowchart LR
    player with and without a body that moves in it, known from one frame to the next by its name, the same picture twice; a device
    without tessellation shaders is refused by name. Six mistakes put in on purpose are all caught.
    `WaterDecoupling.DrawingImportsOnlyTheWaterAndGraphics`.
+
+## G. Bodies of any physics world in the water (2026-12-27)
+
+§F left this out: what floats, drifts and pushes the water back existed in GPU XPBD worlds only, whose bodies are GPU arrays the
+water's passes read and write. Box3D, the reference backend and an application's own engine have their bodies on the CPU. User,
+2026-12-27: "make an interface of sorts or add to the already existing systems to make objects floatable in any physics engine
+backends. Then, whenever an engine is used as backend for physics, it is forced to implement flotability."
+
+### G1. The choices
+
+**1. Must every physics backend make its bodies float?** Recommended and taken: **yes, by the physics library's own interface**.
+
+| | A bridge alone | A contract of `PhysicsWorld` (taken) |
+|---|---|---|
+| Who knows the bodies | The application registers each one: a `PhysicsWorld` does not list its bodies | The world gives them all |
+| When it runs | Between steps, on the application's thread; forgotten once, nothing floats | Inside the step, on the stepping thread (the world's own with `asynchronous_stepping`) |
+| A backend without it | Compiles, and nothing says so | Does not compile (`PhysicsWorld::add_fluid()` is pure virtual) |
+| What a backend writes | Nothing | Nothing when it is built on `SteppedWorld`: a fluid's forces are edits, and `apply()` is already pure virtual |
+
+`physics::Fluid` is what acts on the bodies inside the steps: a water here, wind or a gas elsewhere. The physics library knows no water
+(`gfx::water` depends on it, not the other way round). The precedent is the soft bodies, which `SteppedWorld` steps for every
+backend that has none. The conformance suite runs every backend with a fluid that needs no GPU, so a backend that ignores
+its forces fails.
+
+**2. GPU XPBD** keeps its own way (recommended: its water runs inside its substeps, on its arrays, and not a bit of it may
+change). What steps waters is an interface, `water::WaterHost` {`create_water()`, `step_signal()`, `wait_before_next_step()`}: a
+`WaterSimulation` and a GPU world are ones. `WorldWaters` takes any world: it uses the world's own host when there is one, else adds a
+fluid to it. The application writes the same lines for every backend.
+
+**3. Where the bridge lives.** Recommended: **its own target, `gfx::water_physics`** (module `gfx.water.physics`), as
+`gfx::animation_physics` and `gfx::assets_physics` are. It would link nothing `gfx::water` does not already, but it needs the world
+framework (`gfx.physics.world`), which the simulation does not import, and the check of the simulation's imports stays as strict.
+
+**4. The bodies of a `WaterSimulation`.** `add_body()` takes convex shapes placed on the body, `MassProperties`, the gravity's scale, the
+locked axes and a state, and gives a `WaterBodyHandle`; `move_body()` says before a step where it is, how it moves and what else acts
+on it; after the step `body_load()` gives the force and torque to apply to it during the engine's step of the same length. A body nobody moves
+goes on as the water carried it (`body_state()`): debris that touches nothing needs no engine.
+
+**5. Waiting for the result, or a step late.** Recommended: **wait**.
+
+- A step late, the water's push is that of the place a body has left. A float bobs at ω with a share ζ of the critical damping; a
+  delay of Δt takes about ω²Δt/2 from its damping rate ζω, so it swings up once ωΔt > 2ζ. With ζ = 0.2 and 60 steps a second that
+  is above 24 rad/s: a ball of 40 cm of a tenth of the water's density.
+- `WaterSimulation::step()` waits for the GPU anyway: a step whose water got too fast is run again.
+- The wait is in the world's step. With `asynchronous_stepping` it is on the world's thread, and no frame waits.
+- Not built: a late mode for engines that cannot wait. It would have to hand over the push's derivatives, for the engine to add them
+  implicitly.
+
+**6. The stiff parts.** Waiting is not enough: a force found at the step's start and held for a whole step makes a light body leap out of
+the water. A GPU world finds it again in each substep. So the simulation moves the bodies too: after each substep's coupling a small
+pass (`water_carry.comp`) advances them by gravity, the water's force and what else acts on them, as a free body, and adds up
+force × time. What the engine is given is the mean over the step, so a body that touches nothing ends the engine's step with the
+velocity the substeps gave it. Buoyancy, drag and added mass are then as stable as in a GPU world. The engine alone decides where the
+body is: the next step starts from its state.
+
+**7. Contacts and joints.** The water that moves with a body (added mass) slows its answer to every force, those of its contacts and joints
+too, and the engine finds these after the water. Recommended: **the engine moves that water**. For the step a body is heavier by it
+(its inertia in proportion), its extra weight taken off again; the water gives its lift and drag alone. The contact solver then
+knows what it pushes. A body that touches nothing moves as it would otherwise, whatever the added mass: with r the added mass over the body's
+own, F the water's force and F₀ the rest, (F + F₀) / (m (1 + r)) either way. It takes no line of a backend: a mass is an edit, too, and
+the body's record is put back when the step is over, so the application never sees it.
+
+The water still has to know roughly what else pushes the body, to carry it through the substeps: two steps in a row tell it,
+m (v₁ − v₀)/Δt less what was applied. An impact lasts one step and must not push again in the next: only what both of the last two
+steps had counts (component by component, the smaller one when their signs agree, else none).
+
+### G2. A step
+
+```mermaid
+sequenceDiagram
+    participant app as the application
+    participant world as SteppedWorld, any backend
+    participant fluid as WorldWaters' fluid
+    participant sim as WaterSimulation
+    participant gpu as the GPU
+    participant engine as the backend (CPU)
+    app->>world: step()
+    world->>world: the edits, applied to the records
+    world->>fluid: act(bodies, colliders, gravity)
+    fluid->>sim: move_body(), move_obstacle(), step()
+    sim->>gpu: each substep: couple, move the water, carry the bodies
+    gpu-->>sim: force x time of each body
+    sim-->>fluid: body_load()
+    fluid-->>world: forces, torques, added masses, wakes
+    world->>engine: apply(the edits, then these: heavier bodies)
+    world->>engine: simulate()
+    world->>world: what contacts did, the bodies' own masses again
+```
+
+### G3. The names
+
+| Where | What |
+|---|---|
+| `gfx.physics.interface` | `Fluid`, `FluidStep`, `FluidBody`, `FluidCollider`, `FluidLoad`, `PhysicsWorld::add_fluid()` |
+| `gfx.water` | `WaterHost`, `WaterBodyHandle`, `WaterBodyPart`, `WaterBodyDescription`, `WaterBodyMotion`, `WaterBodyLoad`, `WaterSimulation::add_body()` ... |
+| `gfx.water.physics` (`gfx::water_physics`) | `WorldWaters` |
+
+A world holds a fluid weakly: it acts until its owner lets it go, and the bodies asleep then wake.
+
+### G4. As built (2026-12-27)
+
+Every choice of G1 as recommended, the seventh after a first version that was wrong. What building it showed:
+
+1. **No line in any backend.** The loads are the application's own kinds of edits, so Box3D, the reference and the GPU backend apply
+   them as they were. An application's backend built on `SteppedWorld` floats without knowing of it; one that implements `PhysicsWorld`
+   whole must write `add_fluid()` to compile.
+2. **A GPU world takes fluids too** (the framework does it for all). `WorldWaters` does not use that: a GPU world's own waters are the
+   better ones.
+3. **A fluid that fails stops its step before the backend hears of it**, and the step's edits wait for the next one. The first version
+   gave them to the backend and then failed; the conformance suite showed the GPU backend losing them (physics-design.md §B).
+4. **A body that wakes is pushed in the same step.** The water finds a wake when it plans the step, before its passes are recorded, so the
+   body moves in them: it does not fall for a step first. A body put asleep into water wakes once, two steps later: nothing is known
+   yet of the water it slept in.
+5. **Bodies in no water move too**: the pass moves every awake body of a simulation, so a simulation with bodies and no water is a free
+   fall. `WorldWaters` skips the step when no water is there.
+6. **The world's gravity may point anywhere**: the simulation knows how much of it pulls down, `WorldWaters` gives the rest as forces.
+7. **The added mass belongs in the engine.** The first version gave its reaction as a force, from what the contacts did in the step
+   before. A raft of 600 kg with 400 kg on it was right; one of foam, 100 kg, with 1 000 kg on it bobbed ever higher: each step took over
+   (1 − a) m_load / (m_raft + m_load) of the acceleration of the last, a = m / (m + m_added), so the raft answered its lift some
+   80 ms late, which its bobbing (4.6 rad/s) survives only with a damping ratio above about 0.2: all that the water gives it. Now it rests at 1.100 m³ of 1.1, and
+   one of 40 kg under 1 500 kg does too.
+8. **`move_obstacle()` and the bodies are found by their handles' slots** now, not by a search: a world of thousands of rocks tells its
+   waters of all of them.
+
+What it does, on each GPU, in the same scenes as the GPU backend's own water (`WaterPhysicsTest`, RTX 5060; the Intel GPU gives the
+same digits but the last):
+
+| | Known | Box3D | Reference | GPU XPBD |
+|---|---|---|---|---|
+| Draught of a ball of 1 m across, 100 kg/m³ | 0.1958 m | 0.1959 | 0.1959 | 0.1959 |
+| 500 kg/m³ | 0.5000 m | 0.5002 | 0.5002 | 0.5002 |
+| 900 kg/m³ | 0.8042 m | 0.8045 | 0.8045 | 0.8045 |
+| A crate let go at rest in a river of 1.5 m/s, after 17 s | 1.5 m/s 1.445 | 1.445 | 1.445 |
+| A boat stopping: what it lost and what the water gained, kg m/s | equal | 2274.8, 2273.9 | 2274.8, 2273.9 | 2274.7, 2273.9 |
+| Its waves rock a ball 8 m aside by | | 3.6 cm | 3.6 cm | 3.6 cm |
+| A raft of 600 kg with 400 kg on it displaces | 1 m³ 1.0005 | 1.0003 | **1.878** |
+| One of foam, 100 kg, with 1 000 kg on it | 1.1 m³ 1.1006 | 1.1006 | not measured |
+| Foam 2 cm thick, put on the water, rises to | | 1.8 cm | 1.8 cm | 1.8 cm |
+
+**The GPU backend's loaded raft lies too deep** (its deck 22 cm lower, still, on both GPUs). That is not from this work: its bits did not
+change. Its coupling gives the added mass's reaction from the gravity, the applied forces and the water alone; what the load does to the
+raft comes from the contact solver afterwards, which knows only the raft's own mass. A body with nothing on it floats right (the table). The
+cure is likely the one above, the added mass in the solver's inverse masses: a change of its bits, so a work of its own. Until then
+`WaterPhysicsTest.RaftsCarryTheirLoadsAsDeepAsArchimedesSays` is skipped for GPU worlds.
+
+What it costs (Release, a lake of 128 m, bodies spread over it, 4 substeps, median of 3 s; `StepPhase::WATER` is the time inside
+the step, waiting included):
+
+| Bodies in the water, tiles | GPU of the water, RTX 5060 | Step, Box3D | Step, reference | Step, GPU XPBD | GPU of the water, Intel | Step, Box3D |
+|---|---|---|---|---|---|---|
+| 0, 1 | 0.01 ms | 0.08 | 0.07 | 0.12 | 0.02–0.05 ms | 0.20 |
+| 50, 136 | 0.40 ms | 0.67 | 0.71 | 0.93 | 4.05 ms | 4.4 |
+| 500, 172 | 0.71 ms | 1.5 | 1.5 | 1.5 | 10.7 ms | 11.7 |
+| 2 000, 172 | 1.71 ms | 3.6 | 4.9 | 3.4 | 33.9 ms | 36.3 |
+
+Getting the bodies to the GPU and back, and waiting, costs the step 0.2 to 1.4 ms besides the GPU's own time; a GPU world's water
+takes the same GPU time as these. Bodies are what costs here: they keep the tiles at the finest cells and each has its own passes.
+
+GPU XPBD worlds give **the same bits as before**: the tiles, bodies, figures and views of four scenes (a valley, obstacles, bodies on fine
+and on coarse levels) hashed by the program of §F's split, before and after, on both GPUs. Its tests did not change.
+
+Tests: `FluidConformanceTest` (8 scenarios on every backend and GPU configuration, with fluids that compute on the CPU: the contract
+alone), `WaterFloatingTest` (7 on each GPU: the simulation's bodies without a physics world), `gfx_water_physics_tests`
+(`WaterPhysicsTest`, `WaterFluidTest`: the figures above and how a ball let go under water starts to rise, on Box3D, the reference and the GPU backend, on each GPU), and the renderer's
+(a body no physics world knows makes ripples and drops too). Twenty-one changes that each break one line of this work (contacts not told, an impact
+told, loads of the last substep only, locks forgotten, the added mass kept from the world…) are each caught by at least one of them.

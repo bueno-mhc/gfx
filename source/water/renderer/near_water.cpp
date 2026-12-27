@@ -535,9 +535,10 @@ NearWater::State::throw_drops(const NearWaterView& view)
     std::unordered_map<NearWaterBodyName, float> now;
     for (const WaterBodyState& body : view.bodies)
     {
-        now.emplace(body.body, body.submerged_share);
-        const auto drawn = std::ranges::find(view.around, NearWaterBodyName{body.body}, &NearWaterBody::name);
-        const auto before = poses.find(body.body);
+        const NearWaterBodyName name = body.floating && !body.body ? NearWaterBodyName{body.floating} : NearWaterBodyName{body.body};
+        now.emplace(name, body.submerged_share);
+        const auto drawn = std::ranges::find(view.around, name, &NearWaterBody::name);
+        const auto before = poses.find(name);
         if (drawn == view.around.end() || drawn->shapes.empty() || before == poses.end() || view.advanced <= 0.0 || body.submerged_share <= 0.0F)
         {
             continue;
@@ -546,7 +547,7 @@ NearWater::State::throw_drops(const NearWaterView& view)
         const Vector3 velocity = (pose.position - before->second.position) / static_cast<float>(view.advanced);
         const physics::Aabb box = drawn->shapes.front().shape->bounds(pose);
         const float radius = std::min(0.25F * (box.maximum.x - box.minimum.x + box.maximum.z - box.minimum.z), 0.8F);
-        const auto last = submerged.find(body.body);
+        const auto last = submerged.find(name);
         const bool enters = last == submerged.end() || last->second < 0.03F;
         const float run = std::hypot(velocity.x - body.water_velocity.x, velocity.z - body.water_velocity.z);
         const auto seconds = static_cast<float>(std::fmod(view.seconds, 3600.0));
@@ -561,7 +562,7 @@ NearWater::State::throw_drops(const NearWaterView& view)
         }
         else if (run > 1.6F && body.submerged_share > 0.05F && body.submerged_share < 0.97F)
         {
-            double& when = sprayed[body.body];
+            double& when = sprayed[name];
             if (view.seconds - when > 0.09 || view.seconds < when)
             {
                 when = view.seconds;

@@ -15,7 +15,7 @@ on" unless a diagram says otherwise.
 
 ## 1. Libraries, modules and dependencies
 
-Twenty-eight libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
+Twenty-nine libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
 Backends are modules of a **private** file set: only the factory of their library imports them, so no
 consumer can name a backend type or include a native header through gfx.
 
@@ -68,6 +68,9 @@ flowchart TB
     subgraph water_lib["gfx::water (§8.7)"]
         water["gfx.water<br/>shallow water in compute shaders,<br/>WaterSimulation"]
     end
+    subgraph water_physics_lib["gfx::water_physics (§8.7)"]
+        water_physics["gfx.water.physics<br/>WorldWaters: any backend's worlds"]
+    end
     subgraph water_drawing_lib["gfx::water_renderer (§8.7)"]
         water_drawing["gfx.water.renderer<br/>WaterRenderer, NearWater"]
     end
@@ -107,6 +110,9 @@ flowchart TB
     gpu_physics --> water
     water --> gpu_common
     water_drawing --> water
+    water_physics --> water
+    water_physics --> physics_modules
+    tests --> water_physics
     sandbox --> water_drawing
     gpu_common --> gfx_module
     gpu_common --> physics_modules
@@ -172,6 +178,7 @@ flowchart TB
 | GPU physics backend | `source/physics/backends/gpu_xpbd/` | `gfx.physics.gpu_xpbd` (partitions `:settings`, `:primitives`, `:bvh`, `:narrow_phase`); built with `GFX_PHYSICS_BACKEND_GPU_XPBD` | `gfx::physics::gpu_xpbd` |
 | physics GPU common | `source/physics/gpu_common/` | `gfx.physics.gpu_common`: what the GPU physics backend and the water share (GPU arrays, passes, pipelines, the shape table) | `gfx::physics::gpu_common` |
 | water | `source/water/` | `gfx.water` = `gfx.water.enums`, `.handles`, `.errors` and its partitions (`Water`, `WaterSolver`, `WaterSimulation`) | `gfx::water` |
+| water in worlds | `source/water/physics/` | `gfx.water.physics` (`WorldWaters`) | `gfx::water` |
 | water drawing | `source/water/renderer/` | `gfx.water.renderer` (`WaterRenderer`, `NearWater`) | `gfx::water` |
 | profiler | `source/profiler/` | `gfx.profiler` (partitions), `gfx.profiler.enums`, `.handles`, `.errors`; the macros of `<gfx/profiler.hpp>` | `gfx::profiler` |
 | profiler bridge | `source/profiler_graphics/` | `gfx.profiler.graphics` (`GpuTimer`) | `gfx::profiler` |
@@ -1136,6 +1143,9 @@ classDiagram
   an edit when it is recorded (capability errors at once, not at the next step), apply a step's edits, simulate — and,
   if it has them, its own queries; everything else (handles, edits, snapshots, the thread, the reader handshake, the
   abstraction's queries, soft bodies) is the framework's.
+- **Fluids** (`PhysicsWorld::add_fluid()`): what the bodies of a world are in — the library's water (§8.7), an application's wind. The
+  world calls a `Fluid` in each step with its bodies and colliders, and applies the forces it gives. The operation is pure
+  virtual, so no backend can be written without it; one built on `SteppedWorld` has it from its `apply()`.
 - **Components** are the reference backend's parts, each replaceable between steps through `replace_*()`:
   `SpatialBroadPhaseComponent<Structure>` over any spatial structure (BVH, loose octree or quadtree, BSP, uniform grid,
   sweep and prune), `GjkNarrowPhase`, `SequentialImpulseSolver`, and the integrators (semi-implicit Euler, Verlet,
@@ -1157,6 +1167,7 @@ sequenceDiagram
     W->>W: stepping flag, wait for readers to leave
     W->>T: the step
     T->>T: recorded edits into the pending records, masses
+    T->>T: fluids act (add_fluid()): their forces join the edits
     T->>B: apply(edits, pending)
     T->>B: simulate(seconds, pending)
     T->>X: soft bodies (backends without their own)
@@ -1529,7 +1540,9 @@ active edges, compounds), and its manifolds are compared with the CPU's on rando
 | `gfx_physics_gpu_xpbd_tests` | on each GPU, in both variants or both solver modes, with the validation layers: probing and refusals; scans, reductions and sorts against `std::stable_sort` and serial scans; trees equal to the CPU reference bit for bit, pairs equal to brute force; manifolds against the CPU's `collide()`; stacks, friction, restitution, sleep, joints of every kind, ropes, cloths, volumes, self-collision, events, triggers, queries against the abstraction's; the same bits twice; timings (measurement tests) |
 | `gfx_physics_conformance_tests` | 27 scenarios on every simulating backend — Box3D, the reference backend, the GPU backend on each GPU with its optional features and in its portable configuration — with each backend's refusals required to name their capability |
 | `PhysicsExample.GPU_XPBD`, `PhysicsSandbox.GPU_XPBD` | the physics example through the factory, the sandbox's script on the sandbox's own device (§9.4) |
-| `gfx_water_tests` | the water library on its own (§8.7), with no physics backend linked: `WaterSimulation` on each GPU, on compute and graphics queues; what is refused |
+| `gfx_water_tests` | the water library on its own (§8.7), with no physics backend linked: `WaterSimulation` on each GPU, on compute and graphics queues, the bodies in it; what is refused |
+| `gfx_water_physics_tests` | waters in physics worlds (§8.7): the same scenes in Box3D's, the reference backend's and the GPU's, on each GPU |
+| `FluidConformanceTest` | what a fluid does and is told (`PhysicsWorld::add_fluid()`), on every backend, with fluids written on the CPU |
 | `gfx_water_renderer_tests` | the water's drawing on its own (§8.7): offscreen pictures on each GPU, with no window, physics world or scene renderer |
 | `GpuXpbdWater*Test`, `WaterExample.{SDL3,GLFW}` | the water in the backend's worlds (§8.7), and the same bits as on its own: against analytic dam breaks, uniform flow and weir formulas; at rest to the bit; seams, obstacles, bodies, views; a minute of a river full of bodies; the water example's script |
 
@@ -1538,18 +1551,27 @@ active edges, compounds), and its manifolds are compared with the CPU's on rando
 `gfx::water` (module `gfx.water`) simulates **waters**: rivers and lakes as depth-averaged shallow water on square tiles of cells,
 advanced by compute passes. It is a library of its own: it depends on the graphics library's interfaces, whatever the backend, on
 the physics library's shapes and world interface, and on no physics backend. Two things step it, and give the same bits: a
-**`WaterSimulation`**, on a device's queue, with what stands in the water given by the application; and a **world of the GPU
-physics backend**, inside its substeps, in which its static bodies stand and its dynamic bodies float, drift or sink. The
-decisions, the equations and what each phase built and measured are in [water-design.md](water-design.md) (the split: its §F).
+**`WaterSimulation`**, on a device's queue, with what stands and floats in the water given by the application; and a **world of the
+GPU physics backend**, inside its substeps. **`WorldWaters`** (`gfx.water.physics`) is what an application uses in a physics world
+of any backend: static bodies stand in its waters, dynamic ones float, drift or sink. The decisions, the equations and what
+each phase built and measured are in [water-design.md](water-design.md) (the split: its §F; bodies of any world: its §G).
 
 ```mermaid
 classDiagram
     direction LR
-    class GpuWorldServices {
+    class WaterHost {
         <<interface>>
         +create_water(description)
         +step_signal()
         +wait_before_next_step()
+    }
+    class WorldWaters {
+        the waters of a world of any backend
+        its own, or a fluid of it
+    }
+    class Fluid {
+        <<interface, gfx.physics>>
+        +act(step, loads)
     }
     class GpuXpbdBackend {
         steps its waters with its bodies
@@ -1557,7 +1579,8 @@ classDiagram
     class WaterSimulation {
         steps waters on their own
         +create_water(description)
-        +add_obstacle() move_obstacle() remove_obstacle()
+        +add_obstacle() move_obstacle()
+        +add_body() move_body() body_load()
         +step(seconds)
     }
     class Water {
@@ -1581,7 +1604,12 @@ classDiagram
         two copies of what is drawn
         heatmap, lines, query batch
     }
-    GpuWorldServices <|.. GpuXpbdBackend
+    WaterHost <|.. WorldWaters
+    WaterHost <|.. WaterSimulation
+    WaterHost <|.. GpuXpbdBackend : GpuWorldServices
+    WorldWaters ..> GpuXpbdBackend : in a GPU world
+    WorldWaters *-- Fluid : in any other
+    Fluid *-- WaterSimulation
     GpuXpbdBackend o-- "0..n" WaterSolver : shared
     WaterSimulation o-- "0..n" WaterSolver : shared
     Water o-- WaterSolver : shared
@@ -1617,7 +1645,7 @@ flowchart TB
             direction LR
             ghosts[ghosts] --> seams[fluxes through the seams of levels] --> update[cells: fluxes, slopes of the bed, friction, wind, weirs]
         end
-        updates --> xpbd[XPBD: integrate with the water's forces, joints and contacts]
+        updates --> xpbd[the bodies: XPBD in a GPU world, water_carry in a WaterSimulation]
     end
     subgraph close [once a step]
         direction LR
@@ -1638,6 +1666,13 @@ flowchart TB
 - **Bodies and water act on each other**: a body takes room from the cells under it (they rise, and what must leave, leaves), gets
   the weight of what it displaces, across the surface's slope, its drag facet by facet and the push of the waves it makes; the
   water takes the opposite of the drag. The forces enter `xpbd_integrate` with the others; masses stay the bodies' own.
+- **Bodies simulated on the CPU** float the same way (the second diagram below). Every `PhysicsWorld` takes a **`Fluid`**
+  (`add_fluid()`): `SteppedWorld` calls it in each step, once the edits are in the records and before the backend gets them, and its
+  forces follow as edits, which every backend applies already; the mass of water that moves with a body too: the body is heavier by it
+  for the step, so that a load presses on a raft as it should. `WorldWaters`' fluid gives a `WaterSimulation` the bodies, their
+  forces and what their contacts did in the last two steps (`SteppedWorld` measures it),
+  steps it, waits for the GPU and returns the loads. Between the substeps a pass (`water_carry.comp`) moves the bodies as free
+  ones, so the push of a light body is found again as it rises, and the engine is given its mean over the step.
 - **What is still costs nothing**: a tile whose water, and that of the tiles around it, has been slower than 1 mm/s for half a
   second, with no body, edit, boundary or changed obstacle in it, leaves the list the updates run over; a wave wakes the tiles
   around the one it runs in before it reaches them. Ripples may fade over a distance (divergence damping, the same share on
@@ -1663,6 +1698,25 @@ sequenceDiagram
     A->>G: the frame: waits for the last step's signal, draws copy n - 1
     G-->>W: counts, summaries, bodies, samples
     W-->>A: wait_step(): statistics, bodies(), samples() published
+```
+
+```mermaid
+sequenceDiagram
+    participant W as SteppedWorld (any backend)
+    participant F as WorldWaters' fluid
+    participant S as WaterSimulation
+    participant G as GPU
+    participant B as the backend (CPU)
+    W->>W: the edits, applied to the records
+    W->>F: act(bodies, colliders, gravity)
+    F->>S: move_body(), move_obstacle(), step()
+    S->>G: each substep: couple, move the water, carry the bodies
+    G-->>S: force x time of each body
+    S-->>F: body_load()
+    F-->>W: forces, torques, added masses, wakes
+    W->>B: apply(the edits, then these: heavier bodies)
+    W->>B: simulate()
+    W->>W: what contacts did, the bodies' own masses again
 ```
 
 ## 9. The physics sandbox: every library in one window

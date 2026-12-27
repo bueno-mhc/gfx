@@ -2,8 +2,9 @@
 /// @brief A water and what describes it (exported by gfx.water; docs/water-design.md): rivers and lakes as depth-averaged
 ///        shallow water on square tiles of cells, advanced by compute passes on any device of the graphics library.
 /// @code
-/// // On its own (WaterSimulation), or in a GPU physics world, moving inside its steps, its bodies floating in it:
-/// // auto water = physics::gpu_xpbd::create_water(*world, {...});
+/// // On its own (WaterSimulation), or in a physics world of any backend, moving inside its steps, its bodies floating in it:
+/// // water::WorldWaters waters{*world, device};    // gfx.water.physics
+/// // auto water = waters.create_water({...});
 /// water::WaterSimulation simulation{device};
 /// auto water = simulation.create_water({.domain = {.minimum_x = -64, .minimum_z = -64, .size_x = 128, .size_z = 128}});
 /// water->set_bathymetry(valley);        // the bed's heights (bake_bathymetry(): a physics world's ground)
@@ -270,7 +271,8 @@ struct WaterTileContents
 /// @brief A dynamic body in the water, as the last completed step's last substep found it.
 struct WaterBodyState
 {
-    physics::RigidBodyHandle body{};         ///< Which.
+    physics::RigidBodyHandle body{};         ///< Which: a physics world's (WaterBodyDescription::body in a WaterSimulation),
+    WaterBodyHandle floating{};     ///< and a WaterSimulation's (null in a GPU physics world, which floats its own).
     float submerged_volume = 0.0F;  ///< Its volume under the surface, in m³,
     float submerged_share = 0.0F;   ///< and as a share of its whole.
     float surface = 0.0F;           ///< The height of the surface around it, at its center of mass.
@@ -512,6 +514,33 @@ public:
 
 private:
     std::shared_ptr<WaterSolver> m_water;
+};
+
+/// @brief What makes waters and moves them: a WaterSimulation, a GPU physics world (physics::gpu_xpbd::GpuWorldServices), the
+///        waters of a world of any backend (WorldWaters, of gfx.water.physics). What draws or reads waters needs no more of it.
+class WaterHost
+{
+public:
+    virtual ~WaterHost() = default;
+
+    /// @brief A water that moves with the host's steps until it is destroyed. Call between steps.
+    /// @throws WaterError if @p description is invalid (every problem named).
+    /// @throws BackendCapabilityError if the device lacks what the water needs (each limit with what is required).
+    [[nodiscard]] virtual auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> = 0;
+
+    /// @brief The next step's GPU work waits for @p semaphore to reach @p value: that of a frame that still reads what the waters show,
+    ///        or wrote a query batch's requests. Call between steps.
+    virtual void wait_before_next_step(TimelineSemaphoreHandle semaphore,
+                                       std::uint64_t value) noexcept = 0;
+
+    /// @brief The timeline semaphore of the steps and the value the last one signaled: work of another queue reading what the
+    ///        waters show waits for it.
+    [[nodiscard]] virtual auto step_signal() const noexcept -> TimelineSemaphoreWait = 0;
+
+protected:
+    WaterHost() = default;
+    WaterHost(const WaterHost&) = default;
+    auto operator=(const WaterHost&) -> WaterHost& = default;
 };
 
 } // namespace gfx::water

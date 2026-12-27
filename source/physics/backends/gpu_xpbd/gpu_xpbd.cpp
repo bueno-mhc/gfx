@@ -261,8 +261,8 @@ create_water(PhysicsWorld& world,
     if (services == nullptr)
     {
         throw_unsupported(world.backend(), "gpu_xpbd::create_water", PhysicsCapability::WATER, "water moves inside the steps of the GPU backend's worlds only",
-                          "make the world with gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD, or step the water on its own "
-                          "(water::WaterSimulation)");
+                          "make the waters of a world of any backend with water::WorldWaters (gfx.water.physics), or make the world with "
+                          "gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD");
     }
     return services->create_water(description);
 }

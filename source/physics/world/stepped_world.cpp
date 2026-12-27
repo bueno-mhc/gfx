@@ -1659,6 +1659,17 @@ SteppedWorld::create_trigger(const TriggerDescription& description) -> std::uniq
 }
 
 void
+SteppedWorld::add_fluid(const std::shared_ptr<Fluid>& fluid)
+{
+    if (fluid == nullptr)
+    {
+        reject(backend(), "PhysicsWorld::add_fluid", "no fluid", "give a Fluid the application holds as long as it acts", {.world = handle()});
+    }
+    const std::scoped_lock lock{m_shared->mutex};
+    m_shared->fluids.push_back(fluid);
+}
+
+void
 SteppedWorld::set_gravity(Vector3 gravity)
 {
     check_vector(gravity, "the gravity", backend(), "PhysicsWorld::set_gravity", {.world = handle()});
@@ -1953,12 +1964,54 @@ SteppedWorld::Implementation::run_step(WorldShared& shared,
     {
         PROFILE_SCOPE("World: apply the edits to the records");
         {
+            // (After those of a step its fluids stopped, which the records have and the backend does not. What a step that failed in
+            // the backend left was given to it.)
+            stepping_edits.erase(stepping_edits.begin() + static_cast<std::ptrdiff_t>(kept_edits), stepping_edits.end());
             const std::scoped_lock lock{shared.mutex};
-            std::swap(stepping_edits, shared.recorded);
+            if (stepping_edits.empty())
+            {
+                std::swap(stepping_edits, shared.recorded);
+            }
+            else
+            {
+                stepping_edits.append_range(shared.recorded | std::views::as_rvalue);
+                shared.recorded.clear();
+            }
         }
-        apply_to_records(stepping_edits);
+        apply_to_records(std::span{stepping_edits}.subspan(std::exchange(kept_edits, 0)));
         update_masses();
     }
+
+    // The fluids the bodies are in: their forces follow the application's edits. One that fails stops the step before the backend
+    // hears of it; the next step has its edits.
+    const std::size_t recorded_edits = stepping_edits.size();
+    const Clock::time_point fluids_start = Clock::now();
+    try
+    {
+        act_fluids(shared, seconds);
+    }
+    catch (...)
+    {
+        kept_edits = stepping_edits.size();
+        forget_constraints();
+        acting_fluids.clear();
+        throw;
+    }
+    const double fluid_seconds = std::chrono::duration<double>(Clock::now() - fluids_start).count();
+    const bool in_fluids = !acting_fluids.empty();
+    acting_fluids.clear(); // (their owners' again)
+
+    // (A body in a fluid is heavier for the backend during the step; its record is what it was once that is over, however it ends.)
+    struct MassKeeper
+    {
+        Implementation& implementation;
+
+        ~MassKeeper()
+        {
+            implementation.restore_masses();
+        }
+    };
+    const MassKeeper keeper{.implementation = *this};
     {
         PROFILE_SCOPE("World: backend apply");
         backend->apply(stepping_edits, pending);
@@ -1991,14 +2044,16 @@ SteppedWorld::Implementation::run_step(WorldShared& shared,
         pending.statistics.phase_seconds[std::to_underlying(StepPhase::SOFT_BODIES)] = std::chrono::duration<double>(Clock::now() - simulated).count();
     }
     const Clock::time_point soft_bodies_simulated = Clock::now();
+    measure_constraints(seconds);
     update_bounds();
 
     // The statistics the framework knows.
     StepStatistics& statistics = pending.statistics;
     statistics.step = completed.load(std::memory_order_relaxed) + 1;
     statistics.seconds = seconds;
-    statistics.edits = static_cast<std::uint32_t>(stepping_edits.size());
-    statistics.phase_seconds[std::to_underlying(StepPhase::EDITS)] = std::chrono::duration<double>(applied - start).count();
+    statistics.edits = static_cast<std::uint32_t>(recorded_edits);
+    statistics.phase_seconds[std::to_underlying(StepPhase::EDITS)] = std::chrono::duration<double>(applied - start).count() - fluid_seconds;
+    statistics.phase_seconds[std::to_underlying(StepPhase::WATER)] += in_fluids ? fluid_seconds : 0.0;
     statistics.phase_seconds[std::to_underlying(StepPhase::EVENTS)] += std::chrono::duration<double>(Clock::now() - soft_bodies_simulated).count();
     statistics.rigid_bodies = 0;
     statistics.awake_bodies = 0;

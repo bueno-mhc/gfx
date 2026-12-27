@@ -4,6 +4,7 @@
 #   gfx::water   waters, what steps them on their own (WaterSimulation), and what lets others step them (WaterSolver: the GPU
 #                physics backend's worlds) (`import gfx.water;`). It takes the physics library's shapes and layers, and no
 #                physics backend: the build checks what it links (gfx_require_decoupled) and what its sources import (tests/water).
+#   gfx::water_physics    waters in a physics world of any backend, its bodies floating in them (`import gfx.water.physics;`)
 #   gfx::water_renderer   drawing them: the surface as it is, or finely around a player (`import gfx.water.renderer;`)
 # Shaders that read what a water shows include gfx/water/water.glsl: they add GFX_WATER_SHADER_INCLUDE_DIRECTORY to their
 # gfx_add_shaders() include directories.
@@ -30,6 +31,7 @@ target_sources(gfx_water
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES
             solver/shared.cppm
+            simulation/floating.cppm
             solver/quadtree.cppm
             solver/views.cppm
     PRIVATE
@@ -40,7 +42,8 @@ target_sources(gfx_water
         solver/quadtree.cpp
         solver/views.cpp
         solver/debug_lines.cpp
-        simulation/simulation.cpp)
+        simulation/simulation.cpp
+        simulation/floating.cpp)
 target_compile_features(gfx_water PUBLIC cxx_std_23)
 target_link_libraries(gfx_water
     PUBLIC gfx::physics_components gfx::physics_gpu_common gfx::graphics gfx::profiler_graphics
@@ -53,6 +56,7 @@ gfx_add_shaders(gfx_water
         shaders/water_marks.comp
         shaders/water_obstacles.comp
         shaders/water_couple.comp
+        shaders/water_carry.comp
         shaders/water_body_cells.comp
         shaders/water_bodies.comp
         shaders/water_pressure.comp
@@ -68,6 +72,26 @@ set(GFX_WATER_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/shaders/inclu
     CACHE INTERNAL "Include directory of the water library's GLSL header")
 gfx_require_decoupled(gfx_water FORBIDDEN gfx_physics gfx_physics_gpu_xpbd gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform
     gfx_ui_atlas_tools gfx_camera)
+
+# ------------------------------------------------------------------------------ in physics worlds
+# Waters in a physics world of any backend (`import gfx.water.physics;`): on the simulation, which never depends on it, and on the world
+# framework; no backend.
+add_library(gfx_water_physics)
+add_library(gfx::water_physics ALIAS gfx_water_physics)
+target_sources(gfx_water_physics
+    PUBLIC
+        FILE_SET public_modules TYPE CXX_MODULES
+        BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+        FILES
+            physics/water_physics.cppm
+    PRIVATE
+        physics/water_physics.cpp)
+target_compile_features(gfx_water_physics PUBLIC cxx_std_23)
+target_link_libraries(gfx_water_physics
+    PUBLIC gfx::water gfx::physics_components
+    PRIVATE gfx::project_options)
+gfx_require_decoupled(gfx_water_physics FORBIDDEN gfx_physics gfx_physics_gpu_xpbd gfx_platform gfx_platform_graphics gfx_ui
+    gfx_ui_platform gfx_ui_atlas_tools gfx_camera gfx_water_renderer)
 
 # ------------------------------------------------------------------------------ drawing
 # What a water shows, drawn with the graphics library (`import gfx.water.renderer;`): on the simulation, which never depends on it.

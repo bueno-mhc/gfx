@@ -242,7 +242,7 @@ enum class PhysicsCapability : std::uint8_t
     POSED_HEIGHT_FIELDS,           ///< Height fields at a pose other than their body's frame.
     WIDE_JOINT_LIMITS,             ///< Hinge and twist limits beyond the backend's range (Box3D: ±0.99π).
     USER_CONSTRAINTS,              ///< Constraints the application defines (UserConstraint).
-    WATER,                         ///< Rivers and lakes (gpu_xpbd::create_water()).
+    WATER,                         ///< Bodies in water, or in another fluid (PhysicsWorld::add_fluid(); gpu_xpbd::create_water()).
 };
 
 /// @brief How a rigid body moves.
@@ -498,7 +498,7 @@ enum class StepPhase : std::uint8_t
     SOLVER,       ///< Solving constraints and integrating rigid bodies.
     SOFT_BODIES,  ///< Simulating soft bodies.
     EVENTS,       ///< Gathering events and the state getters show.
-    WATER,        ///< Simulating water (water::Water; 0 on the other backends).
+    WATER,        ///< Simulating water (water::Water), or whatever fluid the bodies are in (PhysicsWorld::add_fluid()).
 };
 
 /// @brief A constraint between soft-body particles.

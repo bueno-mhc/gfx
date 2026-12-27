@@ -1,5 +1,5 @@
-// WaterSimulation: waters stepped on their own. A step is recorded into one command buffer, submitted and waited for; when a water
-// got too fast for its updates, it is recorded and run again from the same start.
+// WaterSimulation: waters stepped on their own, and the bodies in them (floating.cpp). A step is recorded into one command buffer,
+// submitted and waited for; when a water got too fast for its updates, it is recorded and run again from the same start.
 module;
 
 #include <gfx/profiler.hpp>
@@ -16,10 +16,12 @@ import gfx.handles;
 import gfx.interface;
 import gfx.physics.enums;
 import gfx.physics.gpu_common;
+import gfx.physics.interface;
 import gfx.physics.shapes;
 import gfx.water.enums;
 import gfx.water.errors;
 import gfx.water.handles;
+import :floating;
 import :shared;
 import :solver;
 import :simulation;
@@ -103,6 +105,77 @@ is_made_of_convex_shapes(const physics::Shape& shape) -> bool
     return shape.is_convex();
 }
 
+/// The place of @p shape in @p shapes, added when it is not there yet.
+[[nodiscard]] auto
+place_of(const std::shared_ptr<const physics::Shape>& shape,
+         GpuShapeTable& shapes,
+         std::unordered_map<std::shared_ptr<const physics::Shape>, std::uint32_t>& known) -> std::uint32_t
+{
+    const auto found = known.find(shape);
+    return found != known.end() ? found->second : known.emplace(shape, shapes.add(*shape)).first->second;
+}
+
+[[nodiscard]] auto
+is_finite(Vector3 vector) noexcept -> bool
+{
+    return std::isfinite(vector.x) && std::isfinite(vector.y) && std::isfinite(vector.z);
+}
+
+[[nodiscard]] auto
+is_finite(const physics::RigidBodyState& state) noexcept -> bool
+{
+    return is_finite(state.pose) && is_finite(state.linear_velocity) && is_finite(state.angular_velocity);
+}
+
+/// What is wrong with @p body (empty: nothing).
+[[nodiscard]] auto
+problems_of(const WaterBodyDescription& body) -> std::string
+{
+    std::string problems;
+    const auto add = [&problems](std::string_view problem) { problems += std::format("{}{}", problems.empty() ? "" : "; ", problem); };
+    if (body.parts.empty())
+    {
+        add("no part");
+    }
+    for (const WaterBodyPart& part : body.parts)
+    {
+        if (part.shape == nullptr)
+        {
+            add("a part without a shape");
+        }
+        else if (!is_made_of_convex_shapes(*part.shape))
+        {
+            add("a triangle mesh or a height field");
+        }
+        if (!is_finite(part.pose))
+        {
+            add("a part's pose that is not finite");
+        }
+    }
+    const physics::MassProperties& mass = body.mass;
+    const Matrix3 inverse_inertia = inverse(mass.inertia);
+    if (!std::isfinite(mass.mass) || mass.mass <= 0.0F || !is_finite(mass.center_of_mass))
+    {
+        add(std::format("a mass of {} kg", mass.mass));
+    }
+    if (determinant(mass.inertia) <= 0.0F || !std::ranges::all_of(inverse_inertia.columns, [](Vector3 column) { return is_finite(column); }))
+    {
+        add("an inertia that is not positive about every axis");
+    }
+    if (!std::isfinite(body.gravity_scale) || !is_finite(body.state))
+    {
+        add("a gravity scale, a pose or a velocity that is not finite");
+    }
+    return problems;
+}
+
+/// Throws the WaterError of @p operation on a handle that names no body.
+[[noreturn]] void
+throw_unknown_body(std::string_view operation)
+{
+    throw WaterError({.operation = std::string{operation}, .problem = "the simulation has no such body", .suggestion = "use the handle add_body() returned, until remove_body()"});
+}
+
 /// Throws the WaterError of @p operation on a handle that names no obstacle.
 [[noreturn]] void
 throw_unknown_obstacle(std::string_view operation)
@@ -129,6 +202,7 @@ struct WaterSimulation::State
         , reading_commands{reading_pool->allocate(CommandBufferLevel::PRIMARY, std::format("{}: between steps", described.debug_name))}
         , timeline{target.create_timeline_semaphore({.initial_value = 0, .debug_name = std::format("{}: steps", described.debug_name)})}
         , shapes{target, std::format("{}: shapes", described.debug_name)}
+        , floating{target, described.debug_name}
         , timer{target,
                 {.queue = queue_type,
                  .frames_in_flight = 2,
@@ -215,7 +289,7 @@ struct WaterSimulation::State
         return seconds;
     }
 
-    const WaterSimulationDescription description;
+    WaterSimulationDescription description;
     Device& device;
     QueueType queue_type;
     Queue* queue;
@@ -230,6 +304,8 @@ struct WaterSimulation::State
     GpuShapeTable shapes;
     std::unordered_map<std::shared_ptr<const physics::Shape>, std::uint32_t> shape_indices{}; ///< In the table (kept: shapes come back).
     Described<Standing, WaterObstacleTag> obstacles{};
+    FloatingBodies floating;
+    std::vector<std::uint32_t> left{};                        ///< The slots of the bodies that were in waters let go.
     std::vector<WaterObstacle> listed{};                      ///< This step's,
     std::vector<WaterTrigger> ways{};                         ///< and the ways of those that move, for one water.
     std::vector<std::shared_ptr<WaterSolver>> waters{};       ///< Those whose Water lives (dropped at the step after it goes).
@@ -271,6 +347,22 @@ WaterSimulation::description() const noexcept -> const WaterSimulationDescriptio
     return m_state->description;
 }
 
+void
+WaterSimulation::set_gravity(float gravity)
+{
+    if (!std::isfinite(gravity) || gravity < 0.0F)
+    {
+        throw WaterError({.operation = "WaterSimulation::set_gravity", .problem = std::format("a gravity of {} m/s²", gravity), .suggestion = "give one that is finite and not negative (it pulls down)"});
+    }
+    m_state->description.gravity = gravity;
+}
+
+auto
+WaterSimulation::water_count() const noexcept -> std::size_t
+{
+    return m_state->waters.size();
+}
+
 auto
 WaterSimulation::create_water(const WaterDescription& description) -> std::unique_ptr<Water>
 {
@@ -297,10 +389,7 @@ WaterSimulation::add_obstacle(const WaterObstacleDescription& obstacle) -> Water
                           .suggestion = "give a convex shape or a compound of them; ground is a bed (Water::set_bathymetry())"});
     }
     require_finite(OPERATION, obstacle.pose);
-    if (!state.shape_indices.contains(obstacle.shape))
-    {
-        state.shape_indices.emplace(obstacle.shape, state.shapes.add(*obstacle.shape));
-    }
+    (void)place_of(obstacle.shape, state.shapes, state.shape_indices);
     return state.obstacles.add({.description = obstacle, .radius = reach_of(*obstacle.shape), .stepped = obstacle.pose.position});
 }
 
@@ -331,6 +420,71 @@ WaterSimulation::remove_obstacle(WaterObstacleHandle handle)
     m_state->obstacles.remove(handle);
 }
 
+auto
+WaterSimulation::add_body(const WaterBodyDescription& body) -> WaterBodyHandle
+{
+    if (std::string problems = problems_of(body); !problems.empty())
+    {
+        throw WaterError({.operation = "WaterSimulation::add_body",
+                          .problem = std::move(problems),
+                          .suggestion = "give convex shapes or compounds of them, and the mass and the inertia of what they are made of (Shape::mass_properties())"});
+    }
+    State& state = *m_state;
+    std::vector<std::uint32_t> places;
+    for (const WaterBodyPart& part : body.parts)
+    {
+        places.push_back(place_of(part.shape, state.shapes, state.shape_indices));
+    }
+    PipelineLibraryScope library{state.library.get()};
+    return state.floating.add(body, std::move(places));
+}
+
+void
+WaterSimulation::move_body(WaterBodyHandle handle,
+                           const WaterBodyMotion& motion)
+{
+    constexpr std::string_view OPERATION = "WaterSimulation::move_body";
+    if (!m_state->floating.holds(handle))
+    {
+        throw_unknown_body(OPERATION);
+    }
+    if (!is_finite(motion.state) || !is_finite(motion.force) || !is_finite(motion.torque))
+    {
+        throw WaterError({.operation = std::string{OPERATION}, .problem = "a pose, a velocity or a force that is not finite", .suggestion = "give finite values and a unit quaternion"});
+    }
+    m_state->floating.move(handle, motion);
+}
+
+auto
+WaterSimulation::body_load(WaterBodyHandle handle) const -> WaterBodyLoad
+{
+    if (!m_state->floating.holds(handle))
+    {
+        throw_unknown_body("WaterSimulation::body_load");
+    }
+    return m_state->floating.load(handle);
+}
+
+auto
+WaterSimulation::body_state(WaterBodyHandle handle) const -> physics::RigidBodyState
+{
+    if (!m_state->floating.holds(handle))
+    {
+        throw_unknown_body("WaterSimulation::body_state");
+    }
+    return m_state->floating.description(handle).state;
+}
+
+void
+WaterSimulation::remove_body(WaterBodyHandle handle)
+{
+    if (!m_state->floating.holds(handle))
+    {
+        throw_unknown_body("WaterSimulation::remove_body");
+    }
+    m_state->floating.remove(handle);
+}
+
 void
 WaterSimulation::step(float seconds)
 {
@@ -345,23 +499,47 @@ WaterSimulation::step(float seconds)
         // The current profiler (if any) collects the step's GPU scopes.
         profiler::attach_to_current_profiler(state.timer);
     }
-    std::erase_if(state.waters, [](const std::shared_ptr<WaterSolver>& water) { return water->released(); });
+    state.left.clear();
+    std::erase_if(state.waters, [&state](const std::shared_ptr<WaterSolver>& water) {
+        const bool gone = water->released();
+        if (gone)
+        {
+            state.left.append_range(water->coupled_bodies());
+        }
+        return gone;
+    });
     state.gpu_seconds = 0.0;
-    if (state.waters.empty())
+    if (state.waters.empty() && state.floating.count() == 0)
     {
         return;
     }
 
     // What each water does in it.
     const std::uint32_t substeps = state.description.substeps;
+    const float substep_seconds = seconds / static_cast<float>(substeps);
+    const float gravity = state.description.gravity;
+    const bool several_waters = state.waters.size() > 1;
+    const bool floats = state.floating.count() > 0;
     {
         PROFILE_SCOPE("Water: plan the step");
         state.list_obstacles();
+        state.floating.begin_step(state.shapes);
+        state.floating.wake(state.left);
         for (const std::shared_ptr<WaterSolver>& water : state.waters)
         {
             state.list_ways(water->description().look_ahead, seconds);
-            water->begin_step(seconds / static_cast<float>(substeps), substeps, state.description.gravity,
-                              {.triggers = state.ways, .obstacles = state.listed, .shape_tables = state.shapes.index()});
+            state.floating.append_ways(water->description().look_ahead, gravity, state.ways);
+            water->begin_step(substep_seconds, substeps, gravity,
+                              {.triggers = state.ways,
+                               .obstacles = state.listed,
+                               .bodies = state.floating.bodies(),
+                               .pieces = state.floating.pieces(),
+                               .shape_tables = state.shapes.index(),
+                               .several_waters = several_waters});
+        }
+        for (const std::shared_ptr<WaterSolver>& water : state.waters)
+        {
+            state.floating.wake(water->wakes());
         }
     }
 
@@ -375,14 +553,37 @@ WaterSimulation::step(float seconds)
             state.timer.begin_frame(recorder);
             const profiler::GpuScopeToken token = state.timer.begin_scope(recorder, STEP_SITE, profiler::GpuScopeTiming::ALWAYS);
             state.shapes.upload(recorder, state.passes);
+            if (floats)
+            {
+                state.floating.record_start(recorder, state.retired);
+            }
+            const WaterBodyArrays arrays = floats ? state.floating.arrays(gravity) : WaterBodyArrays{};
             for (const std::shared_ptr<WaterSolver>& water : state.waters)
             {
-                water->record_begin(recorder, replay, {}, state.retired);
-                for (std::uint32_t substep = 0; substep < substeps; ++substep)
+                water->record_begin(recorder, replay, arrays, state.retired);
+            }
+            for (std::uint32_t substep = 0; substep < substeps; ++substep)
+            {
+                if (floats && several_waters && substep > 0)
+                {
+                    state.floating.record_clear(recorder);
+                }
+                for (const std::shared_ptr<WaterSolver>& water : state.waters)
                 {
                     water->record_substep(recorder, substep == 0);
                 }
+                if (floats)
+                {
+                    state.floating.record_carry(recorder, substep_seconds, gravity, state.passes);
+                }
+            }
+            for (const std::shared_ptr<WaterSolver>& water : state.waters)
+            {
                 water->record_end(recorder, state.retired);
+            }
+            if (floats)
+            {
+                state.floating.record_end(recorder);
             }
             state.timer.end_scope(recorder, token);
         }
@@ -400,6 +601,14 @@ WaterSimulation::step(float seconds)
     for (const std::shared_ptr<WaterSolver>& water : state.waters)
     {
         water->complete_step();
+    }
+    if (floats)
+    {
+        state.floating.end_step(seconds);
+        for (const std::shared_ptr<WaterSolver>& water : state.waters)
+        {
+            state.floating.add_moving_water(water->bodies());
+        }
     }
     state.obstacles.visit([](WaterObstacleHandle, Standing& obstacle) {
         obstacle.stepped = obstacle.description.pose.position;

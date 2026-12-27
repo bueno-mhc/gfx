@@ -2661,6 +2661,24 @@ Original hard requirements (from the user's initial specification):
   `Scene`: `NearWaterView::around` = span of `NearWaterBody` {name (variant RigidBodyHandle | WaterObstacleHandle), pose, shapes},
   `NearWaterBehind` {color, depth, extent}; the playground builds them (`MovingBodies`). Enumerations WaterHeatColors, NearWaterMesh
   (was NearMesh), NearWaterBodyForm in gfx.water.enums. The simulation must not import it (CTest). Tests: gfx_water_renderer_tests.
+- **Bodies of any physics world in the water (2026-12-27)** — docs/water-design.md §G, physics-design.md §B "Follow-up after PH8: fluids".
+  User: every physics backend is **forced** to make its bodies float. **`gfx.physics.interface :fluid`**: `Fluid::act(FluidStep, loads)`,
+  `FluidBody` / `FluidCollider` / `FluidLoad` {force, torque, added_mass, wake}; **`PhysicsWorld::add_fluid(shared_ptr<Fluid>)`** pure virtual (held
+  weakly; let go = out of the world, sleepers wake). `SteppedWorld` implements it for every backend (world/fluids.cpp): after the
+  edits reached the records and before `backend->apply()`, the fluids act and their loads follow as edits (`ApplyForce`, `ApplyTorque`,
+  `SetBodyAwake`): no backend has a line for it. The framework adds up the application's forces and impulses for them and measures what
+  contacts and joints did (`measure_constraints()`: m Δv/Δt less what is known; told = what the last two steps had in common per axis, so an
+  impact does not push twice). **`FluidLoad::added_mass`**: the body is heavier by it for the backend during the step (`SetBodyMassProperties`
+  with its weight compensated; record put back by `restore_masses()`): given as a force from the last step's contacts instead (first version),
+  the answer lagged and a foam raft under ten times its weight bobbed ever higher; now 37 times is still. A fluid that throws stops the step before the backend hears of it: `kept_edits` go to the next step
+  (`GpuXpbdBackend::apply()` must be followed by its simulate(): edits handed over early were lost). **`WaterSimulation` bodies**:
+  `add_body/move_body/body_load/body_state/remove_body`, `WaterBodyHandle`, `set_gravity()`, `water_count()`; internal partition
+  `:floating` + pass **`water_carry.comp`** (after each substep's coupling moves the bodies as free ones and sums force × time; the engine
+  gets the mean: foam 2 cm thick lies on the water). **`water::WaterHost`** {create_water, wait_before_next_step, step_signal}:
+  `WaterSimulation`, `GpuWorldServices`, **`WorldWaters`** (target `gfx::water_physics`, module gfx.water.physics, source/water/physics):
+  a GPU world's own waters, else a fluid of the world. Waits for the GPU inside the step (a step late is unstable for light bodies: ωΔt >
+  2ζ). Tests: FluidConformanceTest (every backend, CPU fluids), gfx_water_physics_tests (Box3D, reference, GPU × 2 GPUs),
+  WaterFloatingTest. GPU XPBD's bits unchanged (four scenes hashed on both GPUs).
 - **Render graph R1 as built (2026-12-23)** — docs/render-design.md §E "R1". Target `gfx::render_graph` (source/render_graph, option
   `GFX_BUILD_RENDER_GRAPH` ON, graphics only, decoupled): modules gfx.render_graph.enums/handles/errors + gfx.render_graph
   (:descriptions, :plan, :graph, internal :state); compiler.cpp (validate → pieces (texture mip×layer cells, buffer segments at
@@ -3435,8 +3453,9 @@ gfx/
 │                  platform/ (gfx_ui_platform: ui_platform.cppm/.cpp, U9 accesskit_bridge.hpp/.cpp);
 │                  U5: text/boundaries.cppm, text_editor.cppm/.cpp
 │   └── water/     gfx.water (2026-12-27; gfx::water): water.cppm, enums/handles/errors, interface/water_object.cppm, solver/
-│                  (solver/shared/quadtree/views .cppm + .cpp units), simulation/ (WaterSimulation), bathymetry.cpp, shaders/,
-│                  shaders/include/gfx/water/water.glsl; renderer/ (gfx::water_renderer: WaterRenderer, NearWater, their shaders);
+│                  (solver/shared/quadtree/views .cppm + .cpp units), simulation/ (WaterSimulation, floating = its bodies), bathymetry.cpp, shaders/,
+│                  shaders/include/gfx/water/water.glsl; physics/ (gfx::water_physics: WorldWaters);
+│                  renderer/ (gfx::water_renderer: WaterRenderer, NearWater, their shaders);
 │                  tests/water
 │   └── physics/   gpu_common/ (gfx::physics_gpu_common, 2026-12-27: what the GPU backend and the water share);
 │                  gfx.physics (PH0): CMakeLists (gfx_physics_common, gfx_camera + gfx_require_decoupled), enums.cppm, handles.cppm,
@@ -3595,7 +3614,7 @@ they take of the cells, sleep) committed**; **W6 (what it shows: surface and cur
 query batches, the include for applications' shaders) committed**; **W7 (gfx_water_example, the request's budget met: 0.47 ms a step
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
-merged into main; **the water separated from GPU XPBD into libraries of its own (user, 2026-12-26; design §F): `gfx::water` (the simulation) and `gfx::water_renderer` (its drawing) built** |
+merged into main; **the water separated from GPU XPBD into libraries of its own (user, 2026-12-26; design §F): `gfx::water` (the simulation) and `gfx::water_renderer` (its drawing) built**; **the bodies of physics worlds of every backend in the water (user, 2026-12-27; design §G): `PhysicsWorld::add_fluid()`, `WaterSimulation` bodies, `gfx::water_physics` built** |
 | RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed (525bab6)**; **R7 (cascaded shadow maps + contact shadows (R7a, e46d59b); virtual shadow maps: clipmap of pages cached across frames, invalidated by moved instances (R7b, 0766390)) committed**; **R8 (virtualized geometry in the renderer: GPU-selected clusters culled and drawn by vertex pulling or mesh shading, a software rasterizer for small clusters, clusters in both shadow methods, ray-tracing proxies) committed (a189fa6)**; **R9 (virtual textures in materials: streamed and UDIM through the asset bridge, runtime virtual textures rendered by the application's passes, world-mapped slots; one feedback list) committed (e2301af)**; **R10a (ground-truth ambient occlusion, screen-space reflections on a nearest-depth hierarchy) committed (ff58426)**; **R10b (the tracer: software hierarchies on every GPU, ray queries over acceleration structures where offered, `gfx/renderer/tracing.glsl`) committed (389773c)**; **R10c (ray-traced shadows, ambient occlusion and reflections per view, with fallbacks; shadow maps left out when no view reads them) committed (da45dfd)**; **R10d (DDGI probe volumes with classification, lit by every directional light; the progressive reference path tracer with interpolated normals) committed (be110b8)**; **R11a (jitter, motion vectors, temporal anti-aliasing and upscaling, per-view dynamic resolution in the render extent's corner of view-sized images) committed (1aada18)**; **R11b (automatic exposure, dual-filter bloom, grading LUTs, tonemappers ACES/AgX/PBR Neutral, lens effects, HDR10 and scRGB outputs) committed (2f27581)**; **R11c (thin-lens gather depth of field, McGuire motion blur, after TAA on the shown picture) committed**; R12–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |

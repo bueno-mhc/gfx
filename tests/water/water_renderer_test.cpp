@@ -278,7 +278,11 @@ TEST_P(WaterRendererTest, TheWaterAroundAPlayerHasRipplesOfWhatMovesInIt)
         {
             const float gone = static_cast<float>(frame) / 30.0F;
             const std::array bodies{NearWaterBody{.name = with_ball ? name(frame) : NearWaterBodyName{}, .pose = {.position = {15.0F + 4.0F * gone, frame == 0 ? 2.0F : 1.0F, 4.0F}}, .shapes = shapes}};
-            const std::array floating{WaterBodyState{.submerged_share = frame == 0 ? 0.0F : 0.5F, .surface = 1.0F}};
+            std::array floating{WaterBodyState{.submerged_share = frame == 0 ? 0.0F : 0.5F, .surface = 1.0F}};
+            if (const auto* own = std::get_if<WaterBodyHandle>(&bodies[0].name))
+            {
+                floating[0].floating = *own;
+            }
             const NearWaterView view{.view_projection = m_camera->view_projection(),
                                      .inverse_view_projection = m_camera->inverse_view_projection(),
                                      .eye = m_camera->position(),
@@ -322,6 +326,12 @@ TEST_P(WaterRendererTest, TheWaterAroundAPlayerHasRipplesOfWhatMovesInIt)
     EXPECT_NE(last_of([&](std::uint64_t frame) { return obstacles[frame % 2]; }, NearWaterMesh::HIDDEN, unknown), same_name);
     EXPECT_EQ(known.bodies, 1U);
     EXPECT_EQ(known.splashes, 0U) << "the water's bodies name another";
+
+    // A body of the simulation, which no physics world knows, splashes as one of a world.
+    const WaterBodyHandle afloat = simulation.add_body({.parts = {{.shape = ball}}, .mass = ball->mass_properties(500.0F)});
+    NearWaterStatistics own{};
+    EXPECT_EQ(last_of([&](std::uint64_t) { return afloat; }, NearWaterMesh::HIDDEN, own), with);
+    EXPECT_EQ(own.splashes, 3U);
 
     // The water is lit and the sky is drawn: nothing of the cleared target is left where they are.
     const std::uint32_t background = gfx::tests::rgba(128, 64, 32, 255);

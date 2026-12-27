@@ -28,6 +28,7 @@ import gfx.physics.handles;
 import gfx.physics.primitives;
 import gfx.physics.shapes;
 import :descriptions;
+import :fluid;
 import :object;
 import :objects;
 import :pipeline;
@@ -71,6 +72,13 @@ public:
     /// @brief A trigger, reporting from the next step.
     /// @throws PhysicsError if @p description is invalid (no shape, a body that does not exist).
     [[nodiscard]] virtual auto create_trigger(const TriggerDescription& description) -> std::unique_ptr<Trigger> = 0;
+
+    /// @brief Puts the world's dynamic bodies in @p fluid (water, wind, a gas): from the next step on it acts on them in every step
+    ///        (Fluid::act()). The world does not own it: letting it go, between steps, takes it out of the world, and the bodies
+    ///        asleep then wake. Every world has this: what floats, floats whatever simulates it. (The library's water:
+    ///        water::WorldWaters, of gfx.water.physics.)
+    /// @throws PhysicsError if @p fluid is null.
+    virtual void add_fluid(const std::shared_ptr<Fluid>& fluid) = 0;
 
     // ------------------------------------------------------------------------------------------------ settings
 

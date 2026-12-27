@@ -32,6 +32,7 @@ public:
         {
             slot = static_cast<std::uint32_t>(m_generations.size());
             m_generations.push_back(1);
+            m_places.push_back(0);
         }
         else
         {
@@ -39,6 +40,7 @@ public:
             m_free.pop_front();
         }
         const auto handle = Handle<Tag>::create(handle_key(), slot, m_generations[slot]);
+        m_places[slot] = m_entries.size();
         m_entries.push_back({.handle = handle, .description = description});
         return handle;
     }
@@ -46,8 +48,9 @@ public:
     /// The description @p handle names, or null.
     [[nodiscard]] auto find(Handle<Tag> handle) noexcept -> Description*
     {
-        const auto found = std::ranges::find(m_entries, handle, &Entry::handle);
-        return found != m_entries.end() ? &found->description : nullptr;
+        const std::size_t slot = handle ? handle.index(handle_key()) : m_places.size();
+        const std::size_t place = slot < m_places.size() ? m_places[slot] : m_entries.size();
+        return place < m_entries.size() && m_entries[place].handle == handle ? &m_entries[place].description : nullptr;
     }
 
     /// Removes what @p handle names (it names nothing afterwards).
@@ -55,6 +58,10 @@ public:
     {
         const std::uint32_t slot = handle.index(handle_key());
         std::erase_if(m_entries, [handle](const Entry& entry) { return entry.handle == handle; });
+        for (std::size_t place = 0; place < m_entries.size(); ++place)
+        {
+            m_places[m_entries[place].handle.index(handle_key())] = place;
+        }
         m_generations[slot] = m_generations[slot] % MAXIMUM_HANDLE_GENERATION + 1;
         m_free.push_back(slot);
     }
@@ -88,6 +95,7 @@ private:
     };
     std::vector<Entry> m_entries{};
     std::vector<std::uint32_t> m_generations{}; ///< By slot.
+    std::vector<std::size_t> m_places{};        ///< Among the entries, by slot.
     std::deque<std::uint32_t> m_free{};         ///< Slots to reuse, the one freed longest ago first.
 };
 

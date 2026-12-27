@@ -129,6 +129,7 @@ target_sources(gfx_physics_components
             spatial/spatial_structure.cppm
             interface/interface.cppm
             interface/descriptions.cppm
+            interface/fluid.cppm
             interface/object.cppm
             interface/objects.cppm
             interface/pipeline.cppm
@@ -166,6 +167,7 @@ target_sources(gfx_physics_components
         dynamics/joint_rows.cpp
         dynamics/sequential_impulses.cpp
         world/stepped_world.cpp
+        world/fluids.cpp
         world/snapshot.cpp
         world/validation.cpp
         world/world_objects.cpp

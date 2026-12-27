@@ -58,6 +58,11 @@ public:
         refuse("PhysicsWorld::create_trigger");
     }
 
+    void add_fluid(const std::shared_ptr<Fluid>& /*fluid*/) override
+    {
+        refuse("PhysicsWorld::add_fluid");
+    }
+
     void set_gravity(Vector3 /*gravity*/) override
     {
         refuse("PhysicsWorld::set_gravity");

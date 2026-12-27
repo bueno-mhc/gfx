@@ -11,7 +11,9 @@
 /// has them. A backend applies the edits to its own world, advances it and writes the results into the pending
 /// snapshot. Soft bodies are the abstraction's (XPBD, gfx.physics.dynamics) unless the backend simulates them itself:
 /// after the backend's step, the framework steps them against the colliders as the step moved them and hands what they
-/// did to dynamic bodies (impulses, displacements) to the backend.
+/// did to dynamic bodies (impulses, displacements) to the backend. Fluids (PhysicsWorld::add_fluid()) need nothing of a
+/// backend but apply(): the framework calls them at each step's start, and what they do to the bodies follows the
+/// application's edits as forces and torques of the same kind.
 export module gfx.physics.world:stepped_world;
 
 import std;
@@ -210,6 +212,7 @@ public:
     [[nodiscard]] auto create_joint(const JointDescription& description) -> std::unique_ptr<Joint> override;
     [[nodiscard]] auto create_constraint(const ConstraintDescription& description) -> std::unique_ptr<Constraint> override;
     [[nodiscard]] auto create_trigger(const TriggerDescription& description) -> std::unique_ptr<Trigger> override;
+    void add_fluid(const std::shared_ptr<Fluid>& fluid) override;
 
     void set_gravity(Vector3 gravity) override;
     void set_solver_description(const SolverDescription& description) override;

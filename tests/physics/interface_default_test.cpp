@@ -702,6 +702,11 @@ public:
         return PhysicsWorld::soft_body_integrator();
     }
 
+    void add_fluid(const std::shared_ptr<Fluid>& fluid) override
+    {
+        PhysicsWorld::add_fluid(fluid);
+    }
+
     void replace_soft_body_integrator(std::unique_ptr<Integrator> integrator) override
     {
         PhysicsWorld::replace_soft_body_integrator(std::move(integrator));
@@ -897,6 +902,7 @@ TEST(PhysicsInterfaceTest, EveryOperationABackendDoesNotImplementThrowsADescript
     expect_not_implemented([&] { bare_physics_world.replace_solver(std::unique_ptr<Solver>{}); }, "PhysicsWorld::replace_solver", "CUSTOM_SOLVER");
     expect_not_implemented([&] { bare_physics_world.replace_integrator(std::unique_ptr<Integrator>{}); }, "PhysicsWorld::replace_integrator", "CUSTOM_INTEGRATOR");
     expect_not_implemented([&] { (void)bare_physics_world.soft_body_integrator(); }, "PhysicsWorld::soft_body_integrator", "SOFT_BODIES");
+    expect_not_implemented([&] { bare_physics_world.add_fluid(std::shared_ptr<Fluid>{}); }, "PhysicsWorld::add_fluid", "WATER");
     expect_not_implemented([&] { bare_physics_world.replace_soft_body_integrator(std::unique_ptr<Integrator>{}); }, "PhysicsWorld::replace_soft_body_integrator", "SOFT_BODIES");
     expect_unsupported_query(bare_physics_world.ray_cast(Ray{}, float{}, QueryOptions{}), "PhysicsWorld::ray_cast");
     expect_unsupported_query(bare_physics_world.ray_cast_all(Ray{}, float{}, std::span<RayHit>{}, QueryOptions{}), "PhysicsWorld::ray_cast_all");

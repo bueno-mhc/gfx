@@ -64,10 +64,10 @@ struct GpuBodyFeedDescription
 };
 
 /// @brief What a GPU world offers the other users of its device (gpu_world_services()): backend-specific, between steps.
-class GpuWorldServices
+class GpuWorldServices : public water::WaterHost
 {
 public:
-    virtual ~GpuWorldServices() = default;
+    ~GpuWorldServices() override = default;
 
     /// @brief Answers @p batch's requests at the end of every step from now on (a capacity of 0: no more). Its buffers must be
     ///        storage buffers of the world's device that outlive the batch, made with SharingMode::CONCURRENT when a queue of
@@ -85,18 +85,18 @@ public:
 
     /// @brief The next step's GPU work (its first submission) waits for @p semaphore to reach @p value — the submission that
     ///        wrote the batch's requests. Call between steps.
-    virtual void wait_before_next_step(TimelineSemaphoreHandle semaphore,
-                                       std::uint64_t value) noexcept = 0;
+    void wait_before_next_step(TimelineSemaphoreHandle semaphore,
+                               std::uint64_t value) noexcept override = 0;
 
     /// @brief The world's timeline semaphore and the value its last step signaled: work reading the batch's results waits
     ///        for it.
-    [[nodiscard]] virtual auto step_signal() const noexcept -> TimelineSemaphoreWait = 0;
+    [[nodiscard]] auto step_signal() const noexcept -> TimelineSemaphoreWait override = 0;
 
     /// @brief A water that moves with the world's steps until it is destroyed (gpu_xpbd::create_water()). Call between steps.
     /// @throws water::WaterError if @p description is invalid (every problem named).
     /// @throws BackendCapabilityError if the device lacks what the water needs beyond the world's (workgroups of
     ///         WATER_WORKGROUP_SIZE invocations, WATER_STORAGE_BUFFERS free bindless storage buffers).
-    [[nodiscard]] virtual auto create_water(const water::WaterDescription& description) -> std::unique_ptr<water::Water> = 0;
+    [[nodiscard]] auto create_water(const water::WaterDescription& description) -> std::unique_ptr<water::Water> override = 0;
 };
 
 /// @brief The backend's own settings (those PhysicsWorldDescription has no place for); worlds made by the factory use

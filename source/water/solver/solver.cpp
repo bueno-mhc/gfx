@@ -396,11 +396,26 @@ enum class BodyPass : std::uint32_t
     LEVEL = 1,   ///< or in water at a level, before it is filled.
 };
 
+/// What a body is known by outside: another body in the same slot has another name.
+struct BodyName
+{
+    RigidBodyHandle body{};
+    WaterBodyHandle floating{};
+
+    constexpr bool operator==(const BodyName&) const = default;
+};
+
+[[nodiscard]] auto
+name_of(const WaterBody& body) noexcept -> BodyName
+{
+    return {.body = body.body, .floating = body.floating};
+}
+
 /// What the water did to a body at the end of a step.
 struct BodyLoad
 {
     std::uint32_t slot = 0;
-    RigidBodyHandle body{};
+    BodyName body{};
     Vector3 force{};
     Vector3 torque{};
 };
@@ -842,7 +857,7 @@ struct WaterSolver::State
     std::uint32_t obstacle_tiles = 0;                     ///< tiles under one.
     std::vector<GpuWaterBody> body_data{};                ///< The bodies this step may have in the water,
     std::vector<GpuWaterPiece> piece_data{};              ///< their pieces,
-    std::vector<RigidBodyHandle> body_handles{};          ///< and their handles.
+    std::vector<BodyName> body_names{};                   ///< and their handles.
     std::vector<std::vector<std::uint32_t>> pieces_over{}; ///< By slot: the pieces over the tile.
     std::vector<std::uint8_t> held{};                     ///< By slot: whether the bodies may have left something in its cells.
     std::vector<GpuTileCommand> body_commands{};          ///< The tiles with pieces over them, then those to clear.
@@ -1968,7 +1983,7 @@ WaterSolver::State::plan_bodies(const WaterSurroundings& around,
     }
     body_data.clear();
     piece_data.clear();
-    body_handles.clear();
+    body_names.clear();
     body_commands.clear();
     body_entries.clear();
     several_waters = around.several_waters;
@@ -2029,7 +2044,7 @@ WaterSolver::State::plan_bodies(const WaterSurroundings& around,
             continue;
         }
         body_data.push_back({.slot = body.slot, .first_piece = first_piece, .piece_count = static_cast<std::uint32_t>(piece_data.size()) - first_piece, .level = level});
-        body_handles.push_back(body.body);
+        body_names.push_back(name_of(body));
         awake.push_back(body.awake);
     }
 
@@ -2144,10 +2159,10 @@ WaterSolver::State::find_wakes(std::span<const WaterBody> bodies)
             continue;
         }
         const auto last = std::ranges::lower_bound(loads, body.slot, {}, &BodyLoad::slot);
-        const bool loaded = last != loads.end() && last->slot == body.slot && last->body == body.body;
-        const BodyLoad load = loaded ? *last : BodyLoad{.slot = body.slot, .body = body.body};
+        const bool loaded = last != loads.end() && last->slot == body.slot && last->body == name_of(body);
+        const BodyLoad load = loaded ? *last : BodyLoad{.slot = body.slot, .body = name_of(body)};
         const auto rested = resting.find(body.slot);
-        if (rested == resting.end() || rested->second.body != body.body)
+        if (rested == resting.end() || rested->second.body != name_of(body))
         {
             if (loaded || std::ranges::binary_search(body_data, body.slot, {}, &GpuWaterBody::slot))
             {
@@ -3423,10 +3438,11 @@ WaterSolver::complete_step()
     for (std::size_t index = 0; index < state.body_read.size(); ++index)
     {
         const GpuWaterBodyResult& result = state.body_read[index];
-        state.loads.push_back({.slot = state.body_data[index].slot, .body = state.body_handles[index], .force = result.force, .torque = result.torque});
+        state.loads.push_back({.slot = state.body_data[index].slot, .body = state.body_names[index], .force = result.force, .torque = result.torque});
         if (result.volume > 0.0F)
         {
-            bodies.push_back({.body = state.body_handles[index],
+            bodies.push_back({.body = state.body_names[index].body,
+                              .floating = state.body_names[index].floating,
                               .submerged_volume = result.volume,
                               .submerged_share = result.share,
                               .surface = result.surface,

@@ -27,9 +27,16 @@ struct WaterObstacleTag
     static constexpr std::string_view NAME = "WaterObstacle"; ///< Used in messages.
 };
 
+/// @brief Tag of WaterBodyHandle.
+struct WaterBodyTag
+{
+    static constexpr std::string_view NAME = "WaterBody"; ///< Used in messages.
+};
+
 using WaterRegionHandle = Handle<WaterRegionTag>;     ///< Names a region of a Water.
 using WaterBoundaryHandle = Handle<WaterBoundaryTag>; ///< Names an inflow, an outflow or a weir of a Water.
 using WaterObstacleHandle = Handle<WaterObstacleTag>; ///< Names what stands in the waters of a WaterSimulation.
+using WaterBodyHandle = Handle<WaterBodyTag>;         ///< Names a body that floats in the waters of a WaterSimulation.
 
 } // namespace gfx::water
 
@@ -38,3 +45,4 @@ using WaterObstacleHandle = Handle<WaterObstacleTag>; ///< Names what stands in 
 template class gfx::Handle<gfx::water::WaterRegionTag>;
 template class gfx::Handle<gfx::water::WaterBoundaryTag>;
 template class gfx::Handle<gfx::water::WaterObstacleTag>;
+template class gfx::Handle<gfx::water::WaterBodyTag>;

@@ -528,6 +528,12 @@ PhysicsWorld::create_trigger(const TriggerDescription& /*description*/) -> std::
 }
 
 void
+PhysicsWorld::add_fluid(const std::shared_ptr<Fluid>& /*fluid*/)
+{
+    throw_not_implemented("PhysicsWorld::add_fluid", PhysicsCapability::WATER);
+}
+
+void
 PhysicsWorld::set_gravity(Vector3 /*gravity*/)
 {
     throw_not_implemented("PhysicsWorld::set_gravity", PhysicsCapability::WORLD_OBJECTS);

@@ -17,7 +17,8 @@ to present frames.
 | renderer | `import gfx.renderer;` | a GPU scene drawn by passes of the application's render graph: GPU-driven culling (frustum and two-phase occlusion), a visibility buffer, a resolve into a G-buffer, physically based materials and clustered lights in physical units, a physical sky with aerial perspective and image-based lighting, reflection probes with parallax, cascaded and virtual shadow maps with contact shadows, virtualized geometry (clusters chosen on the GPU, mesh shading, a software rasterizer for small clusters), debug views; large worlds relative to a moving origin — in progress ([Renderer](#renderer)) |
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, with rivers and lakes in its worlds ([Physics](#physics), [on the GPU](#physics-on-the-gpu)) |
-| water | `import gfx.water;` | rivers and lakes as shallow water simulated by compute passes, on any device of the graphics library: on their own, or in the GPU physics backend's worlds with bodies floating in them ([Water on the GPU](#water-on-the-gpu)) |
+| water | `import gfx.water;` | rivers and lakes as shallow water simulated by compute passes, on any device of the graphics library: on their own, or in physics worlds with bodies floating in them ([Water on the GPU](#water-on-the-gpu)) |
+| water in physics worlds | `import gfx.water.physics;` | waters in a physics world of any backend, its bodies floating in them (`WorldWaters`) |
 | water drawing | `import gfx.water.renderer;` | draws what a water shows with the graphics library, in the application's own pass: as it is, or finely around a player ([Drawing it](#drawing-it)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
 | profiler | `import gfx.profiler;` and `<gfx/profiler.hpp>` | CPU scopes, counters and markers from any library, sessions, Chrome and binary traces, reports; compiled out when off ([Profiler](#profiler)) |
@@ -1551,7 +1552,7 @@ and what to do instead — never a silent approximation:
 | Continuous collision | Box3D's | speculative contacts | speculative contacts |
 | Soft bodies | the abstraction's, coupled both ways | the abstraction's, coupled both ways | its own, in the same constraint graph as the rigid bodies |
 | Its own queries (`QueryEngine::BACKEND`) | Box3D's | none: the abstraction answers | on the GPU, synchronous |
-| Water | no | no | rivers and lakes ([below](#water-on-the-gpu)) |
+| Bodies in fluids (`PhysicsWorld::add_fluid()`), so in water ([below](#water-on-the-gpu)) | yes | yes | yes; its own waters move in its substeps |
 
 A custom backend derives from `SteppedWorldBackend` (the framework records edits, publishes snapshots, runs
 asynchronous steps, answers the abstraction's queries and steps soft bodies) and is constructed directly, or
@@ -1726,10 +1727,11 @@ square tiles of cells, advanced by compute passes on any device of the graphics 
 physics backend, no window and no renderer (it takes the physics library's shapes, for what stands in the water). It is stepped
 in one of two ways, and is the same water in both, to the last bit:
 
-- **on its own**, by a `WaterSimulation`: waters, and what stands in them or moves through them as the application says;
-- **in a world of the GPU physics backend**, by `gpu_xpbd::create_water(world, description)`: inside the world's own substeps, its
-  static bodies standing in the water and its dynamic ones floating. What is lighter than water floats at its waterline, what is
-  heavier sinks; a current carries them; they push the water aside, and their waves push back.
+- **on its own**, by a `WaterSimulation`: waters, what stands in them or moves through them as the application says, and the
+  bodies that float in them;
+- **in a physics world of any backend**, by `WorldWaters{world, device}`: inside the world's steps, its static bodies standing in the
+  water and its dynamic ones floating. What is lighter than water floats at its waterline, what is heavier sinks; a current
+  carries them; they push the water aside, and their waves push back.
 
 On its own:
 
@@ -1770,24 +1772,24 @@ int main()
 }
 ```
 
-In a world of the GPU backend:
+In a physics world:
 
 ```cpp
 import std;
 import gfx;
 import gfx.physics;
-import gfx.physics.gpu_xpbd;   // re-exports gfx.water
+import gfx.water.physics;   // re-exports gfx.water
 
 using namespace gfx::physics;
 using namespace gfx::water;
-namespace gpu = gfx::physics::gpu_xpbd;
 
 int main()
 {
     const std::unique_ptr<gfx::Instance> instance = gfx::create_instance(gfx::BackendKind::VULKAN, {});
     const std::array queues{gfx::QueueRequest{.type = gfx::QueueType::COMPUTE}};
     const std::unique_ptr<gfx::Device> device = instance->select_physical_device().create_device({.queues = queues});
-    const std::unique_ptr<PhysicsWorld> world = gpu::create_physics_world({}, *device);
+    const std::unique_ptr<PhysicsWorld> world = create_physics_world({}, PhysicsBackendKind::BOX3D); // or any other: the same lines
+    WorldWaters waters{*world, *device};
 
     // Standing in the water: every static and kinematic collider — here a rock whose top is above it.
     const auto rock = world->create_rigid_body({.kind = BodyKind::STATIC, .pose = {.position = {.x = -6}}});
@@ -1798,8 +1800,8 @@ int main()
 
     // A canal of 64 m x 16 m, its bed 2 m down (or sampled from the world's ground: set_bathymetry(bake_bathymetry(...))),
     // filled to the height 0 with water that runs at a meter a second; what comes in at one end leaves at the other.
-    const std::unique_ptr<Water> water = gpu::create_water(
-        *world, {.domain = {.minimum_x = -32, .minimum_z = -8, .size_x = 64, .size_z = 16}, .coarsest_level = 2, .bed = -2});
+    const std::unique_ptr<Water> water = waters.create_water(
+        {.domain = {.minimum_x = -32, .minimum_z = -8, .size_x = 64, .size_z = 16}, .coarsest_level = 2, .bed = -2});
     water->fill({.level = 0, .velocity = {.x = 1}});
     water->add_region({.mode = WaterRegionMode::RIVER, .parameters = {.manning_coefficient = 0.02F}});
     water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {-32, -8}, .second = {-32, 8}, .discharge = 32});
@@ -1827,6 +1829,52 @@ int main()
     return afloat.submerged_share > 0.4F && beside.velocity.x > 1 ? 0 : 1;
 }
 ```
+
+`WorldWaters` is a library of its own, `gfx::water_physics`. In a world of the GPU backend its waters are the world's own (as
+`gpu_xpbd::create_water()` makes them), inside the world's substeps and on its arrays. In any other world they are a **fluid of the
+world** (`PhysicsWorld::add_fluid()`), which every backend has to take, an application's own too: in each step the world gives the
+waters its bodies, waits for the GPU, and gives the bodies the waters' forces. `PhysicsWorldDescription::asynchronous_stepping`
+keeps that wait off the application's threads. Nothing else changes from backend to backend.
+
+With an engine that is no `PhysicsWorld`, the application does the same by hand:
+
+```cpp
+import std;
+import gfx;
+import gfx.physics.interface;
+import gfx.water;
+
+int main()
+{
+    const std::unique_ptr<gfx::Instance> instance = gfx::create_instance(gfx::BackendKind::VULKAN, {});
+    const std::array queues{gfx::QueueRequest{.type = gfx::QueueType::COMPUTE}};
+    const std::unique_ptr<gfx::Device> device = instance->select_physical_device().create_device({.queues = queues});
+    gfx::water::WaterSimulation simulation{*device};
+    const std::unique_ptr<gfx::water::Water> lake = simulation.create_water({.domain = {.size_x = 32, .size_z = 32}, .bed = -2});
+    lake->fill({.level = 0});
+
+    // A crate of 60 kg, moved by an engine that only adds up its forces.
+    const auto shape = gfx::physics::make_shape(gfx::physics::BoxShape{{0.25F, 0.25F, 0.25F}});
+    const gfx::physics::MassProperties mass = shape->mass_properties(480);
+    gfx::physics::RigidBodyState crate{.pose = {.position = {16, 0.5F, 16}}};
+    const gfx::water::WaterBodyHandle floating = simulation.add_body({.parts = {{.shape = shape}}, .mass = mass, .state = crate});
+    for (int step = 0; step < 600; ++step)
+    {
+        const float dt = 1.0F / 60;
+        simulation.move_body(floating, {.state = crate});                            // where the engine has it (and its other forces)
+        simulation.step(dt);
+        const gfx::water::WaterBodyLoad load = simulation.body_load(floating);       // what the water did, a mean over the step
+        crate.linear_velocity += dt * (load.force / mass.mass + gfx::Vector3{0, -9.81F, 0}); // the engine's step
+        crate.pose.position += dt * crate.linear_velocity;
+    }
+    std::println("the crate floats {:.2f} m deep", 0.25F - crate.pose.position.y);
+    return std::abs(crate.pose.position.y - 0.01F) < 0.02F ? 0 : 1;
+}
+```
+
+The simulation moves the bodies itself between its substeps, by the water, the gravity and the forces it was told, and the load is
+the mean of what the water did: light bodies stay in the water instead of leaping out of it, whatever the engine's step. A body
+nobody moves goes where the water takes it (`body_state()`): debris needs no engine at all.
 
 - **The solver** is a finite-volume scheme (second order in space and time, HLL fluxes) that keeps water at rest at rest to the
   last bit over any ground, wets and dries, and loses no water: what is missing after a minute is the rounding of the cells'
@@ -2736,7 +2784,7 @@ its version, its license and what of it ends up in a program.
 | `GFX_PHYSICS_BACKEND_BOX3D` | `ON` | The Box3D physics backend (Box3D fetched, pinned by SHA-256 and linked statically) |
 | `GFX_PHYSICS_BACKEND_GPU_XPBD` | `OFF` (`ON` in the presets and `build.py`) | The GPU physics backend (`gfx::physics_gpu_xpbd`, `import gfx.physics.gpu_xpbd;`; needs `GFX_BACKEND_VULKAN`): with it, `gfx::physics` links the graphics library through this backend, for the factory's `PhysicsBackendKind::GPU_XPBD` |
 | `GFX_PHYSICS_CUSTOM_BACKEND_TARGET` | (empty) | A target whose module `gfx.physics.backends.custom` becomes the factory's `PhysicsBackendKind::CUSTOM` (it links `gfx::physics_components` and exports `gfx::physics::custom_backend::unavailable_reason()` and `create_physics_world(description)`) |
-| `GFX_BUILD_WATER` | `ON` | The water library (`gfx::water`, `import gfx.water;`), on the graphics library and `gfx::physics_components`, with no physics backend, platform or UI — the build checks it. Built whatever this says with `GFX_PHYSICS_BACKEND_GPU_XPBD`, whose worlds hold waters. With it, `gfx::water_renderer` (`import gfx.water.renderer;`), its drawing |
+| `GFX_BUILD_WATER` | `ON` | The water library (`gfx::water`, `import gfx.water;`), on the graphics library and `gfx::physics_components`, with no physics backend, platform or UI — the build checks it. Built whatever this says with `GFX_PHYSICS_BACKEND_GPU_XPBD`, whose worlds hold waters. With it, `gfx::water_physics` (`import gfx.water.physics;`), waters in physics worlds of any backend, and `gfx::water_renderer` (`import gfx.water.renderer;`), its drawing |
 | `GFX_BUILD_ANIMATION` | `ON` | The animation runtime (`gfx::animation`, `import gfx.animation;`: skeletons, poses, clips, blending, skinning, the `.gfxanim` format — [docs/animation-design.md](docs/animation-design.md)), which depends on the core library and the profiler only — the build checks it |
 | `GFX_BUILD_ANIMATION_GPU` | `ON` | The GPU resolver (`gfx::animation_gpu`, `import gfx.animation.gpu;`), on the graphics library |
 | `GFX_BUILD_ANIMATION_PHYSICS` | `ON` | The physics bridge (`gfx::animation_physics`, `import gfx.animation.physics;`): ground probes, ragdolls, active ragdolls |
@@ -2903,8 +2951,9 @@ gfx/
 │                         (gfx.physics.debug_draw: shapes as meshes, debug lines); physics.cppm (gfx.physics),
 │                         physics_factory (create_physics_world())
 │   └── water/            gfx.water: interface/ (Water), solver/ (WaterSolver: tiles, bodies, views, its passes),
-│                         simulation/ (WaterSimulation), bathymetry.cpp; shaders/ (its passes; include/:
-│                         gfx/water/water.glsl, for an application's); renderer/ (gfx.water.renderer: its drawing)
+│                         simulation/ (WaterSimulation and the bodies in it), bathymetry.cpp; shaders/ (its passes;
+│                         include/: gfx/water/water.glsl, for an application's); physics/ (gfx.water.physics:
+│                         WorldWaters); renderer/ (gfx.water.renderer: its drawing)
 └── tests/
     ├── toolchain/        toolchain conformance; defects/ proves each workaround is still needed
     ├── core/             gfx.core (imports gfx.core only), its math, the shared mutex and the slot table
@@ -3018,6 +3067,7 @@ the GPU physics: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) §11), else with a m
 | GPU backend worlds (`gfx.physics.gpu_xpbd`) | As other worlds; a step records and waits on the stepping thread, queries take the world's query lock and wait for their own submission; worlds on the application's device submit to its queue beside the application's work (the graphics library serializes submissions per queue) |
 | `Water` (`gfx.water`) | Its edits from any thread, applied at the next step; its getters between steps or during one (the last completed step's values) |
 | `WaterSimulation` | One thread at a time |
+| `WorldWaters` (`gfx.water.physics`) | Between the world's steps. In a world without waters of its own, the thread that steps it records them, submits to the device's first compute queue and waits; a `Fluid` of an application is called there too |
 | `Camera`, `CameraController` | One thread at a time |
 
 ## Using gfx together with `<windows.h>`

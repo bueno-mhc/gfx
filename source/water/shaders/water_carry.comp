@@ -1,0 +1,108 @@
+#version 460
+// The bodies of a WaterSimulation (docs/water-design.md G1), after a substep's waters: each awake one goes on for the substep as a
+// free body, by the gravity, what the waters do to it (water_couple.comp, water_pressure.comp) and what else its engine says acts
+// on it, and what the waters did is added up, force times time. The next substep finds it where that takes it: a light body bobs
+// and drifts within an engine's step as it would in a world stepped this finely, and the engine is given the mean of what pushed it.
+#extension GL_GOOGLE_include_directive : require
+#define GPU_LOCAL_SIZE 64
+#include "gpu_common.glsl"
+
+// CarryPush in simulation/floating.cpp.
+layout(push_constant) uniform Push
+{
+    uint centers;            // of mass (w: the inverse mass)
+    uint orientations;
+    uint linear_velocities;  // of the centers (w: CARRY_* flags, as a number)
+    uint angular_velocities;
+    uint inverse_inertias;   // two per body, in its frame: the diagonal (w: its gravity's scale), the products xy, xz, yz
+    uint forces;             // what else acts on it
+    uint torques;
+    uint water_forces;       // what the waters do to it in this substep
+    uint water_torques;
+    uint impulses;           // two per body: the sums of these two times the substep
+    uint body_count;
+    float seconds;           // of the substep
+    float gravity;           // downward
+} push;
+
+const uint CARRY_AWAKE = 1U;      // it moves
+const uint CARRY_LOCK_SHIFT = 1U; // then a bit per locked axis: along x, y, z, about x, y, z
+
+vec4 turned(vec4 a, vec4 b)
+{
+    return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+mat3 rotation_of(vec4 q)
+{
+    const vec3 x = vec3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + q.w * q.z), 2.0 * (q.x * q.z - q.w * q.y));
+    const vec3 y = vec3(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x));
+    return mat3(x, y, cross(x, y));
+}
+
+mat3 cross_matrix(vec3 v)
+{
+    return mat3(vec3(0.0, v.z, -v.y), vec3(-v.z, 0.0, v.x), vec3(v.y, -v.x, 0.0));
+}
+
+vec3 free_axes(uint locks)
+{
+    return vec3((locks & 1U) == 0U ? 1.0 : 0.0, (locks & 2U) == 0U ? 1.0 : 0.0, (locks & 4U) == 0U ? 1.0 : 0.0);
+}
+
+void main()
+{
+    const uint slot = gl_GlobalInvocationID.x;
+    if (slot >= push.body_count)
+    {
+        return;
+    }
+    vec4 linear = gpu_vectors[push.linear_velocities].values[slot];
+    const uint flags = uint(linear.w);
+    if ((flags & CARRY_AWAKE) == 0U)
+    {
+        return;
+    }
+    const float h = push.seconds;
+    const vec3 water_force = gpu_vectors[push.water_forces].values[slot].xyz;
+    const vec3 water_torque = gpu_vectors[push.water_torques].values[slot].xyz;
+    gpu_vectors[push.impulses].values[2U * slot] += vec4(h * water_force, 0.0);
+    gpu_vectors[push.impulses].values[2U * slot + 1U] += vec4(h * water_torque, 0.0);
+
+    // Its velocities, along its free axes; the gyroscopic term implicit, a Newton step in its frame (Catto 2015), so that
+    // what spins fast does not gain from it.
+    vec4 center = gpu_vectors[push.centers].values[slot];
+    vec4 orientation = gpu_vectors[push.orientations].values[slot];
+    vec3 spin = gpu_vectors[push.angular_velocities].values[slot].xyz;
+    const vec4 diagonal = gpu_vectors[push.inverse_inertias].values[2U * slot];
+    const vec3 products = gpu_vectors[push.inverse_inertias].values[2U * slot + 1U].xyz;
+    linear.xyz += h * (vec3(0.0, -push.gravity * diagonal.w, 0.0) + (gpu_vectors[push.forces].values[slot].xyz + water_force) * center.w);
+    linear.xyz *= free_axes(flags >> CARRY_LOCK_SHIFT);
+    const mat3 rotation = rotation_of(orientation);
+    const mat3 inverse_inertia = mat3(vec3(diagonal.x, products.x, products.y), vec3(products.x, diagonal.y, products.z), vec3(products.y, products.z, diagonal.z));
+    vec3 own_spin = transpose(rotation) * spin;
+    own_spin += h * (inverse_inertia * (transpose(rotation) * (gpu_vectors[push.torques].values[slot].xyz + water_torque)));
+    if (determinant(inverse_inertia) > 0.0)
+    {
+        const mat3 inertia = inverse(inverse_inertia);
+        const vec3 momentum = inertia * own_spin;
+        const mat3 slope = inertia + h * (cross_matrix(own_spin) * inertia - cross_matrix(momentum));
+        if (abs(determinant(slope)) > 1.0e-30)
+        {
+            own_spin -= inverse(slope) * (h * cross(own_spin, momentum));
+        }
+    }
+    spin = (rotation * own_spin) * free_axes(flags >> (CARRY_LOCK_SHIFT + 3U));
+
+    // At most a quarter turn a substep.
+    const float fastest = 0.25 * 3.14159265 / h;
+    const float speed = length(spin);
+    spin *= speed > fastest ? fastest / speed : 1.0;
+
+    center.xyz += h * linear.xyz;
+    orientation = normalize(orientation + 0.5 * turned(vec4(h * spin, 0.0), orientation));
+    gpu_vectors[push.centers].values[slot] = center;
+    gpu_vectors[push.orientations].values[slot] = orientation;
+    gpu_vectors[push.linear_velocities].values[slot] = linear;
+    gpu_vectors[push.angular_velocities].values[slot] = vec4(spin, 0.0);
+}

@@ -3,12 +3,12 @@
 ///        the graphics library, whatever its backend (`import gfx.water;`). Design: docs/water-design.md.
 ///
 /// - Water: a water, its bed, its regions and boundaries, what it reports and what it shows (:water);
-/// - WaterSimulation: steps waters on their own, with no physics world (:simulation);
+/// - WaterSimulation: steps waters on their own, with no physics world, and the bodies an engine puts in them (:simulation);
 /// - WaterSolver: what steps a water, for those who own the steps: GPU physics worlds, engines (:solver);
 /// - bake_bathymetry(): the ground of a physics world, of any backend, as a water's bed.
 ///
-/// In a GPU physics world, physics::gpu_xpbd::create_water() makes a water that moves inside the world's steps, its colliders
-/// standing in it and its bodies floating. A water's drawing data is read through shaders/include/gfx/water/water.glsl.
+/// In a physics world, of any backend, WorldWaters (gfx.water.physics) makes waters that move inside the world's steps, its colliders
+/// standing in them and its bodies floating. A water's drawing data is read through shaders/include/gfx/water/water.glsl.
 export module gfx.water;
 
 import std;

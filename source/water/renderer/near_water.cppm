@@ -57,8 +57,9 @@ struct NearWaterSettings
     bool operator==(const NearWaterSettings&) const = default;
 };
 
-/// @brief Names what moves around a near water from one frame to the next: a body of a physics world, or an obstacle of a WaterSimulation.
-using NearWaterBodyName = std::variant<physics::RigidBodyHandle, WaterObstacleHandle>;
+/// @brief Names what moves around a near water from one frame to the next: a body of a physics world, or an obstacle or a body (one that is
+///        no physics world's) of a WaterSimulation.
+using NearWaterBodyName = std::variant<physics::RigidBodyHandle, WaterObstacleHandle, WaterBodyHandle>;
 
 /// @brief A shape of what moves around a near water, at its place in it.
 struct NearWaterShape

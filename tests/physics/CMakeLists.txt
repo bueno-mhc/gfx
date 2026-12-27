@@ -153,7 +153,8 @@ endif()
 # the GPU backend on each GPU in its two configurations (a full device; a portable one: no 64-bit atomics, shared-memory
 # variants, the Jacobi solver mode) with the Vulkan validation layers — each expectation conditional on what the backend
 # refuses (a BackendCapabilityError naming the capability when it is recorded).
-set(_gfx_conformance_sources conformance_rigid_test.cpp conformance_joint_test.cpp conformance_event_test.cpp conformance_soft_body_test.cpp)
+set(_gfx_conformance_sources conformance_rigid_test.cpp conformance_joint_test.cpp conformance_event_test.cpp conformance_soft_body_test.cpp
+    conformance_fluid_test.cpp)
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     gfx_add_test(gfx_physics_conformance_tests
         SOURCES ${_gfx_conformance_sources}

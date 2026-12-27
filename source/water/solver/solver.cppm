@@ -97,7 +97,8 @@ void append_pieces(const physics::gpu_common::GpuShapeTable& shapes,
 /// @brief A dynamic body that may be in the water, at the step's start.
 struct WaterBody
 {
-    physics::RigidBodyHandle body{};
+    physics::RigidBodyHandle body{}; ///< What WaterBodyState names it by: a physics world's handle,
+    WaterBodyHandle floating{};      ///< a WaterSimulation's (null: none).
     std::uint32_t slot = 0;        ///< In the arrays of WaterBodyArrays.
     std::uint32_t first_piece = 0; ///< Its pieces among the world's.
     std::uint32_t piece_count = 0;

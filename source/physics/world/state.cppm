@@ -79,6 +79,9 @@ public:
     /// The edits recorded since the last step started.
     std::vector<WorldEdit> recorded{};
 
+    /// The fluids its bodies are in, in the order they were added (their owners'; those gone are dropped by the next step).
+    std::vector<std::weak_ptr<Fluid>> fluids{};
+
     SlotList rigid_bodies{};
     SlotList colliders{};
     SlotList joints{};
@@ -144,6 +147,29 @@ public:
 /// What only the stepping side of a SteppedWorld touches.
 struct SteppedWorld::Implementation
 {
+    /// What is known of a body the fluids act on, from step to step.
+    struct FluidRecord
+    {
+        RigidBodyHandle body{};
+        bool loaded = false;       ///< A fluid acts on it in this step,
+        Vector3 applied_force{};   ///< with this and what the application recorded,
+        Vector3 applied_torque{};
+        Vector3 force{};           ///< What its contacts and joints did in the last step a fluid acted on it (0: none did),
+        Vector3 torque{};
+        Vector3 force_before{};    ///< and in the one before.
+        Vector3 torque_before{};
+        Vector3 fluid_force{};     ///< What the fluids do to it in this step,
+        Vector3 fluid_torque{};
+        float added_mass = 0.0F;   ///< and the mass of them that moves with it (the last step's until they acted).
+        bool heavier = false;      ///< The backend has it heavier by an added mass;
+        bool masked = false;       ///< its record too, until restore_masses(): what it says of it otherwise.
+        MassProperties mass{};
+        std::optional<MassProperties> described_mass{};
+    };
+
+    /// No body of that slot in `fluid_bodies`.
+    static constexpr std::uint32_t NO_FLUID_PLACE = std::numeric_limits<std::uint32_t>::max();
+
     std::unique_ptr<SteppedWorldBackend> backend{};
     TaskScheduler* scheduler = nullptr;
     bool asynchronous = false;
@@ -151,6 +177,7 @@ struct SteppedWorld::Implementation
     // ------------------------------------------------------------------------------------------------ stepping thread
     WorldSnapshot pending{};
     std::vector<WorldEdit> stepping_edits{};
+    std::size_t kept_edits = 0; ///< The first ones are of a step its fluids stopped: in the records already.
     std::vector<RigidBodyHandle> released_bodies{};
     std::vector<ColliderHandle> released_colliders{};
     std::vector<JointHandle> released_joints{};
@@ -197,6 +224,36 @@ struct SteppedWorld::Implementation
     std::vector<CoupledBody> coupled_bodies{};                      ///< By body slot.
     std::vector<CoupledCollider> coupled_colliders{};
     std::vector<SimulatedSoftBody> simulated_soft_bodies{};
+
+    // ------------------------------------------------------------------------------------------------ fluids (fluids.cpp)
+    std::vector<std::shared_ptr<Fluid>> acting_fluids{}; ///< In this step (none held between steps).
+    std::vector<FluidBody> fluid_bodies{};               ///< What they see of it: the bodies in slot order,
+    std::vector<std::uint32_t> fluid_places{};           ///< where each slot's is among them,
+    std::vector<FluidCollider> fluid_colliders{};        ///< and the colliders,
+    std::uint64_t fluid_layout = 1;                      ///< (another number when a body or a collider changed)
+    std::uint64_t listed_layout = 0;                     ///< listed when it was this.
+    std::vector<FluidLoad> fluid_loads{};                ///< What they do.
+    std::vector<FluidRecord> fluid_records{};            ///< By body slot (empty: no fluid acts).
+
+    /// The fluids' part of a step, once its edits are in the records and before the backend gets them: they act, and their
+    /// forces join the edits.
+    void act_fluids(WorldShared& shared,
+                    float seconds);
+
+    /// What the fluids see of the step.
+    void list_for_fluids();
+
+    /// What contacts and joints did in the step just simulated to the bodies the fluids acted on.
+    void measure_constraints(float seconds);
+
+    /// The backend gets the masses again of the bodies no fluid makes heavier now: those awake, or @p all.
+    void give_masses_back(bool all);
+
+    /// Gives the records of the bodies that were heavier during the step their own masses again.
+    void restore_masses() noexcept;
+
+    /// Drops what is known of the bodies but which of them the backend has heavier.
+    void forget_constraints();
 
     // ------------------------------------------------------------------------------------------------ (stepped_world.cpp)
 
