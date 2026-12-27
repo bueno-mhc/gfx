@@ -345,6 +345,38 @@ TEST(SceneMaterialTest, MaterialsAreCheckedWholeAndPackedWithTheirTextureTransfo
 
 // ----------------------------------------------------------------------------------- extended materials (render-design.md R12b)
 
+TEST(TransmissionShadingTest, TheTransmissionFunctionsFollowTheirDefinitions)
+{
+    // No blur through a surface of index 1; the roughness itself from index 1.5 up.
+    EXPECT_EQ(shading::transmission_roughness(0.6, 1.0), 0.0);
+    EXPECT_DOUBLE_EQ(shading::transmission_roughness(0.6, 1.25), 0.3);
+    EXPECT_DOUBLE_EQ(shading::transmission_roughness(0.6, 2.0), 0.6);
+    EXPECT_DOUBLE_EQ(shading::transmission_level(1024.0, 0.5, 1.5), 5.0);
+    // The attenuation color after its distance exactly, its square after twice the distance; nothing without attenuation.
+    const Double3 once = shading::volume_attenuation({.x = 0.3, .y = 0.7, .z = 1.0}, 0.5, 0.5);
+    EXPECT_NEAR(once.x, 0.3, 1e-12);
+    EXPECT_NEAR(once.y, 0.7, 1e-12);
+    EXPECT_NEAR(once.z, 1.0, 1e-12);
+    const Double3 twice = shading::volume_attenuation({.x = 0.3, .y = 0.7, .z = 1.0}, 0.5, 1.0);
+    EXPECT_NEAR(twice.x, 0.09, 1e-12);
+    const Double3 none = shading::volume_attenuation({.x = 0.3, .y = 0.7, .z = 1.0}, 0.0, 1.0);
+    EXPECT_EQ(none.x, 1.0);
+    // Dispersion 20 / Abbe number: Abbe's definition (n_d − 1) / (n_F − n_C) over the spread's two ends (as Khronos' extension).
+    const Double3 iors = shading::dispersion_iors(1.5, 20.0 / 40.0);
+    EXPECT_DOUBLE_EQ(iors.y, 1.5);
+    EXPECT_NEAR((1.5 - 1.0) / (iors.z - iors.x), 40.0, 1e-9);
+    EXPECT_EQ(shading::dispersion_iors(1.5, 0.0).x, 1.5);
+    // Snell's law: sin θt = sin θi / n; total internal reflection gives nothing.
+    const double angle = 0.6;
+    const Double3 incident{.x = std::sin(angle), .z = -std::cos(angle)};
+    const Double3 through = shading::refracted(incident, {.z = 1.0}, 1.0 / 1.5);
+    EXPECT_NEAR(through.x, std::sin(angle) / 1.5, 1e-12);
+    EXPECT_NEAR(shading::dot(through, through), 1.0, 1e-12);
+    EXPECT_LT(through.z, 0.0);
+    const Double3 reflected_back = shading::refracted({.x = std::sin(1.2), .z = -std::cos(1.2)}, {.z = 1.0}, 1.5);
+    EXPECT_EQ(shading::dot(reflected_back, reflected_back), 0.0);
+}
+
 TEST(ExtendedShadingTest, TheSheenAndAnisotropicDistributionsIntegrateToOneOverProjectedHalfVectors)
 {
     // ∫ D(h) (n·h) dω_h = 1: Charlie's sheen distribution for every sheen roughness, the anisotropic GGX one for stretched lobes.
@@ -456,7 +488,7 @@ TEST(SceneMaterialTest, ExtensionsMakeStandardMaterialsExtendedAndAreCheckedWhol
         description.clearcoat.factor = 1.5F;
         description.iridescence = {.factor = 1.0F, .ior = 0.5F, .thickness_minimum = 300.0F, .thickness_maximum = 100.0F};
         description.extension_textures[std::to_underlying(ExtensionTextureSlot::SHEEN_COLOR)].image = SampledImageIndex{4};
-        description.extension_textures[std::to_underlying(ExtensionTextureSlot::TRANSMISSION)] = {.image = SampledImageIndex{5}, .sampler = SamplerIndex{1}};
+        description.volume.thickness = -1.0F;
         description.extension_textures[std::to_underlying(ExtensionTextureSlot::ANISOTROPY)] = {.image = SampledImageIndex{6},
                                                                                               .sampler = SamplerIndex{1},
                                                                                               .coordinates = TextureCoordinates::WORLD_XZ};
@@ -469,7 +501,7 @@ TEST(SceneMaterialTest, ExtensionsMakeStandardMaterialsExtendedAndAreCheckedWhol
         EXPECT_NE(message.find("must lie in [0, 1]"), std::string_view::npos) << message;
         EXPECT_NE(message.find("iridescence's index of refraction 0.5 is below 1"), std::string_view::npos) << message;
         EXPECT_NE(message.find("SHEEN_COLOR extension texture has an image but no sampler"), std::string_view::npos) << message;
-        EXPECT_NE(message.find("TRANSMISSION extension texture belongs to transmission"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("the volume's thickness -1"), std::string_view::npos) << message;
         EXPECT_NE(message.find("ANISOTROPY extension texture is read at the world's x and z"), std::string_view::npos) << message;
     }
     EXPECT_THROW((void)scene.add_material({.shading_model = ShadingModel::EXTENDED}), InvalidUsageError);

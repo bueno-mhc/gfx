@@ -1841,6 +1841,568 @@ TEST_P(ExtendedMaterialTest, TheExtendedMaterialPicturesMatchTheirReferences)
     }
 }
 
+// ----------------------------------------------------------------- transmission, volume, dispersion (render-design.md R12b2)
+
+/// A wall (unlit, a smooth color gradient or a checker) behind a transmissive pane facing the camera (z = PANE_Z), read back: the
+/// view's color, its opaque picture and the first layer's visibility.
+struct TransmissionRun
+{
+    static constexpr Extent EXTENT{.width = 192, .height = 108, .depth = 1};
+    static constexpr double PANE_Z = 0.5;
+    std::vector<float> color{};
+    std::vector<float> opaque{};
+    std::vector<std::uint32_t> layer{};
+    bool levels_valid{false};
+    GpuView constants{};
+
+    [[nodiscard]] auto pixel(std::uint32_t x,
+                             std::uint32_t y) const noexcept -> std::size_t
+    {
+        return std::size_t{y} * EXTENT.width + x;
+    }
+
+    /// The opaque picture read bilinearly at pixel coordinates (x, y) (texel centers at + 0.5), clamped to its edge.
+    [[nodiscard]] auto opaque_at(double x,
+                                 double y,
+                                 std::uint32_t channel) const -> double
+    {
+        const double u = std::clamp(x - 0.5, 0.0, EXTENT.width - 1.0);
+        const double v = std::clamp(y - 0.5, 0.0, EXTENT.height - 1.0);
+        const auto x0 = std::min(static_cast<std::uint32_t>(u), EXTENT.width - 2);
+        const auto y0 = std::min(static_cast<std::uint32_t>(v), EXTENT.height - 2);
+        const double s = u - x0;
+        const double t = v - y0;
+        const auto at = [&](std::uint32_t xi, std::uint32_t yi) { return static_cast<double>(opaque[pixel(xi, yi) * 4 + channel]); };
+        return (at(x0, y0) * (1 - s) + at(x0 + 1, y0) * s) * (1 - t) + (at(x0, y0 + 1) * (1 - s) + at(x0 + 1, y0 + 1) * s) * t;
+    }
+
+    /// Where the view projects @p point, in pixels.
+    [[nodiscard]] auto project(Double3 point) const -> std::pair<double, double>
+    {
+        const std::array<float, 16>& m = constants.view_projection;
+        const double x = m[0] * point.x + m[4] * point.y + m[8] * point.z + m[12];
+        const double y = m[1] * point.x + m[5] * point.y + m[9] * point.z + m[13];
+        const double w = m[3] * point.x + m[7] * point.y + m[11] * point.z + m[15];
+        return {(x / w * 0.5 + 0.5) * EXTENT.width, (y / w * 0.5 + 0.5) * EXTENT.height};
+    }
+};
+
+class TransmissionTest : public RendererGpuTest
+{
+protected:
+    /// A texture of @p size × @p size RGBA8 UNORM texels from @p texel(x, y), sampled linearly (or by the nearest texel).
+    template<class Texel>
+    auto make_texture(std::uint32_t size,
+                      Texel&& texel,
+                      bool linear) -> TestTexture
+    {
+        std::vector<std::byte> texels(std::size_t{size} * size * 4);
+        for (std::uint32_t y = 0; y < size; ++y)
+        {
+            for (std::uint32_t x = 0; x < size; ++x)
+            {
+                const std::array<std::uint8_t, 4> value = texel(x, y);
+                for (std::uint32_t channel = 0; channel < 4; ++channel)
+                {
+                    texels[(std::size_t{y} * size + x) * 4 + channel] = static_cast<std::byte>(value[channel]);
+                }
+            }
+        }
+        TestTexture made{};
+        made.image = m_device->create_image({.format = Format::R8G8B8A8_UNORM, .extent = {.width = size, .height = size, .depth = 1},
+                                             .usage = ImageUsage::SAMPLED | ImageUsage::TRANSFER_DESTINATION, .debug_name = "test: wall texture"});
+        made.view = m_device->create_image_view({.image = made.image->handle(), .debug_name = "test: wall texture"});
+        const Filter filter = linear ? Filter::LINEAR : Filter::NEAREST;
+        made.sampler = m_device->create_sampler({.magnification_filter = filter, .minification_filter = filter, .mipmap_mode = SamplerMipmapMode::NEAREST});
+        Uploader uploader{*m_device, texels.size() + 4096, 1};
+        uploader.begin_frame(0);
+        run([&](GraphicsRecorder& recorder) { uploader.upload_image(recorder, *made.image, texels, ResourceState::UNDEFINED, ResourceState::SHADER_SAMPLED_READ); });
+        return made;
+    }
+
+    /// The wall's pattern: triangle waves of 8 texels across and down, filtered linearly — continuous, so that a point read
+    /// bilinearly is known, and steep (about 0.06 a pixel), so that a ray moved by a pixel reads another value.
+    auto gradient() -> TestTexture
+    {
+        const auto wave = [](std::uint32_t texel) { return static_cast<std::uint8_t>(std::min(texel % 8 < 4 ? 64 * (texel % 8) : 64 * (8 - texel % 8), 255U)); };
+        return make_texture(64, [&](std::uint32_t x, std::uint32_t y) { return std::array<std::uint8_t, 4>{wave(x), wave(y), 128, 255}; }, true);
+    }
+
+    /// Renders the wall with @p wall_texture behind a pane of @p pane (scaled by @p pane_scale), layers on.
+    auto render(const TestTexture& wall_texture,
+                const MaterialDescription& pane,
+                std::uint32_t layers = DEFAULT_TRANSPARENCY_LAYERS) -> TransmissionRun
+    {
+        constexpr Extent EXTENT = TransmissionRun::EXTENT;
+        Renderer renderer{*m_device, renderer_description(1)};
+        Scene& world = renderer.scene();
+        const MeshData plane = plane_mesh(2.0F, 1);
+        const MeshHandle plane_handle = world.add_mesh({.vertices = plane.vertices, .indices = plane.indices});
+        const Quaternion toward_camera{.x = std::numbers::sqrt2_v<float> / 2.0F, .w = std::numbers::sqrt2_v<float> / 2.0F};
+        MaterialDescription wall{.shading_model = ShadingModel::UNLIT};
+        wall.textures[std::to_underlying(TextureSlot::BASE_COLOR)] = wall_texture.material_texture();
+        (void)world.add_instance({.mesh = plane_handle, .material = world.add_material(wall),
+                                  .transform = {.translation = WorldPoint{} + Vector3{.y = 1.0F, .z = -1.0F}, .rotation = toward_camera, .scale = {.x = 3.0F, .y = 3.0F, .z = 3.0F}}});
+        (void)world.add_instance({.mesh = plane_handle, .material = world.add_material(pane),
+                                  .transform = {.translation = WorldPoint{} + Vector3{.y = 1.0F, .z = static_cast<float>(TransmissionRun::PANE_Z)},
+                                                .rotation = toward_camera,
+                                                .scale = {.x = 0.6F, .y = 0.6F, .z = 0.6F}}});
+        ViewDescription description = lit_view({.x = 0.9F, .y = 1.3F, .z = 3.0F}, {.y = 1.0F}, EXTENT);
+        description.ambient = {};
+        description.background = {};
+        description.transparency = {.layers = layers};
+        const ViewHandle view = renderer.add_view(description);
+        GraphRunner runner{*m_device, EXTENT};
+        ImageReader color{*m_device, EXTENT, 8};
+        ImageReader opaque{*m_device, EXTENT, 8};
+        ImageReader layer{*m_device, EXTENT, 8};
+        TransmissionRun result{};
+        for (std::uint32_t frame = 0; frame < 3; ++frame)
+        {
+            (void)runner.run(renderer, [&](RenderGraph& graph)
+                             {
+                                 const ViewOutputs& outputs = renderer.outputs(view);
+                                 color.declare(graph, outputs.color);
+                                 if (outputs.opaque_color.is_valid())
+                                 {
+                                     opaque.declare(graph, outputs.opaque_color);
+                                     layer.declare(graph, outputs.layer_visibility[0]);
+                                 }
+                                 result.levels_valid = outputs.transmission_levels.is_valid();
+                             });
+        }
+        result.color = color.halves();
+        result.opaque = layers > 0 ? opaque.halves() : result.color;
+        result.layer = layers > 0 ? layer.words() : std::vector<std::uint32_t>(std::size_t{EXTENT.width} * EXTENT.height * 2);
+        result.constants = renderer.view_constants(view);
+        return result;
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(Gpu,
+                         TransmissionTest,
+                         testing::ValuesIn(gfx::tests::usable_physical_devices()),
+                         [](const testing::TestParamInfo<std::size_t>& information) { return std::format("Device{}", information.param); });
+
+/// A pane letting everything through with no reflection (no specular lobe: F0 = F90 = 0) and no ambient: what it shows is only the
+/// light it transmits.
+auto
+clear_pane(float ior) -> MaterialDescription
+{
+    MaterialDescription pane{.base_color = {.x = 1.0F, .y = 1.0F, .z = 1.0F, .w = 1.0F}, .roughness = 0.0F, .ior = ior, .specular_factor = 0.0F};
+    pane.transmission = 1.0F;
+    return pane;
+}
+
+TEST_P(TransmissionTest, APaneOfIndexOneShowsThePictureBehindItUnchanged)
+{
+    // Index 1: no refraction and no blur whatever the roughness; nothing reflected: each of the pane's pixels shows the opaque picture
+    // at that pixel (its levels' first is a copy, read at the texel's center), and the opaque picture holds the wall (the pane hides
+    // nothing: it is drawn by the transparency layers).
+    const TestTexture wall = gradient();
+    MaterialDescription pane = clear_pane(1.0F);
+    pane.roughness = 0.8F;
+    const TransmissionRun run = render(wall, pane);
+    EXPECT_TRUE(run.levels_valid);
+    std::size_t covered = 0;
+    double largest = 0.0;
+    for (std::uint32_t y = 0; y < TransmissionRun::EXTENT.height; ++y)
+    {
+        for (std::uint32_t x = 0; x < TransmissionRun::EXTENT.width; ++x)
+        {
+            if (run.layer[run.pixel(x, y) * 2] == 0)
+            {
+                continue;
+            }
+            ++covered;
+            for (std::uint32_t channel = 0; channel < 3; ++channel)
+            {
+                const double expected = run.opaque[run.pixel(x, y) * 4 + channel];
+                const double error = std::abs(run.color[run.pixel(x, y) * 4 + channel] - expected);
+                largest = std::max(largest, error);
+                ASSERT_LE(error, 2e-3) << "pixel " << x << ", " << y << " channel " << channel;
+            }
+        }
+    }
+    EXPECT_GT(covered, 1000U);
+    std::println("clear pane: {} pixels, largest difference from the picture behind {:.2e}", covered, largest);
+
+    // With its specular lobe (F0 0.04 from index 1.5, F90 1, smooth): no light around to reflect, so each pixel shows what the lobe does
+    // not reflect, (1 − its albedo) × the picture behind — the albedo from the CPU's DFG table at the pixel's view cosine, with the
+    // multiple-scattering compensation (as the shading's lobes).
+    MaterialDescription reflecting = clear_pane(1.0F);
+    reflecting.ior = 1.5F;
+    reflecting.specular_factor = 1.0F;
+    const TransmissionRun lobed = render(wall, reflecting);
+    const ViewGeometry geometry{lobed.constants};
+    const std::vector<std::pair<double, double>> table = shading::dfg_table();
+    double smallest_share = 1.0;
+    largest = 0.0;
+    for (std::uint32_t y = 0; y < TransmissionRun::EXTENT.height; ++y)
+    {
+        for (std::uint32_t x = 0; x < TransmissionRun::EXTENT.width; ++x)
+        {
+            if (lobed.layer[lobed.pixel(x, y) * 2] == 0)
+            {
+                continue;
+            }
+            const Double3 position = pixel_ray_at(geometry, x, y, TransmissionRun::PANE_Z);
+            const double n_dot_v = std::max(shading::normalized(geometry.camera - position).z, RENDERER_MINIMUM_COSINE);
+            const auto [a, b] = shading::dfg_lookup(table, n_dot_v, 0.0);
+            const double f0 = 0.04;
+            const double albedo = (f0 * a + b) * (1.0 + f0 * (1.0 / (a + b) - 1.0));
+            smallest_share = std::min(smallest_share, 1.0 - albedo);
+            for (std::uint32_t channel = 0; channel < 3; ++channel)
+            {
+                const double expected = (1.0 - albedo) * lobed.opaque[lobed.pixel(x, y) * 4 + channel];
+                const double error = std::abs(lobed.color[lobed.pixel(x, y) * 4 + channel] - expected);
+                largest = std::max(largest, error);
+                ASSERT_LE(error, 2e-3) << "pixel " << x << ", " << y << " channel " << channel;
+            }
+        }
+    }
+    EXPECT_LT(smallest_share, 0.97) << "the lobe's share is visible";
+    std::println("with its specular lobe: at least {:.3f} let through, largest difference {:.2e}", smallest_share, largest);
+}
+
+TEST_P(TransmissionTest, TheVolumeKeepsItsAttenuationColorAfterItsDistance)
+{
+    // Index 1 (the ray goes straight on: its exit projects onto the same pixel), thickness 0.4 in the pane's units (scaled by 0.6),
+    // attenuation color (0.3, 0.7, 1) after 0.3: each channel keeps color^(distance / 0.3), distance 0.4 × 0.6.
+    const TestTexture wall = gradient();
+    MaterialDescription pane = clear_pane(1.0F);
+    pane.volume = {.thickness = 0.4F, .attenuation_distance = 0.3F, .attenuation_color = {.x = 0.3F, .y = 0.7F, .z = 1.0F}};
+    const TransmissionRun run = render(wall, pane);
+    const Double3 kept = shading::volume_attenuation({.x = 0.3, .y = 0.7, .z = 1.0}, 0.3, 0.4 * 0.6);
+    std::size_t covered = 0;
+    double largest = 0.0;
+    for (std::size_t pixel = 0; pixel < std::size_t{TransmissionRun::EXTENT.width} * TransmissionRun::EXTENT.height; ++pixel)
+    {
+        if (run.layer[pixel * 2] == 0)
+        {
+            continue;
+        }
+        ++covered;
+        for (std::uint32_t channel = 0; channel < 3; ++channel)
+        {
+            const double factor = channel == 0 ? kept.x : channel == 1 ? kept.y : kept.z;
+            const double expected = run.opaque[pixel * 4 + channel] * factor;
+            const double error = std::abs(run.color[pixel * 4 + channel] - expected);
+            largest = std::max(largest, error);
+            ASSERT_LE(error, 2e-3) << "pixel " << pixel << " channel " << channel;
+        }
+    }
+    EXPECT_GT(covered, 1000U);
+    EXPECT_LT(kept.x, 0.5) << "the test's attenuation is visible";
+    std::println("volume: {} pixels, kept ({:.3f}, {:.3f}, {:.3f}), largest difference {:.2e}", covered, kept.x, kept.y, kept.z, largest);
+}
+
+TEST_P(TransmissionTest, RefractionAndDispersionReadThePictureWhereSnellsLawSends)
+{
+    // Index 1.5, thickness 1 (scaled by 0.6), seen from the side: each pixel shows the opaque picture where the refracted ray leaves
+    // the volume, projected (the CPU's refract and projection, the picture read bilinearly); with dispersion each channel at its own
+    // index. The rays move far enough to be seen (several pixels).
+    const TestTexture wall = gradient();
+    for (const float dispersion : {0.0F, 8.0F})
+    {
+        MaterialDescription pane = clear_pane(1.5F);
+        pane.volume = {.thickness = 1.0F};
+        pane.dispersion = dispersion;
+        const TransmissionRun run = render(wall, pane);
+        const ViewGeometry geometry{run.constants};
+        const Double3 iors = shading::dispersion_iors(1.5, dispersion);
+        std::size_t covered = 0;
+        double largest = 0.0;
+        double moved = 0.0;
+        double spread = 0.0;
+        for (std::uint32_t y = 0; y < TransmissionRun::EXTENT.height; ++y)
+        {
+            for (std::uint32_t x = 0; x < TransmissionRun::EXTENT.width; ++x)
+            {
+                if (run.layer[run.pixel(x, y) * 2] == 0)
+                {
+                    continue;
+                }
+                ++covered;
+                const Double3 position = pixel_ray_at(geometry, x, y, TransmissionRun::PANE_Z);
+                const Double3 view = shading::normalized(geometry.camera - position);
+                std::array<std::pair<double, double>, 3> places{};
+                for (std::uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    const double ior = channel == 0 ? iors.x : channel == 1 ? iors.y : iors.z;
+                    const Double3 ray = shading::normalized(shading::refracted(view * -1.0, {.z = 1.0}, 1.0 / ior));
+                    places[channel] = run.project(position + ray * 0.6);
+                    const double expected = run.opaque_at(places[channel].first, places[channel].second, channel);
+                    const double error = std::abs(run.color[run.pixel(x, y) * 4 + channel] - expected);
+                    largest = std::max(largest, error);
+                    EXPECT_LE(error, 0.01) << "pixel " << x << ", " << y << " channel " << channel << ", dispersion " << dispersion;
+                }
+                moved = std::max(moved, std::hypot(places[1].first - (x + 0.5), places[1].second - (y + 0.5)));
+                spread = std::max(spread, std::hypot(places[0].first - places[2].first, places[0].second - places[2].second));
+            }
+        }
+        EXPECT_GT(covered, 1000U);
+        EXPECT_GT(moved, 3.0) << "the refraction moves the rays by pixels";
+        if (dispersion > 0.0F)
+        {
+            EXPECT_GT(spread, 0.5) << "dispersion separates the colors";
+        }
+        std::println("refraction (dispersion {}): {} pixels, rays moved up to {:.1f} px, colors {:.2f} px apart, largest difference {:.2e}", dispersion,
+                     covered, moved, spread, largest);
+    }
+}
+
+/// The opaque picture's levels as the levels pass makes them (each texel the mean of the 2 × 2 texels above it, 3 at an odd edge),
+/// in red, green and blue.
+struct PictureLevel
+{
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::vector<double> values{};
+
+    /// Read bilinearly at normalized coordinates (texel centers at (i + 0.5) / size), clamped to the edge: the sampler's lookup.
+    [[nodiscard]] auto sample(double u,
+                              double v,
+                              std::uint32_t channel) const -> double
+    {
+        const double x = u * width - 0.5;
+        const double y = v * height - 0.5;
+        const double x_floor = std::floor(x);
+        const double y_floor = std::floor(y);
+        const auto clamp_x = [this](double value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0, width - 1.0)); };
+        const auto clamp_y = [this](double value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0, height - 1.0)); };
+        const auto at = [&](double column, double row) { return values[(std::size_t{clamp_y(row)} * width + clamp_x(column)) * 3 + channel]; };
+        const double s = x - x_floor;
+        const double t = y - y_floor;
+        return (at(x_floor, y_floor) * (1 - s) + at(x_floor + 1, y_floor) * s) * (1 - t) +
+               (at(x_floor, y_floor + 1) * (1 - s) + at(x_floor + 1, y_floor + 1) * s) * t;
+    }
+};
+
+auto
+picture_levels(const TransmissionRun& run) -> std::vector<PictureLevel>
+{
+    constexpr Extent EXTENT = TransmissionRun::EXTENT;
+    std::vector<PictureLevel> levels{};
+    PictureLevel first{.width = EXTENT.width, .height = EXTENT.height, .values = std::vector<double>(std::size_t{EXTENT.width} * EXTENT.height * 3)};
+    for (std::size_t pixel = 0; pixel < std::size_t{EXTENT.width} * EXTENT.height; ++pixel)
+    {
+        for (std::uint32_t channel = 0; channel < 3; ++channel)
+        {
+            first.values[pixel * 3 + channel] = run.opaque[pixel * 4 + channel];
+        }
+    }
+    levels.push_back(std::move(first));
+    while (levels.back().width > 1 || levels.back().height > 1)
+    {
+        const PictureLevel& above = levels.back();
+        PictureLevel level{.width = std::max(above.width / 2, 1U), .height = std::max(above.height / 2, 1U)};
+        level.values.resize(std::size_t{level.width} * level.height * 3);
+        for (std::uint32_t y = 0; y < level.height; ++y)
+        {
+            for (std::uint32_t x = 0; x < level.width; ++x)
+            {
+                const std::uint32_t last_x = x == level.width - 1 && (above.width & 1U) != 0 ? 2 : 1;
+                const std::uint32_t last_y = y == level.height - 1 && (above.height & 1U) != 0 ? 2 : 1;
+                for (std::uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    double sum = 0.0;
+                    for (std::uint32_t dy = 0; dy <= last_y; ++dy)
+                    {
+                        for (std::uint32_t dx = 0; dx <= last_x; ++dx)
+                        {
+                            const std::uint32_t column = std::min(x * 2 + dx, above.width - 1);
+                            const std::uint32_t row = std::min(y * 2 + dy, above.height - 1);
+                            sum += above.values[(std::size_t{row} * above.width + column) * 3 + channel];
+                        }
+                    }
+                    level.values[(std::size_t{y} * level.width + x) * 3 + channel] = sum / ((last_x + 1) * (last_y + 1));
+                }
+            }
+        }
+        levels.push_back(std::move(level));
+    }
+    return levels;
+}
+
+TEST_P(TransmissionTest, RoughSurfacesReadTheOpaquePicturesLevels)
+{
+    // A checker behind panes of index 1.5 (no thickness: the ray leaves where it enters) and roughness 0.2 and 0.45: each pixel shows
+    // the opaque picture's levels (made on the CPU from the read-back picture as the levels pass makes them) read at its own place,
+    // between the two levels around log2(width) × roughness, each bilinearly. The contrast (the standard deviation of the pane's pixels)
+    // falls with the roughness.
+    const TestTexture checker = make_texture(16, [](std::uint32_t x, std::uint32_t y)
+                                             {
+                                                 const std::uint8_t value = (x + y) % 2 == 0 ? 230 : 25;
+                                                 return std::array<std::uint8_t, 4>{value, value, value, 255};
+                                             },
+                                             false);
+    std::vector<double> deviations{};
+    for (const float roughness : {0.0F, 0.2F, 0.45F})
+    {
+        MaterialDescription pane = clear_pane(1.5F);
+        pane.roughness = roughness;
+        const TransmissionRun run = render(checker, pane);
+        const std::vector<PictureLevel> levels = picture_levels(run);
+        const double level = std::clamp(std::log2(static_cast<double>(TransmissionRun::EXTENT.width)) * shading::transmission_roughness(roughness, 1.5), 0.0,
+                                        static_cast<double>(levels.size() - 1));
+        const auto lower = static_cast<std::size_t>(std::floor(level));
+        const std::size_t upper = std::min(lower + 1, levels.size() - 1);
+        std::vector<double> values{};
+        double largest = 0.0;
+        for (std::uint32_t y = 0; y < TransmissionRun::EXTENT.height; ++y)
+        {
+            for (std::uint32_t x = 0; x < TransmissionRun::EXTENT.width; ++x)
+            {
+                if (run.layer[run.pixel(x, y) * 2] == 0)
+                {
+                    continue;
+                }
+                values.push_back(run.color[run.pixel(x, y) * 4 + 1]);
+                const double u = (x + 0.5) / TransmissionRun::EXTENT.width;
+                const double v = (y + 0.5) / TransmissionRun::EXTENT.height;
+                for (std::uint32_t channel = 0; channel < 3; ++channel)
+                {
+                    const double expected = std::lerp(levels[lower].sample(u, v, channel), levels[upper].sample(u, v, channel), level - std::floor(level));
+                    const double error = std::abs(run.color[run.pixel(x, y) * 4 + channel] - expected);
+                    largest = std::max(largest, error);
+                    ASSERT_LE(error, 0.01) << "pixel " << x << ", " << y << " channel " << channel << ", roughness " << roughness << ", level " << level;
+                }
+            }
+        }
+        std::println("roughness {}: level {:.2f}, largest difference from the CPU's levels {:.2e}", roughness, level, largest);
+        ASSERT_GT(values.size(), 1000U);
+        const double mean = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
+        double variance = 0.0;
+        for (const double value : values)
+        {
+            variance += (value - mean) * (value - mean);
+        }
+        deviations.push_back(std::sqrt(variance / static_cast<double>(values.size())));
+    }
+    std::println("transmitted contrast at roughness 0, 0.2, 0.45: {:.4f}, {:.4f}, {:.4f}", deviations[0], deviations[1], deviations[2]);
+    EXPECT_LT(deviations[1], 0.8 * deviations[0]);
+    EXPECT_LT(deviations[2], 0.8 * deviations[1]);
+}
+
+TEST_P(TransmissionTest, TransmissiveSurfacesAreDrawnByTheLayersAlone)
+{
+    // Without transparency layers a transmissive pane is not drawn (it hides nothing, the picture is the wall's) and the view makes no
+    // levels of the opaque picture; with them it is drawn (tinted red: it changes the picture) and the levels exist.
+    const TestTexture wall = gradient();
+    MaterialDescription pane = clear_pane(1.5F);
+    pane.base_color = {.x = 1.0F, .y = 0.4F, .z = 0.4F, .w = 1.0F};
+    const TransmissionRun without = render(wall, pane, 0);
+    const TransmissionRun with = render(wall, pane);
+    EXPECT_FALSE(without.levels_valid);
+    EXPECT_TRUE(with.levels_valid);
+    std::size_t differing = 0;
+    for (std::size_t index = 0; index < with.color.size(); ++index)
+    {
+        differing += std::abs(with.color[index] - without.color[index]) > 1e-3 ? 1U : 0U;
+    }
+    EXPECT_GT(differing, 100U) << "the pane changes the picture when the layers draw it";
+    for (std::size_t index = 0; index < with.opaque.size(); ++index)
+    {
+        ASSERT_NEAR(with.opaque[index], without.color[index], 1e-3) << "the opaque picture holds no transmissive surface";
+    }
+    // A transparent pane that transmits nothing (BLEND) needs no levels either.
+    const TransmissionRun blended = render(wall, {.base_color = {.x = 1.0F, .y = 0.4F, .z = 0.4F, .w = 0.5F}, .alpha_mode = AlphaMode::BLEND});
+    EXPECT_FALSE(blended.levels_valid);
+}
+
+TEST_P(TransmissionTest, TheTransmissionIsMeasured)
+{
+    // The transmission picture's scene at 1920 × 1080: the GPU time of the opaque picture's levels and of the layers' shading, and of
+    // the layers' shading with the same spheres transparent (BLEND) instead (no levels, no transmitted light).
+    constexpr Extent MEASURED{.width = 1920, .height = 1080, .depth = 1};
+    std::array<std::pair<double, double>, 2> measured{};
+    for (const bool transmissive : {true, false})
+    {
+        Renderer renderer{*m_device, renderer_description(1)};
+        Scene& world = renderer.scene();
+        ExtendedScene scene{};
+        scene.build(world);
+        const MeshData sphere = sphere_mesh(48, 24);
+        const MeshHandle sphere_handle = world.add_mesh({.vertices = sphere.vertices, .indices = sphere.indices});
+        for (std::uint32_t index = 0; index < 4; ++index)
+        {
+            MaterialDescription description{.base_color = {.x = 1.0F, .y = 1.0F, .z = 1.0F, .w = transmissive ? 1.0F : 0.5F}, .roughness = 0.1F * static_cast<float>(index)};
+            if (transmissive)
+            {
+                description.transmission = 1.0F;
+                description.volume = {.thickness = 1.0F, .attenuation_distance = 0.5F, .attenuation_color = {.x = 0.6F, .y = 0.8F, .z = 0.9F}};
+                description.dispersion = index == 3 ? 5.0F : 0.0F;
+            }
+            else
+            {
+                description.alpha_mode = AlphaMode::BLEND;
+            }
+            (void)world.add_instance({.mesh = sphere_handle, .material = world.add_material(description),
+                                      .transform = {.translation = WorldPoint{} + Vector3{.x = -3.0F + 2.0F * static_cast<float>(index), .y = 0.8F, .z = -0.5F},
+                                                    .scale = {.x = 0.9F, .y = 0.9F, .z = 0.9F}}});
+        }
+        ASSERT_EQ(world.transmissive_materials(), transmissive ? 4U : 0U);
+        const ViewHandle view = renderer.add_view(lit_view({.x = 0.3F, .y = 3.0F, .z = 4.0F}, {.y = 0.6F, .z = -4.0F}, MEASURED));
+        GraphRunner runner{*m_device, MEASURED};
+        ImageReader reader{*m_device, MEASURED, 4};
+        std::map<std::string, double> totals{};
+        std::uint32_t timed = 0;
+        for (std::uint32_t frame = 0; frame < 32; ++frame)
+        {
+            (void)runner.run(renderer, [&](RenderGraph& graph) { reader.declare(graph, renderer.outputs(view).output); });
+            const std::span<const PassTiming> timings = runner.graph().pass_timings();
+            if (frame >= 12 && !timings.empty())
+            {
+                ++timed;
+                for (const PassTiming& timing : timings)
+                {
+                    totals[std::string{timing.name}] += timing.milliseconds;
+                }
+            }
+        }
+        ASSERT_GT(timed, 0U);
+        for (const auto& [name, milliseconds] : totals)
+        {
+            measured[transmissive ? 0 : 1].first += name.find("transmission level") != std::string::npos ? milliseconds / timed : 0.0;
+            measured[transmissive ? 0 : 1].second += name.find("transparency") != std::string::npos && name.find("shade") != std::string::npos ? milliseconds / timed : 0.0;
+        }
+    }
+    std::println("{}: GPU time at 1920 x 1080, transmissive / transparent spheres: levels {:.3f} / {:.3f} ms, layers' shading {:.3f} / {:.3f} ms",
+                 m_physical_device->properties().name, measured[0].first, measured[1].first, measured[0].second, measured[1].second);
+    EXPECT_EQ(measured[1].first, 0.0) << "no levels without transmissive materials";
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
+TEST_P(TransmissionTest, TheTransmissionPictureMatchesItsReference)
+{
+    // Glass spheres (one tinted by its volume, one dispersive, one rough) and a pane in front of the extended materials' scene.
+    constexpr Extent EXTENT{.width = 480, .height = 270, .depth = 1};
+    Renderer renderer{*m_device, renderer_description(1)};
+    Scene& world = renderer.scene();
+    ExtendedScene scene{};
+    scene.build(world);
+    const MeshData sphere = sphere_mesh(48, 24);
+    const MeshHandle sphere_handle = world.add_mesh({.vertices = sphere.vertices, .indices = sphere.indices});
+    const auto glass = [&](Vector3 position, float roughness, Vector3 attenuation, float dispersion)
+    {
+        MaterialDescription description{.base_color = {.x = 1.0F, .y = 1.0F, .z = 1.0F, .w = 1.0F}, .roughness = roughness, .ior = 1.5F};
+        description.transmission = 1.0F;
+        description.volume = {.thickness = 1.0F, .attenuation_distance = 0.5F, .attenuation_color = attenuation};
+        description.dispersion = dispersion;
+        (void)world.add_instance({.mesh = sphere_handle, .material = world.add_material(description),
+                                  .transform = {.translation = WorldPoint{} + position, .scale = {.x = 0.9F, .y = 0.9F, .z = 0.9F}}});
+    };
+    glass({.x = -2.0F, .y = 0.8F, .z = -0.5F}, 0.0F, {.x = 1.0F, .y = 1.0F, .z = 1.0F}, 0.0F);
+    glass({.x = 0.0F, .y = 0.8F, .z = -0.5F}, 0.05F, {.x = 0.4F, .y = 0.8F, .z = 0.9F}, 0.0F);
+    glass({.x = 2.0F, .y = 0.8F, .z = -0.5F}, 0.0F, {.x = 1.0F, .y = 1.0F, .z = 1.0F}, 5.0F);
+    glass({.x = 1.0F, .y = 1.6F, .z = 0.8F}, 0.4F, {.x = 0.9F, .y = 0.9F, .z = 0.6F}, 0.0F);
+    const ViewHandle view = renderer.add_view(lit_view({.x = 0.3F, .y = 3.0F, .z = 4.0F}, {.y = 0.6F, .z = -4.0F}, EXTENT));
+    LitRunner runner{*m_device, EXTENT};
+    expect_reference_picture(runner.run(renderer, view), "transmission", GetParam());
+    EXPECT_EQ(world.transmissive_materials(), 4U);
+}
+
 TEST_P(ExtendedMaterialTest, TheExtendedShadingIsMeasured)
 {
     // The extended scene at 1920 × 1080: the GPU time of the resolve and the shade passes with its extensions, and with every extension

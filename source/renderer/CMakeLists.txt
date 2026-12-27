@@ -100,6 +100,7 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_prepare.comp
         shaders/renderer_cull.comp
         shaders/renderer_depth_pyramid.comp
+        shaders/renderer_transmission_levels.comp
         shaders/renderer_visibility.vert
         shaders/renderer_visibility.frag
         shaders/renderer_visibility_masked.frag

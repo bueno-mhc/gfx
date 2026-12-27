@@ -269,6 +269,9 @@ enum class MaterialExtension : std::uint32_t
     SHEEN = 1U << 2,       ///< A sheen.
     ANISOTROPY = 1U << 3,  ///< An anisotropic specular lobe.
     IRIDESCENCE = 1U << 4, ///< A thin film over the base.
+    TRANSMISSION = 1U << 5, ///< Light let through the surface (the scene behind it, refracted; render-design.md R12b2).
+    VOLUME = 1U << 6,       ///< A thickness under a transmissive surface, with attenuation (KHR_materials_volume).
+    DISPERSION = 1U << 7,   ///< An index of refraction spread over the colors (KHR_materials_dispersion).
 };
 
 /// @brief Where a frame's geometry copy goes (GeometryCopy).
@@ -720,6 +723,11 @@ inline constexpr Format RENDERER_DFG_FORMAT = Format::R16G16B16A16_SFLOAT;
 ///        the clearcoat normal (octahedral snorm12 × 2, bits 0–23) and the film's thickness's low byte (half float); the anisotropy's
 ///        tangent (octahedral snorm12 × 2) and the thickness's high byte.
 inline constexpr Format RENDERER_EXTENSION_FORMAT = Format::R32G32B32A32_UINT;
+/// @brief A transparency layer's transmission target (render-design.md R12b2): the transmission factor and the thickness in the
+///        instance's units at transmissive pixels.
+inline constexpr Format RENDERER_TRANSMISSION_FORMAT = Format::R16G16_SFLOAT;
+/// @brief KHR_materials_dispersion: the index of refraction's spread per unit of dispersion, (ior − 1) × this either side of green.
+inline constexpr double RENDERER_DISPERSION_SPREAD = 0.025;
 
 /// @brief The display-referred output (sRGB-encoded values).
 inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
@@ -1566,6 +1574,9 @@ struct EnumerationTraits<renderer::MaterialExtension>
         EnumeratorName{renderer::MaterialExtension::SHEEN, "SHEEN"},
         EnumeratorName{renderer::MaterialExtension::ANISOTROPY, "ANISOTROPY"},
         EnumeratorName{renderer::MaterialExtension::IRIDESCENCE, "IRIDESCENCE"},
+        EnumeratorName{renderer::MaterialExtension::TRANSMISSION, "TRANSMISSION"},
+        EnumeratorName{renderer::MaterialExtension::VOLUME, "VOLUME"},
+        EnumeratorName{renderer::MaterialExtension::DISPERSION, "DISPERSION"},
     };
 };
 

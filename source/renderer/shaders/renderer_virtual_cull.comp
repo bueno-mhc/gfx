@@ -87,9 +87,9 @@ void main()
     const ivec2 extent = high - low + 1;
 
     const GfxRendererMaterial material = load_material(push.materials, record.material);
-    if (material.alpha_mode == ALPHA_MODE_BLEND)
+    if (material.alpha_mode == ALPHA_MODE_BLEND || (material.extensions & MATERIAL_EXTENSION_TRANSMISSION) != 0u)
     {
-        return; // transparent surfaces cast no shadow (render-design.md R12a)
+        return; // transparent and transmissive surfaces cast no shadow (render-design.md R12a, R12b2)
     }
     const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
     const uint index = atomicAdd(STATE(RENDERER_VIRTUAL_STATE_LIST_COUNTS + list), 1u);

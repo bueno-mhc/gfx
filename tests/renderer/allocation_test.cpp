@@ -192,7 +192,8 @@ TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
     // chromatic aberration and grain on a temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a
     // second view with PBR Neutral on SRGB; transparent surfaces in front (R12a: four layers peeled and composited, the reactive mask
     // read by the temporal pass), coated and sheened and anisotropic and iridescent surfaces among them (R12b: the material extensions of
-    // the opaque surfaces and of the layers). The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
+    // the opaque surfaces and of the layers), a dispersive glass sphere with a tinted volume (R12b2: the opaque picture's levels, the
+    // layers' transmission target). The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
@@ -209,6 +210,13 @@ TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
                                          .material = renderer.scene().add_material(layered),
                                          .transform = {.translation = {.x = 1.5, .y = 0.8, .z = -4.0}}});
     (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::SPHERE], .material = glass, .transform = {.translation = {.x = -0.5, .y = 1.0, .z = -2.0}}});
+    MaterialDescription dispersive{.roughness = 0.1F};
+    dispersive.transmission = 1.0F;
+    dispersive.volume = {.thickness = 1.0F, .attenuation_distance = 0.5F, .attenuation_color = {.x = 0.6F, .y = 0.8F, .z = 0.9F}};
+    dispersive.dispersion = 2.0F;
+    (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::SPHERE],
+                                         .material = renderer.scene().add_material(dispersive),
+                                         .transform = {.translation = {.x = 0.8, .y = 1.0, .z = -2.5}, .scale = {.x = 0.6F, .y = 0.6F, .z = 0.6F}}});
     (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::CUBE],
                                          .material = glass,
                                          .transform = {.translation = {.x = 0.5, .y = 1.2, .z = -3.0}, .scale = {.x = 2.0F, .y = 1.5F, .z = 0.02F}}});

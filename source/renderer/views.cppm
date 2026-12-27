@@ -287,6 +287,8 @@ struct ViewOutputs
     render_graph::GraphTexture motion_blur{};        ///< Motion blur's color, RENDERER_TEMPORAL_FORMAT, the shown corner (invalid: none).
     render_graph::GraphTexture opaque_color{};       ///< The opaque surfaces' shaded color before transparency (invalid: no layer drawn;
                                                      ///< color is then the same).
+    render_graph::GraphTexture transmission_levels{}; ///< The opaque picture's levels transmissive surfaces see through (render-design.md
+                                                     ///< R12b2; invalid while the scene holds no transmissive material or no layer is drawn).
     render_graph::GraphTexture reactive{};           ///< The transparent surfaces' total opacity per pixel (1 − Π (1 − coverage)),
                                                      ///< RENDERER_COVERAGE_FORMAT (invalid: no layer).
     render_graph::GraphTexture transparency_layers{}; ///< The layers covering each pixel, RENDERER_LAYER_COUNT_FORMAT (invalid: no layer).

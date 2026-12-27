@@ -117,6 +117,14 @@ struct IridescenceDescription
     float thickness_maximum = DEFAULT_IRIDESCENCE_THICKNESS_MAXIMUM; ///< Where it is 1, or the thickness without that texture.
 };
 
+/// @brief KHR_materials_volume: the medium under a transmissive surface (render-design.md R12b2).
+struct VolumeDescription
+{
+    float thickness = 0.0F;            ///< In the instance's units (0: thin-walled, light leaves where it entered); THICKNESS's green multiplies it.
+    float attenuation_distance = 0.0F; ///< The distance after which light keeps attenuation_color (0: no attenuation).
+    Vector3 attenuation_color{.x = 1.0F, .y = 1.0F, .z = 1.0F}; ///< Linear, each channel in [0, 1].
+};
+
 /// @brief Describes a material (glTF's metallic-roughness model with KHR_materials_ior, _specular, _emissive_strength, _unlit,
 ///        _clearcoat, _sheen, _anisotropy, _iridescence and KHR_texture_transform; render-design.md R12b). A STANDARD material using
 ///        a clearcoat, a sheen, anisotropy or iridescence is shaded by the EXTENDED model; UNLIT materials ignore those.
@@ -141,6 +149,11 @@ struct MaterialDescription
     SheenDescription sheen{};                                        ///< KHR_materials_sheen.
     AnisotropyDescription anisotropy{};                              ///< KHR_materials_anisotropy.
     IridescenceDescription iridescence{};                            ///< KHR_materials_iridescence.
+    float transmission = 0.0F;                                       ///< KHR_materials_transmission's factor in [0, 1] (0: none);
+                                                                     ///< TRANSMISSION's red multiplies it. Transmissive materials are
+                                                                     ///< drawn by the views' transparency layers (render-design.md R12b2).
+    VolumeDescription volume{};                                      ///< KHR_materials_volume (transmissive materials only).
+    float dispersion = 0.0F;                                         ///< KHR_materials_dispersion: 20 / the Abbe number, at least 0.
     std::array<MaterialTexture, MATERIAL_EXTENSION_TEXTURE_SLOTS> extension_textures{}; ///< By ExtensionTextureSlot (read at the mesh's
                                                                      ///< coordinates; TRANSMISSION and THICKNESS arrive with R12b2).
 };
@@ -648,6 +661,9 @@ public:
 
     /// @brief Live materials shaded by the EXTENDED model (while there is one, views keep a G-buffer of material extensions).
     [[nodiscard]] auto extended_materials() const noexcept -> std::uint32_t;
+
+    /// @brief Live transmissive materials (while there is one, views with transparency layers keep the opaque picture's levels).
+    [[nodiscard]] auto transmissive_materials() const noexcept -> std::uint32_t;
 
     /// @brief The GPU record of @p light relative to @p origin as this frame uploads it.
     [[nodiscard]] auto light_record(LightHandle light,
