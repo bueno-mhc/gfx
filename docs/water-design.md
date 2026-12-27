@@ -1795,11 +1795,12 @@ the step, waiting included):
 | Bodies in the water, tiles | GPU of the water, RTX 5060 | Step, Box3D | Step, reference | Step, GPU XPBD | GPU of the water, Intel | Step, Box3D |
 |---|---|---|---|---|---|---|
 | 0, 1 | 0.01 ms | 0.08 | 0.07 | 0.12 | 0.02–0.05 ms | 0.20 |
-| 50, 136 | 0.40 ms | 0.67 | 0.71 | 0.93 | 4.05 ms | 4.4 |
-| 500, 172 | 0.71 ms | 1.5 | 1.5 | 1.5 | 10.7 ms | 11.7 |
-| 2 000, 172 | 1.71 ms | 3.6 | 4.9 | 3.4 | 33.9 ms | 36.3 |
+| 50, 136 | 0.40 ms | 0.65 | 0.75 | 0.95 | 4.05 ms | 4.5 |
+| 500, 172 | 0.71 ms | 1.5 | 1.5 | 1.5 | 10.7 ms | 12–13 |
+| 2 000, 172 | 1.72 ms | 3.6 | 4.5 | 3.3 | 34.0 ms | 36–41 |
 
-Getting the bodies to the GPU and back, and waiting, costs the step 0.2 to 1.4 ms besides the GPU's own time; a GPU world's water
+Getting the bodies to the GPU and back, and waiting, costs the step 0.2 to 1.4 ms on the RTX 5060 besides the GPU's own time (making the bodies heavier
+for the engine: nothing one can measure); a GPU world's water
 takes the same GPU time as these. Bodies are what costs here: they keep the tiles at the finest cells and each has its own passes.
 
 GPU XPBD worlds give **the same bits as before**: the tiles, bodies, figures and views of four scenes (a valley, obstacles, bodies on fine

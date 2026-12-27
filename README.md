@@ -1842,7 +1842,8 @@ int main()
 `gpu_xpbd::create_water()` makes them), inside the world's substeps and on its arrays. In any other world they are a **fluid of the
 world** (`PhysicsWorld::add_fluid()`), which every backend has to take, an application's own too: in each step the world gives the
 waters its bodies, waits for the GPU, and gives the bodies the waters' forces. `PhysicsWorldDescription::asynchronous_stepping`
-keeps that wait off the application's threads. Nothing else changes from backend to backend.
+keeps that wait off the application's threads. Nothing else changes from backend to backend, but for one known fault: in a GPU world a raft
+with a heavy load on it lies too deep ([water-design.md, G4](docs/water-design.md#g4-as-built-2026-12-27)); in the others it does not.
 
 With an engine that is no `PhysicsWorld`, the application does the same by hand:
 
@@ -1882,7 +1883,9 @@ int main()
 
 The simulation moves the bodies itself between its substeps, by the water, the gravity and the forces it was told, and the load is
 the mean of what the water did: light bodies stay in the water instead of leaping out of it, whatever the engine's step. A body
-nobody moves goes where the water takes it (`body_state()`): debris needs no engine at all.
+nobody moves goes where the water takes it (`body_state()`): debris needs no engine at all. Where the engine puts loads on light
+bodies, it should also make them heavier by the water that moves with them for the step (`WaterBodyLoad::added_mass` says how), as
+`WorldWaters` does.
 
 - **The solver** is a finite-volume scheme (second order in space and time, HLL fluxes) that keeps water at rest at rest to the
   last bit over any ground, wets and dries, and loses no water: what is missing after a minute is the rounding of the cells'
