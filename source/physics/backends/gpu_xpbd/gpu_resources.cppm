@@ -1,6 +1,6 @@
 // The GPU backend's internal partition of GPU resources: the layouts the CPU and the shaders share (each checked here by
-// size and offset; shaders/step.glsl declares the same), growable device arrays and host buffers, the compute pipelines
-// of the passes, and their GPU timing (the step's phases, the passes' scopes).
+// size and offset; shaders/step.glsl declares the same), the compute pipelines of the passes, and the GPU timing of the step's
+// phases. Arrays, host buffers, the passes' scopes and barriers are gfx.physics.gpu_common's.
 module;
 
 #include <stddef.h>
@@ -14,15 +14,29 @@ import gfx.interface;
 import gfx.profiler.graphics;
 import gfx.physics.enums;
 import gfx.physics.shapes;
+import gfx.physics.gpu_common;
 import :settings;
 
 namespace gfx::physics::gpu_xpbd
 {
 
-// ===================================================================================================== shared layouts
+// What the backend takes from gfx.physics.gpu_common.
+using gpu_common::BEFORE_PASSES;
+using gpu_common::COMPUTE_TO_COMPUTE;
+using gpu_common::COMPUTE_TO_INDIRECT;
+using gpu_common::COMPUTE_TO_TRANSFER;
+using gpu_common::GpuArray;
+using gpu_common::GpuPipelineLibrary;
+using gpu_common::GpuShapeTable;
+using gpu_common::GpuVector;
+using gpu_common::HostBuffer;
+using gpu_common::PassTimer;
+using gpu_common::PipelineLibraryScope;
+using gpu_common::TRANSFER_TO_HOST;
+using gpu_common::TRANSFER_TO_TRANSFER;
+using gpu_common::record_pass;
 
-/// Four floats: a vec4 of the shaders (std430).
-using GpuVector = std::array<float, 4>;
+// ===================================================================================================== shared layouts
 
 /// What every pass of a step reads (one storage buffer written by the CPU before each step; StepParameters in step.glsl).
 struct GpuStepParameters
@@ -103,23 +117,21 @@ struct GpuBodyReadback
 };
 
 /// The specialization constants of the passes (ids as shaders/common.glsl and shaders/narrow_phase.glsl declare them;
-/// floats by their bits): the workgroup size, the body flags, the invalid bindless index, the elements per invocation, the
-/// radix bits; the BVHs' leaf bit, stack size, treelet leaves, node costs, Morton bits and overflow flag; the narrow
-/// phase's shape kinds, contact algorithms, limits (face vertices, GJK iterations, EPA storage), the absent sub-shape,
-/// the convex shapes' alignment thresholds and round faces, the geometric tolerance, the clipped polygons' capacity; the
-/// kinds of triangle meshes, height fields and compounds, the triangle pairs' algorithm, the static hierarchies' stack, the
-/// compounds descended at once, the triangles' edge-on tolerance; the solver's sleeping flag and colors; the joint part
+/// floats by their bits), after those of the shared includes: the workgroup size, the body flags, the elements per
+/// invocation, the radix bits; the BVHs' leaf bit, stack size, treelet leaves, node costs, Morton bits and overflow flag;
+/// the narrow phase's contact algorithms, limits (face vertices, GJK iterations, EPA storage), the absent sub-shape, the
+/// convex shapes' alignment thresholds and round faces, the geometric tolerance, the clipped polygons' capacity; the
+/// triangle pairs' algorithm, the static hierarchies' stack, the compounds descended at once, the triangles' edge-on
+/// tolerance; the solver's sleeping flag and colors; the joint part
 /// kinds, the absent body (the world), the joint flags; the pin part, the soft-body constraint kinds; the touching slop; the
-/// Jacobi gather's chunk; EPA's origin shift, weight tolerance and coplanar cosine; the hit check's advancement steps; the
-/// water tiles' cells, their ghost cells, the rounding of their beds.
-inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 77> SPECIALIZATION_CONSTANTS{{
+/// Jacobi gather's chunk; EPA's origin shift, weight tolerance and coplanar cosine; the hit check's advancement steps.
+inline constexpr auto SPECIALIZATION_CONSTANTS = gpu_common::with_shared_constants(std::to_array<gpu_common::SpecializationValue>({
     {0, GPU_XPBD_WORKGROUP_SIZE},
     {1, std::to_underlying(GpuBodyFlag::SIMULATED)},
     {2, std::to_underlying(GpuBodyFlag::DYNAMIC)},
     {3, std::to_underlying(GpuBodyFlag::KINEMATIC)},
     {4, std::to_underlying(GpuBodyFlag::AWAKE)},
     {5, GPU_XPBD_BODY_LOCK_SHIFT},
-    {6, INVALID_BINDLESS_INDEX},
     {7, GPU_XPBD_ITEMS_PER_INVOCATION},
     {8, GPU_XPBD_RADIX_BITS},
     {9, GPU_XPBD_BVH_LEAF_FLAG},
@@ -129,12 +141,6 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 77> SPECIAL
     {13, std::bit_cast<std::uint32_t>(GPU_XPBD_BVH_LEAF_COST)},
     {14, GPU_XPBD_MORTON_BITS},
     {15, std::to_underlying(GpuBvhFlag::STACK_OVERFLOW)},
-    {16, std::to_underlying(ShapeKind::SPHERE)},
-    {17, std::to_underlying(ShapeKind::CAPSULE)},
-    {18, std::to_underlying(ShapeKind::CYLINDER)},
-    {19, std::to_underlying(ShapeKind::CONE)},
-    {20, std::to_underlying(ShapeKind::BOX)},
-    {21, std::to_underlying(ShapeKind::CONVEX_HULL)},
     {22, std::to_underlying(ContactAlgorithm::SPHERE_SPHERE)},
     {23, std::to_underlying(ContactAlgorithm::SPHERE_CAPSULE)},
     {24, std::to_underlying(ContactAlgorithm::CAPSULE_CAPSULE)},
@@ -152,9 +158,6 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 77> SPECIAL
     {36, shape_detail::ROUND_FACE_VERTICES},
     {37, std::bit_cast<std::uint32_t>(GEOMETRIC_TOLERANCE)},
     {38, 2 * MAXIMUM_FACE_VERTICES},
-    {39, std::to_underlying(ShapeKind::TRIANGLE_MESH)},
-    {40, std::to_underlying(ShapeKind::HEIGHT_FIELD)},
-    {41, std::to_underlying(ShapeKind::COMPOUND)},
     {42, std::to_underlying(ContactAlgorithm::TRIANGLE_TRIANGLE)},
     {43, static_cast<std::uint32_t>(StaticBvh::MAXIMUM_DEPTH)},
     {44, 2 * GPU_XPBD_COMPOUND_DEPTH},
@@ -186,11 +189,7 @@ inline constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 77> SPECIAL
     {70, std::bit_cast<std::uint32_t>(EPA_WEIGHT_TOLERANCE)},
     {71, std::bit_cast<std::uint32_t>(EPA_COPLANAR_COSINE)},
     {72, GPU_XPBD_ADVANCEMENT_STEPS},
-    {73, WATER_TILE_CELLS},
-    {74, WATER_HALO_CELLS},
-    {75, std::bit_cast<std::uint32_t>(WATER_BED_QUANTUM)},
-    {76, WATER_FRONT_CELLS},
-}};
+}));
 static_assert(MAXIMUM_EPA_VERTICES <= 256 && MAXIMUM_FACE_VERTICES <= 32,
               "the GPU's EPA packs a face's corners in 8 bits each; contact features keep 5 bits of a face's vertices");
 
@@ -200,65 +199,6 @@ workgroups(std::uint32_t count) noexcept -> std::uint32_t
 {
     return (count + GPU_XPBD_WORKGROUP_SIZE - 1) / GPU_XPBD_WORKGROUP_SIZE;
 }
-
-// ===================================================================================================== buffers
-
-/// A device-local array of fixed-size elements, read and written by the passes through its bindless index, grown by
-/// powers of two (the old contents copied into the new buffer by the step that grows it).
-class GpuArray
-{
-public:
-    /// @param usage What the buffer is used for beyond storage and copies (INDIRECT for dispatch arguments).
-    GpuArray(std::string_view name,
-             std::uint32_t element_size,
-             BufferUsage usage = BufferUsage::NONE);
-
-    /// Makes room for @p count elements: a larger buffer, the first @p kept elements of the old one copied into it by
-    /// @p recorder, the old buffer moved into @p retired (the copy reads it: it lives until the step completes).
-    /// @return Whether it grew.
-    auto reserve(Device& device,
-                 ComputeRecorder& recorder,
-                 std::uint32_t count,
-                 std::uint32_t kept,
-                 std::vector<std::unique_ptr<Buffer>>& retired) -> bool;
-
-    [[nodiscard]] auto buffer() const noexcept -> const Buffer&;
-    [[nodiscard]] auto index() const noexcept -> std::uint32_t;
-    [[nodiscard]] auto capacity() const noexcept -> std::uint32_t;
-    [[nodiscard]] auto element_size() const noexcept -> std::uint32_t;
-
-private:
-    std::string m_name{};
-    std::uint32_t m_element_size = 0;
-    BufferUsage m_usage = BufferUsage::NONE;
-    std::uint32_t m_capacity = 0;
-    std::unique_ptr<Buffer> m_buffer{};
-};
-
-/// A persistently mapped buffer the CPU writes (HOST_UPLOAD, read by the shaders) or reads (HOST_READBACK, written by
-/// copies), grown by powers of two between steps.
-class HostBuffer
-{
-public:
-    HostBuffer(std::string_view name,
-               MemoryLocation location,
-               BufferUsage usage);
-
-    /// Makes room for @p size bytes (contents lost when it grows; the old buffer moved into @p retired).
-    void reserve(Device& device,
-                 std::uint64_t size,
-                 std::vector<std::unique_ptr<Buffer>>& retired);
-
-    [[nodiscard]] auto buffer() noexcept -> Buffer&;
-    [[nodiscard]] auto index() const noexcept -> std::uint32_t;
-    [[nodiscard]] auto bytes() noexcept -> std::span<std::byte>;
-
-private:
-    std::string m_name{};
-    MemoryLocation m_location = MemoryLocation::HOST_UPLOAD;
-    BufferUsage m_usage = BufferUsage::NONE;
-    std::unique_ptr<Buffer> m_buffer{};
-};
 
 // ===================================================================================================== GPU timing
 
@@ -302,149 +242,16 @@ private:
     std::vector<profiler::GpuScopeRecord> m_scopes{}; ///< Read back (scratch).
 };
 
-/// Closes a pass's GPU scope (PassTimer::scope()) when destroyed.
-class PassScope
-{
-public:
-    PassScope(profiler::GpuTimer* timer,
-              ComputeRecorder& recorder,
-              profiler::GpuScopeToken token) noexcept
-        : m_timer{timer}
-        , m_recorder{&recorder}
-        , m_token{token}
-    {
-    }
-
-    ~PassScope()
-    {
-        if (m_timer != nullptr)
-        {
-            m_timer->end_scope(*m_recorder, m_token);
-        }
-    }
-
-    PassScope(const PassScope&) = delete;
-    PassScope(PassScope&&) = delete;
-    auto operator=(const PassScope&) -> PassScope& = delete;
-    auto operator=(PassScope&&) -> PassScope& = delete;
-
-private:
-    profiler::GpuTimer* m_timer;
-    ComputeRecorder* m_recorder;
-    profiler::GpuScopeToken m_token;
-};
-
-/// What the passes of a component are timed through (the provider of PROFILE_GPU_SCOPE): the step's GpuTimer (each scope
-/// timed while a profiler records the GPU category with the timer added), or nothing (a component used alone).
-class PassTimer
-{
-public:
-    void set(profiler::GpuTimer* timer) noexcept
-    {
-        m_timer = timer;
-    }
-
-    [[nodiscard]] auto timer() const noexcept -> profiler::GpuTimer*
-    {
-        return m_timer;
-    }
-
-    /// Opens a GPU scope of @p site in @p recorder's commands, closed when the returned object is destroyed.
-    [[nodiscard]] auto scope(ComputeRecorder& recorder,
-                             const profiler::ProfileSite& site) const -> PassScope
-    {
-        if (m_timer == nullptr)
-        {
-            return PassScope{nullptr, recorder, {}};
-        }
-        return PassScope{m_timer, recorder, m_timer->begin_scope(recorder, site)};
-    }
-
-private:
-    profiler::GpuTimer* m_timer = nullptr;
-};
-
 // ===================================================================================================== pipelines
 
-/// A compute pipeline of @p description's shader with the specialization constants it declares (the module kept in
-/// @p modules: it lives as long as the pipeline) — or, while a PipelineLibraryScope of @p device's library is open on
-/// this thread, the library's (made once per device, @p modules untouched).
-[[nodiscard]] auto make_pipeline(Device& device,
-                                 const ShaderModuleDescription& description,
-                                 std::vector<std::unique_ptr<ShaderModule>>& modules) -> std::shared_ptr<ComputePipeline>;
-
-/// The compute pipelines of a device and their shader modules, shared by the GPU worlds made on it with SHARED_PIPELINES
-/// (each pipeline made at its first request, through a pipeline cache read from and written to a file when one is named).
-/// Kept while a world holds it; thread-safe.
-class GpuPipelineLibrary
+/// gpu_common::make_pipeline() with the backend's constants.
+[[nodiscard]] inline auto
+make_pipeline(Device& device,
+              const ShaderModuleDescription& description,
+              std::vector<std::unique_ptr<ShaderModule>>& modules) -> std::shared_ptr<ComputePipeline>
 {
-public:
-    /// The library of @p device: the one a world of the device holds, else a new one (its cache read from
-    /// @p cache_path when given and readable: a file another driver wrote leaves the cache empty).
-    [[nodiscard]] static auto of(Device& device,
-                                 const std::filesystem::path& cache_path) -> std::shared_ptr<GpuPipelineLibrary>;
-
-    /// What the library of @p device holds now (zeros when there is none).
-    [[nodiscard]] static auto statistics(const Device& device) -> SharedPipelineStatistics;
-
-    GpuPipelineLibrary(Device& device,
-                       std::filesystem::path cache_path);
-
-    /// Writes the cache file (save()), then releases the pipelines (the device's deleter frees what the GPU may use).
-    ~GpuPipelineLibrary();
-
-    GpuPipelineLibrary(const GpuPipelineLibrary&) = delete;
-    auto operator=(const GpuPipelineLibrary&) -> GpuPipelineLibrary& = delete;
-
-    [[nodiscard]] auto device() const noexcept -> const Device&
-    {
-        return m_device;
-    }
-
-    /// The pipeline of @p description's shader (made at the first request).
-    [[nodiscard]] auto pipeline(const ShaderModuleDescription& description) -> std::shared_ptr<ComputePipeline>;
-
-    /// Writes the cache to its file when pipelines were made since it was read or written (a failure is ignored: the
-    /// file only saves time).
-    void save() noexcept;
-
-private:
-    /// A pipeline made, by its shader's description (the generated description objects live as long as the program).
-    struct Made
-    {
-        const ShaderModuleDescription* description = nullptr;
-        std::shared_ptr<ComputePipeline> pipeline{};
-    };
-
-    Device& m_device;
-    std::filesystem::path m_cache_path{};
-    std::unique_ptr<PipelineCache> m_cache{};
-    bool m_cache_file_loaded = false;
-    std::mutex m_mutex{};
-    std::vector<std::unique_ptr<ShaderModule>> m_modules{};
-    std::vector<Made> m_made{};
-    bool m_unsaved = false;
-    std::uint32_t m_cache_writes = 0;
-};
-
-/// While it lives (or until end()), make_pipeline() on this thread takes the pipelines of @p library's device from it
-/// (null: makes them, as without a library). Scopes nest: end() restores the enclosing one.
-class PipelineLibraryScope
-{
-public:
-    explicit PipelineLibraryScope(GpuPipelineLibrary* library) noexcept;
-    ~PipelineLibraryScope();
-
-    PipelineLibraryScope(const PipelineLibraryScope&) = delete;
-    auto operator=(const PipelineLibraryScope&) -> PipelineLibraryScope& = delete;
-
-    /// Closes it (once).
-    void end() noexcept;
-
-private:
-    GpuPipelineLibrary* m_enclosing = nullptr;
-    bool m_open = false;
-};
+    return gpu_common::make_pipeline(device, description, SPECIALIZATION_CONSTANTS, modules);
+}
 
 /// The compute pipelines of a step's passes.
 class GpuPipelines
@@ -462,6 +269,9 @@ public:
     [[nodiscard]] auto update_velocities_fused() -> ComputePipelineHandle;
 
 private:
+    /// The pipeline of @p description's shader, from the library when there is one.
+    [[nodiscard]] auto make(const ShaderModuleDescription& description) -> std::shared_ptr<ComputePipeline>;
+
     Device* m_device;
     GpuPipelineLibrary* m_library; ///< The library open when it was made (it outlives this), else null.
     std::vector<std::unique_ptr<ShaderModule>> m_modules{};
@@ -472,61 +282,5 @@ private:
     std::shared_ptr<ComputePipeline> m_body_feed{};
     std::shared_ptr<ComputePipeline> m_update_velocities_fused{};
 };
-
-// ===================================================================================================== barriers
-
-/// The barrier between two passes of the step: every shader write before is visible to every shader read and write after.
-inline constexpr GlobalMemoryBarrier COMPUTE_TO_COMPUTE{.source_stages = PipelineStage::COMPUTE_SHADER,
-                                                         .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
-                                                         .destination_stages = PipelineStage::COMPUTE_SHADER,
-                                                         .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE};
-
-/// The step's first barrier: whatever earlier submissions and this step's copies and fills wrote, before its passes.
-inline constexpr GlobalMemoryBarrier BEFORE_PASSES{.source_stages = PipelineStage::ALL_COMMANDS,
-                                                    .source_access = MemoryAccess::TRANSFER_WRITE | MemoryAccess::SHADER_STORAGE_WRITE,
-                                                    .destination_stages = PipelineStage::COMPUTE_SHADER | PipelineStage::TRANSFER,
-                                                    .destination_access = MemoryAccess::SHADER_STORAGE_READ | MemoryAccess::SHADER_STORAGE_WRITE |
-                                                                          MemoryAccess::TRANSFER_READ | MemoryAccess::TRANSFER_WRITE};
-
-/// The copies and fills of arrays that grew (GpuArray::reserve()), before other copies and fills write the same arrays
-/// (the step's cleared forces, the colliders' upload): transfers write in no particular order without it.
-inline constexpr GlobalMemoryBarrier TRANSFER_TO_TRANSFER{.source_stages = PipelineStage::TRANSFER,
-                                                           .source_access = MemoryAccess::TRANSFER_WRITE,
-                                                           .destination_stages = PipelineStage::TRANSFER,
-                                                           .destination_access = MemoryAccess::TRANSFER_READ | MemoryAccess::TRANSFER_WRITE};
-
-/// The passes' writes, before the copies into the readback buffer and the fills that clear this step's forces.
-inline constexpr GlobalMemoryBarrier COMPUTE_TO_TRANSFER{.source_stages = PipelineStage::COMPUTE_SHADER,
-                                                          .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
-                                                          .destination_stages = PipelineStage::TRANSFER,
-                                                          .destination_access = MemoryAccess::TRANSFER_READ | MemoryAccess::TRANSFER_WRITE};
-
-/// The copies into the readback buffer, before the CPU reads it.
-inline constexpr GlobalMemoryBarrier TRANSFER_TO_HOST{.source_stages = PipelineStage::TRANSFER,
-                                                       .source_access = MemoryAccess::TRANSFER_WRITE,
-                                                       .destination_stages = PipelineStage::HOST,
-                                                       .destination_access = MemoryAccess::HOST_READ};
-
-/// A pass's writes, before indirect dispatches read their arguments (and later compute passes everything).
-inline constexpr GlobalMemoryBarrier COMPUTE_TO_INDIRECT{.source_stages = PipelineStage::COMPUTE_SHADER,
-                                                          .source_access = MemoryAccess::SHADER_STORAGE_WRITE,
-                                                          .destination_stages = PipelineStage::DRAW_INDIRECT | PipelineStage::COMPUTE_SHADER,
-                                                          .destination_access = MemoryAccess::INDIRECT_COMMAND_READ | MemoryAccess::SHADER_STORAGE_READ |
-                                                                                MemoryAccess::SHADER_STORAGE_WRITE};
-
-/// Records a pass: its pipeline, its push constants, @p workgroup_count workgroups, then the barrier to the next pass.
-template<class Push>
-void
-record_pass(ComputeRecorder& recorder,
-            const ComputePipeline& pipeline,
-            const Push& push,
-            std::uint32_t workgroup_count,
-            const GlobalMemoryBarrier& barrier = COMPUTE_TO_COMPUTE)
-{
-    recorder.bind_pipeline(pipeline.handle());
-    recorder.push_constants(push);
-    recorder.dispatch(workgroup_count);
-    recorder.barrier({.memory_barriers = std::span{&barrier, 1}});
-}
 
 } // namespace gfx::physics::gpu_xpbd

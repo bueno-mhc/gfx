@@ -1,7 +1,7 @@
 #version 460
 // The debug lines a water makes on the GPU (arrows of its velocity, the seams between its levels).
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "water_push.glsl"
 
 layout(location = 0) flat out vec4 color;

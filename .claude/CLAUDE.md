@@ -16,7 +16,7 @@
 > §B). Worktree build trees are configured by the session scratchpad's `configure_render.py debug|release` (main checkout's
 > `_deps` sources + the nlohmann header copied). Phases done: R0 + R1 (f5b8413), R2 (0d94e7b), R3 (a0ca007), R4 (2959d42), R5 (48d76b3), R6 (525bab6), R7 (R7a e46d59b, R7b 0766390), R8 (R8a 0e3df62, R8b–d a189fa6), R9 (R9a–b checkpoint 1696d8f, R9c e2301af), R10a (GTAO + screen-space reflections, ff58426), R10b (the tracer: software BVHs + ray queries, 389773c), R10c (ray-traced shadows, ambient occlusion, reflections, da45dfd), R10d (DDGI probe volumes + reference path tracer, be110b8), R11a (jitter, motion vectors, TAA + upscaling, per-view dynamic resolution, 1aada18), R11b (automatic exposure, bloom, grading LUTs, tonemappers, lens effects, HDR10/scRGB outputs, 2f27581), R11c (depth of field, motion blur, a5dc74b), R12a (transparency by depth peeling). **User 2026-12-24: after R3, continue to the next phases without
 > stopping** (an earlier "wait at R4" was withdrawn). **User 2026-12-25**: after R5, pictures of every render pass and effect built so far,
-> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R12b (extended materials), R12c (particles, decals), R12d (volumetrics); **R13 and R14 wait** until the session "Water rendering backend agnosticism" (local_8f7fe313-c2f3-47b2-a08e-cfa6e01c7e6e) reports its `gfx::water` library (taken out of gfx.physics.gpu_xpbd) on main — the user (2026-12-26): R13 is built on top of it; if R12 ends first, stop and say so. **Fast-forwarding main**: another session may have its own branch checked out in the main checkout (2026-12-26: claude/festive-wozniak-liesco), so `git -C <main> merge --ff-only` acts on that branch, not main — advance main from the worktree with `git fetch . claude/render:main` (fast-forward only; refuses otherwise; when main itself is checked out in the main checkout — 2026-12-27 — use `git -C <main> merge --ff-only claude/render`). If main moved, merge it into claude/render (a merge commit, never a rebase) before fast-forwarding.
+> with what is and is not on the render graph (sent as an HTML gallery made by the scratchpad's make_gallery.py), then go on. Next: R12b (extended materials), R12c (particles, decals), R12d (volumetrics); R13 is built on the water libraries (user, 2026-12-26): the simulation `gfx::water` is on main (b9576a1, 2026-12-27, merged into claude/render with R12a); the session "Water rendering backend agnosticism" (local_8f7fe313-c2f3-47b2-a08e-cfa6e01c7e6e) still moves the drawing (WaterRenderer, NearWater) into `gfx::water_renderer` (module gfx.water.renderer, source/water/renderer) — do R13's water part last, on that library, once it says it is on main; merge main into claude/render before each fast-forward. **Fast-forwarding main**: another session may have its own branch checked out in the main checkout (2026-12-26: claude/festive-wozniak-liesco), so `git -C <main> merge --ff-only` acts on that branch, not main — advance main from the worktree with `git fetch . claude/render:main` (fast-forward only; refuses otherwise; when main itself is checked out in the main checkout — 2026-12-27 — use `git -C <main> merge --ff-only claude/render`). If main moved, merge it into claude/render (a merge commit, never a rebase) before fast-forwarding.
 
 This file restores the working context of the gfx project for a new session (Claude Code loads it
 automatically). The chronological record, with the evidence behind each decision, is in
@@ -2341,29 +2341,29 @@ Original hard requirements (from the user's initial specification):
   NtGdiDdDDISubmitCommand blocks up to 0.5 s** (gdb sampling, scratchpad am10/sample_stalls.py; RTX never); the SSD's throughput
   right after 2 GiB writes varies 47–100 % (quiet runs only). Gotcha: rebuild the benchmark you run (a run measured a stale binary
   after only gfx_world_simulation was rebuilt).
-- **Asset manager AM10.3 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.3 as built" (3 deviations), PERFORMANCE.md
-  §12.1. **gfx_asset_benchmark gate** (own main; MedianReporter : ConsoleReporter keeps each `median` aggregate):
-  `--record-baseline/--check-baseline <dir>` (+ `--confirmations` 2, `--only-when-asked`), ten repetitions, 0.2 s warm-up,
-  `baseline-<FNV-1a 64 of "processor | OS">.tsv` (settings line: build, profiler in/out, repetitions, arguments, logical processors);
-  5 % on medians, suspects and missed targets' benchmarks measured again, best judged, targets after the confirmations
-  (`check_targets()` → `Miss {message, benchmarks}`); **recorded baseline = median of 3 whole runs**; **gating keeps the process on
-  the performance cores at HIGH priority** (`prefer_performance_cores()`), the scaling benchmarks pin each thread to its own P-core
-  (`pin_thread_to_performance_core()` / `restore_thread_affinity()`: thread 0 is Google Benchmark's main thread); UNGATED (targets
-  only): pump_pipeline, resolve_percentiles, metadata_per_asset. Baseline in **benchmarks/assets/baselines/** (release build,
-  "profiler compiled out"). Noise measured: unpinned 4/30 flagged at +5.7–8.6 %; pinned + one-run baseline 2/30; as built 0/30.
-  **gfx_world_simulation**: `--check-targets` (stalls, activation ≤ budget × 1.05, LOADED p99 ≤ 250 ms, hitches; optimized builds),
-  **`--soak <minutes>`** (`--soak-speed` 30, `--soak-frame-ms` 1, `--soak-budget-mib` 64; fast travel away and back every 5 simulated
-  minutes; per-minute private bytes / manager bytes / latencies; fails on growth after the first sixth (> max(2 MiB, 1 %) private,
-  max(1 MiB, 2 %) manager), hitches, early entries, a minute's ACTIVE p99 > max(2× median, median + 50 ms), frame allocations;
-  stalled pumps reported with `QueryThreadCycleTime` running time, judged by the scenarios' gate), `--only-when-asked`.
-  **benchmarks/common/environment.{cpp,hpp}** (moved from physics; namespace **gfx::benchmark_environment** — `gfx::benchmark`
-  collided with Google Benchmark's namespace under `using namespace gfx`): + process_memory(), thread_cycles(), the pinning
-  helpers; `gfx_add_benchmark_environment(target)` (benchmarks/CMakeLists.txt; compiled per program, psapi). CTests
-  `AssetBenchmark.Gate`, `WorldSimulation.Gate`, `WorldSimulation.Soak` (label benchmark, GFX_RUN_BENCHMARKS=1, RUN_SERIAL),
-  `WorldSimulation.SoakSmoke` (label example, `--check-allocations`). **Found by the soak, fixed**: the streamer's `order` and
-  fast travel's `minimal` lists grew on the frame's thread now and then → reserved at construction (+ candidates, variants, guids).
-  Measured: hour soak in 226 s, private bytes flat at 15.8 MiB from minute 30, 0 hitches/early entries/frame allocations.
-  Gotchas: `--benchmark_min_warmup_time` takes a plain number (no "s"); GNU sed -i turned benchmark.cpp's CRLF into LF again.
+- **Asset manager AM10.3 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.3 as built" (3 deviations), PERFORMANCE.md
+  §12.1. **gfx_asset_benchmark gate** (own main; MedianReporter : ConsoleReporter keeps each `median` aggregate):
+  `--record-baseline/--check-baseline <dir>` (+ `--confirmations` 2, `--only-when-asked`), ten repetitions, 0.2 s warm-up,
+  `baseline-<FNV-1a 64 of "processor | OS">.tsv` (settings line: build, profiler in/out, repetitions, arguments, logical processors);
+  5 % on medians, suspects and missed targets' benchmarks measured again, best judged, targets after the confirmations
+  (`check_targets()` → `Miss {message, benchmarks}`); **recorded baseline = median of 3 whole runs**; **gating keeps the process on
+  the performance cores at HIGH priority** (`prefer_performance_cores()`), the scaling benchmarks pin each thread to its own P-core
+  (`pin_thread_to_performance_core()` / `restore_thread_affinity()`: thread 0 is Google Benchmark's main thread); UNGATED (targets
+  only): pump_pipeline, resolve_percentiles, metadata_per_asset. Baseline in **benchmarks/assets/baselines/** (release build,
+  "profiler compiled out"). Noise measured: unpinned 4/30 flagged at +5.7–8.6 %; pinned + one-run baseline 2/30; as built 0/30.
+  **gfx_world_simulation**: `--check-targets` (stalls, activation ≤ budget × 1.05, LOADED p99 ≤ 250 ms, hitches; optimized builds),
+  **`--soak <minutes>`** (`--soak-speed` 30, `--soak-frame-ms` 1, `--soak-budget-mib` 64; fast travel away and back every 5 simulated
+  minutes; per-minute private bytes / manager bytes / latencies; fails on growth after the first sixth (> max(2 MiB, 1 %) private,
+  max(1 MiB, 2 %) manager), hitches, early entries, a minute's ACTIVE p99 > max(2× median, median + 50 ms), frame allocations;
+  stalled pumps reported with `QueryThreadCycleTime` running time, judged by the scenarios' gate), `--only-when-asked`.
+  **benchmarks/common/environment.{cpp,hpp}** (moved from physics; namespace **gfx::benchmark_environment** — `gfx::benchmark`
+  collided with Google Benchmark's namespace under `using namespace gfx`): + process_memory(), thread_cycles(), the pinning
+  helpers; `gfx_add_benchmark_environment(target)` (benchmarks/CMakeLists.txt; compiled per program, psapi). CTests
+  `AssetBenchmark.Gate`, `WorldSimulation.Gate`, `WorldSimulation.Soak` (label benchmark, GFX_RUN_BENCHMARKS=1, RUN_SERIAL),
+  `WorldSimulation.SoakSmoke` (label example, `--check-allocations`). **Found by the soak, fixed**: the streamer's `order` and
+  fast travel's `minimal` lists grew on the frame's thread now and then → reserved at construction (+ candidates, variants, guids).
+  Measured: hour soak in 226 s, private bytes flat at 15.8 MiB from minute 30, 0 hitches/early entries/frame allocations.
+  Gotchas: `--benchmark_min_warmup_time` takes a plain number (no "s"); GNU sed -i turned benchmark.cpp's CRLF into LF again.
 - **Asset manager AM10.4 as built (2026-12-16)** — docs/asset-manager-design.md "AM10.4 as built" (2 deviations: the acceptance
   list not met in full here — no Clang/MSVC/sanitizers/libFuzzer, one machine, no scene-importer swap: step 6 —; footer recovery
   is a function the application calls). README "## Asset manager" (snippet: own asset type `Dialogue`, PackWriter, ThreadPoolIoBackend +
@@ -2617,6 +2617,44 @@ Original hard requirements (from the user's initial specification):
   the look around, a hull's four reaches in one pass, a separate surroundings pass (0.233 + 0.120 = the old 0.37: each per-body
   pass starts with ~0.04 ms of dependent reads for 530 bodies), pressure without its barrier beside the ghosts, graphics queue
   priority 0 (ignored). Now: water GPU 1.26–1.39 ms alone, 1.97–2.05 beside a drawn frame, CPU 0.40–0.44 ms.
+- **Water around the player (2026-12-26; branch `claude/festive-wozniak-liesco`, awaiting validation and the RTX 5060's figures)** —
+  water-design.md §E "Follow-up after W8 (2026-12-26)", PERFORMANCE.md §13.2. User: near-player water too coarse to look at; wanted both
+  a visual-only tessellation and a finer simulation tested, profiled and pictured. `gfx_water_playground --near off|shading|visual|simulated`
+  (default **visual**): module `physics_sandbox.near_water` (NearWater: prepare() before the scene's pass, draw() through the renderer's new
+  `SceneView::draw_over` — a second MSAA pass over the finished solids, whose color and depth it reads (`SceneBehind`) —; passes near_base
+  (the simulation's surface from above, a texel per cell corner) → near_extend (under the shore) → near_ripple_sources/near_ripples (512²
+  texels of 1/32 m, w² = g k, 9 × 9 kernel, bodies press with their shapes; only seen) → near_surface (cubic B-spline + ripples) →
+  near_caustics → tessellated patches of 1 m (near_patch.*, `triangle_pixels` 10) + near_far (the other tiles, same look) + near_spray).
+  **User (2026-12-26)**: "the meshes are in a type of quadtree, very dense near the player and lower resolution distan[t] from it. Do all simulations
+  work like that? ... It should" → **every water names its viewers**. Library: `Water::set_viewers(span<const WaterViewer{position, radius 12 m,
+  level 0}>)`: cells of `level` within radius, a level more each time the distance doubles (nearest viewer); far shorelines/boundaries/obstacles ≤
+  `WaterDescription::far_shoreline_level` (1), bodies ≤ `far_body_level` (2), regions naming a level keep it; no viewers = W3's rules, same bits
+  (asked by the user: far impacts do reach the player; a plunging body (`WATER_PLUNGE_SPEED` 1.5 m/s vertical, `WaterTrigger::plunges`) lands in
+  `body_level` cells anywhere: crest 60 m away of a 2 m block: 23.5 mm uniform, 10.8 without that rule, 13.2 with it) (`State::levels_at(place)` → {water, shoreline, bodies}; `WaterQuadtree::cover/join_idle` take level functions). Playground: `seen_from(player)`,
+  81 → 39 tiles; valley: `WaterScene::seen_from(eye, forward)`. The window's cut also has a floor by the distance to the player
+  (`sides_a_meter` 16, halved each doubling, ≥ 4; `--sides`; 32 drew 12 % slower). `--finest-radius R` (0 = the old uniform cells), `--refined N`, `--focus R`, `--ripples on|off`,
+  `--shot wade|swim|splash|shore|river|mesh|overview` (short scenes from close by; overview = the whole tree from high up),
+  `--mesh drawn|alone|simulated` (key M: the triangles as lines, one scale of colors by size, near_mesh_color.glsl; key T holds the cut), `--capture-every N`, `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
+  player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.{CellsGrowWithTheDistanceToTheViewers, ShorelinesAndBodiesFar…,
+  RiversFar…, ASplashFarAwayReachesTheViewer, ViewersGiveNoTilesToDryGround}.
+  Built and measured in a Linux container on a software Vulkan driver (llvmpipe): **no RTX 5060 figures yet**. Gotchas: the llvmpipe
+  timestamps of single graphics passes do not hold their rasterization (compare whole frames); `texture()` after a `discard` has no
+  derivatives (sample first); narrow folded caustic triangles leave beads (read the image through its mips); an "Illegal instruction" in
+  llvmpipe = its shader cache comes from another host's CPU (new MESA_SHADER_CACHE_DIR).
+- **The water as a library of its own (2026-12-27)** — docs/water-design.md §F. User: the water independent of GPU XPBD, simulation and
+  drawing in different libraries; no Direct3D/Metal now. **First step, the simulation**: target **`gfx::water`** (source/water, module
+  `gfx.water` + `.enums/.handles/.errors`, namespace `gfx::water`, option `GFX_BUILD_WATER` ON, always built with GPU XPBD; depends on
+  graphics + `gfx::physics_components` only: `gfx_require_decoupled`, CTest WaterDecoupling.SourcesImportNoPhysicsBackend) and
+  **`gfx::physics_gpu_common`** (source/physics/gpu_common: GpuArray, HostBuffer, PassTimer, make_pipeline, GpuPipelineLibrary, barriers,
+  `GpuShapeTable`, gpu_common.glsl, shape_table.glsl). The older bullets' `gpu_water*.cpp`, `GpuWater`, `physics::Water…`,
+  `gpu_xpbd::Water…`, `physics::WATER_…`, `gfx/physics/water.glsl`, `GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY` are now source/water/solver/*,
+  **`WaterSolver`** (public: whoever steps a water drives it), `water::Water…`, `water::WATER_…`, `gfx/water/water.glsl`,
+  `GFX_WATER_SHADER_INCLUDE_DIRECTORY`; `gpu_xpbd::create_water()` stays. **`WaterSimulation`** (device; create_water, add/move/
+  remove_obstacle (convex shapes and compounds), step(seconds), step_signal, wait_before_next_step) steps waters with no physics
+  world. The solver gets the bodies as `WaterBodyArrays` (bindless indices of nine arrays, gravity, substep) and the surroundings as
+  `WaterSurroundings`; `reach_of()` / `way_of()` shared by both steppers. Errors: `WaterError` (`[gfx::water::SIMULATION] …`); inside
+  `world->step()` still PhysicsError. Proof: hashes of four scenes equal before/after on both GPUs; GpuXpbdWaterSimulationTest compares
+  world and WaterSimulation bit for bit (found that moving obstacles must say where they head). New tests: gfx_water_tests (tests/water).
 - **Render graph R1 as built (2026-12-23)** — docs/render-design.md §E "R1". Target `gfx::render_graph` (source/render_graph, option
   `GFX_BUILD_RENDER_GRAPH` ON, graphics only, decoupled): modules gfx.render_graph.enums/handles/errors + gfx.render_graph
   (:descriptions, :plan, :graph, internal :state); compiler.cpp (validate → pieces (texture mip×layer cells, buffer segments at
@@ -3408,7 +3446,11 @@ gfx/
 │                  U9: navigation, shortcuts, accessibility + accessibility_tree.cppm, later.cpp → reports.cpp),
 │                  platform/ (gfx_ui_platform: ui_platform.cppm/.cpp, U9 accesskit_bridge.hpp/.cpp);
 │                  U5: text/boundaries.cppm, text_editor.cppm/.cpp
-│   └── physics/   gfx.physics (PH0): CMakeLists (gfx_physics_common, gfx_camera + gfx_require_decoupled), enums.cppm, handles.cppm,
+│   └── water/     gfx.water (2026-12-27; gfx::water): water.cppm, enums/handles/errors, interface/water_object.cppm, solver/
+│                  (solver/shared/quadtree/views .cppm + .cpp units), simulation/ (WaterSimulation), bathymetry.cpp, shaders/,
+│                  shaders/include/gfx/water/water.glsl; tests/water
+│   └── physics/   gpu_common/ (gfx::physics_gpu_common, 2026-12-27: what the GPU backend and the water share);
+│                  gfx.physics (PH0): CMakeLists (gfx_physics_common, gfx_camera + gfx_require_decoupled), enums.cppm, handles.cppm,
 │                  errors.cppm/.cpp, primitives/ (gfx.physics.primitives: primitives.cppm + partitions, convex_hull.cpp,
 │                  primitive_kernels.hpp/.cpp SIMDe plain TU); camera/ (PH1: camera.cppm, camera_factory.cppm/.cpp,
 │                  interface/ {interface, projection, camera_object, controller}.cppm + camera.cpp, controller.cpp,
@@ -3564,8 +3606,8 @@ they take of the cells, sleep) committed**; **W6 (what it shows: surface and cur
 query batches, the include for applications' shaders) committed**; **W7 (gfx_water_example, the request's budget met: 0.47 ms a step
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
-merged into main |
-| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed (525bab6)**; **R7 (cascaded shadow maps + contact shadows (R7a, e46d59b); virtual shadow maps: clipmap of pages cached across frames, invalidated by moved instances (R7b, 0766390)) committed**; **R8 (virtualized geometry in the renderer: GPU-selected clusters culled and drawn by vertex pulling or mesh shading, a software rasterizer for small clusters, clusters in both shadow methods, ray-tracing proxies) committed (a189fa6)**; **R9 (virtual textures in materials: streamed and UDIM through the asset bridge, runtime virtual textures rendered by the application's passes, world-mapped slots; one feedback list) committed (e2301af)**; **R10a (ground-truth ambient occlusion, screen-space reflections on a nearest-depth hierarchy) committed (ff58426)**; **R10b (the tracer: software hierarchies on every GPU, ray queries over acceleration structures where offered, `gfx/renderer/tracing.glsl`) committed (389773c)**; **R10c (ray-traced shadows, ambient occlusion and reflections per view, with fallbacks; shadow maps left out when no view reads them) committed (da45dfd)**; **R10d (DDGI probe volumes with classification, lit by every directional light; the progressive reference path tracer with interpolated normals) committed (be110b8)**; **R11a (jitter, motion vectors, temporal anti-aliasing and upscaling, per-view dynamic resolution in the render extent's corner of view-sized images) committed (1aada18)**; **R11b (automatic exposure, dual-filter bloom, grading LUTs, tonemappers ACES/AgX/PBR Neutral, lens effects, HDR10 and scRGB outputs) committed (2f27581)**; **R11c (thin-lens gather depth of field, McGuire motion blur, after TAA on the shown picture) committed (a5dc74b)**; **R12a (transparency by depth peeling: layers resolved and shaded by the opaque pipelines, composited front to back; motion and depth follow the first layer; reactive mask for TAA) committed**; R12b–R12d to do; R13 (and R14) wait for the water session's `gfx::water` library (user 2026-12-26) |
+merged into main; **the water separated from GPU XPBD into libraries of its own (user, 2026-12-26; design §F): `gfx::water` (the simulation) built** |
+| RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed (525bab6)**; **R7 (cascaded shadow maps + contact shadows (R7a, e46d59b); virtual shadow maps: clipmap of pages cached across frames, invalidated by moved instances (R7b, 0766390)) committed**; **R8 (virtualized geometry in the renderer: GPU-selected clusters culled and drawn by vertex pulling or mesh shading, a software rasterizer for small clusters, clusters in both shadow methods, ray-tracing proxies) committed (a189fa6)**; **R9 (virtual textures in materials: streamed and UDIM through the asset bridge, runtime virtual textures rendered by the application's passes, world-mapped slots; one feedback list) committed (e2301af)**; **R10a (ground-truth ambient occlusion, screen-space reflections on a nearest-depth hierarchy) committed (ff58426)**; **R10b (the tracer: software hierarchies on every GPU, ray queries over acceleration structures where offered, `gfx/renderer/tracing.glsl`) committed (389773c)**; **R10c (ray-traced shadows, ambient occlusion and reflections per view, with fallbacks; shadow maps left out when no view reads them) committed (da45dfd)**; **R10d (DDGI probe volumes with classification, lit by every directional light; the progressive reference path tracer with interpolated normals) committed (be110b8)**; **R11a (jitter, motion vectors, temporal anti-aliasing and upscaling, per-view dynamic resolution in the render extent's corner of view-sized images) committed (1aada18)**; **R11b (automatic exposure, dual-filter bloom, grading LUTs, tonemappers ACES/AgX/PBR Neutral, lens effects, HDR10 and scRGB outputs) committed (2f27581)**; **R11c (thin-lens gather depth of field, McGuire motion blur, after TAA on the shown picture) committed (a5dc74b)**; **R12a (transparency by depth peeling: layers resolved and shaded by the opaque pipelines, composited front to back; motion and depth follow the first layer; reactive mask for TAA) committed**; R12b–R12d to do; then R13 (its water part last, on the water session's `gfx::water_renderer`) and R14 |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |
 
@@ -3574,7 +3616,9 @@ benchmark, fixed; the Intel water fence timeout under load, passes alone). After
 the Intel water fence timeout), Release 2481/2482 (the fence timeout); both pass alone. After R4: 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
 timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
 passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
-(3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
+(3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: water around the player (2026-12-26, branch `claude/festive-wozniak-liesco`; + 5 water level tests a GPU, + CTest
+WaterPlayground.{SimulatedNear, ShadedNear}): only in a Linux container on a software Vulkan driver, where the water tests (measurements aside)
+and the playground's and the valley's scripted runs pass; **the full suites on Windows are still to be run**. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
 1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/
 Device0 missed under the full load, 3/3 alone; 2026-12-21). Before: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
 examples and the profiler, Debug 1826/1826 (732 s), Release 1826/1826 (642 s); 2026-12-20). Before: 2173 + 127

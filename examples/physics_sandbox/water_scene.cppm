@@ -23,9 +23,9 @@ struct WaterSettings
 {
     float discharge = RIVER_DISCHARGE;                    ///< What runs in, in m³/s,
     float crest = 2.0F;                                   ///< the height of the weir's crest,
-    gfx::physics::gpu_xpbd::WaterParameters river{.manning_coefficient = 0.035F}; ///< the river's bed, posts and wind,
-    gfx::physics::gpu_xpbd::WaterParameters lake{.manning_coefficient = 0.03F, .ripple_reach = 4.0F}; ///< and the lake's, whose ripples fade;
-    gfx::physics::gpu_xpbd::WaterCoupling coupling{};     ///< what the bodies and the water do to each other.
+    gfx::water::WaterParameters river{.manning_coefficient = 0.035F}; ///< the river's bed, posts and wind,
+    gfx::water::WaterParameters lake{.manning_coefficient = 0.03F, .ripple_reach = 4.0F}; ///< and the lake's, whose ripples fade;
+    gfx::water::WaterCoupling coupling{};     ///< what the bodies and the water do to each other.
 
     bool operator==(const WaterSettings&) const = default;
 };
@@ -45,11 +45,15 @@ public:
     ///        out of the lake back where it runs in.
     void update(const WaterSettings& settings);
 
-    [[nodiscard]] auto water() noexcept -> gfx::physics::gpu_xpbd::Water&
+    /// @brief Between steps: gives the water its finest cells where an eye looks; they grow with the distance from there.
+    void seen_from(gfx::Vector3 eye,
+                   gfx::Vector3 forward);
+
+    [[nodiscard]] auto water() noexcept -> gfx::water::Water&
     {
         return *m_water;
     }
-    [[nodiscard]] auto water() const noexcept -> const gfx::physics::gpu_xpbd::Water&
+    [[nodiscard]] auto water() const noexcept -> const gfx::water::Water&
     {
         return *m_water;
     }
@@ -62,7 +66,7 @@ public:
     [[nodiscard]] static auto river_center(float x) noexcept -> float;
 
     /// @brief The middle of the meadow: dry but in a flood.
-    [[nodiscard]] static auto meadow() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
+    [[nodiscard]] static auto meadow() noexcept -> gfx::water::WaterPoint;
 
     /// @brief A crate let go at the river's start, a ball half as heavy as water in the lake, a stone in it.
     [[nodiscard]] auto drifter() const noexcept -> gfx::physics::RigidBodyHandle
@@ -96,20 +100,20 @@ private:
     void make_water();
     void make_bodies();
     void steer_boat();
-    [[nodiscard]] auto inflow(float discharge) const -> gfx::physics::gpu_xpbd::WaterBoundaryDescription;
-    [[nodiscard]] auto weir(float crest) const -> gfx::physics::gpu_xpbd::WaterBoundaryDescription;
-    [[nodiscard]] auto river(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
-    [[nodiscard]] auto lake(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
-    [[nodiscard]] auto flooded(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
+    [[nodiscard]] auto inflow(float discharge) const -> gfx::water::WaterBoundaryDescription;
+    [[nodiscard]] auto weir(float crest) const -> gfx::water::WaterBoundaryDescription;
+    [[nodiscard]] auto river(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
+    [[nodiscard]] auto lake(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
+    [[nodiscard]] auto flooded(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
 
     Scene* m_scene;
     std::vector<float> m_heights{};
-    std::unique_ptr<gfx::physics::gpu_xpbd::Water> m_water{};
-    gfx::physics::WaterBoundaryHandle m_inflow{};
-    gfx::physics::WaterBoundaryHandle m_weir{};
-    gfx::physics::WaterRegionHandle m_river{};
-    gfx::physics::WaterRegionHandle m_lake{};
-    gfx::physics::WaterRegionHandle m_meadow{};
+    std::unique_ptr<gfx::water::Water> m_water{};
+    gfx::water::WaterBoundaryHandle m_inflow{};
+    gfx::water::WaterBoundaryHandle m_weir{};
+    gfx::water::WaterRegionHandle m_river{};
+    gfx::water::WaterRegionHandle m_lake{};
+    gfx::water::WaterRegionHandle m_meadow{};
     WaterSettings m_settings{};
     gfx::physics::RigidBodyHandle m_drifter{};
     gfx::physics::RigidBodyHandle m_buoy{};

@@ -13,7 +13,7 @@ export import physics_sandbox.scene;
 export namespace physics_sandbox
 {
 
-using gfx::physics::WaterDebugView;
+using gfx::water::WaterDebugView;
 
 /// Steps plotted.
 inline constexpr std::size_t PLOTTED_STEPS = 180;
@@ -112,8 +112,20 @@ private:
 class WaterRecord
 {
 public:
+    /// Measures the steps after @p steps (MEASURED_AFTER at first).
+    void measure_after(std::uint64_t steps) noexcept
+    {
+        m_measured_after = steps;
+    }
+
+    /// The cells updated in a substep, each time one is, of the steps measured.
+    [[nodiscard]] auto cell_updates() const noexcept -> const std::vector<float>&
+    {
+        return m_cell_updates;
+    }
+
     /// Takes the figures of a completed step.
-    void add(const gfx::physics::gpu_xpbd::WaterStatistics& water,
+    void add(const gfx::water::WaterStatistics& water,
              const gfx::physics::StepStatistics& step)
     {
         if (water.step == m_last_step || water.step == 0)
@@ -131,8 +143,10 @@ public:
         m_water_milliseconds[m_plotted % PLOTTED_STEPS] = milliseconds;
         m_changes[m_plotted % PLOTTED_STEPS] = static_cast<float>(water.volume_change * 1000.0);
         ++m_plotted;
-        if (water.step > MEASURED_AFTER)
+        if (water.step > m_measured_after)
         {
+            m_cell_updates.push_back(static_cast<float>(water.active_tiles - water.still_tiles) * static_cast<float>(gfx::water::WATER_TILE_CELLS * gfx::water::WATER_TILE_CELLS)
+                                     * static_cast<float>(water.updates_per_substep));
             m_measured.push_back(milliseconds);
             double total = 0.0;
             for (const double seconds : step.phase_seconds)
@@ -234,6 +248,8 @@ private:
     std::array<float, PLOTTED_STEPS> m_changes{};
     std::vector<float> m_measured{};
     std::vector<float> m_steps_measured{};
+    std::vector<float> m_cell_updates{};
+    std::uint64_t m_measured_after = MEASURED_AFTER;
     double m_unexplained = 0.0;
     double m_worst_change = 0.0;
     std::uint64_t m_replays = 0;
@@ -255,7 +271,7 @@ void write_capture(const std::string& path,
 
 /// @brief The bodies that move through the water around them, faster than floating bodies at rest do.
 [[nodiscard]] auto bodies_stirring(const Scene& scene,
-                                   const gfx::physics::gpu_xpbd::Water& water) -> std::vector<gfx::physics::RigidBodyHandle>;
+                                   const gfx::water::Water& water) -> std::vector<gfx::physics::RigidBodyHandle>;
 
 /// @brief The middle of a series, and the value 95 % of it stay under.
 [[nodiscard]] auto middle_and_high(std::vector<float> values) -> std::pair<float, float>;
@@ -264,7 +280,7 @@ void write_capture(const std::string& path,
 ///        tiles, updates, volume and bodies (a warning when the water is not kept).
 void water_figures(gfx::ui::UiFrame& frame,
                    const Scene& scene,
-                   const gfx::physics::gpu_xpbd::Water& water,
+                   const gfx::water::Water& water,
                    const WaterRecord& record,
                    double frame_seconds,
                    std::string_view device);
@@ -272,7 +288,7 @@ void water_figures(gfx::ui::UiFrame& frame,
 /// @brief The panel's section "Debug views" (a collapsing header): their master switch @p shows_views and each of @p views,
 ///        with what the views measure.
 void debug_views_section(gfx::ui::UiFrame& frame,
-                         const gfx::physics::gpu_xpbd::Water& water,
+                         const gfx::water::Water& water,
                          const WaterRecord& record,
                          bool& shows_views,
                          WaterDebugView& views);
@@ -280,7 +296,7 @@ void debug_views_section(gfx::ui::UiFrame& frame,
 /// @brief The panel's section "Bodies in the water" (a collapsing header): what the bodies and the water do to each other
 ///        (@p coupling), and the time's scale.
 void coupling_section(gfx::ui::UiFrame& frame,
-                      gfx::physics::gpu_xpbd::WaterCoupling& coupling,
+                      gfx::water::WaterCoupling& coupling,
                       float& time_scale);
 
 } // namespace physics_sandbox

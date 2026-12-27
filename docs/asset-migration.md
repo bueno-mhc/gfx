@@ -91,7 +91,7 @@ Not every file is content. These read or write files themselves, on purpose:
 | `source/ui/font/`, `source/ui/tools/` | `gfx_ui_atlas_builder` and its font sources | build-time tool |
 | `graphics/shaders/shader_compiler.cpp`, `vulkan_pipelines.cpp` | GLSL sources and includes compiled at run time, shader hot reload | Debug builds only: the graphics library's development path (Release loads compiled SPIR-V) |
 | `vulkan_diagnostics.cpp` | the device-fault report written after a device loss | a diagnostic output, not content |
-| `physics/backends/gpu_xpbd/gpu_resources.cpp` | the GPU physics backend's pipeline cache file | a cache the application names, not content |
+| `physics/gpu_common/gpu_common.cpp` | the pipeline cache file of the GPU libraries of physics and water | a cache the application names, not content |
 | `profiler/binary_trace.cpp` | profiler traces written and read back | a diagnostic output |
 
 The platform library's `decode_image()` (icons and cursors) takes bytes and never read files; it stays for applications without

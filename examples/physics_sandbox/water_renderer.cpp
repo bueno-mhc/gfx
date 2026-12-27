@@ -48,19 +48,19 @@ enum class HeatColors : std::uint32_t
 };
 
 auto
-colors_of(physics::WaterDebugView heatmap) noexcept -> HeatColors
+colors_of(gfx::water::WaterDebugView heatmap) noexcept -> HeatColors
 {
     switch (heatmap)
     {
-        case physics::WaterDebugView::LOD_LEVELS:
+        case gfx::water::WaterDebugView::LOD_LEVELS:
             return HeatColors::LEVELS;
-        case physics::WaterDebugView::OBSTACLE_FLAGS:
+        case gfx::water::WaterDebugView::OBSTACLE_FLAGS:
             return HeatColors::CLASSES;
-        case physics::WaterDebugView::WET_DRY:
+        case gfx::water::WaterDebugView::WET_DRY:
             return HeatColors::WET;
-        case physics::WaterDebugView::NAN_OVERLAY:
+        case gfx::water::WaterDebugView::NAN_OVERLAY:
             return HeatColors::FAULT;
-        case physics::WaterDebugView::RIPPLES:
+        case gfx::water::WaterDebugView::RIPPLES:
             return HeatColors::BOTH;
         default:
             return HeatColors::SCALE;
@@ -87,7 +87,7 @@ WaterRenderer::WaterRenderer(gfx::Device& device,
     state.srgb = gfx::format_properties(description.color_format).numeric_type == gfx::FormatNumericType::SRGB;
 
     // The grid of a tile, the same for all.
-    static constexpr auto INDICES = gpu::water_grid_indices();
+    static constexpr auto INDICES = gfx::water::water_grid_indices();
     state.indices = device.create_buffer({.size = sizeof(INDICES),
                                           .usage = gfx::BufferUsage::INDEX,
                                           .location = gfx::MemoryLocation::HOST_UPLOAD,
@@ -128,8 +128,8 @@ WaterRenderer::~WaterRenderer() = default;
 
 void
 WaterRenderer::draw(gfx::RenderingCommands& commands,
-                    const gpu::WaterRenderData& shown,
-                    const gpu::WaterDebugData& debug,
+                    const gfx::water::WaterRenderData& shown,
+                    const gfx::water::WaterDebugData& debug,
                     const WaterView& view)
 {
     const State& state = *m_state;
@@ -139,7 +139,7 @@ WaterRenderer::draw(gfx::RenderingCommands& commands,
                    .light = {light.x, light.y, light.z, view.light_strength},
                    .flags = state.srgb ? TARGET_SRGB : 0U,
                    .relief = view.relief};
-    if (view.curtains && shown.curtain_arguments.buffer.is_valid() && debug.heatmap == physics::WaterDebugView::NONE)
+    if (view.curtains && shown.curtain_arguments.buffer.is_valid() && debug.heatmap == gfx::water::WaterDebugView::NONE)
     {
         commands.bind_pipeline(state.curtains->handle());
         push.tiles = shown.curtains.index;
@@ -153,7 +153,7 @@ WaterRenderer::draw(gfx::RenderingCommands& commands,
         WaterPush surface = push;
         surface.tiles = shown.tiles.index;
         surface.vertices = shown.vertices.index;
-        if (debug.heatmap != physics::WaterDebugView::NONE && debug.heat.buffer.is_valid())
+        if (debug.heatmap != gfx::water::WaterDebugView::NONE && debug.heat.buffer.is_valid())
         {
             surface.heat = debug.heat.index;
             surface.heat_minimum = debug.heat_minimum;
@@ -162,7 +162,7 @@ WaterRenderer::draw(gfx::RenderingCommands& commands,
             surface.flags |= SHOWS_HEAT | std::to_underlying(colors_of(debug.heatmap)) << 8U;
         }
         commands.push_constants(surface);
-        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gpu::water_grid_indices().size()), .instance_count = shown.tile_count});
+        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gfx::water::water_grid_indices().size()), .instance_count = shown.tile_count});
     }
     if (debug.line_vertices > 0)
     {

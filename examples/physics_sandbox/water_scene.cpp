@@ -11,11 +11,11 @@ namespace physics_sandbox
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
 namespace gpu = gfx::physics::gpu_xpbd;
-using gpu::WaterPoint;
 
 namespace
 {
@@ -209,7 +209,7 @@ WaterScene::make_obstacles()
 }
 
 auto
-WaterScene::inflow(float discharge) const -> gpu::WaterBoundaryDescription
+WaterScene::inflow(float discharge) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::INFLOW_DISCHARGE,
             .first = {.x = WEST, .z = river_center(WEST) - RIVER_HALF_WIDTH},
@@ -218,7 +218,7 @@ WaterScene::inflow(float discharge) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterScene::weir(float crest) const -> gpu::WaterBoundaryDescription
+WaterScene::weir(float crest) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::WEIR,
             .first = {.x = MOUTH + 0.25F, .z = river_center(MOUTH) - 8.0F},
@@ -227,19 +227,19 @@ WaterScene::weir(float crest) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterScene::river(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::river(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::RIVER, .area = rectangle(WEST - 1.0F, NORTH - 1.0F, MOUTH, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterScene::lake(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::lake(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::LAKE, .area = rectangle(MOUTH, NORTH - 1.0F, EAST + 1.0F, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterScene::flooded(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::flooded(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     // (The ground a flood may reach keeps its tiles while it is dry.)
     return {.mode = WaterRegionMode::RIVER,
@@ -363,6 +363,23 @@ WaterScene::steer_boat()
     const float thrust = mass * std::clamp(6.0F * (BOAT_SPEED - gfx::dot(state.linear_velocity, bow)), 0.0F, 14.0F);
     boat->body->apply_force({thrust * bow.x, 0.0F, thrust * bow.z});
     boat->body->apply_torque({0.0F, mass * (9.0F * turn - 5.0F * state.angular_velocity.y), 0.0F});
+}
+
+void
+WaterScene::seen_from(Vector3 eye,
+                      Vector3 forward)
+{
+    // Where the middle of the view meets the lake's level, or below the eye when it does not (it looks up, or far away).
+    constexpr float FARTHEST = 120.0F; ///< In m.
+    const float down = std::max(-forward.y, 1e-3F);
+    const float away = (eye.y - LAKE_LEVEL) / down;
+    const bool meets = away > 0.0F && away <= FARTHEST;
+    const float distance = meets ? away : std::abs(eye.y - LAKE_LEVEL);
+    const Vector3 place = meets ? eye + forward * away : eye;
+
+    // The farther the eye, the more of the water is worth its finest cells, and the larger their pixels may be.
+    const WaterViewer viewer{.position = {.x = place.x, .z = place.z}, .radius = std::max(12.0F, 0.4F * distance)};
+    m_water->set_viewers({&viewer, 1});
 }
 
 void

@@ -2,7 +2,7 @@
 /// @brief Draws a water of a GPU physics world (gfx.physics.gpu_xpbd) from what it shows after each step: its surface tile by
 ///        tile, the water that falls over weirs and drops, a debug heatmap over its cells, and the debug lines made on the GPU.
 ///
-/// The shaders read the water's own buffers through `gfx/physics/water.glsl`: nothing is copied. It draws inside the scene's
+/// The shaders read the water's own buffers through `gfx/water/water.glsl`: nothing is copied. It draws inside the scene's
 /// pass, after the solids (SceneView::draw_more).
 export module physics_sandbox.water_renderer;
 
@@ -51,8 +51,8 @@ public:
     ///        submission waits for the world's step signal (GpuWorldServices::step_signal()); the world waits for it before the
     ///        step after next (GpuWorldServices::wait_before_next_step()).
     void draw(gfx::RenderingCommands& commands,
-              const gfx::physics::gpu_xpbd::WaterRenderData& shown,
-              const gfx::physics::gpu_xpbd::WaterDebugData& debug,
+              const gfx::water::WaterRenderData& shown,
+              const gfx::water::WaterDebugData& debug,
               const WaterView& view);
 
 private:

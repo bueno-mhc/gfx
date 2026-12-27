@@ -1,10 +1,10 @@
 #version 460
-// Test shader of gfx/physics/water.glsl (tests/physics/gpu_xpbd_water_views_test.cpp): an invocation per index writes 24 floats:
+// Test shader of gfx/water/water.glsl (tests/physics/gpu_xpbd_water_views_test.cpp): an invocation per index writes 24 floats:
 // the vertex of that index of a tile (position, normal, velocity, depth, Froude number, shore, wet), the heatmap's value in the
 // cell of that index, the debug line vertex of that index (position, red), a vertex of the first curtain (position, uv), zeros.
 #extension GL_GOOGLE_include_directive : require
 
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 
 layout(local_size_x = 64) in;
 

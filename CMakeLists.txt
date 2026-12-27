@@ -50,6 +50,14 @@ cmake_dependent_option(GFX_PHYSICS_BACKEND_BOX3D "Build the Box3D physics backen
 cmake_dependent_option(GFX_PHYSICS_BACKEND_GPU_XPBD "Build the GPU physics backend (XPBD on the graphics library's Vulkan compute)" OFF
                        "GFX_BUILD_PHYSICS;GFX_BACKEND_VULKAN" OFF)
 
+# The water library (docs/water-design.md): rivers and lakes on the graphics library's compute, with the physics library's
+# shapes and no physics backend. The GPU physics backend, whose worlds hold waters, builds it whatever this says.
+cmake_dependent_option(GFX_BUILD_WATER "Build the water library (shallow water simulated by compute passes)" ON
+                       "GFX_BUILD_PHYSICS" OFF)
+if(GFX_PHYSICS_BACKEND_GPU_XPBD)
+    set(GFX_BUILD_WATER ON)
+endif()
+
 # The animation libraries (docs/animation-design.md): the runtime depends on gfx::core only.
 option(GFX_BUILD_ANIMATION "Build the animation libraries (skeletal animation on the CPU and the GPU, IK, ragdolls)" ON)
 cmake_dependent_option(GFX_BUILD_ANIMATION_GPU

@@ -1,0 +1,75 @@
+#version 460
+// The water's surface goes on under the ground beside it: the shore is where the drawn ground cuts it, not the cells' edge.
+// A dry texel whose ground is higher than the water near it takes that water's height; the others stay under the ground.
+#extension GL_GOOGLE_include_directive : require
+#include "near_frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D heights[];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D shares[];
+
+const int REACH = 3;           // texels
+const float UNDER_GROUND = 0.25; // of a finest cell: how deep the simulation puts its dry corners
+
+void main()
+{
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    const int side = int(FRAME.base.w);
+    if (texel.x >= side || texel.y >= side)
+    {
+        return;
+    }
+    const uint raw_heights = FRAME.base_images.x;
+    const uint raw_shares = FRAME.base_images.y;
+    const vec4 here = texelFetch(near_textures[raw_heights], texel, 0);
+    const vec4 share = texelFetch(near_textures[raw_shares], texel, 0);
+    const bool known = share.w > 0.5;
+    if (known && share.z > 0.0)
+    {
+        imageStore(heights[push.a], texel, vec4(here.x, here.x - here.y, here.zw));
+        imageStore(shares[push.b], texel, vec4(share.xyz, 1.0));
+        return;
+    }
+    const float ground = known ? here.x + UNDER_GROUND * FRAME.base.z : 1.0e6;
+    vec4 water = vec4(0.0);
+    vec2 beside = vec2(0.0);
+    float weight = 0.0;
+    float nearest = 100.0;
+    float dry = 0.0;
+    float dry_weight = 0.0;
+    for (int z = -REACH; z <= REACH; ++z)
+    {
+        for (int x = -REACH; x <= REACH; ++x)
+        {
+            const ivec2 other = clamp(texel + ivec2(x, z), ivec2(0), ivec2(side - 1));
+            const vec4 other_share = texelFetch(near_textures[raw_shares], other, 0);
+            const float squared = float(x * x + z * z);
+            const vec4 other_height = texelFetch(near_textures[raw_heights], other, 0);
+            if (other_share.w > 0.5 && other_share.z > 0.0)
+            {
+                const float part = 1.0 / (squared * squared);
+                water += part * other_height;
+                beside += part * other_share.xy;
+                weight += part;
+                nearest = min(nearest, squared);
+            }
+            else if (other_share.w > 0.5)
+            {
+                dry += other_height.x;
+                dry_weight += 1.0;
+            }
+        }
+    }
+    const float low = known ? here.x : (dry_weight > 0.0 ? dry / dry_weight : -50.0);
+    if (weight > 0.0 && ground > water.x / weight - 0.02)
+    {
+        const vec4 mean = water / weight;
+        const float share_of_it = 1.0 - smoothstep(4.0, 9.5, nearest);
+        imageStore(heights[push.a], texel, vec4(mix(low, min(mean.x, ground), share_of_it), min(ground, mean.x + 1.0), 0.0, 0.0));
+        imageStore(shares[push.b], texel, vec4(beside / weight, 0.0, share_of_it));
+        return;
+    }
+    imageStore(heights[push.a], texel, vec4(low, known ? ground : low, 0.0, 0.0));
+    imageStore(shares[push.b], texel, vec4(0.0));
+}

@@ -11,11 +11,11 @@ namespace physics_sandbox
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
 namespace gpu = gfx::physics::gpu_xpbd;
-using gpu::WaterPoint;
 
 namespace
 {
@@ -266,9 +266,11 @@ WaterPlayground::river() noexcept -> WaterPoint
 }
 
 WaterPlayground::WaterPlayground(Scene& scene,
-                                 PlaygroundLayout layout)
+                                 PlaygroundLayout layout,
+                                 const PlaygroundWater& finer)
     : m_scene{&scene}
     , m_layout{layout}
+    , m_finer{finer}
 {
     m_throwables = {make_shape(SphereShape{.radius = 0.35F}),
                     make_shape(BoxShape{.half_extents = {0.3F, 0.3F, 0.3F}}),
@@ -373,7 +375,7 @@ WaterPlayground::make_obstacles()
 }
 
 auto
-WaterPlayground::inflow(float discharge) const -> gpu::WaterBoundaryDescription
+WaterPlayground::inflow(float discharge) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::INFLOW_DISCHARGE,
             .first = {.x = WEST, .z = RIVER[0].z - RIVER_HALF_WIDTH - 0.5F},
@@ -382,7 +384,7 @@ WaterPlayground::inflow(float discharge) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterPlayground::weir(float crest) const -> gpu::WaterBoundaryDescription
+WaterPlayground::weir(float crest) const -> WaterBoundaryDescription
 {
     // Across the river where it nears the pond.
     const WaterPoint from = RIVER[4];
@@ -397,32 +399,41 @@ WaterPlayground::weir(float crest) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterPlayground::river_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::river_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::RIVER, .area = rectangle(WEST - 1.0F, NORTH - 1.0F, -18.0F, 4.0F), .parameters = parameters};
 }
 
 auto
-WaterPlayground::pond_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::pond_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::LAKE, .area = rectangle(-18.0F, -27.0F, EAST + 1.0F, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterPlayground::reservoir_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::reservoir_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
-    // (Of the finest cells: the gate closes their links.)
-    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters, .level = 0U};
+    // (Of cells of 25 cm where the distance to the player does not say: the gate closes their links.)
+    return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters,
+            .level = m_finer.radius > 0.0F ? std::nullopt : std::optional{m_finer.refined}};
 }
 
 void
 WaterPlayground::make_water()
 {
+    // (Refined, the levels of the cells of 25 cm and more keep their place: only near the player are there finer ones.)
+    const std::uint32_t refined = m_finer.refined;
     m_water = gpu::create_water(m_scene->world(), {.domain = {.minimum_x = WEST, .minimum_z = NORTH, .size_x = EAST - WEST, .size_z = SOUTH - NORTH},
-                                                   .coarsest_level = 3,
+                                                   .finest_cell_size = 0.25F / static_cast<float>(1U << refined),
+                                                   .coarsest_level = 3 + refined,
+                                                   .shoreline_level = refined,
+                                                   .body_level = refined,
+                                                   .influence_cells = 8U << refined,
+                                                   .far_shoreline_level = refined + 1,
+                                                   .far_body_level = refined + 2,
                                                    .obstacle_layers = ~CHARACTER_LAYER,
                                                    .coupling = m_settings.coupling,
-                                                   .maximum_tiles = 512,
+                                                   .maximum_tiles = refined == 0 ? 512U : 1024U,
                                                    .debug_name = m_layout == PlaygroundLayout::STRESS ? "stress test" : "playground"});
     m_water->set_bathymetry({.minimum_x = WEST, .minimum_z = NORTH, .spacing = SPACING, .count_x = COLUMNS, .count_z = ROWS, .heights = m_heights});
     m_river = m_water->add_region(river_region(m_settings.river));
@@ -456,6 +467,19 @@ WaterPlayground::make_water()
                        .level = std::max(river_bed(along + 0.5F * end) + 0.55F, m_settings.crest + 0.25F),
                        .velocity = {.x = 1.6F * direction.x, .z = 1.6F * direction.z}});
         along += length;
+    }
+}
+
+void
+WaterPlayground::seen_from(Vector3 at)
+{
+    // (The finest cells near the player, and those of 25 cm at least as far as without them.)
+    const WaterPoint place{.x = at.x, .z = at.z};
+    const std::array viewers{WaterViewer{.position = place, .radius = std::max(m_finer.radius, 0.1F), .level = m_finer.refined},
+                             WaterViewer{.position = place, .radius = std::max(m_finer.focus_radius, 0.1F)}};
+    if (m_finer.radius > 0.0F)
+    {
+        m_water->set_viewers(std::span{viewers}.first(m_finer.refined > 0 ? 2 : 1));
     }
 }
 

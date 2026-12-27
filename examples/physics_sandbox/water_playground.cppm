@@ -63,9 +63,9 @@ struct PlaygroundSettings
 {
     float discharge = SPRING_DISCHARGE;                                                              ///< What the spring gives, in m³/s;
     float crest = 1.05F;                                                                             ///< the weir's crest;
-    gfx::physics::gpu_xpbd::WaterParameters pond{.manning_coefficient = 0.03F, .ripple_reach = 4.0F}; ///< the pond's bed and ripples,
-    gfx::physics::gpu_xpbd::WaterParameters river{.manning_coefficient = 0.035F};                     ///< the river's;
-    gfx::physics::gpu_xpbd::WaterCoupling coupling{};                                                ///< what bodies and water do to each other;
+    gfx::water::WaterParameters pond{.manning_coefficient = 0.03F, .ripple_reach = 4.0F}; ///< the pond's bed and ripples,
+    gfx::water::WaterParameters river{.manning_coefficient = 0.035F};                     ///< the river's;
+    gfx::water::WaterCoupling coupling{};                                                ///< what bodies and water do to each other;
     bool gate_open = false;                                                                          ///< whether the reservoir's gate is up;
     bool waves = false;                                                                              ///< whether the wave machine runs,
     float wave_period = 2.2F;                                                                        ///< in seconds,
@@ -82,6 +82,15 @@ struct DensityBlock
     float size = 0.0F;    ///< Its edge, in meters.
 };
 
+/// How finely the playground's water is simulated around its player (WaterPlayground::seen_from()).
+struct PlaygroundWater
+{
+    std::uint32_t refined = 0; ///< Cells halved so many times there (0: 25 cm; 1: 12.5 cm, 2: 6.25 cm),
+    float focus_radius = 4.0F; ///< within so many meters.
+    float radius = 12.0F;      ///< Cells of 25 cm (or finer) within so many meters of the player, twice as large each time the distance
+                               ///< doubles from there. 0: 25 cm wherever something moves or the water ends, however far.
+};
+
 /// The playground: its ground, its water, its stations and what floats. Made in a scene whose world is the GPU backend's;
 /// destroyed before it.
 class WaterPlayground
@@ -89,7 +98,8 @@ class WaterPlayground
 public:
     /// @throws gfx::BackendCapabilityError if the scene's world is not the GPU backend's, or its device lacks what water needs.
     WaterPlayground(Scene& scene,
-                    PlaygroundLayout layout);
+                    PlaygroundLayout layout,
+                    const PlaygroundWater& finer = {});
 
     WaterPlayground(const WaterPlayground&) = delete;
     auto operator=(const WaterPlayground&) -> WaterPlayground& = delete;
@@ -103,14 +113,17 @@ public:
                       gfx::Vector3 at,
                       gfx::Vector3 velocity) -> gfx::physics::RigidBodyHandle;
 
-    [[nodiscard]] auto water() noexcept -> gfx::physics::gpu_xpbd::Water&
+    [[nodiscard]] auto water() noexcept -> gfx::water::Water&
     {
         return *m_water;
     }
-    [[nodiscard]] auto water() const noexcept -> const gfx::physics::gpu_xpbd::Water&
+    [[nodiscard]] auto water() const noexcept -> const gfx::water::Water&
     {
         return *m_water;
     }
+
+    /// @brief The water's cells grow with the distance to @p at from the next step on (PlaygroundWater).
+    void seen_from(gfx::Vector3 at);
 
     [[nodiscard]] auto layout() const noexcept -> PlaygroundLayout
     {
@@ -126,11 +139,11 @@ public:
 
     /// @brief Places the script and the panel look at: the deep end, the beach's waterline, the spillway's foot, the
     ///        reservoir, the river above the weir.
-    [[nodiscard]] static auto deep_end() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
-    [[nodiscard]] static auto waterline() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
-    [[nodiscard]] static auto spillway_foot() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
-    [[nodiscard]] static auto reservoir() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
-    [[nodiscard]] static auto river() noexcept -> gfx::physics::gpu_xpbd::WaterPoint;
+    [[nodiscard]] static auto deep_end() noexcept -> gfx::water::WaterPoint;
+    [[nodiscard]] static auto waterline() noexcept -> gfx::water::WaterPoint;
+    [[nodiscard]] static auto spillway_foot() noexcept -> gfx::water::WaterPoint;
+    [[nodiscard]] static auto reservoir() noexcept -> gfx::water::WaterPoint;
+    [[nodiscard]] static auto river() noexcept -> gfx::water::WaterPoint;
 
     /// @brief The row of blocks of known densities.
     [[nodiscard]] auto density_blocks() const noexcept -> std::span<const DensityBlock>
@@ -190,21 +203,22 @@ private:
     void move_paddles(const PlaygroundSettings& settings,
                       double seconds);
     void rain(double seconds);
-    [[nodiscard]] auto inflow(float discharge) const -> gfx::physics::gpu_xpbd::WaterBoundaryDescription;
-    [[nodiscard]] auto weir(float crest) const -> gfx::physics::gpu_xpbd::WaterBoundaryDescription;
-    [[nodiscard]] auto river_region(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
-    [[nodiscard]] auto pond_region(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
-    [[nodiscard]] auto reservoir_region(const gfx::physics::gpu_xpbd::WaterParameters& parameters) const -> gfx::physics::gpu_xpbd::WaterRegionDescription;
+    [[nodiscard]] auto inflow(float discharge) const -> gfx::water::WaterBoundaryDescription;
+    [[nodiscard]] auto weir(float crest) const -> gfx::water::WaterBoundaryDescription;
+    [[nodiscard]] auto river_region(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
+    [[nodiscard]] auto pond_region(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
+    [[nodiscard]] auto reservoir_region(const gfx::water::WaterParameters& parameters) const -> gfx::water::WaterRegionDescription;
 
     Scene* m_scene;
     PlaygroundLayout m_layout = PlaygroundLayout::PLAYGROUND;
+    PlaygroundWater m_finer{};
     std::vector<float> m_heights{};
-    std::unique_ptr<gfx::physics::gpu_xpbd::Water> m_water{};
-    gfx::physics::WaterBoundaryHandle m_inflow{};
-    gfx::physics::WaterBoundaryHandle m_weir{};
-    gfx::physics::WaterRegionHandle m_river{};
-    gfx::physics::WaterRegionHandle m_pond{};
-    gfx::physics::WaterRegionHandle m_reservoir{};
+    std::unique_ptr<gfx::water::Water> m_water{};
+    gfx::water::WaterBoundaryHandle m_inflow{};
+    gfx::water::WaterBoundaryHandle m_weir{};
+    gfx::water::WaterRegionHandle m_river{};
+    gfx::water::WaterRegionHandle m_pond{};
+    gfx::water::WaterRegionHandle m_reservoir{};
     PlaygroundSettings m_settings{};
     std::vector<DensityBlock> m_blocks{};
     std::vector<Paddle> m_paddles{};

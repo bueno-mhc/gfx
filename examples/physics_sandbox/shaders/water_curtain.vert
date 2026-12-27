@@ -1,7 +1,7 @@
 #version 460
 // Water falling over a weir or a drop of the bed: an instance per face of a cell.
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "water_push.glsl"
 
 layout(location = 0) out vec3 world_position;

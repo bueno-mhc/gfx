@@ -17,8 +17,8 @@
 /// treelets, four-wide nodes, pairs, rays) and GpuNarrowPhase (the shape table, instance boxes, contact manifolds as
 /// physics::collide() makes them, the contact cache).
 ///
-/// Its worlds may hold water too (docs/water-design.md): create_water() makes rivers and lakes — shallow water on a grid
-/// of cells — that move with the world's steps.
+/// Its worlds may hold water of gfx.water too (re-exported; docs/water-design.md): create_water() makes rivers and lakes that
+/// move inside the world's steps, its colliders standing in them and its bodies floating.
 export module gfx.physics.gpu_xpbd;
 
 import std;
@@ -31,7 +31,7 @@ export import :settings;
 export import :primitives;
 export import :bvh;
 export import :narrow_phase;
-export import :water;
+export import gfx.water;
 
 export namespace gfx::physics::gpu_xpbd
 {
@@ -80,29 +80,11 @@ export namespace gfx::physics::gpu_xpbd
 
 /// @brief A water in @p world: rivers and lakes as shallow water on a grid of cells (docs/water-design.md), moving inside
 ///        the world's steps until the returned object is destroyed. Call between steps.
-/// @throws PhysicsError if @p description is invalid (every problem named).
+/// @throws water::WaterError if @p description is invalid (every problem named).
 /// @throws BackendCapabilityError if @p world is not a GPU world, or its device lacks what the water needs beyond the
 ///         world's (GpuWorldServices::create_water()).
 [[nodiscard]] auto create_water(PhysicsWorld& world,
-                                const WaterDescription& description) -> std::unique_ptr<Water>;
-
-/// @brief What bake_bathymetry() samples.
-struct BathymetryBakeDescription
-{
-    WaterDomain area{};              ///< Where.
-    float spacing = 0.5F;            ///< Meters between neighboring heights.
-    LayerMask layers = ALL_LAYERS;   ///< The ground: colliders of these layers (a category in it).
-    float highest = 1000.0F;         ///< The ground lies between these heights.
-    float lowest = -1000.0F;
-    float missing = 0.0F;            ///< The height where there is none.
-};
-
-/// @brief The ground of @p world (its last completed step) as a water's bed (Water::set_bathymetry()): the highest collider of
-///        the layers at each point of a grid over the area, so that the bed and what bodies collide with agree. Call between
-///        steps; a ray is cast for each point, on the calling thread.
-/// @throws PhysicsError if the area, the spacing or the heights are not finite or the area is empty.
-[[nodiscard]] auto bake_bathymetry(const PhysicsWorld& world,
-                                   const BathymetryBakeDescription& description) -> Bathymetry;
+                                const water::WaterDescription& description) -> std::unique_ptr<water::Water>;
 
 /// @brief What the GPU worlds made on @p device with GpuOptimization::SHARED_PIPELINES share now: how many hold the
 ///        device's pipelines, how many pipelines were made, whether they came from a cache file.

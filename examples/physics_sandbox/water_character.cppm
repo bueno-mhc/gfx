@@ -54,7 +54,7 @@ public:
     ///        water around it as @p water reports it; once a step (calls between the same two steps change nothing).
     void update(const CharacterCommands& commands,
                 float camera_yaw,
-                const gfx::physics::gpu_xpbd::Water& water);
+                const gfx::water::Water& water);
 
     /// @brief Puts it back at @p at, still.
     void put(gfx::Vector3 at);
@@ -86,7 +86,7 @@ public:
     }
 
     /// @brief What the water did to it in the last step (empty: it is not in the water).
-    [[nodiscard]] auto in_water() const noexcept -> const std::optional<gfx::physics::gpu_xpbd::WaterBodyState>&
+    [[nodiscard]] auto in_water() const noexcept -> const std::optional<gfx::water::WaterBodyState>&
     {
         return m_in_water;
     }
@@ -111,7 +111,7 @@ private:
     float m_facing = 0.0F;
     float m_mass = 0.0F;
     CharacterMotion m_motion = CharacterMotion::STANDING;
-    std::optional<gfx::physics::gpu_xpbd::WaterBodyState> m_in_water{};
+    std::optional<gfx::water::WaterBodyState> m_in_water{};
     std::optional<float> m_ground_distance{};
     std::uint64_t m_updated_step = std::numeric_limits<std::uint64_t>::max();
 };
@@ -152,6 +152,9 @@ public:
     /// @brief Sets where it looks from (radians), for scripts.
     void set_angles(float yaw,
                     float pitch) noexcept;
+
+    /// @brief Sets how far behind the character it is (at once), for scripts.
+    void set_distance(float distance) noexcept;
 
 private:
     float m_yaw = 0.0F;

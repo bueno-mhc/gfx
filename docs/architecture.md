@@ -1,6 +1,6 @@
 # gfx — architecture overview (the code as built)
 
-This document describes the code as it is built, on 2026-12-20: the libraries, their modules, the
+This document describes the code as it is built, on 2026-12-27: the libraries, their modules, the
 objects and how they relate, the paths a frame, an event and a physics step take, the threads, the GPU physics
 backend and its water, the physics sandbox that puts every library in one window, the profiler and the physics benchmark, the animation
 system (on the CPU and on the GPU), the asset manager, and how everything is built and tested. The decisions behind the platform, UI, physics and camera libraries, the GPU backend,
@@ -15,7 +15,7 @@ on" unless a diagram says otherwise.
 
 ## 1. Libraries, modules and dependencies
 
-Twenty-five libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
+Twenty-seven libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
 Backends are modules of a **private** file set: only the factory of their library imports them, so no
 consumer can name a backend type or include a native header through gfx.
 
@@ -61,8 +61,12 @@ flowchart TB
         physics_modules["gfx.physics, gfx.camera<br/>worlds, shapes, collision, solvers,<br/>soft bodies, cameras"]
         physics_backends["gfx.physics.backends.box3d / reference / null<br/>(private)"]
     end
-    subgraph gpu_physics_lib["gfx::physics_gpu_xpbd (§8)"]
+    subgraph gpu_physics_lib["gfx::physics_gpu_xpbd, gfx::physics_gpu_common (§8)"]
         gpu_physics["gfx.physics.gpu_xpbd<br/>XPBD in compute shaders"]
+        gpu_common["gfx.physics.gpu_common<br/>GPU arrays, passes, pipelines,<br/>the shape table"]
+    end
+    subgraph water_lib["gfx::water (§8.7)"]
+        water["gfx.water<br/>shallow water in compute shaders,<br/>WaterSimulation"]
     end
     subgraph animation_libs["gfx::animation and its bridges (§11)"]
         animation["gfx.animation<br/>runtime, graphs, system, IK, adaptive"]
@@ -96,9 +100,13 @@ flowchart TB
     sandbox --> gpu_physics
     benchmark --> physics_modules
     benchmark --> gpu_physics
-    gpu_physics --> gfx_module
+    gpu_physics --> gpu_common
+    gpu_physics --> water
+    water --> gpu_common
+    gpu_common --> gfx_module
+    gpu_common --> physics_modules
     physics_modules --> profiler
-    gpu_physics --> profiler_gpu
+    gpu_common --> profiler_gpu
     profiler_gpu --> profiler
     profiler_gpu --> gfx_module
     profiler --> core
@@ -157,6 +165,8 @@ flowchart TB
 | physics components | `source/physics/` | `gfx.physics.shapes`, `.narrow_phase`, `.tasks`, `.spatial`, `.interface`, `.dynamics`, `.world` (each with partitions) | `gfx::physics` |
 | physics | `source/physics/` | `gfx.physics` (re-exports the interface and the world framework), `gfx.physics.factory` | `gfx::physics` |
 | GPU physics backend | `source/physics/backends/gpu_xpbd/` | `gfx.physics.gpu_xpbd` (partitions `:settings`, `:primitives`, `:bvh`, `:narrow_phase`); built with `GFX_PHYSICS_BACKEND_GPU_XPBD` | `gfx::physics::gpu_xpbd` |
+| physics GPU common | `source/physics/gpu_common/` | `gfx.physics.gpu_common`: what the GPU physics backend and the water share (GPU arrays, passes, pipelines, the shape table) | `gfx::physics::gpu_common` |
+| water | `source/water/` | `gfx.water` = `gfx.water.enums`, `.handles`, `.errors` and its partitions (`Water`, `WaterSolver`, `WaterSimulation`) | `gfx::water` |
 | profiler | `source/profiler/` | `gfx.profiler` (partitions), `gfx.profiler.enums`, `.handles`, `.errors`; the macros of `<gfx/profiler.hpp>` | `gfx::profiler` |
 | profiler bridge | `source/profiler_graphics/` | `gfx.profiler.graphics` (`GpuTimer`) | `gfx::profiler` |
 | animation | `source/animation/` | `gfx.animation` = `gfx.animation.enums`, `.handles`, `.errors`, `.runtime`, `.format`, `.graph`, `.system`, `.inverse_kinematics`, `.procedural` | `gfx::animation` |
@@ -1314,9 +1324,9 @@ flowchart TB
     subgraph gpu_target["gfx::physics_gpu_xpbd"]
         direction TB
         entry["gfx.physics.gpu_xpbd<br/>capabilities(), to_string(), unavailable_reason(),<br/>create_physics_world(description, device, settings)"]
-        exported["exported partitions<br/>:settings, :primitives (GpuPrimitives),<br/>:bvh (GpuBvh), :narrow_phase (GpuNarrowPhase),<br/>:water (Water, §8.7)"]
-        internal["internal partitions<br/>:probing, :resources (GpuArray, GpuPipelines,<br/>GpuPipelineLibrary, PhaseTimer, PassTimer),<br/>:solver (GpuConstraintSolver), :soft_bodies,<br/>:water_state, :water_views,<br/>:backend (GpuXpbdBackend, GpuBroadPhase)"]
-        shaders["64 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
+        exported["exported partitions<br/>:settings, :primitives (GpuPrimitives),<br/>:bvh (GpuBvh), :narrow_phase (GpuNarrowPhase)"]
+        internal["internal partitions<br/>:probing, :resources (GpuPipelines, PhaseTimer),<br/>:solver (GpuConstraintSolver), :soft_bodies,<br/>:backend (GpuXpbdBackend, GpuBroadPhase)"]
+        shaders["50 compute shaders<br/>(GLSL compiled to SPIR-V at build time, embedded)"]
     end
     entry --> internal
     internal --> exported
@@ -1325,7 +1335,10 @@ flowchart TB
     example["examples/physics"] --> factory
     sandbox["examples/physics_sandbox<br/>(its own device)"] --> entry
     internal --> physics_modules["gfx.physics.world, .interface,<br/>.shapes, .narrow_phase, .dynamics"]
-    internal --> graphics["gfx<br/>buffers, compute pipelines, dispatches,<br/>barriers, timeline semaphores, timestamps"]
+    internal --> common["gfx.physics.gpu_common<br/>GpuArray, HostBuffer, PassTimer,<br/>GpuPipelineLibrary, GpuShapeTable"]
+    internal --> water["gfx.water<br/>(§8.7)"]
+    water --> common
+    common --> graphics["gfx<br/>buffers, compute pipelines, dispatches,<br/>barriers, timeline semaphores, timestamps"]
     graphics --> vulkan["gfx.backends.vulkan"]
 ```
 
@@ -1510,13 +1523,17 @@ active edges, compounds), and its manifolds are compared with the CPU's on rando
 | `gfx_physics_gpu_xpbd_tests` | on each GPU, in both variants or both solver modes, with the validation layers: probing and refusals; scans, reductions and sorts against `std::stable_sort` and serial scans; trees equal to the CPU reference bit for bit, pairs equal to brute force; manifolds against the CPU's `collide()`; stacks, friction, restitution, sleep, joints of every kind, ropes, cloths, volumes, self-collision, events, triggers, queries against the abstraction's; the same bits twice; timings (measurement tests) |
 | `gfx_physics_conformance_tests` | 27 scenarios on every simulating backend — Box3D, the reference backend, the GPU backend on each GPU with its optional features and in its portable configuration — with each backend's refusals required to name their capability |
 | `PhysicsExample.GPU_XPBD`, `PhysicsSandbox.GPU_XPBD` | the physics example through the factory, the sandbox's script on the sandbox's own device (§9.4) |
-| `GpuXpbdWater*Test`, `WaterExample.{SDL3,GLFW}` | the water (§8.7): against analytic dam breaks, uniform flow and weir formulas; at rest to the bit; seams, obstacles, bodies, views; a minute of a river full of bodies; the water example's script |
+| `gfx_water_tests` | the water library on its own (§8.7), with no physics backend linked: `WaterSimulation` on each GPU, on compute and graphics queues; what is refused |
+| `GpuXpbdWater*Test`, `WaterExample.{SDL3,GLFW}` | the water in the backend's worlds (§8.7), and the same bits as on its own: against analytic dam breaks, uniform flow and weir formulas; at rest to the bit; seams, obstacles, bodies, views; a minute of a river full of bodies; the water example's script |
 
 ### 8.7 Water
 
-A GPU world may hold **waters**: rivers and lakes as depth-averaged shallow water on square tiles of cells, advanced by compute
-passes inside the world's substeps, in which the world's static bodies stand and its dynamic bodies float, drift or sink. The
-decisions, the equations and what each phase built and measured are in [water-design.md](water-design.md).
+`gfx::water` (module `gfx.water`) simulates **waters**: rivers and lakes as depth-averaged shallow water on square tiles of cells,
+advanced by compute passes. It is a library of its own: it depends on the graphics library's interfaces, whatever the backend, on
+the physics library's shapes and world interface, and on no physics backend. Two things step it, and give the same bits: a
+**`WaterSimulation`**, on a device's queue, with what stands in the water given by the application; and a **world of the GPU
+physics backend**, inside its substeps, in which its static bodies stand and its dynamic bodies float, drift or sink. The
+decisions, the equations and what each phase built and measured are in [water-design.md](water-design.md) (the split: its §F).
 
 ```mermaid
 classDiagram
@@ -1530,6 +1547,12 @@ classDiagram
     class GpuXpbdBackend {
         steps its waters with its bodies
     }
+    class WaterSimulation {
+        steps waters on their own
+        +create_water(description)
+        +add_obstacle() move_obstacle() remove_obstacle()
+        +step(seconds)
+    }
     class Water {
         the application's: RAII
         +set_bathymetry() fill() add_region() add_boundary()
@@ -1537,8 +1560,11 @@ classDiagram
         +set_rendering() render_data()
         +set_debug_view() debug_data() debug_lines()
     }
-    class GpuWater {
+    class WaterSolver {
         edits, tiles, bodies and passes of a step
+        +begin_step(surroundings)
+        +record_begin(bodies' arrays) record_substep() record_end()
+        +accept_step() complete_step()
     }
     class WaterQuadtree {
         tiles by level, 2 to 1 balance
@@ -1549,14 +1575,16 @@ classDiagram
         heatmap, lines, query batch
     }
     GpuWorldServices <|.. GpuXpbdBackend
-    GpuXpbdBackend o-- "0..n" GpuWater : shared
-    Water o-- GpuWater : shared
-    GpuWater *-- WaterQuadtree
-    GpuWater *-- WaterViews
+    GpuXpbdBackend o-- "0..n" WaterSolver : shared
+    WaterSimulation o-- "0..n" WaterSolver : shared
+    Water o-- WaterSolver : shared
+    WaterSolver *-- WaterQuadtree
+    WaterSolver *-- WaterViews
 ```
 
-The application's `Water` and the world share a `GpuWater`: edits recorded on the first become uploads and passes of the world's
-next step. Each tile is 32 × 32 cells with two ghosts around them, planes of a few storage buffers; its level doubles the cells' size.
+The application's `Water` and what steps it share a `WaterSolver`: edits recorded on the first become uploads and passes of the
+next step. Whoever steps it says what is around (`WaterSurroundings`: the convex pieces of what stands or floats in it, the ways of
+what moves) and where the bodies' arrays are on the GPU (`WaterBodyArrays`; none without bodies). Each tile is 32 × 32 cells with two ghosts around them, planes of a few storage buffers; its level doubles the cells' size.
 The **tree of tiles lives on the CPU**, changed once a step from the summaries of the last one (the step's readback carries
 them anyway): tiles where the water ends, around obstacles and ahead of moving bodies are fine, the middle of a lake is coarse,
 dry ground has none.
@@ -1609,7 +1637,7 @@ flowchart TB
   every level: coarse tiles keep only the long swells), so that a lake comes to rest away from what stirs it.
 - **Nothing shown changes the simulation**: the surface's vertices, the curtains of falling water, the 26 debug views and the
   samples are written after the step from its result, into two copies that take turns, only when asked for. A renderer reads
-  them through `gfx/physics/water.glsl`: the same buffers, no copy.
+  them through `gfx/water/water.glsl`: the same buffers, no copy.
 
 ```mermaid
 sequenceDiagram

@@ -1,0 +1,77 @@
+#version 460
+// The water at places asked for (docs/water-design.md A11), at the step's end: an invocation per request. push.list holds the
+// requests from word push.first on: how many (then three words of nothing), then four words each: x, z, two of nothing. The
+// answers, from word push.count's buffer's push.arguments on, eight words each: the surface's height, the depth, the velocity
+// (x and z), the ground's height (raised by what stands on it), the cells' level, flags (1: a tile of the water is there, 2:
+// the place is wet; bits 8 to 15: the region, 0: none), nothing. Requests past the capacity are not answered.
+#extension GL_GOOGLE_include_directive : require
+#define GPU_LOCAL_SIZE 64
+#include "water_views.glsl"
+
+const uint HEADER_WORDS = 4U;
+const uint REQUEST_WORDS = 4U;
+const uint RESULT_WORDS = 8U;
+const uint IN_A_TILE = 1U;
+const uint WET = 2U;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    const uint capacity = push.count;
+    if (index >= min(gpu_words[push.list].words[push.first], capacity))
+    {
+        return;
+    }
+    const uint request = push.first + HEADER_WORDS + index * REQUEST_WORDS;
+    const vec2 at = vec2(uintBitsToFloat(gpu_words[push.list].words[request]), uintBitsToFloat(gpu_words[push.list].words[request + 1U]));
+    const Cell cell = cell_at(at);
+    uint flags = 0U;
+    float surface = WATER.default_bed;
+    float depth = 0.0;
+    float ground = WATER.default_bed;
+    vec2 velocity = vec2(0.0);
+    if (cell.found)
+    {
+        const CellWater here = water_in(cell, push.state);
+        const uint mark = gpu_words[WATER.marks].words[mark_word(cell.slot, MARK, cell.value)];
+        flags = IN_A_TILE | (here.wet ? WET : 0U) | ((mark & 0xFFU) << 8U);
+        ground = here.ground;
+        surface = here.ground;
+        if (here.wet)
+        {
+            // Between the four cells whose centers are around the place (dry ones left out).
+            const vec2 corner = cell.center + 0.5 * cell.size * vec2(at.x < cell.center.x ? -1.0 : 1.0, at.y < cell.center.y ? -1.0 : 1.0);
+            const vec2 low = corner - 0.5 * cell.size;
+            const vec2 part = clamp((at - low) / cell.size, vec2(0.0), vec2(1.0));
+            float weight = 0.0;
+            float height = 0.0;
+            float thickness = 0.0;
+            vec2 discharge = vec2(0.0);
+            for (uint side = 0U; side < 4U; ++side)
+            {
+                const vec2 toward = vec2(side & 1U, side >> 1U);
+                const CellWater near = water_in(cell_at(low + toward * cell.size), push.state);
+                const float share = (toward.x != 0.0 ? part.x : 1.0 - part.x) * (toward.y != 0.0 ? part.y : 1.0 - part.y);
+                if (near.wet)
+                {
+                    weight += share;
+                    height += share * near.surface;
+                    thickness += share * near.depth;
+                    discharge += share * near.depth * near.velocity;
+                }
+            }
+            surface = weight > 0.0 ? height / weight : here.surface;
+            depth = weight > 0.0 ? thickness / weight : here.depth;
+            velocity = thickness > 0.0 ? discharge / thickness : here.velocity;
+        }
+    }
+    const uint result = push.arguments + index * RESULT_WORDS;
+    gpu_words[push.written].words[result] = floatBitsToUint(surface);
+    gpu_words[push.written].words[result + 1U] = floatBitsToUint(depth);
+    gpu_words[push.written].words[result + 2U] = floatBitsToUint(velocity.x);
+    gpu_words[push.written].words[result + 3U] = floatBitsToUint(velocity.y);
+    gpu_words[push.written].words[result + 4U] = floatBitsToUint(ground);
+    gpu_words[push.written].words[result + 5U] = cell.level;
+    gpu_words[push.written].words[result + 6U] = flags;
+    gpu_words[push.written].words[result + 7U] = 0U;
+}

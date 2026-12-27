@@ -9,6 +9,7 @@ namespace
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using namespace gfx::tests::water;
 namespace gpu = gfx::physics::gpu_xpbd;
 using gfx::Quaternion;
@@ -22,7 +23,7 @@ protected:
     struct River
     {
         std::unique_ptr<PhysicsWorld> world{};
-        std::unique_ptr<gpu::Water> water{};
+        std::unique_ptr<Water> water{};
         std::vector<std::unique_ptr<RigidBody>> bodies{};
         std::vector<std::unique_ptr<Collider>> colliders{};
         std::size_t moving = 0; ///< The first of the bodies that move.
@@ -117,7 +118,7 @@ TEST_P(GpuXpbdWaterMeasurementTest, AMinuteOfARiverFullOfBodiesKeepsItsFigures)
     for (int step = 0; step < STEPS; ++step)
     {
         scene.world->step(STEP);
-        const gpu::WaterStatistics now = scene.water->statistics();
+        const WaterStatistics now = scene.water->statistics();
         ASSERT_EQ(now.non_finite_cells, 0U) << "step " << step;
         ASSERT_EQ(now.active_tiles, 50U) << "step " << step;
         ASSERT_LT(now.maximum_speed, 12.0F) << "step " << step;
@@ -235,7 +236,7 @@ TEST_P(GpuXpbdWaterMeasurementTest, AWideLakeCostsWhatMovesInIt)
         for (const bool rests : {false, true})
         {
             const std::unique_ptr<PhysicsWorld> simulated = world();
-            const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -128.0F, .minimum_z = -128.0F, .size_x = 256.0F, .size_z = 256.0F},
+            const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -128.0F, .minimum_z = -128.0F, .size_x = 256.0F, .size_z = 256.0F},
                                                                                      .coarsest_level = coarsest,
                                                                                      .maximum_tiles = 1024,
                                                                                      .bed = -3.0F,
@@ -253,7 +254,7 @@ TEST_P(GpuXpbdWaterMeasurementTest, AWideLakeCostsWhatMovesInIt)
                 simulated->step(STEP);
                 milliseconds_spent.push_back(milliseconds(*simulated, StepPhase::WATER));
             }
-            const gpu::WaterStatistics now = water->statistics();
+            const WaterStatistics now = water->statistics();
             costs[rests ? 1 : 0] = middle_and_high(milliseconds_spent).first;
             text += std::format("\n    {:<13} {:<18} {:6.2f} ms a step ({} tiles, {} of them still)", coarsest == 0 ? "all fine," : "by levels,", rests ? "still ones rest:" : "all simulated:",
                                 costs[rests ? 1 : 0], now.active_tiles, now.still_tiles);

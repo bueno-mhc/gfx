@@ -1,0 +1,82 @@
+#version 460
+// The ripples' second pass: a step of waves of deep water on the window's texels, w^2 = g k (long ones run faster than short
+// ones: rings spread into trains, a body drags a V), which the simulation's shallow water does not have. The operator |k| is a
+// kernel of 9 x 9 texels (fitted over the whole band the texels hold: never negative, which keeps the step stable), after
+// Tessendorf's interactive waves. What presses on the surface (the bodies) adds to its height: the surface rests pushed down
+// under it, and waves leave when it moves.
+#extension GL_GOOGLE_include_directive : require
+#include "near_frame.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D results[];
+
+const int REACH = 4;
+const int WIDTH = 16 + 2 * REACH;
+const float GRAVITY = 9.81;
+const float HIGHEST = 0.30; // m
+const float FASTEST = 3.0;  // m/s
+
+// The kernel's weights at (0,0), (1,0), (1,1), (2,0), (2,1), (2,2), (3,0) ... (4,4): the others by symmetry.
+const float KERNEL[15] = float[15](2.197069, -0.330383, -0.089700, -0.017063, -0.014074, -0.009256, -0.003629, 0.026977, -0.006989, 0.036275, -0.016460, -0.011187,
+                                   -0.036407, 0.032390, -0.100471);
+
+shared float raised[WIDTH * WIDTH]; // height and pressure
+shared float speeds[WIDTH * WIDTH];
+
+float raised_at(ivec2 at)
+{
+    return raised[at.y * WIDTH + at.x];
+}
+
+void main()
+{
+    // push: a the result, b the sources pass's.
+    const int side = int(FRAME.window.w);
+    const ivec2 low = ivec2(gl_WorkGroupID.xy) * 16 - REACH;
+
+    // The group's texels and those around it (each invocation gathers its share).
+    for (uint index = gl_LocalInvocationIndex; index < uint(WIDTH * WIDTH); index += 256u)
+    {
+        const ivec2 at = low + ivec2(index % uint(WIDTH), index / uint(WIDTH));
+        const bool inside = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(side)));
+        const vec4 state = inside ? texelFetch(near_textures[push.b], at, 0) : vec4(0.0);
+        raised[index] = state.x + state.w;
+        speeds[index] = state.y;
+    }
+    barrier();
+
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 middle = ivec2(gl_LocalInvocationID.xy) + REACH;
+    vec4 state = texelFetch(near_textures[push.b], texel, 0);
+    float force = KERNEL[0] * raised_at(middle);
+    int entry = 1;
+    for (int i = 1; i <= REACH; ++i)
+    {
+        for (int j = 0; j <= i; ++j, ++entry)
+        {
+            float sum = raised_at(middle + ivec2(i, j)) + raised_at(middle + ivec2(-j, i)) + raised_at(middle + ivec2(-i, -j)) + raised_at(middle + ivec2(j, -i));
+            if (j != 0 && j != i)
+            {
+                sum += raised_at(middle + ivec2(j, i)) + raised_at(middle + ivec2(-i, j)) + raised_at(middle + ivec2(-j, -i)) + raised_at(middle + ivec2(i, -j));
+            }
+            force += KERNEL[entry] * sum;
+        }
+    }
+
+    // Slower over a shallow bed, none over dry ground; faded by what the water's inside takes (the shortest first) and before
+    // the window's edge.
+    const float texel_size = FRAME.window.z / FRAME.window.w;
+    const float seconds = FRAME.ripples.x;
+    const vec2 at = FRAME.window.xy + (vec2(texel) + 0.5) * texel_size;
+    const vec4 base = sample_level(FRAME.base_images.z, LINEAR_CLAMPED, base_uv(at), 0.0);
+    const float wet = smoothstep(0.35, 0.65, sample_level(FRAME.base_images.w, LINEAR_CLAMPED, base_uv(at), 0.0).z);
+    const float deep = smoothstep(0.01, 0.14, base.x - base.y) * wet;
+    const float around = 0.25 * (speeds[(middle.y) * WIDTH + middle.x + 1] + speeds[(middle.y) * WIDTH + middle.x - 1] + speeds[(middle.y + 1) * WIDTH + middle.x] + speeds[(middle.y - 1) * WIDTH + middle.x]);
+    float speed = mix(state.y, around, clamp(seconds * 2.4, 0.0, 0.5));
+    speed -= seconds * GRAVITY / texel_size * deep * force;
+    const float fading = 0.35 + 5.0 * (1.0 - deep) + 7.0 * (1.0 - inside_window(at, 2.0));
+    speed = clamp(speed * exp(-seconds * fading), -FASTEST, FASTEST) * wet;
+    const float height = clamp((state.x + seconds * speed) * exp(-seconds * 0.25), -HIGHEST, HIGHEST) * wet;
+    imageStore(results[push.a], texel, vec4(height, speed, state.z, state.w));
+}
