@@ -275,6 +275,44 @@ TEST(RendererShaderTest, TheIncludeDefinesTheLibrarysConstants)
     expect_float("RENDERER_TANGENT_PLANE_TOLERANCE", RENDERER_TANGENT_PLANE_TOLERANCE);
     expect_float("RENDERER_BVH_ROBUST_SCALE", RENDERER_BVH_ROBUST_SCALE);
     expect_float("RENDERER_NEAR_W", RENDERER_NEAR_W);
+    expect_float("PQ_MAXIMUM_LUMINANCE", PQ_MAXIMUM_LUMINANCE);
+    expect_float("SCRGB_REFERENCE_WHITE", SCRGB_REFERENCE_WHITE);
+    expect_float("RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN", RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN);
+    expect_float("RENDERER_DEPTH_OF_FIELD_FAR", RENDERER_DEPTH_OF_FIELD_FAR);
+    expect_float("RENDERER_MOTION_BLUR_DEPTH_EXTENT", RENDERER_MOTION_BLUR_DEPTH_EXTENT);
+    expect("RENDERER_EXPOSURE_BINS", RENDERER_EXPOSURE_BINS);
+    expect("RENDERER_EXPOSURE_WORDS", RENDERER_EXPOSURE_WORDS);
+    expect("RENDERER_DEPTH_OF_FIELD_TILE", RENDERER_DEPTH_OF_FIELD_TILE);
+    expect("RENDERER_DEPTH_OF_FIELD_SAMPLES", RENDERER_DEPTH_OF_FIELD_SAMPLES);
+    expect("RENDERER_MOTION_BLUR_TILE", RENDERER_MOTION_BLUR_TILE);
+    expect("RENDERER_MOTION_BLUR_SAMPLES", RENDERER_MOTION_BLUR_SAMPLES);
+
+    // The depth-of-field disk (render-design.md R11c): the CPU's floats, each written so that it reads back to the same float.
+    {
+        std::ifstream file{GFX_RENDERER_RECORDS_GLSL};
+        const std::string text{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+        const std::size_t start = text.find("RENDERER_DEPTH_OF_FIELD_DISK[RENDERER_DEPTH_OF_FIELD_SAMPLES] = vec2[](");
+        ASSERT_NE(start, std::string::npos);
+        const std::size_t end = text.find(");", start);
+        ASSERT_NE(end, std::string::npos);
+        std::vector<float> values{};
+        for (std::size_t place = text.find("vec2(", start + 70); place < end; place = text.find("vec2(", place + 5))
+        {
+            const std::size_t comma = text.find(',', place);
+            const std::size_t close = text.find(')', place);
+            values.push_back(static_cast<float>(std::stod(text.substr(place + 5, comma - place - 5))));
+            values.push_back(static_cast<float>(std::stod(text.substr(comma + 1, close - comma - 1))));
+        }
+        const auto disk = depth_of_field_disk();
+        ASSERT_EQ(values.size(), disk.size() * 2);
+        for (std::size_t index = 0; index < disk.size(); ++index)
+        {
+            EXPECT_EQ(values[index * 2], disk[index][0]) << index;
+            EXPECT_EQ(values[index * 2 + 1], disk[index][1]) << index;
+            const float radius = std::hypot(disk[index][0], disk[index][1]);
+            EXPECT_NEAR(radius, std::sqrt((static_cast<double>(index) + 0.5) / RENDERER_DEPTH_OF_FIELD_SAMPLES), 1.0e-6) << index;
+        }
+    }
 
     // Every field of every record: its word as described (the descriptions mirror the C++ structures: static_asserted).
     for (const GpuRecordLayout& record : records::ALL)

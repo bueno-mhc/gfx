@@ -185,4 +185,30 @@ TEST(PostReferenceTest, VignettingFollowsTheCosineFourthLaw)
     EXPECT_NE(grain_noise(3, 4, 1), grain_noise(3, 4, 2));
 }
 
+TEST(PostReferenceTest, CirclesOfConfusionFollowTheThinLens)
+{
+    // A 50 mm lens on a 24 mm sensor sees 2 atan(12 / 50) vertically.
+    const float angle = 2.0F * std::atan(0.012F / 0.05F);
+    EXPECT_NEAR(focal_length(angle, 0.024F), 0.05, 1.0e-7);
+    // At f/2 focused at 5 m, a point infinitely far is a blur of diameter f² / (N (F − f)) on the sensor: 0.2525 mm; 1080 pixels on
+    // 24 mm make it 11.36 pixels (a radius, as the shader takes it: the scale names the circle's size in the gather's units).
+    const float scale = circle_of_confusion_scale(0.05F, 2.0F, 5.0F, 1080.0F / 0.024F);
+    EXPECT_NEAR(scale, 0.05 * 0.05 / (2.0 * 4.95) * 45000.0, 1.0e-3);
+    // Signed: 0 at the focus, negative in front, toward the scale far away (the background is the scale itself), clamped.
+    EXPECT_EQ(circle_of_confusion(5.0F, scale, 5.0F, 32.0F), 0.0F);
+    EXPECT_NEAR(circle_of_confusion(2.5F, scale, 5.0F, 32.0F), -scale, 1.0e-5);
+    EXPECT_NEAR(circle_of_confusion(10.0F, scale, 5.0F, 32.0F), scale * 0.5F, 1.0e-5);
+    EXPECT_GT(circle_of_confusion(1000.0F, scale, 5.0F, 32.0F), scale * 0.99F);
+    EXPECT_EQ(circle_of_confusion(RENDERER_DEPTH_OF_FIELD_FAR, scale, 5.0F, 32.0F), scale);
+    EXPECT_EQ(circle_of_confusion(0.5F, scale, 5.0F, 16.0F), -16.0F);
+    EXPECT_EQ(circle_of_confusion(RENDERER_DEPTH_OF_FIELD_FAR, 40.0F, 5.0F, 16.0F), 16.0F);
+    // The gather's disk: the first sample nearest the center, the radii growing, every sample inside the unit disk.
+    const auto disk = depth_of_field_disk();
+    for (std::size_t index = 1; index < disk.size(); ++index)
+    {
+        EXPECT_GT(std::hypot(disk[index][0], disk[index][1]), std::hypot(disk[index - 1][0], disk[index - 1][1]));
+        EXPECT_LT(std::hypot(disk[index][0], disk[index][1]), 1.0F);
+    }
+}
+
 } // namespace

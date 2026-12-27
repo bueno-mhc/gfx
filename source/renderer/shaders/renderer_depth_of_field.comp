@@ -1,0 +1,157 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Depth of field (render-design.md R11c; A31): a thin lens focused at a distance blurs every point by its circle of confusion (CoC),
+// c(d) = f² / (N (F − f)) × (d − F) / d on the sensor, in the shown picture's pixels by the sensor's height (negative in front of the
+// focus, positive behind). Mode 0 writes each shown pixel's signed CoC and its linear distance; mode 1 the largest |CoC| of each
+// RENDERER_DEPTH_OF_FIELD_TILE² tile (a workgroup a tile: each invocation a block of it, then the workgroup's largest); mode 2 gathers. A pixel's kernel radius R is the largest |CoC| of the 3 × 3 tiles around it (a
+// blurred foreground reaches the pixels beside it); below half a pixel it is copied. Otherwise RENDERER_DEPTH_OF_FIELD_SAMPLES samples on
+// a Vogel disk of radius R (RENDERER_DEPTH_OF_FIELD_DISK × R rounded to pixels) and the pixel itself are each a disk of their CoC scattered onto the pixel (gathered):
+// a sample covers the pixel by clamp(c − r + 0.5, 0, 1) (r its distance). Samples not in front of the pixel (farther than its distance
+// less RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN of it) form the background layer with their CoC limited to the pixel's (a blurred
+// background never covers a sharper surface in front of it), each weighted by its coverage ÷ its disk's area (the energy a disk spreads
+// over each pixel it covers); samples in front form the foreground layer, the same weights, whose opacity is the expected coverage
+// Σ coverage × (R² / N) / c² (each sample stands for a share πR² / N of the kernel). The result is the background layer's average under
+// the foreground's at that opacity (clamped to 1).
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+layout(set = 0, binding = 1, rg32f) uniform writeonly image2D gfx_storage_images_rg32f[];
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D gfx_storage_images_r32f[];
+
+shared float block_largest[64];
+
+layout(push_constant) uniform Push
+{
+    uint color;           // sampled: the shown color (its valid corner width × height)
+    uint depth;           // sampled: reversed depth (its valid corner render_width × render_height)
+    uint circles;         // mode 0 storage rg32f / modes 1-2 sampled: signed CoC (shown pixels), linear distance (m)
+    uint tiles;           // mode 1 storage r32f / mode 2 sampled: each tile's largest |CoC|
+    uint output_image;    // mode 2 storage rgba16f
+    uint width;           // the shown picture
+    uint height;
+    uint render_width;    // the depth's valid corner
+    uint render_height;
+    float depth_a;        // linear distance = (depth × depth_a + depth_b) / (depth × depth_c + depth_e) (the projection's z and w rows)
+    float depth_b;
+    float depth_c;
+    float depth_e;
+    float circle_scale;   // f² / (N (F − f)) × pixels per meter of the sensor
+    float focus;          // F, meters
+    float maximum_radius; // |CoC| clamped to it, shown pixels
+    uint mode;
+} push;
+
+float load_circle(ivec2 pixel)
+{
+    return texelFetch(gfx_sampled_images[nonuniformEXT(push.circles)], pixel, 0).r;
+}
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (push.mode == 0u)
+    {
+        if (pixel.x >= int(push.width) || pixel.y >= int(push.height))
+        {
+            return;
+        }
+        // The render pixel under the shown pixel (the same pixel without upscaling).
+        const uvec2 render = min(uvec2((vec2(pixel) + 0.5) * vec2(push.render_width, push.render_height) / vec2(push.width, push.height)),
+                                 uvec2(push.render_width, push.render_height) - 1u);
+        const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], ivec2(render), 0).r;
+        const float denominator = depth * push.depth_c + push.depth_e;
+        const bool infinite = !(denominator > 0.0);
+        const float distance = infinite ? RENDERER_DEPTH_OF_FIELD_FAR : min((depth * push.depth_a + push.depth_b) / denominator, RENDERER_DEPTH_OF_FIELD_FAR);
+        const float circle = clamp(push.circle_scale * (infinite ? 1.0 : (distance - push.focus) / distance), -push.maximum_radius, push.maximum_radius);
+        imageStore(gfx_storage_images_rg32f[nonuniformEXT(push.circles)], pixel, vec4(circle, distance, 0.0, 0.0));
+        return;
+    }
+    if (push.mode == 1u)
+    {
+        // A workgroup a tile (dispatched one per tile): each of its 8 × 8 invocations takes a block of the tile, then the largest.
+        const uint block = RENDERER_DEPTH_OF_FIELD_TILE / 8u;
+        const uvec2 first = gl_WorkGroupID.xy * RENDERER_DEPTH_OF_FIELD_TILE + gl_LocalInvocationID.xy * block;
+        float largest = 0.0;
+        for (uint y = first.y; y < min(first.y + block, push.height); ++y)
+        {
+            for (uint x = first.x; x < min(first.x + block, push.width); ++x)
+            {
+                largest = max(largest, abs(load_circle(ivec2(x, y))));
+            }
+        }
+        block_largest[gl_LocalInvocationIndex] = largest;
+        barrier();
+        if (gl_LocalInvocationIndex == 0u)
+        {
+            for (uint index = 1u; index < 64u; ++index)
+            {
+                largest = max(largest, block_largest[index]);
+            }
+            imageStore(gfx_storage_images_r32f[nonuniformEXT(push.tiles)], ivec2(gl_WorkGroupID.xy), vec4(largest, 0.0, 0.0, 0.0));
+        }
+        return;
+    }
+    if (pixel.x >= int(push.width) || pixel.y >= int(push.height))
+    {
+        return;
+    }
+    const ivec2 tile = pixel / int(RENDERER_DEPTH_OF_FIELD_TILE);
+    const ivec2 last_tile = (ivec2(push.width, push.height) - 1) / int(RENDERER_DEPTH_OF_FIELD_TILE);
+    float radius = 0.0;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const ivec2 neighbor = clamp(tile + ivec2(dx, dy), ivec2(0), last_tile);
+            radius = max(radius, texelFetch(gfx_sampled_images[nonuniformEXT(push.tiles)], neighbor, 0).r);
+        }
+    }
+    const vec3 own = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], pixel, 0).rgb;
+    if (radius < 0.5)
+    {
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], pixel, vec4(own, 1.0));
+        return;
+    }
+    const vec2 own_circle = texelFetch(gfx_sampled_images[nonuniformEXT(push.circles)], pixel, 0).rg;
+    const float own_size = abs(own_circle.x);
+    const float near = own_circle.y * (1.0 - RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN);
+    // The pixel itself: covered whole, in the background layer.
+    float background_weight = 1.0 / max(own_size * own_size, 0.25);
+    vec3 background = own * background_weight;
+    float foreground_weight = 0.0;
+    vec3 foreground = vec3(0.0);
+    float coverage_sum = 0.0;
+    const ivec2 last = ivec2(push.width, push.height) - 1;
+    const float share = radius * radius / float(RENDERER_DEPTH_OF_FIELD_SAMPLES);
+    for (uint index = 0u; index < RENDERER_DEPTH_OF_FIELD_SAMPLES; ++index)
+    {
+        // The disk's offsets are a table of the CPU's floats (records.glsl): the same pixels on the CPU and every GPU.
+        precise const vec2 scaled = RENDERER_DEPTH_OF_FIELD_DISK[index] * radius;
+        const ivec2 offset = ivec2(floor(scaled + 0.5));
+        const ivec2 place = clamp(pixel + offset, ivec2(0), last);
+        const float distance_to = length(vec2(place - pixel));
+        const vec2 circle = texelFetch(gfx_sampled_images[nonuniformEXT(push.circles)], place, 0).rg;
+        const vec3 value = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], place, 0).rgb;
+        const bool in_front = circle.y < near;
+        const float size = in_front ? abs(circle.x) : min(abs(circle.x), own_size);
+        const float coverage = clamp(size - distance_to + 0.5, 0.0, 1.0);
+        const float weight = coverage / max(size * size, 0.25);
+        if (in_front)
+        {
+            foreground += value * weight;
+            foreground_weight += weight;
+            coverage_sum += weight * share;
+        }
+        else
+        {
+            background += value * weight;
+            background_weight += weight;
+        }
+    }
+    const vec3 behind = background / background_weight;
+    const float opacity = min(coverage_sum, 1.0);
+    const vec3 result = foreground_weight > 0.0 ? mix(behind, foreground / foreground_weight, opacity) : behind;
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], pixel, vec4(result, 1.0));
+}

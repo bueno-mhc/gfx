@@ -17,6 +17,29 @@ export import gfx.renderer.enums;
 export namespace gfx::renderer
 {
 
+/// @brief The depth-of-field gather's sample offsets on the unit disk (render-design.md R11c): a Vogel disk, sample k at the radius
+///        √((k + ½) / N) and the angle k × the golden angle, computed in double and rounded to float. The shaders read these same
+///        floats (records.glsl's RENDERER_DEPTH_OF_FIELD_DISK, written from this function), so the CPU and every GPU sample the same
+///        pixels.
+[[nodiscard]] inline auto
+depth_of_field_disk() -> std::array<std::array<float, 2>, RENDERER_DEPTH_OF_FIELD_SAMPLES>
+{
+    constexpr double GOLDEN_ANGLE = 2.39996322972865332;
+    std::array<std::array<float, 2>, RENDERER_DEPTH_OF_FIELD_SAMPLES> disk{};
+    for (std::uint32_t index = 0; index < RENDERER_DEPTH_OF_FIELD_SAMPLES; ++index)
+    {
+        const double radius = std::sqrt((static_cast<double>(index) + 0.5) / RENDERER_DEPTH_OF_FIELD_SAMPLES);
+        const double angle = static_cast<double>(index) * GOLDEN_ANGLE;
+        disk[index] = {static_cast<float>(radius * std::cos(angle)), static_cast<float>(radius * std::sin(angle))};
+    }
+    return disk;
+}
+
+} // namespace gfx::renderer
+
+export namespace gfx::renderer
+{
+
 /// @brief A point of the world in double precision: instances and cameras are placed with it, and the renderer uploads them
 ///        relative to the frame's origin (RENDERER_ORIGIN_GRID) in single precision.
 struct WorldPoint

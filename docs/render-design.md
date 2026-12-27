@@ -1,6 +1,6 @@
 # Render graph and PBR renderer — design and log
 
-Status: **R0–R10d, R11a (temporal anti-aliasing, upscaling, dynamic resolution) and R11b (automatic exposure, bloom, grading, tonemappers, lens effects, HDR outputs) built** (2026-12-23 to 2026-12-26); R11c (depth of field, motion blur) and R12–R14 follow,
+Status: **R0–R10d, R11a (temporal anti-aliasing, upscaling, dynamic resolution), R11b (automatic exposure, bloom, grading, tonemappers, lens effects, HDR outputs) and R11c (depth of field, motion blur) built** (2026-12-23 to 2026-12-26); R12–R14 follow (R13, and R14 after it, wait for the water library's separation from the GPU physics backend, which another session does: its request of 2026-12-26),
 each committed on branch `claude/render` and fast-forwarded into `main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
 log: one "as built" section per phase.
 
@@ -2246,5 +2246,87 @@ texels as 24 storage-buffer floats and the color three times (chromatic aberrati
 back: the graph culled the output and bloom passes (nothing read them) and only the exposure passes were timed (they write a history).
 
 **Test counts.** 2714 (+ 31); Debug 2713/2714, Release 2713/2714 (in each, GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/
-Device0 timed out under the full run's load, as in R5–R8; alone it passes in 57.6 s Debug, 60.1 s Release).
+Device0 timed out under the full run's load, as in R5–R8; alone it passes in 57.6 s Debug, 60.1 s Release). Commit 2f27581.
 
+#### R11c as built (2026-12-26)
+
+**The chain** (each SHADED view; A31's gather depth of field and tile-based motion blur): the shown color (the temporal output, else the
+color's render-extent corner) → depth of field (`renderer_depth_of_field.comp`: mode 0 circles of confusion, mode 1 tiles, mode 2 the
+gather) → motion blur (`renderer_motion_blur.comp`: mode 0 tiles, mode 1 the gather) → R11b's exposure, bloom and output. Both work on
+the shown picture (after temporal anti-aliasing and upscaling) in view-sized images, valid in the shown corner; they read the render
+extent's depth and motion vectors through the render pixel under each shown pixel (`min(⌊(p + ½) × render / shown⌋, render − 1)`). Off
+(f-number 0, shutter 0, the defaults) they add no pass: **every earlier reference picture is unchanged**.
+
+**Depth of field** (`DepthOfFieldDescription`: f-number, focus distance, sensor height, maximum radius). A thin lens: the focal length
+f = sensor height / 2 / tan(fov / 2) (`focal_length()`), the circle of confusion of a point at distance d is
+f² / (N (F − f)) × (d − F) / d × shown height / sensor height pixels (`circle_of_confusion_scale()`, `circle_of_confusion()`), signed
+(negative in front of the focus), clamped to the maximum radius; the background (no depth) takes the scale itself (a point infinitely
+far). Linear distances come from the projection's z and w rows, (depth × a + b) / (depth × c + e), signs chosen so the denominator is
+positive; the circles image (RG32F) holds each shown pixel's circle and distance (`ViewOutputs::circles_of_confusion`). Tiles of
+`RENDERER_DEPTH_OF_FIELD_TILE` (32) pixels keep their largest |circle| (a workgroup of 8 × 8 a tile, each invocation a 4 × 4 block);
+each pixel takes the largest of its 3 × 3 tiles as its gather radius (the radius is at most a tile: static_assert). Under half a pixel
+the pixel is copied. The gather takes `RENDERER_DEPTH_OF_FIELD_SAMPLES` (48) offsets of a Vogel disk (golden angle, radii √((i + ½) / n))
+× the radius, rounded to pixels; the disk is computed once in C++ (`depth_of_field_disk()`, in doubles) and written into the generated
+`records.glsl` as `RENDERER_DEPTH_OF_FIELD_DISK`, so the CPU reference and both GPUs use the same floats. Two layers: a sample nearer
+than the pixel by more than `RENDERER_DEPTH_OF_FIELD_DEPTH_MARGIN` (2 %) is foreground (its own circle, an opacity of Σ weight × R² / n,
+capped at 1), any other is background with its circle limited to the pixel's own — so a sharp surface takes nothing from the blurred
+background behind it, and a blurred foreground spills over what is behind it up to its circle. A sample's coverage is
+clamp(size − distance + ½, 0, 1), its weight coverage / max(size², ¼); the result is the background's average mixed toward the
+foreground's by the opacity. Orthographic cameras are refused (no lens).
+
+**Motion blur** (`MotionBlurDescription`: shutter in [0, 1] of a frame, maximum radius). McGuire et al. 2012's reconstruction filter: a
+pixel's half streak V = motion × shutter / 2 × shown width / render width (the motion vectors are render pixels a frame), clamped to the
+maximum radius. Tiles of `RENDERER_MOTION_BLUR_TILE` (32) keep their longest V (on a tie the first pixel in row order; a workgroup a
+tile); each pixel takes the longest of its 3 × 3 tiles as the dominant direction. Under half a pixel (|V|² < ¼) the pixel is copied, so
+a still picture is unchanged to the bit. Else `RENDERER_MOTION_BLUR_SAMPLES` (15) samples at t = −1 + 2 (i + 1) / 16 along the dominant
+V, the middle one skipped (the pixel itself, weight 1 / |V|); each sample weighs a soft depth comparison over
+`RENDERER_MOTION_BLUR_DEPTH_EXTENT` (2 %) of the pixel's distance: in front × cone of the sample's streak + behind × cone of the
+pixel's + 2 × the cylinders' product (McGuire's three cases).
+
+**Decisions.** (1) Both after temporal anti-aliasing, at the shown resolution (rather than Unreal's depth of field before TAA): they read
+a stable, anti-aliased picture, the temporal history never holds blur it would reject, and their cost follows the display, not the
+render scale. (2) Depth of field before motion blur (Unreal's order): the lens blurs what the shutter saw. (3) Gather, not scatter
+(Jimenez 2014's family; sprite scatter costs too much on the Intel GPU), with the two-layer weighting in place of a separate
+foreground pass. (4) The disk shared as a generated table rather than computed in each shader (sin/cos differ between GPUs: the CPU
+reference would only be close). (5) Tile passes one workgroup a tile with a shared-memory reduction: the first version (one invocation a
+tile reading its 1024 pixels) took 0.26 ms on the RTX for motion blur's tiles, now 0.07 ms. (6) Refused: orthographic cameras with depth
+of field, a focus within the focal length, radii outside [1, 32], shutters outside [0, 1].
+
+**Deviations.** No bokeh shapes (a round disk only), no cat's-eye vignetting of the disk, no separate near-field half-resolution pass;
+no per-object motion blur controls, no camera-only motion blur. The depth of field's gather is 15.5 ms at 1080p and a 32-pixel radius on
+the Intel UHD (1.03 ms on the RTX): a half-resolution gather (Jimenez 2014) would cut it about four times; left to R14's performance
+gates, recorded as a follow-up.
+
+**Tests.** CPU: `PostReferenceTest.CirclesOfConfusionFollowTheThinLens` (focal length, the scale against f² / (N (F − f)), signs,
+clamps, the background, the disk's radii); `RendererShaderTest.TheIncludeDefinesTheLibrarysConstants` reads `RENDERER_DEPTH_OF_FIELD_DISK`
+back from `records.glsl` (every float equal to the CPU's, radii √((i + ½) / n)) and the new constants. GPU (`BlurGpuTest`, both GPUs,
+validation on): `CirclesOfConfusionFollowTheThinLens` (every pixel's circle and distance against the thin lens on the read-back depth:
+within 8e-8 px Intel, 0 RTX; 689 in-focus pixels under 0.0034 px); `DepthOfFieldGathersAsTheCpuReference` (the CPU's gather of the
+read-back color and circles, within the half-float output's rounding: 9.4e-4 relative, 27 427 channels changed); `DepthOfFieldTilesKeepTheirLargestCircleWhereverItIs` (a near square only in the lower half of one tile: the gather spreads it over 523 wall pixels, as the CPU's; 0 channels apart); `InFocusSurfacesStay
+SharpAndBlurredForegroundsSpillOver` (the in-focus red squares take no blue from the wall behind, the near bar's light spills beside it
+up to its clamped 10-pixel circle and not beyond); `StillPicturesAreUnchangedToTheBit` (motion blur's color = the color, the output = the
+output without it); `MotionBlurGathersAsTheCpuReference` (the CPU's gather of the read-back color, motion vectors and depth, the bar's
+4.1-pixel half streak clamped to 3: within 7.1e-4 relative); `MovingObjectsSmearOverTheShutterAndStillForegroundsStaySharp` (the bar
+smeared by its half streak on each side, not more; a still red square in front of the wall moving 10 pixels a frame unchanged, no blue in it);
+`UpscaledViewsBlurWithTheRenderPixelsUnderTheShownOnes` (render scale 0.5 with temporal upscaling: circles from the render pixel under
+each shown pixel on the shown height, the depth of field's gather of the temporal output, motion vectors × 2 before motion blur
+gathers the depth of field's color — every channel within rounding of the CPU's); refusals; `DepthOfFieldAndMotionBlurPictureAgainst
+ItsReference` (lens_blur.png: the test scene focused on the sphere, the cube moving, temporally anti-aliased; Intel against the RTX
+reference ΔE p99 0.52, SSIM 0.9999); `TheBlurPassesAreMeasured`. `RendererAllocationTest.PostProcessedFramesAllocateNothing` now also
+runs depth of field and motion blur (0 allocations).
+
+**Mutations** (scratchpad r11c_mutate.py): 24, run on the RTX 5060 against the tests meant to see each; **23 caught, 1 equivalent**. Depth of field: circle sign reversed, background circle 0, tiles not dilated, a tile reducing half its blocks (missed by the gather test, whose scene has the same largest circle in both halves of every tile: `DepthOfFieldTilesKeepTheirLargestCircleWhereverItIs` added — a near square in the lower half of one tile only, 523 wall pixels taking its red), disk offsets truncated, background samples not limited to the pixel's circle, foreground opacity without its share, no depth margin for the foreground, circles read at the shown pixel's depth. Motion blur: velocities not clamped, tiles not dilated, a tile keeping its first block, the middle sample taken, sample times shifted, samples behind spread by their own motion (missed by the smear test, whose wall moved half a pixel of streak: its wall now moves 10 pixels a frame, a 2.5-pixel streak), the pixel's own weight 1. The view code: velocities not scaled to shown pixels, circles on the render height, motion blur reading the color before depth of field, the distance rows' sign check reversed, a shutter above 1 accepted, a focus within the focal length accepted; the CPU's focal length of the whole sensor. Equivalent: *still pictures gathered* (the copy path skipped) — a dominant velocity under half a pixel rounds every sample's offset to 0, so the gather reads the pixel itself and returns it to the bit: the copy path is a shortcut, not a different result.
+
+**Measurements** (TheBlurPassesAreMeasured, Release, no validation, 1920 × 1080, the test scene with temporal anti-aliasing, f/1.4
+focused at 7.2 m on a 0.35 m sensor with a 32-pixel maximum radius, a half-open shutter, the cube moving; 20 frames after 12):
+
+| Pass | Intel UHD | RTX 5060 |
+|---|---|---|
+| circles of confusion | 0.45 ms | 0.04 ms |
+| depth of field tiles | 0.88 ms | 0.07 ms |
+| depth of field gather (48 samples) | 15.52 ms | 1.03 ms |
+| motion blur tiles | 1.44 ms | 0.07 ms |
+| motion blur gather (15 samples) | 1.48 ms | 0.06 ms |
+| **depth of field + motion blur** | **19.77 ms** | **1.27 ms** |
+
+**Test counts.** 2737 (+ 23: the CPU thin-lens test, 11 GPU tests × 2 GPUs); Debug 2737/2737 (24 min), Release 2626 passed and 111 skipped (Debug-only and opt-in tests), none failed (19 min).

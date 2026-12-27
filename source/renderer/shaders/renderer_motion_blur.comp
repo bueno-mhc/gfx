@@ -1,0 +1,178 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Motion blur (render-design.md R11c; A31): McGuire, Hennessy, Bukowski and Osman's reconstruction filter (2012). A pixel's blur is its
+// motion over the shutter's fraction of the frame, centered on where it is: half of it, V = motion × shutter / 2 (motion vectors in
+// render pixels scaled to the shown picture's), clamped to the maximum radius. Mode 0 keeps each RENDERER_MOTION_BLUR_TILE² tile's
+// longest V (the first in row order on a tie; a workgroup a tile, each invocation a block of it); mode 1 gathers: the dominant V of the 3 × 3 tiles around the pixel (the same rule) is the
+// direction of RENDERER_MOTION_BLUR_SAMPLES samples at t = −1 + 2 (i + 1) / (N + 1) times it (rounded to pixels; the middle one is the
+// pixel itself); each sample Y weighs α = f cone(Y, X, V_Y) + b cone(X, Y, V_X) + 2 cylinder(Y, X, V_Y) cylinder(X, Y, V_X), with f
+// (Y in front of X) and b (behind) soft depth comparisons over RENDERER_MOTION_BLUR_DEPTH_EXTENT of X's distance, cone = 1 − distance
+// / |V| clamped, cylinder = 1 − smoothstep(0.95 |V|, 1.05 |V|, distance); the pixel itself weighs 1 / |V_X|. A pixel whose 3 × 3 tiles
+// move less than half a pixel is copied (a still picture is unchanged to the bit).
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+layout(set = 0, binding = 1, rg32f) uniform writeonly image2D gfx_storage_images_rg32f[];
+
+shared vec2 block_longest[64];
+shared float block_size[64];
+shared uint block_pixel[64];
+
+layout(push_constant) uniform Push
+{
+    uint color;           // sampled: the shown color (its valid corner width × height)
+    uint motion;          // sampled rgba16f: motion in render pixels
+    uint depth;           // sampled: reversed depth (its valid corner render_width × render_height)
+    uint tiles;           // mode 0 storage rg32f / mode 1 sampled: each tile's dominant V (shown pixels)
+    uint output_image;    // mode 1 storage rgba16f
+    uint width;           // the shown picture
+    uint height;
+    uint render_width;    // the motion's and depth's valid corner
+    uint render_height;
+    float depth_a;        // linear distance = (depth × depth_a + depth_b) / (depth × depth_c + depth_e) (the projection's z and w rows)
+    float depth_b;
+    float depth_c;
+    float depth_e;
+    float velocity_scale; // shutter / 2 × shown pixels per render pixel
+    float maximum_radius; // |V| clamped to it, shown pixels
+    uint mode;
+} push;
+
+ivec2 render_pixel(ivec2 pixel)
+{
+    return ivec2(min(uvec2((vec2(pixel) + 0.5) * vec2(push.render_width, push.render_height) / vec2(push.width, push.height)),
+                     uvec2(push.render_width, push.render_height) - 1u));
+}
+
+vec2 velocity(ivec2 pixel)
+{
+    precise const vec2 scaled = texelFetch(gfx_sampled_images[nonuniformEXT(push.motion)], render_pixel(pixel), 0).xy * push.velocity_scale;
+    const float size = length(scaled);
+    return size > push.maximum_radius ? scaled * (push.maximum_radius / size) : scaled;
+}
+
+float distance_of(ivec2 pixel)
+{
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(push.depth)], render_pixel(pixel), 0).r;
+    const float denominator = depth * push.depth_c + push.depth_e;
+    return denominator > 0.0 ? min((depth * push.depth_a + push.depth_b) / denominator, RENDERER_DEPTH_OF_FIELD_FAR) : RENDERER_DEPTH_OF_FIELD_FAR;
+}
+
+float soft_depth(float a, float b, float extent)
+{
+    // 1 when a is nearer than b (or as near), falling to 0 over extent.
+    return clamp(1.0 - (a - b) / extent, 0.0, 1.0);
+}
+
+float cone(float distance_to, float size)
+{
+    return clamp(1.0 - distance_to / size, 0.0, 1.0);
+}
+
+float cylinder(float distance_to, float size)
+{
+    return 1.0 - smoothstep(0.95 * size, 1.05 * size, distance_to);
+}
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (push.mode == 0u)
+    {
+        // A workgroup a tile (dispatched one per tile): each of its 8 × 8 invocations keeps the longest V of a block (the first in
+        // row order on a tie), then the workgroup the longest of those (on a tie the pixel first in the tile's row order).
+        const uint block = RENDERER_MOTION_BLUR_TILE / 8u;
+        const uvec2 first = gl_WorkGroupID.xy * RENDERER_MOTION_BLUR_TILE + gl_LocalInvocationID.xy * block;
+        vec2 longest = vec2(0.0);
+        float longest_size = 0.0;
+        uint longest_pixel = 0xFFFFFFFFu;
+        for (uint y = first.y; y < min(first.y + block, push.height); ++y)
+        {
+            for (uint x = first.x; x < min(first.x + block, push.width); ++x)
+            {
+                const vec2 v = velocity(ivec2(x, y));
+                precise const float size = v.x * v.x + v.y * v.y;
+                if (size > longest_size)
+                {
+                    longest = v;
+                    longest_size = size;
+                    longest_pixel = y * push.width + x;
+                }
+            }
+        }
+        block_longest[gl_LocalInvocationIndex] = longest;
+        block_size[gl_LocalInvocationIndex] = longest_size;
+        block_pixel[gl_LocalInvocationIndex] = longest_pixel;
+        barrier();
+        if (gl_LocalInvocationIndex == 0u)
+        {
+            for (uint index = 1u; index < 64u; ++index)
+            {
+                if (block_size[index] > longest_size || (block_size[index] == longest_size && block_size[index] > 0.0 && block_pixel[index] < longest_pixel))
+                {
+                    longest = block_longest[index];
+                    longest_size = block_size[index];
+                    longest_pixel = block_pixel[index];
+                }
+            }
+            imageStore(gfx_storage_images_rg32f[nonuniformEXT(push.tiles)], ivec2(gl_WorkGroupID.xy), vec4(longest, 0.0, 0.0));
+        }
+        return;
+    }
+    if (pixel.x >= int(push.width) || pixel.y >= int(push.height))
+    {
+        return;
+    }
+    const ivec2 tile = pixel / int(RENDERER_MOTION_BLUR_TILE);
+    const ivec2 last_tile = (ivec2(push.width, push.height) - 1) / int(RENDERER_MOTION_BLUR_TILE);
+    vec2 dominant = vec2(0.0);
+    float dominant_size = 0.0;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const vec2 v = texelFetch(gfx_sampled_images[nonuniformEXT(push.tiles)], clamp(tile + ivec2(dx, dy), ivec2(0), last_tile), 0).rg;
+            precise const float size = v.x * v.x + v.y * v.y;
+            if (size > dominant_size)
+            {
+                dominant = v;
+                dominant_size = size;
+            }
+        }
+    }
+    const vec3 own = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], pixel, 0).rgb;
+    if (dominant_size < 0.25)
+    {
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], pixel, vec4(own, 1.0));
+        return;
+    }
+    const vec2 own_velocity = velocity(pixel);
+    const float own_size = max(length(own_velocity), 0.5);
+    const float own_distance = distance_of(pixel);
+    const float extent = max(RENDERER_MOTION_BLUR_DEPTH_EXTENT * own_distance, 1.0e-4);
+    float weight = 1.0 / own_size;
+    vec3 sum = own * weight;
+    const ivec2 last = ivec2(push.width, push.height) - 1;
+    for (uint index = 0u; index < RENDERER_MOTION_BLUR_SAMPLES; ++index)
+    {
+        if (index == RENDERER_MOTION_BLUR_SAMPLES / 2u)
+        {
+            continue;
+        }
+        const float t = -1.0 + 2.0 * (float(index) + 1.0) / float(RENDERER_MOTION_BLUR_SAMPLES + 1u);
+        precise const vec2 scaled = dominant * t;
+        const ivec2 place = clamp(pixel + ivec2(floor(scaled + 0.5)), ivec2(0), last);
+        const float distance_to = length(vec2(place - pixel));
+        const float sample_size = max(length(velocity(place)), 0.5);
+        const float sample_distance = distance_of(place);
+        const float in_front = soft_depth(sample_distance, own_distance, extent);
+        const float behind = soft_depth(own_distance, sample_distance, extent);
+        const float alpha = in_front * cone(distance_to, sample_size) + behind * cone(distance_to, own_size) +
+                            2.0 * cylinder(distance_to, sample_size) * cylinder(distance_to, own_size);
+        sum += texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], place, 0).rgb * alpha;
+        weight += alpha;
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], pixel, vec4(sum / weight, 1.0));
+}

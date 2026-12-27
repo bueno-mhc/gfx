@@ -393,4 +393,30 @@ adapted_ev100(float current,
     return current + (target - current) * (1.0F - std::exp(-rate * seconds));
 }
 
+auto
+focal_length(float vertical_field_of_view,
+             float sensor_height) noexcept -> float
+{
+    return sensor_height * 0.5F / std::tan(vertical_field_of_view * 0.5F);
+}
+
+auto
+circle_of_confusion_scale(float focal_length,
+                          float f_number,
+                          float focus_distance,
+                          float pixels_per_meter) noexcept -> float
+{
+    return focal_length * focal_length / (f_number * (focus_distance - focal_length)) * pixels_per_meter;
+}
+
+auto
+circle_of_confusion(float distance,
+                    float scale,
+                    float focus_distance,
+                    float maximum_radius) noexcept -> float
+{
+    const float circle = distance >= RENDERER_DEPTH_OF_FIELD_FAR ? scale : scale * ((distance - focus_distance) / distance);
+    return std::clamp(circle, -maximum_radius, maximum_radius);
+}
+
 } // namespace gfx::renderer
