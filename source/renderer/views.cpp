@@ -103,7 +103,6 @@ struct ShadePush
     std::uint32_t environment{0};
     std::uint32_t probes{0};
     std::uint32_t shadow_map{0};
-    std::uint32_t shadow_sampler{0};
     std::uint32_t virtual_pages{0};
     std::uint32_t candidates{0};
     std::uint32_t ambient_occlusion{NO_TEXTURE};
@@ -111,6 +110,7 @@ struct ShadePush
     std::uint32_t shadow_rays{NO_TEXTURE};
     std::uint32_t probe_irradiance{NO_TEXTURE};
     std::uint32_t probe_distance{NO_TEXTURE};
+    std::uint32_t extension{NO_TEXTURE}; // the material extensions (sampled unsigned; render-design.md R12b)
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
 
@@ -552,6 +552,7 @@ struct ResolvePush
     std::uint32_t runtime_feedback{NO_TEXTURE};
     std::uint32_t motion{0};
     std::uint32_t coverage{NO_TEXTURE};
+    std::uint32_t extension{NO_TEXTURE}; // the material extensions (render-design.md R12b; NO_TEXTURE: none)
 };
 
 // renderer_transparency_peel.frag's push constants (renderer_visibility.vert reads the first five).
@@ -752,6 +753,9 @@ constexpr std::uint64_t IES_TABLE_BYTES = std::uint64_t{IES_TABLE_VALUES} * 4;
 // The classification's tile counters follow the shading models' order.
 static_assert(std::to_underlying(RendererCounter::UNLIT_TILES) - std::to_underlying(RendererCounter::BACKGROUND_TILES) == std::to_underlying(ShadingModel::UNLIT));
 static_assert(std::to_underlying(RendererCounter::STANDARD_TILES) - std::to_underlying(RendererCounter::BACKGROUND_TILES) == std::to_underlying(ShadingModel::STANDARD));
+static_assert(std::to_underlying(RendererCounter::EXTENDED_TILES) - std::to_underlying(RendererCounter::BACKGROUND_TILES) == std::to_underlying(ShadingModel::EXTENDED));
+static_assert(RENDERER_TRANSPARENT_LIST_COUNTERS >= ENUMERATOR_COUNT<RendererCounter> &&
+              RENDERER_TRANSPARENT_LIST_COUNTERS + RENDERER_TRANSPARENT_LISTS <= RENDERER_LIST_COUNTERS);
 static_assert(RENDERER_SHADING_MODELS == ENUMERATOR_COUNT<ShadingModel> && RENDERER_SHADING_MODELS * 3 <= RENDERER_TILE_HEADER_WORDS);
 static_assert(RENDERER_CLUSTER_WORDS == RENDERER_CLUSTER_LIGHTS + 1 && IES_TABLE_VALUES == IES_TABLE_VERTICAL * IES_TABLE_HORIZONTAL);
 static_assert(RENDERER_LIST_COUNTERS >= ENUMERATOR_COUNT<RendererCounter> && RENDERER_LIST_COUNTERS + 2 * RENDERER_DRAW_LISTS <= RENDERER_COUNTER_WORDS);
@@ -837,6 +841,7 @@ struct ViewGeometry
     GraphTexture base_color{};
     GraphTexture emissive{};
     GraphTexture specular{};
+    GraphTexture extension{};      // the material extensions (render-design.md R12b; invalid: no extended material in the scene)
     GraphTexture motion{};         // motion vectors (render pixels: this frame's unjittered place minus last frame's)
     GraphTexture color{};
     GraphTexture previous_color{}; // last frame's shaded color (screen-space reflections with a history; else invalid)
@@ -4112,6 +4117,7 @@ struct Renderer::State : private HandleIssuer
             GraphTexture base_color{};
             GraphTexture emissive{};
             GraphTexture specular{};
+            GraphTexture extension{};
             GraphTexture motion{};
             GraphBuffer candidates{};
             GraphBuffer feedback{};
@@ -4131,6 +4137,8 @@ struct Renderer::State : private HandleIssuer
         }
         const bool writes_feedback = texture_frame.feedback && !slot.capture && !slot.shadow;
         const GraphBuffer feedback = writes_feedback ? texture_source->feedback(graph) : GraphBuffer{};
+        // The material extensions only while the scene holds an extended material (render-design.md R12b).
+        const bool extended_materials = scene.extended_materials() > 0;
         const bool writes_runtime_feedback = runtime_textures != nullptr && runtime_textures->frame().feedback.is_valid() && !slot.capture && !slot.shadow;
         const Resolve& resolved = graph.add_compute_pass<Resolve>(
             slot.names[std::to_underlying(ViewName::RESOLVE)],
@@ -4192,6 +4200,10 @@ struct Renderer::State : private HandleIssuer
                 data.emissive = target(RENDERER_EMISSIVE_FORMAT, "renderer: emissive");
                 data.specular = target(RENDERER_SPECULAR_FORMAT, "renderer: specular");
                 data.motion = target(RENDERER_MOTION_FORMAT, "renderer: motion");
+                if (extended_materials)
+                {
+                    data.extension = target(RENDERER_EXTENSION_FORMAT, "renderer: material extensions");
+                }
             },
             [this](const Resolve& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -4219,7 +4231,8 @@ struct Renderer::State : private HandleIssuer
                                                     .feedback = data.feedback.is_valid() ? context.storage_index(data.feedback).value() : NO_TEXTURE,
                                                     .runtime_feedback = data.runtime_feedback.is_valid() ? context.storage_index(data.runtime_feedback).value()
                                                                                                          : NO_TEXTURE,
-                                                    .motion = context.storage_index(data.motion).value()});
+                                                    .motion = context.storage_index(data.motion).value(),
+                                                    .extension = data.extension.is_valid() ? context.storage_index(data.extension).value() : NO_TEXTURE});
                 recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
             });
         if (writes_feedback)
@@ -4240,6 +4253,7 @@ struct Renderer::State : private HandleIssuer
                                      .base_color = resolved.base_color,
                                      .emissive = resolved.emissive,
                                      .specular = resolved.specular,
+                                     .extension = resolved.extension,
                                      .motion = resolved.motion,
                                      .color = resolved.color,
                                      .previous_color = screen_reflections && color_history.previous_valid ? color_history.previous : GraphTexture{},
@@ -4799,6 +4813,7 @@ struct Renderer::State : private HandleIssuer
             GraphTexture base_color{};
             GraphTexture emissive{};
             GraphTexture specular{};
+            GraphTexture extension{};
             GraphTexture color{};
             GraphTexture sky_view{};
             GraphTexture aerial_perspective{};
@@ -4841,6 +4856,11 @@ struct Renderer::State : private HandleIssuer
                 for (const GraphTexture texture : {geometry.visibility, geometry.depth, geometry.normal, geometry.base_color, geometry.emissive, geometry.specular})
                 {
                     pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                }
+                if (geometry.extension.is_valid())
+                {
+                    data.extension = geometry.extension;
+                    pass.read(geometry.extension, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 }
                 pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                 if (inputs.sky.enabled)
@@ -4919,14 +4939,14 @@ struct Renderer::State : private HandleIssuer
                                      .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
                                      .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
                                      .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
-                                     .shadow_sampler = shadow_sampler->bindless_index().value(),
                                      .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U,
                                      .candidates = data.candidates.is_valid() ? context.storage_index(data.candidates).value() : 0U,
                                      .ambient_occlusion = data.ambient_occlusion.is_valid() ? context.sampled_index(data.ambient_occlusion).value() : NO_TEXTURE,
                                      .reflections = data.reflections.is_valid() ? context.sampled_index(data.reflections).value() : NO_TEXTURE,
                                      .shadow_rays = data.shadow_rays.is_valid() ? context.sampled_index(data.shadow_rays).value() : NO_TEXTURE,
                                      .probe_irradiance = data.probe_irradiance.is_valid() ? context.sampled_index(data.probe_irradiance).value() : NO_TEXTURE,
-                                     .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE};
+                                     .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE,
+                                     .extension = data.extension.is_valid() ? context.sampled_index(data.extension).value() : NO_TEXTURE};
                 for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
                 {
                     recorder.bind_pipeline(shade[model]->handle());
@@ -5078,6 +5098,7 @@ struct Renderer::State : private HandleIssuer
                     GraphTexture specular{};
                     GraphTexture motion{};
                     GraphTexture coverage{};
+                    GraphTexture extension{};
                     std::uint32_t view_word{0};
                     std::uint32_t width{0};
                     std::uint32_t height{0};
@@ -5109,6 +5130,10 @@ struct Renderer::State : private HandleIssuer
                         data.specular = target(RENDERER_SPECULAR_FORMAT, "renderer: transparency specular");
                         data.motion = target(RENDERER_MOTION_FORMAT, "renderer: transparency motion");
                         data.coverage = target(RENDERER_COVERAGE_FORMAT, "renderer: transparency coverage");
+                        if (geometry.extension.is_valid())
+                        {
+                            data.extension = target(RENDERER_EXTENSION_FORMAT, "renderer: transparency material extensions");
+                        }
                     },
                     [this](const LayerResolve& data, PassContext& context, ComputeRecorder& recorder)
                     {
@@ -5136,7 +5161,9 @@ struct Renderer::State : private HandleIssuer
                                                             .feedback = NO_TEXTURE,
                                                             .runtime_feedback = NO_TEXTURE,
                                                             .motion = context.storage_index(data.motion).value(),
-                                                            .coverage = context.storage_index(data.coverage).value()});
+                                                            .coverage = context.storage_index(data.coverage).value(),
+                                                            .extension = data.extension.is_valid() ? context.storage_index(data.extension).value()
+                                                                                                   : NO_TEXTURE});
                         recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
                     });
 
@@ -5158,6 +5185,7 @@ struct Renderer::State : private HandleIssuer
                     GraphTexture aerial_perspective{};
                     GraphTexture probe_irradiance{};
                     GraphTexture probe_distance{};
+                    GraphTexture extension{};
                     std::uint32_t view_word{0};
                     std::uint32_t tile_count{0};
                 };
@@ -5186,6 +5214,11 @@ struct Renderer::State : private HandleIssuer
                         for (const GraphTexture texture : {peeled.visibility, peeled.depth, resolved.normal, resolved.base_color, resolved.emissive, resolved.specular})
                         {
                             pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        }
+                        if (resolved.extension.is_valid())
+                        {
+                            data.extension = resolved.extension;
+                            pass.read(resolved.extension, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                         }
                         pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                         if (inputs.sky.enabled)
@@ -5249,14 +5282,14 @@ struct Renderer::State : private HandleIssuer
                                              .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
                                              .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
                                              .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
-                                             .shadow_sampler = shadow_sampler->bindless_index().value(),
                                              .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U,
                                              .candidates = 0U,
                                              .ambient_occlusion = NO_TEXTURE,
                                              .reflections = NO_TEXTURE,
                                              .shadow_rays = NO_TEXTURE,
                                              .probe_irradiance = data.probe_irradiance.is_valid() ? context.sampled_index(data.probe_irradiance).value() : NO_TEXTURE,
-                                             .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE};
+                                             .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE,
+                                             .extension = data.extension.is_valid() ? context.sampled_index(data.extension).value() : NO_TEXTURE};
                         for (std::uint32_t model = std::to_underlying(ShadingModel::UNLIT); model < RENDERER_SHADING_MODELS; ++model)
                         {
                             recorder.bind_pipeline(shade[model]->handle());
@@ -5513,6 +5546,7 @@ struct Renderer::State : private HandleIssuer
                                        .base_color = geometry.base_color,
                                        .emissive = geometry.emissive,
                                        .specular = geometry.specular,
+                                       .material_extensions = geometry.extension,
                                        .tiles = geometry.tiles,
                                        .clusters = geometry.clusters,
                                        .dfg = inputs.dfg,
@@ -6141,6 +6175,7 @@ struct Renderer::State : private HandleIssuer
                                    .base_color = geometry.base_color,
                                    .emissive = geometry.emissive,
                                    .specular = geometry.specular,
+                                   .material_extensions = geometry.extension,
                                    .tiles = geometry.tiles,
                                    .clusters = geometry.clusters,
                                    .dfg = inputs.dfg,
@@ -6271,9 +6306,18 @@ Renderer::Renderer(Device& device,
                                                   .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
                                                   .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
                                                   .debug_name = "renderer: linear clamped"});
+    state.shadow_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
+                                                  .minification_filter = Filter::LINEAR,
+                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
+                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
+                                                  .compare_operation = CompareOperation::GREATER_OR_EQUAL,
+                                                  .debug_name = "renderer: shadow comparison"});
     const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
+    const ShaderModuleHandle shade_extended_module = module(shaders::renderer_shade_extended_comp);
     static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
-                                                                                       "renderer: shade (standard)"};
+                                                                                       "renderer: shade (standard)", "renderer: shade (extended)"};
     for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
     {
         const std::array constants{specialization_constant(0, model),
@@ -6282,8 +6326,11 @@ Renderer::Renderer(Device& device,
                                    specialization_constant(3, state.shadow_word()),
                                    specialization_constant(4, state.volume_word()),
                                    specialization_constant(5, std::max(description.scene.maximum_probe_volumes, 1U)),
-                                   specialization_constant(6, state.linear_sampler->bindless_index().value())};
-        state.shade[model] = device.create_compute_pipeline({.shader = shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
+                                   specialization_constant(6, state.linear_sampler->bindless_index().value()),
+                                   specialization_constant(7, state.shadow_sampler->bindless_index().value())};
+        const bool extended = model == std::to_underlying(ShadingModel::EXTENDED);
+        state.shade[model] = device.create_compute_pipeline(
+            {.shader = extended ? shade_extended_module : shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
     }
     // The visibility pipelines, one per draw list: back faces culled or not, alpha tested or not; the same for the clusters of
     // virtualized geometry (vertex pulling, an instance per cluster).
@@ -6425,14 +6472,6 @@ Renderer::Renderer(Device& device,
     }
     state.virtual_readback_frames.assign(description.frames_in_flight + 1, 0);
     state.virtual_invalidations.reserve(RENDERER_VIRTUAL_INVALIDATIONS);
-    state.shadow_sampler = device.create_sampler({.magnification_filter = Filter::LINEAR,
-                                                  .minification_filter = Filter::LINEAR,
-                                                  .mipmap_mode = SamplerMipmapMode::NEAREST,
-                                                  .address_mode_u = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .address_mode_v = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
-                                                  .compare_operation = CompareOperation::GREATER_OR_EQUAL,
-                                                  .debug_name = "renderer: shadow comparison"});
 
     // The GPU scene's buffers.
     const SceneDescription& scene = description.scene;

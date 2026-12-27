@@ -4,7 +4,8 @@
 // perspective-correct barycentrics and their screen derivatives rebuilt analytically; the interpolated normal, tangent and texture
 // coordinates (with their derivatives: the textures are sampled with textureGrad); the material's textures applied; the specular
 // anti-aliasing from the normal's change over the pixel. It writes the G-buffer (normal + roughness, base color + metallic,
-// emission + occlusion, the dielectric F0 + F90), the debug views made of it, and classifies its tile: a workgroup is one tile of
+// emission + occlusion, the dielectric F0 + F90 — KHR_materials_specular's textures applied —, and at extended materials' pixels the
+// material extensions: render-design.md R12b), the debug views made of it, and classifies its tile: a workgroup is one tile of
 // RENDERER_IMAGE_WORKGROUP² pixels, appended to the tile list of every shading model its pixels use (the shading's indirect
 // dispatches count them).
 #include "gfx/renderer/scene.glsl"
@@ -16,6 +17,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D gfx_storage_images_rgba8[];
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D gfx_storage_images_r32f[];
+layout(set = 0, binding = 1, rgba32ui) uniform writeonly uimage2D gfx_storage_uimages_rgba32ui[];
 
 layout(push_constant) uniform Push
 {
@@ -43,6 +45,7 @@ layout(push_constant) uniform Push
     uint runtime_feedback; // the runtime virtual textures' feedback buffer (NO_TEXTURE: none)
     uint motion;         // storage rgba16f: motion vectors (render pixels)
     uint coverage;       // storage r32f: each pixel's opacity (a transparency layer's: render-design.md R12a; NO_TEXTURE: none)
+    uint extension;      // storage rgba32ui: the material extensions at extended materials' pixels (NO_TEXTURE: none)
 } push;
 
 shared uint g_models;
@@ -85,6 +88,25 @@ vec4 sample_material(GfxRendererTextureSlot slot, Coordinates at, bool feedback_
         virtual_texture_feedback(feedback, wanted);
     }
     return texel;
+}
+
+// The extension slot `slot` of material `material` (render-design.md R12b).
+GfxRendererTextureSlot load_extension_slot(uint material, uint slot)
+{
+    return gfx_load_renderer_texture_slot(push.materials, material * GFX_RENDERER_MATERIAL_WORDS + RENDERER_MATERIAL_EXTENSION_WORD +
+                                                              RENDERER_MATERIAL_EXTENSION_TEXTURES_WORD + slot * GFX_RENDERER_TEXTURE_SLOT_WORDS);
+}
+
+// A unit direction as two 12-bit octahedral snorms (bits 0–23).
+uint pack_extension_direction(vec3 direction)
+{
+    vec2 value = direction.xy / (abs(direction.x) + abs(direction.y) + abs(direction.z));
+    if (direction.z < 0.0)
+    {
+        value = (1.0 - abs(value.yx)) * vec2(value.x >= 0.0 ? 1.0 : -1.0, value.y >= 0.0 ? 1.0 : -1.0);
+    }
+    const ivec2 quantized = ivec2(round(clamp(value, -1.0, 1.0) * 2047.0));
+    return (uint(quantized.x) & 0xFFFu) | ((uint(quantized.y) & 0xFFFu) << 12u);
 }
 
 void store_color(uvec2 pixel, vec3 color)
@@ -322,7 +344,73 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.normal)], ivec2(pixel), vec4(shading_normal, aliased_roughness));
     imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.base_color)], ivec2(pixel), vec4(clamp(base_color.rgb, 0.0, 1.0), metallic));
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.emissive)], ivec2(pixel), vec4(emissive, occlusion));
-    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.specular)], ivec2(pixel), vec4(material.dielectric_f0, material.dielectric_f90));
+    // The material's extensions (render-design.md R12b): KHR_materials_specular's textures change F0 and F90; an extended material's
+    // clearcoat, sheen, anisotropy and iridescence go to the material extensions (their textures read at the mesh's coordinates).
+    vec4 specular_values = vec4(material.dielectric_f0, material.dielectric_f90);
+    vec4 extension_factors = vec4(0.0); // clearcoat, the sheen's largest channel, anisotropy, iridescence (the debug view)
+    if (material.extensions != 0u)
+    {
+        const GfxRendererMaterialExtension extension =
+            gfx_load_renderer_material_extension(push.materials, instance.material * GFX_RENDERER_MATERIAL_WORDS + RENDERER_MATERIAL_EXTENSION_WORD);
+#define EXTENSION_TEXEL(SLOT) sample_material(load_extension_slot(instance.material, (SLOT)), mesh_coordinates, feedback_turn)
+        if ((material.extensions & MATERIAL_EXTENSION_SPECULAR) != 0u)
+        {
+            const float factor = material.specular_factor * EXTENSION_TEXEL(EXTENSION_SLOT_SPECULAR).a;
+            const vec3 color = extension.specular_color * EXTENSION_TEXEL(EXTENSION_SLOT_SPECULAR_COLOR).rgb;
+            specular_values = vec4(min(extension.specular_reflectance * color, vec3(1.0)) * factor, factor);
+        }
+        if (material.shading_model == SHADING_MODEL_EXTENDED)
+        {
+            // The mesh's tangent frame around the geometric normal: the coat's normal map, the anisotropy's direction.
+            const vec3 frame_along = apply_model_to_vector(model, local_tangent);
+            const vec3 frame_tangent = normalize(frame_along - normal * dot(normal, frame_along));
+            const vec3 frame_bitangent = cross(normal, frame_tangent) * handedness;
+            const float clearcoat = clamp(extension.clearcoat * EXTENSION_TEXEL(EXTENSION_SLOT_CLEARCOAT).r, 0.0, 1.0);
+            const float clearcoat_roughness =
+                antialiased_roughness(clamp(extension.clearcoat_roughness * EXTENSION_TEXEL(EXTENSION_SLOT_CLEARCOAT_ROUGHNESS).g, 0.0, 1.0),
+                                      dot(change_x, change_x) + dot(change_y, change_y));
+            vec3 clearcoat_normal = normal;
+            const GfxRendererTextureSlot coat_slot = load_extension_slot(instance.material, EXTENSION_SLOT_CLEARCOAT_NORMAL);
+            if (coat_slot.image_index != NO_TEXTURE)
+            {
+                const vec3 coat_texel = sample_material(coat_slot, mesh_coordinates, feedback_turn).xyz * 2.0 - 1.0;
+                clearcoat_normal = normalize(frame_tangent * (coat_texel.x * extension.clearcoat_normal_scale) +
+                                             frame_bitangent * (coat_texel.y * extension.clearcoat_normal_scale) + normal * coat_texel.z);
+            }
+            const vec3 sheen_color = clamp(extension.sheen_color * EXTENSION_TEXEL(EXTENSION_SLOT_SHEEN_COLOR).rgb, 0.0, 1.0);
+            const float sheen_roughness = clamp(extension.sheen_roughness * EXTENSION_TEXEL(EXTENSION_SLOT_SHEEN_ROUGHNESS).a, 0.0, 1.0);
+            // The anisotropy's direction in the tangent plane (red, green; (1, 0) and strength 1 without a texture), turned by its
+            // rotation, made perpendicular to the shading normal.
+            const GfxRendererTextureSlot anisotropy_slot = load_extension_slot(instance.material, EXTENSION_SLOT_ANISOTROPY);
+            const vec3 anisotropy_texel = anisotropy_slot.image_index != NO_TEXTURE ? sample_material(anisotropy_slot, mesh_coordinates, feedback_turn).rgb
+                                                                                   : vec3(1.0, 0.5, 1.0);
+            vec2 direction = anisotropy_texel.rg * 2.0 - 1.0;
+            direction = length(direction) > 1e-6 ? normalize(direction) : vec2(1.0, 0.0);
+            direction = vec2(extension.anisotropy_cosine * direction.x - extension.anisotropy_sine * direction.y,
+                             extension.anisotropy_sine * direction.x + extension.anisotropy_cosine * direction.y);
+            const float anisotropy = clamp(extension.anisotropy * anisotropy_texel.b, 0.0, 1.0);
+            const vec3 stretch = frame_tangent * direction.x + frame_bitangent * direction.y;
+            vec3 anisotropy_tangent = stretch - shading_normal * dot(shading_normal, stretch);
+            anisotropy_tangent = length(anisotropy_tangent) > 1e-6 ? normalize(anisotropy_tangent) : frame_tangent;
+            const float iridescence = clamp(extension.iridescence * EXTENSION_TEXEL(EXTENSION_SLOT_IRIDESCENCE).r, 0.0, 1.0);
+            const GfxRendererTextureSlot thickness_slot = load_extension_slot(instance.material, EXTENSION_SLOT_IRIDESCENCE_THICKNESS);
+            const float thickness = thickness_slot.image_index != NO_TEXTURE
+                                        ? mix(extension.iridescence_thickness_minimum, extension.iridescence_thickness_maximum,
+                                              sample_material(thickness_slot, mesh_coordinates, feedback_turn).g)
+                                        : extension.iridescence_thickness_maximum;
+            const uint thickness_bits = packHalf2x16(vec2(thickness, 0.0)) & 0xFFFFu;
+            extension_factors = vec4(clearcoat, max(max(sheen_color.r, sheen_color.g), sheen_color.b), anisotropy, iridescence);
+            if (push.extension != NO_TEXTURE)
+            {
+                imageStore(gfx_storage_uimages_rgba32ui[nonuniformEXT(push.extension)], ivec2(pixel),
+                           uvec4(packUnorm4x8(vec4(sheen_color, sheen_roughness)), packUnorm4x8(vec4(clearcoat, clearcoat_roughness, anisotropy, iridescence)),
+                                 pack_extension_direction(clearcoat_normal) | (thickness_bits << 24u),
+                                 pack_extension_direction(anisotropy_tangent) | ((thickness_bits >> 8u) << 24u)));
+            }
+        }
+#undef EXTENSION_TEXEL
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.specular)], ivec2(pixel), specular_values);
     if (push.coverage != NO_TEXTURE)
     {
         imageStore(gfx_storage_images_r32f[nonuniformEXT(push.coverage)], ivec2(pixel), vec4(clamp(base_color.a, 0.0, 1.0)));
@@ -398,6 +486,13 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
             // A color per cluster, shaded; meshes darker, a color per instance.
             color = geometry ? hash_color(cluster.identity) : hash_color(instance_slot) * 0.35;
             color *= 0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0);
+        }
+        else if (debug_view == DEBUG_VIEW_MATERIAL_EXTENSIONS)
+        {
+            // Gray, tinted by each extension's factor (clearcoat red, sheen green, anisotropy blue, iridescence yellow), shaded.
+            color = vec3(0.3) + extension_factors.x * vec3(0.7, 0.05, 0.05) + extension_factors.y * vec3(0.05, 0.7, 0.05) +
+                    extension_factors.z * vec3(0.05, 0.15, 0.7) + extension_factors.w * vec3(0.6, 0.5, 0.0);
+            color = min(color, vec3(1.0)) * (0.55 + 0.45 * max(dot(normal, normalize(vec3(0.4, 0.8, 0.45))), 0.0));
         }
         else if (debug_view == DEBUG_VIEW_GEOMETRY_LEVELS)
         {

@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The shading of extended materials (render-design.md R12b: clearcoat, sheen, anisotropy, iridescence): renderer_shade.glsl with the
+// extended lobes of gfx/renderer/shading.glsl.
+#define RENDERER_EXTENDED_SHADING
+#include "renderer_shade.glsl"

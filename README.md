@@ -436,10 +436,13 @@ change every frame; then automatic exposure, bloom, grading lookup tables, tonem
 or scRGB outputs, thin-lens depth of field and motion blur. **Transparent** materials are drawn by depth peeling: each pixel's
 nearest transparent surfaces (four by default) are resolved and shaded as the same surfaces opaque, composited front to back over
 the opaque picture, and the first layer's motion and depth handed to temporal anti-aliasing, with a reactive mask for the rest.
+**Extended materials** add glTF's clearcoat (its own normal map and roughness), sheen (Charlie's distribution), anisotropy and
+iridescence (a thin film's interference), and specular textures; the layers below a coat or a sheen keep what it does not reflect
+(a white furnace still reflects 1), and only scenes holding such materials pay for their G-buffer target and shading pipeline.
 Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
 lights per cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the
 irradiance, the reflections, the probes' weights, the shadow factor, the cascades or levels read, the virtual pages and the
-clusters and levels of virtualized geometry, and the transparency layers. Culling
+clusters and levels of virtualized geometry, the transparency layers and the material extensions. Culling
 changes no pixel (tested against frames that draw everything); the shading, the atmosphere's tables and the environment's levels are
 tested against the same equations on the CPU (a white furnace reflects what it receives); every pixel's shadow is judged against
 analytic occluders; virtual textures and runtime tiles are compared with the same filtering on the CPU; steady frames allocate
@@ -529,8 +532,8 @@ int main()
 }
 ```
 
-It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Global illumination and ray tracing
-(R10), the post chain (R11) and transparency (R12) come with the next phases of the plan.
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Transmission, particles, decals and
+volumetrics (R12), the bridges to the other libraries (R13) and the showcase (R14) come with the next phases of the plan.
 
 ## Platform library: windows and input
 

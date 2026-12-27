@@ -229,6 +229,7 @@ struct Scene::State
         bool dirty{false};
         bool changed{false}; // its content changed (not only the origin its world-mapped slots are relative to)
         bool blend{false};   // alpha mode BLEND: transparent (render-design.md R12a)
+        bool extended{false}; // shaded by the EXTENDED model (render-design.md R12b)
         GpuMaterial record{};
         std::uint32_t references{0};
         std::uint32_t world_mapped{0};
@@ -387,6 +388,7 @@ struct Scene::State
     std::uint32_t live_meshes{0};
     std::uint32_t live_virtualized_meshes{0};
     std::uint32_t live_materials{0};
+    std::uint32_t extended_materials{0};
     std::uint32_t live_instances{0};
     std::uint32_t live_lights{0};
     std::uint32_t live_profiles{0};
@@ -990,6 +992,12 @@ Scene::ray_tracing_mesh(MeshHandle mesh) const -> MeshHandle
 }
 
 auto
+Scene::extended_materials() const noexcept -> std::uint32_t
+{
+    return m_state->extended_materials;
+}
+
+auto
 Scene::mesh_resident(MeshHandle mesh) const -> bool
 {
     State& state = *m_state;
@@ -1023,6 +1031,14 @@ texture_slot(const MaterialTexture& texture) noexcept -> GpuTextureSlot
     return slot;
 }
 
+/// The shading model a material's record names.
+[[nodiscard]] auto
+shading_model_of(const GpuMaterial& record) noexcept -> ShadingModel
+{
+    const GpuRecordField& field = records::MATERIAL.field("shading_model");
+    return static_cast<ShadingModel>((record.flags >> field.shift) & ((1U << field.bits) - 1U));
+}
+
 [[nodiscard]] auto
 make_material_record(const MaterialDescription& description,
                 std::string_view operation) -> GpuMaterial
@@ -1047,9 +1063,65 @@ make_material_record(const MaterialDescription& description,
     {
         problems.push_back(std::format("the index of refraction {} is below 1", description.ior));
     }
-    if (description.shading_model == ShadingModel::BACKGROUND)
+    if (description.shading_model == ShadingModel::BACKGROUND || description.shading_model == ShadingModel::EXTENDED)
     {
-        problems.emplace_back("BACKGROUND is no material's shading model");
+        problems.push_back(std::format("{} is no material description's shading model (EXTENDED is given to STANDARD materials using extensions)",
+                                       to_string(description.shading_model)));
+    }
+    // The extensions (render-design.md R12b).
+    if (!unit(description.clearcoat.factor) || !unit(description.clearcoat.roughness) || !unit(description.sheen.roughness) ||
+        !unit(description.sheen.color.x) || !unit(description.sheen.color.y) || !unit(description.sheen.color.z) || !unit(description.anisotropy.strength) ||
+        !unit(description.iridescence.factor))
+    {
+        problems.emplace_back("the clearcoat's factor and roughness, the sheen's color and roughness, the anisotropy's strength and the "
+                              "iridescence's factor must lie in [0, 1]");
+    }
+    if (!std::isfinite(description.clearcoat.normal_scale) || !std::isfinite(description.anisotropy.rotation))
+    {
+        problems.emplace_back("the clearcoat's normal scale or the anisotropy's rotation is not finite");
+    }
+    if (!(description.iridescence.ior >= 1.0F) || !std::isfinite(description.iridescence.ior) || !(description.iridescence.thickness_minimum >= 0.0F) ||
+        !(description.iridescence.thickness_maximum >= description.iridescence.thickness_minimum) || !std::isfinite(description.iridescence.thickness_maximum))
+    {
+        problems.push_back(std::format("the iridescence's index of refraction {} is below 1, or its thickness range [{}, {}] nm is not finite, "
+                                       "negative or reversed",
+                                       description.iridescence.ior, description.iridescence.thickness_minimum, description.iridescence.thickness_maximum));
+    }
+    for (std::size_t slot = 0; slot < description.extension_textures.size(); ++slot)
+    {
+        const MaterialTexture& texture = description.extension_textures[slot];
+        const std::string_view name = to_string(static_cast<ExtensionTextureSlot>(slot));
+        const VirtualTextureReference& reference = texture.virtual_texture;
+        const bool is_virtual = reference.texture != NO_VIRTUAL_TEXTURE;
+        const bool used = texture.image.is_valid() || is_virtual;
+        if (used && !texture.sampler.is_valid())
+        {
+            problems.push_back(std::format("the {} extension texture has an image but no sampler", name));
+        }
+        if (is_virtual && texture.image.is_valid())
+        {
+            problems.push_back(std::format("the {} extension texture names both an image and a virtual texture", name));
+        }
+        if (is_virtual && (reference.texture >= RENDERER_MAXIMUM_VIRTUAL_TEXTURES || reference.layer >= RENDERER_VIRTUAL_TEXTURE_LAYERS ||
+                           (reference.runtime && (reference.udim || reference.layer != 0))))
+        {
+            problems.push_back(std::format("the {} extension texture's virtual texture is out of range or a runtime texture with a layer or a UDIM set",
+                                           name));
+        }
+        if (used && texture.coordinates == TextureCoordinates::WORLD_XZ)
+        {
+            problems.push_back(std::format("the {} extension texture is read at the world's x and z (extension textures follow the mesh's coordinates)",
+                                           name));
+        }
+        if (used && (slot == std::to_underlying(ExtensionTextureSlot::TRANSMISSION) || slot == std::to_underlying(ExtensionTextureSlot::THICKNESS)))
+        {
+            problems.push_back(std::format("the {} extension texture belongs to transmission, which the renderer does not draw yet (R12b2)", name));
+        }
+        if (!std::isfinite(texture.transform.rotation) || !std::isfinite(texture.transform.offset.x) || !std::isfinite(texture.transform.offset.y) ||
+            !std::isfinite(texture.transform.scale.x) || !std::isfinite(texture.transform.scale.y))
+        {
+            problems.push_back(std::format("the {} extension texture's transform is not finite", name));
+        }
     }
     for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
     {
@@ -1135,6 +1207,54 @@ make_material_record(const MaterialDescription& description,
     {
         record.textures[slot] = texture_slot(description.textures[slot]);
     }
+    // The extension block (render-design.md R12b): read by the resolve only for the extensions the flags name.
+    const auto has_texture = [&description](ExtensionTextureSlot slot)
+    {
+        const MaterialTexture& texture = description.extension_textures[std::to_underlying(slot)];
+        return texture.image.is_valid() || texture.virtual_texture.texture != NO_VIRTUAL_TEXTURE;
+    };
+    MaterialExtension extensions = MaterialExtension::NONE;
+    if (has_texture(ExtensionTextureSlot::SPECULAR) || has_texture(ExtensionTextureSlot::SPECULAR_COLOR))
+    {
+        extensions |= MaterialExtension::SPECULAR;
+    }
+    if (description.shading_model == ShadingModel::STANDARD)
+    {
+        const SheenDescription& sheen = description.sheen;
+        extensions |= (description.clearcoat.factor > 0.0F ? MaterialExtension::CLEARCOAT : MaterialExtension::NONE) |
+                      (std::max({sheen.color.x, sheen.color.y, sheen.color.z}) > 0.0F ? MaterialExtension::SHEEN : MaterialExtension::NONE) |
+                      (description.anisotropy.strength > 0.0F ? MaterialExtension::ANISOTROPY : MaterialExtension::NONE) |
+                      (description.iridescence.factor > 0.0F ? MaterialExtension::IRIDESCENCE : MaterialExtension::NONE);
+    }
+    const bool extended = (extensions & ~MaterialExtension::SPECULAR) != MaterialExtension::NONE;
+    if (extensions != MaterialExtension::NONE)
+    {
+        GpuMaterialExtension& block = record.extension;
+        block.specular_color = {description.specular_color.x, description.specular_color.y, description.specular_color.z};
+        block.specular_reflectance = reflectance;
+        block.clearcoat = description.clearcoat.factor;
+        block.clearcoat_roughness = description.clearcoat.roughness;
+        block.clearcoat_normal_scale = description.clearcoat.normal_scale;
+        block.sheen_roughness = description.sheen.roughness;
+        block.sheen_color = {description.sheen.color.x, description.sheen.color.y, description.sheen.color.z};
+        block.anisotropy = description.anisotropy.strength;
+        block.anisotropy_cosine = std::cos(description.anisotropy.rotation);
+        block.anisotropy_sine = std::sin(description.anisotropy.rotation);
+        block.iridescence = description.iridescence.factor;
+        block.iridescence_ior = description.iridescence.ior;
+        block.iridescence_thickness_minimum = description.iridescence.thickness_minimum;
+        block.iridescence_thickness_maximum = description.iridescence.thickness_maximum;
+        for (std::size_t slot = 0; slot < description.extension_textures.size(); ++slot)
+        {
+            block.textures[slot] = texture_slot(description.extension_textures[slot]);
+        }
+    }
+    record.flags |= place("extensions", std::to_underlying(extensions));
+    if (extended)
+    {
+        record.flags = (record.flags & ~(0xFFU << records::MATERIAL.field("shading_model").shift)) |
+                       place("shading_model", std::to_underlying(ShadingModel::EXTENDED));
+    }
     return record;
 }
 
@@ -1159,6 +1279,8 @@ Scene::add_material(const MaterialDescription& description) -> MaterialHandle
     material.references = 0;
     material.changed = true;
     material.blend = description.alpha_mode == AlphaMode::BLEND;
+    material.extended = shading_model_of(record) == ShadingModel::EXTENDED;
+    state.extended_materials += material.extended ? 1U : 0U;
     state.set_world_mappings(material, description);
     state.mark_material(*slot);
     ++state.live_materials;
@@ -1192,6 +1314,9 @@ Scene::update_material(MaterialHandle material,
         }
         ++state.trace_changes;
     }
+    const bool extended = shading_model_of(record) == ShadingModel::EXTENDED;
+    state.extended_materials = state.extended_materials - (state.materials[slot].extended ? 1U : 0U) + (extended ? 1U : 0U);
+    state.materials[slot].extended = extended;
     state.materials[slot].record = record;
     state.materials[slot].blend = blend;
     state.materials[slot].changed = true;
@@ -1213,6 +1338,8 @@ Scene::remove_material(MaterialHandle material)
     std::erase(state.dirty_materials, slot);
     state.materials[slot].dirty = false;
     state.materials[slot].live = false;
+    state.extended_materials -= state.materials[slot].extended ? 1U : 0U;
+    state.materials[slot].extended = false;
     state.material_slots.release(slot);
     --state.live_materials;
 }

@@ -343,6 +343,193 @@ TEST(SceneMaterialTest, MaterialsAreCheckedWholeAndPackedWithTheirTextureTransfo
     EXPECT_THROW((void)scene.add_material(unsampled), InvalidUsageError);
 }
 
+// ----------------------------------------------------------------------------------- extended materials (render-design.md R12b)
+
+TEST(ExtendedShadingTest, TheSheenAndAnisotropicDistributionsIntegrateToOneOverProjectedHalfVectors)
+{
+    // ∫ D(h) (n·h) dω_h = 1: Charlie's sheen distribution for every sheen roughness, the anisotropic GGX one for stretched lobes.
+    for (const double alpha : {0.1, 0.25, 0.5, 1.0})
+    {
+        const Double3 sheen = hemisphere_integral(2000, [alpha](Double3 half)
+                                                  {
+                                                      const double value = shading::sheen_distribution(half.z, alpha) * half.z;
+                                                      return Double3{.x = value};
+                                                  });
+        EXPECT_NEAR(sheen.x, 1.0, 2e-3) << "sheen alpha " << alpha;
+    }
+    for (const auto& [alpha_t, alpha_b] : {std::pair{0.3, 0.3}, std::pair{0.6, 0.2}, std::pair{1.0, 0.25}, std::pair{0.4, 0.8}})
+    {
+        const Double3 lobe = hemisphere_integral(3000, [alpha_t, alpha_b](Double3 half)
+                                                 {
+                                                     const double value = shading::anisotropic_distribution(half.x, half.y, half.z, alpha_t, alpha_b) * half.z;
+                                                     return Double3{.x = value};
+                                                 });
+        EXPECT_NEAR(lobe.x, 1.0, 3e-3) << "alphas " << alpha_t << ", " << alpha_b;
+    }
+}
+
+TEST(ExtendedShadingTest, IsotropicAnisotropicLobesAreTheGgxLobe)
+{
+    // With αt = αb the anisotropic distribution and visibility are GGX's and the height-correlated Smith's, at any frame.
+    for (const double alpha : {0.05, 0.3, 0.9})
+    {
+        for (const double n_dot_h : {0.2, 0.7, 0.99})
+        {
+            const double side = std::sqrt(1.0 - n_dot_h * n_dot_h);
+            EXPECT_NEAR(shading::anisotropic_distribution(side * 0.6, side * 0.8, n_dot_h, alpha, alpha), shading::ggx_distribution(n_dot_h, alpha),
+                        1e-9 * shading::ggx_distribution(n_dot_h, alpha));
+        }
+        const Double3 view{.x = 0.3, .y = -0.4, .z = std::sqrt(1.0 - 0.25)};
+        const Double3 light{.x = -0.6, .y = 0.0, .z = 0.8};
+        EXPECT_NEAR(shading::anisotropic_visibility(view, light, alpha, alpha), shading::smith_visibility(view.z, light.z, alpha), 1e-12);
+    }
+    EXPECT_DOUBLE_EQ(shading::anisotropic_alpha(0.2, 0.0), 0.2);
+    EXPECT_DOUBLE_EQ(shading::anisotropic_alpha(0.2, 1.0), 1.0);
+    EXPECT_DOUBLE_EQ(shading::anisotropic_alpha(0.2, 0.5), 0.2 + 0.8 * 0.25);
+}
+
+TEST(ExtendedShadingTest, TheSheenAlbedoIsTheLobesIntegralWithinOne)
+{
+    // The table's grid (RENDERER_SHEEN_ALBEDO_STEPS²) agrees with a finer one; the albedo of a white sheen stays in [0, 1].
+    for (const double roughness : {0.1, 0.3, 0.6, 1.0})
+    {
+        for (const double n_dot_v : {0.05, 0.3, 0.7, 1.0})
+        {
+            const double table = shading::sheen_albedo(n_dot_v, roughness);
+            const double fine = shading::sheen_albedo(n_dot_v, roughness, 512);
+            EXPECT_GE(table, 0.0);
+            EXPECT_LE(table, 1.0) << "roughness " << roughness << ", n·v " << n_dot_v;
+            EXPECT_NEAR(table, fine, 0.01 + 0.02 * fine) << "roughness " << roughness << ", n·v " << n_dot_v;
+        }
+    }
+    // Rough sheens reflect more than smooth ones seen from the front (the lobe spreads toward the view).
+    EXPECT_GT(shading::sheen_albedo(1.0, 1.0), shading::sheen_albedo(1.0, 0.2));
+    // The entry function reads the table's grid: column = n·v (size − 1), row = roughness (size − 1).
+    EXPECT_DOUBLE_EQ(shading::sheen_albedo_entry(RENDERER_DFG_SIZE - 1, 0), shading::sheen_albedo(1.0, 0.0));
+}
+
+TEST(ExtendedShadingTest, ThinFilmsOfNoThicknessReflectAsTheBaseAlone)
+{
+    // Without a film (thickness 0: its index fades to air's) the base's reflectance at normal incidence is its F0, whatever the
+    // film's index; a film of a few hundred nanometers colors the reflection (the channels differ) and keeps it in [0, 1].
+    for (const double f0 : {0.04, 0.2, 0.9})
+    {
+        const Double3 base{.x = f0, .y = f0, .z = f0};
+        const Double3 bare = shading::thin_film_fresnel(1.5, 0.0, 1.0, base);
+        EXPECT_NEAR(bare.x, f0, 0.01 * f0 + 1e-4) << "F0 " << f0;
+        EXPECT_NEAR(bare.y, f0, 0.01 * f0 + 1e-4) << "F0 " << f0;
+        EXPECT_NEAR(bare.z, f0, 0.01 * f0 + 1e-4) << "F0 " << f0;
+    }
+    bool colored = false;
+    for (const double thickness : {150.0, 300.0, 450.0})
+    {
+        for (const double cosine : {0.2, 0.6, 1.0})
+        {
+            const Double3 film = shading::thin_film_fresnel(1.33, thickness, cosine, {.x = 0.04, .y = 0.04, .z = 0.04});
+            for (const double channel : {film.x, film.y, film.z})
+            {
+                EXPECT_GE(channel, 0.0);
+                EXPECT_LE(channel, 1.0) << "thickness " << thickness << ", cosine " << cosine;
+            }
+            colored = colored || std::max({film.x, film.y, film.z}) - std::min({film.x, film.y, film.z}) > 0.02;
+        }
+    }
+    EXPECT_TRUE(colored) << "films of 150 to 450 nm color their reflections";
+    // Total internal reflection cannot happen entering a denser film from air: every cosine gives finite values.
+    const Double3 grazing = shading::thin_film_fresnel(2.0, 300.0, 0.0, {.x = 0.5, .y = 0.5, .z = 0.5});
+    EXPECT_TRUE(std::isfinite(grazing.x) && std::isfinite(grazing.y) && std::isfinite(grazing.z));
+}
+
+TEST(ExtendedShadingTest, TheCoatsFresnelIsSchlicksWithItsOwnReflectance)
+{
+    EXPECT_DOUBLE_EQ(shading::clearcoat_fresnel(1.0), RENDERER_CLEARCOAT_F0);
+    EXPECT_DOUBLE_EQ(shading::clearcoat_fresnel(0.0), 1.0);
+    EXPECT_NEAR(shading::clearcoat_fresnel(0.5), RENDERER_CLEARCOAT_F0 + (1.0 - RENDERER_CLEARCOAT_F0) * 0.03125, 1e-12);
+}
+
+TEST(SceneMaterialTest, ExtensionsMakeStandardMaterialsExtendedAndAreCheckedWhole)
+{
+    Scene scene{SMALL};
+    try
+    {
+        MaterialDescription description{};
+        description.clearcoat.factor = 1.5F;
+        description.iridescence = {.factor = 1.0F, .ior = 0.5F, .thickness_minimum = 300.0F, .thickness_maximum = 100.0F};
+        description.extension_textures[std::to_underlying(ExtensionTextureSlot::SHEEN_COLOR)].image = SampledImageIndex{4};
+        description.extension_textures[std::to_underlying(ExtensionTextureSlot::TRANSMISSION)] = {.image = SampledImageIndex{5}, .sampler = SamplerIndex{1}};
+        description.extension_textures[std::to_underlying(ExtensionTextureSlot::ANISOTROPY)] = {.image = SampledImageIndex{6},
+                                                                                              .sampler = SamplerIndex{1},
+                                                                                              .coordinates = TextureCoordinates::WORLD_XZ};
+        (void)scene.add_material(description);
+        FAIL() << "an invalid material was accepted";
+    }
+    catch (const InvalidUsageError& error)
+    {
+        const std::string_view message = error.what();
+        EXPECT_NE(message.find("must lie in [0, 1]"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("iridescence's index of refraction 0.5 is below 1"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("SHEEN_COLOR extension texture has an image but no sampler"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("TRANSMISSION extension texture belongs to transmission"), std::string_view::npos) << message;
+        EXPECT_NE(message.find("ANISOTROPY extension texture is read at the world's x and z"), std::string_view::npos) << message;
+    }
+    EXPECT_THROW((void)scene.add_material({.shading_model = ShadingModel::EXTENDED}), InvalidUsageError);
+
+    const auto flag = [](const GpuMaterial& record, std::string_view name)
+    { return read_gpu_field(std::as_bytes(std::span{&record, 1}), 0, records::MATERIAL.field(name)); };
+    // A plain material: STANDARD, no extensions; none counted.
+    const MaterialHandle plain = scene.add_material({});
+    EXPECT_EQ(flag(scene.material_record(plain), "shading_model"), std::to_underlying(ShadingModel::STANDARD));
+    EXPECT_EQ(flag(scene.material_record(plain), "extensions"), 0U);
+    EXPECT_EQ(scene.extended_materials(), 0U);
+    // Specular textures alone keep it STANDARD (they change the G-buffer's F0 and F90 only).
+    MaterialDescription specular{.ior = 1.5F, .specular_factor = 0.5F, .specular_color = {.x = 1.0F, .y = 0.5F, .z = 0.25F}};
+    specular.extension_textures[std::to_underlying(ExtensionTextureSlot::SPECULAR_COLOR)] = {.image = SampledImageIndex{8}, .sampler = SamplerIndex{2}};
+    const MaterialHandle textured = scene.add_material(specular);
+    const GpuMaterial textured_record = scene.material_record(textured);
+    EXPECT_EQ(flag(textured_record, "shading_model"), std::to_underlying(ShadingModel::STANDARD));
+    EXPECT_EQ(flag(textured_record, "extensions"), std::to_underlying(MaterialExtension::SPECULAR));
+    EXPECT_FLOAT_EQ(textured_record.extension.specular_color[1], 0.5F);
+    EXPECT_NEAR(textured_record.extension.specular_reflectance, 0.04F, 1e-6F);
+    EXPECT_EQ(textured_record.extension.textures[std::to_underlying(ExtensionTextureSlot::SPECULAR_COLOR)].image_index, 8U);
+    EXPECT_EQ(scene.extended_materials(), 0U);
+    // Every extension at once: EXTENDED, its values in the extension block.
+    MaterialDescription extended{.roughness = 0.4F};
+    extended.clearcoat = {.factor = 0.8F, .roughness = 0.1F, .normal_scale = 0.5F};
+    extended.sheen = {.color = {.x = 0.5F, .y = 0.2F, .z = 0.1F}, .roughness = 0.3F};
+    extended.anisotropy = {.strength = 0.6F, .rotation = 0.5F};
+    extended.iridescence = {.factor = 1.0F, .ior = 1.4F, .thickness_minimum = 200.0F, .thickness_maximum = 500.0F};
+    const MaterialHandle layered = scene.add_material(extended);
+    const GpuMaterial record = scene.material_record(layered);
+    EXPECT_EQ(flag(record, "shading_model"), std::to_underlying(ShadingModel::EXTENDED));
+    EXPECT_EQ(flag(record, "extensions"), std::to_underlying(MaterialExtension::CLEARCOAT | MaterialExtension::SHEEN | MaterialExtension::ANISOTROPY |
+                                                             MaterialExtension::IRIDESCENCE));
+    EXPECT_FLOAT_EQ(record.extension.clearcoat, 0.8F);
+    EXPECT_FLOAT_EQ(record.extension.clearcoat_roughness, 0.1F);
+    EXPECT_FLOAT_EQ(record.extension.clearcoat_normal_scale, 0.5F);
+    EXPECT_FLOAT_EQ(record.extension.sheen_color[0], 0.5F);
+    EXPECT_FLOAT_EQ(record.extension.sheen_roughness, 0.3F);
+    EXPECT_FLOAT_EQ(record.extension.anisotropy, 0.6F);
+    EXPECT_NEAR(record.extension.anisotropy_cosine, std::cos(0.5F), 1e-6F);
+    EXPECT_NEAR(record.extension.anisotropy_sine, std::sin(0.5F), 1e-6F);
+    EXPECT_FLOAT_EQ(record.extension.iridescence_ior, 1.4F);
+    EXPECT_FLOAT_EQ(record.extension.iridescence_thickness_maximum, 500.0F);
+    EXPECT_EQ(record.extension.textures[std::to_underlying(ExtensionTextureSlot::CLEARCOAT)].image_index, NO_TEXTURE);
+    EXPECT_EQ(scene.extended_materials(), 1U);
+    static_assert(sizeof(GpuMaterial) == RENDERER_MATERIAL_WORDS * 4);
+    // UNLIT materials ignore their extensions; updates and removals keep the count.
+    MaterialDescription unlit = extended;
+    unlit.shading_model = ShadingModel::UNLIT;
+    const MaterialHandle flat = scene.add_material(unlit);
+    EXPECT_EQ(flag(scene.material_record(flat), "shading_model"), std::to_underlying(ShadingModel::UNLIT));
+    EXPECT_EQ(scene.extended_materials(), 1U);
+    scene.update_material(plain, extended);
+    EXPECT_EQ(scene.extended_materials(), 2U);
+    scene.update_material(layered, {});
+    EXPECT_EQ(scene.extended_materials(), 1U);
+    scene.remove_material(plain);
+    EXPECT_EQ(scene.extended_materials(), 0U);
+}
+
 TEST(SceneMaterialTest, VirtualTexturesAndUdimSetsAreNamedInTheirSlots)
 {
     Scene scene{SMALL};

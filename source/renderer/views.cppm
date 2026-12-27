@@ -245,6 +245,9 @@ struct ViewOutputs
     render_graph::GraphTexture base_color{};         ///< Base color and metallic (G-buffer).
     render_graph::GraphTexture emissive{};           ///< Emitted radiance and ambient occlusion (G-buffer).
     render_graph::GraphTexture specular{};           ///< The dielectric part's F0 and F90 (G-buffer).
+    render_graph::GraphTexture material_extensions{}; ///< Extended materials' clearcoat, sheen, anisotropy and iridescence at their pixels,
+                                                     ///< RENDERER_EXTENSION_FORMAT (render-design.md R12b; invalid while the scene holds no
+                                                     ///< extended material).
     render_graph::GraphBuffer tiles{};               ///< Per shading model an indirect dispatch, then its tiles (RENDERER_TILE_HEADER_WORDS first).
     render_graph::GraphBuffer clusters{};            ///< The clusters' light lists (RENDERER_CLUSTER_WORDS each; the last: the directional lights).
     render_graph::GraphTexture dfg{};                ///< The DFG table the shading read (the frame's, shared by its views).

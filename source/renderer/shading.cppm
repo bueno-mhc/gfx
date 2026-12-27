@@ -3,7 +3,9 @@
 ///        double precision: GGX distribution, height-correlated Smith visibility, Schlick Fresnel, the DFG table (directional
 ///        albedo of the specular lobe split into its F0 and F90 parts, computed by importance sampling with a Hammersley
 ///        sequence), multiple-scattering energy compensation, the energy-preserving diffuse term, specular anti-aliasing
-///        (Tokuyoshi–Kaplanyan), and the punctual lights' falloffs. The tests compare the GPU's table and shading with these.
+///        (Tokuyoshi–Kaplanyan), the punctual lights' falloffs, and the extended materials' lobes (render-design.md R12b: Charlie's
+///        sheen with Neubelt's visibility and its albedo, the anisotropic GGX lobe, the coat's Fresnel, Belcour and Barla's thin
+///        film). The tests compare the GPU's table and shading with these.
 export module gfx.renderer:shading;
 
 import std;
@@ -324,6 +326,196 @@ spot_falloff(double cosine,
 {
     const double t = std::clamp(cosine * scale + offset, 0.0, 1.0);
     return t * t;
+}
+
+// ------------------------------------------------------------------------------------------- extended materials (render-design.md R12b)
+
+/// @brief Charlie's sheen distribution (Estevez and Kulla 2017) for the cosine @p n_dot_h and the sheen roughness α @p alpha:
+///        (2 + 1/α) (1 − (n·h)²)^(1/(2α)) / (2π).
+[[nodiscard]] inline auto
+sheen_distribution(double n_dot_h,
+                   double alpha) noexcept -> double
+{
+    const double inverse = 1.0 / alpha;
+    const double sine_squared = std::max(1.0 - n_dot_h * n_dot_h, 0.0);
+    return (2.0 + inverse) * std::pow(sine_squared, 0.5 * inverse) / (2.0 * PI);
+}
+
+/// @brief Neubelt and Pettineo's sheen visibility 1 / (4 (n·l + n·v − n·l n·v)).
+[[nodiscard]] constexpr auto
+sheen_visibility(double n_dot_v,
+                 double n_dot_l) noexcept -> double
+{
+    return 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v));
+}
+
+/// @brief The sheen lobe's directional albedo for the view cosine @p n_dot_v and the sheen's perceptual roughness (white sheen
+///        color): ∫ D V (n·l) dω over the hemisphere, summed on a midpoint grid of RENDERER_SHEEN_ALBEDO_STEPS² cells in (n·l, φ) —
+///        the GPU's table pass sums the same cells —, at most 1: smooth sheens seen at grazing angles integrate above 1 with this
+///        visibility (as with Estevez and Kulla's), and the layers below keep 1 − E of the light (render-design.md R12b).
+[[nodiscard]] inline auto
+sheen_albedo(double n_dot_v,
+             double perceptual_roughness,
+             std::uint32_t steps = RENDERER_SHEEN_ALBEDO_STEPS) noexcept -> double
+{
+    const double clamped = std::max(perceptual_roughness, RENDERER_MINIMUM_ROUGHNESS);
+    const double alpha = clamped * clamped;
+    const Double3 view{.x = std::sqrt(std::max(1.0 - n_dot_v * n_dot_v, 0.0)), .y = 0.0, .z = n_dot_v};
+    double sum = 0.0;
+    for (std::uint32_t row = 0; row < steps; ++row)
+    {
+        const double n_dot_l = (row + 0.5) / steps;
+        const double sine = std::sqrt(std::max(1.0 - n_dot_l * n_dot_l, 0.0));
+        for (std::uint32_t column = 0; column < steps; ++column)
+        {
+            const double phi = 2.0 * PI * (column + 0.5) / steps;
+            const Double3 light{.x = sine * std::cos(phi), .y = sine * std::sin(phi), .z = n_dot_l};
+            const Double3 half = normalized({.x = view.x + light.x, .y = view.y + light.y, .z = view.z + light.z});
+            sum += sheen_distribution(half.z, alpha) * sheen_visibility(n_dot_v, n_dot_l) * n_dot_l;
+        }
+    }
+    // Each cell holds 1/steps of n·l and 2π/steps of φ: dω = d(n·l) dφ.
+    return std::min(sum * (2.0 * PI) / (static_cast<double>(steps) * steps), 1.0);
+}
+
+/// @brief The sheen albedo table's entry (@p column, @p row) as the GPU's table pass computes it (the DFG table's blue channel):
+///        the view cosine column / (size − 1) (at least RENDERER_MINIMUM_COSINE), the sheen roughness row / (size − 1).
+[[nodiscard]] inline auto
+sheen_albedo_entry(std::uint32_t column,
+                   std::uint32_t row,
+                   std::uint32_t steps = RENDERER_SHEEN_ALBEDO_STEPS) noexcept -> double
+{
+    const double n_dot_v = std::max(static_cast<double>(column) / (RENDERER_DFG_SIZE - 1), RENDERER_MINIMUM_COSINE);
+    return sheen_albedo(n_dot_v, static_cast<double>(row) / (RENDERER_DFG_SIZE - 1), steps);
+}
+
+/// @brief The anisotropic GGX distribution for the half vector's components along the tangent @p t_dot_h, the bitangent
+///        @p b_dot_h and the normal @p n_dot_h, roughness @p alpha_t along the tangent and @p alpha_b along the bitangent:
+///        1 / (π αt αb ((t·h/αt)² + (b·h/αb)² + (n·h)²)²), computed as Filament and glTF's sample viewer do.
+[[nodiscard]] inline auto
+anisotropic_distribution(double t_dot_h,
+                         double b_dot_h,
+                         double n_dot_h,
+                         double alpha_t,
+                         double alpha_b) noexcept -> double
+{
+    const double a2 = alpha_t * alpha_b;
+    const Double3 f{.x = alpha_b * t_dot_h, .y = alpha_t * b_dot_h, .z = a2 * n_dot_h};
+    const double w2 = a2 / dot(f, f);
+    return a2 * w2 * w2 / PI;
+}
+
+/// @brief The anisotropic height-correlated Smith visibility (Heitz 2014) for the view's and the light's components along the
+///        tangent, the bitangent and the normal.
+[[nodiscard]] inline auto
+anisotropic_visibility(Double3 view,
+                       Double3 light,
+                       double alpha_t,
+                       double alpha_b) noexcept -> double
+{
+    const auto length = [](Double3 a) { return std::sqrt(dot(a, a)); };
+    const double toward_view = light.z * length({.x = alpha_t * view.x, .y = alpha_b * view.y, .z = view.z});
+    const double toward_light = view.z * length({.x = alpha_t * light.x, .y = alpha_b * light.y, .z = light.z});
+    return 0.5 / (toward_view + toward_light);
+}
+
+/// @brief The roughness along an anisotropic lobe's tangent for the base roughness α @p alpha and the strength @p strength in
+///        [0, 1] (KHR_materials_anisotropy): mix(α, 1, strength²); along the bitangent it stays α.
+[[nodiscard]] constexpr auto
+anisotropic_alpha(double alpha,
+                  double strength) noexcept -> double
+{
+    return alpha + (1.0 - alpha) * strength * strength;
+}
+
+/// @brief The clearcoat's Fresnel (F0 = RENDERER_CLEARCOAT_F0, F90 = 1) at the cosine @p cosine.
+[[nodiscard]] constexpr auto
+clearcoat_fresnel(double cosine) noexcept -> double
+{
+    return RENDERER_CLEARCOAT_F0 + (1.0 - RENDERER_CLEARCOAT_F0) * schlick_weight(cosine);
+}
+
+/// @brief The response of the eye's three CIE XYZ curves to light whose path difference is @p path_difference nanometers with a
+///        phase shift @p shift per curve, as Gaussian fits in Fourier space (Belcour and Barla 2017, the supplemental material's
+///        fit), turned into linear BT.709 (sRGB primaries).
+[[nodiscard]] inline auto
+film_sensitivity(double path_difference,
+                 Double3 shift) noexcept -> Double3
+{
+    const double phase = 2.0 * PI * path_difference * 1.0e-9;
+    const Double3 value{.x = 5.4856e-13, .y = 4.4201e-13, .z = 5.2481e-13};
+    const Double3 position{.x = 1.6810e+06, .y = 1.7953e+06, .z = 2.2084e+06};
+    const Double3 variance{.x = 4.3278e+09, .y = 9.3046e+09, .z = 6.6121e+09};
+    const auto curve = [phase](double v, double p, double s, double shift_of)
+    { return v * std::sqrt(2.0 * PI * s) * std::cos(p * phase + shift_of) * std::exp(-phase * phase * s); };
+    Double3 xyz{.x = curve(value.x, position.x, variance.x, shift.x), .y = curve(value.y, position.y, variance.y, shift.y),
+                .z = curve(value.z, position.z, variance.z, shift.z)};
+    xyz.x += 9.7470e-14 * std::sqrt(2.0 * PI * 4.5282e+09) * std::cos(2.2399e+06 * phase + shift.x) * std::exp(-4.5282e+09 * phase * phase);
+    xyz = {.x = xyz.x / 1.0685e-7, .y = xyz.y / 1.0685e-7, .z = xyz.z / 1.0685e-7};
+    return {.x = 3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z,
+            .y = -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
+            .z = 0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z};
+}
+
+/// @brief The reflectance of a thin film of index of refraction @p film_ior and thickness @p thickness nanometers between air
+///        and a base whose reflectance at normal incidence is @p base_f0 (per channel), seen at the cosine @p cosine (Belcour and
+///        Barla 2017: the film's two interfaces as Fresnel–Schlick, the airy summation's first two orders evaluated against the
+///        eye's sensitivity, KHR_materials_iridescence). The film's index fades to air's over its first 30 nm, so a film of no
+///        thickness reflects as the base alone would (the interfaces' product is not floored at 1e-5 as the sample viewer's: at
+///        normal incidence the base's F0 is then left exactly).
+[[nodiscard]] inline auto
+thin_film_fresnel(double film_ior,
+                  double thickness,
+                  double cosine,
+                  Double3 base_f0) noexcept -> Double3
+{
+    const auto smoothstep = [](double edge0, double edge1, double x)
+    {
+        const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    };
+    const double ior = 1.0 + (film_ior - 1.0) * smoothstep(0.0, 0.03, thickness / 1000.0);
+    // Snell's law into the film (a total internal reflection reflects everything).
+    const double sine_squared = (1.0 / ior) * (1.0 / ior) * (1.0 - cosine * cosine);
+    const double cosine_squared = 1.0 - sine_squared;
+    if (cosine_squared < 0.0)
+    {
+        return {.x = 1.0, .y = 1.0, .z = 1.0};
+    }
+    const double film_cosine = std::sqrt(cosine_squared);
+    // The first interface (air to film).
+    const double r0 = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0));
+    const double r12 = r0 + (1.0 - r0) * schlick_weight(cosine);
+    const double t121 = 1.0 - r12;
+    const double phi21 = PI - (ior < 1.0 ? PI : 0.0);
+    // The second interface (film to base), per channel; then the airy summation.
+    const auto channel = [&](double f0) -> std::array<double, 3>
+    {
+        const double root = std::sqrt(std::clamp(f0, 0.0, 0.9999));
+        const double base_ior = (1.0 + root) / (1.0 - root);
+        const double r1 = ((base_ior - ior) / (base_ior + ior)) * ((base_ior - ior) / (base_ior + ior));
+        const double r23 = r1 + (1.0 - r1) * schlick_weight(film_cosine);
+        const double phi23 = base_ior < ior ? PI : 0.0;
+        const double r123 = std::clamp(r12 * r23, 0.0, 0.9999);
+        const double rs = t121 * t121 * r23 / (1.0 - r123);
+        return {r123, rs, phi21 + phi23};
+    };
+    const std::array<double, 3> red = channel(base_f0.x);
+    const std::array<double, 3> green = channel(base_f0.y);
+    const std::array<double, 3> blue = channel(base_f0.z);
+    const double path_difference = 2.0 * ior * thickness * film_cosine;
+    const Double3 phi{.x = red[2], .y = green[2], .z = blue[2]};
+    // Order 0 (the DC term), then orders 1 and 2.
+    Double3 reflectance{.x = r12 + red[1], .y = r12 + green[1], .z = r12 + blue[1]};
+    Double3 amplitude{.x = red[1] - t121, .y = green[1] - t121, .z = blue[1] - t121};
+    for (int order = 1; order <= 2; ++order)
+    {
+        amplitude = {.x = amplitude.x * std::sqrt(red[0]), .y = amplitude.y * std::sqrt(green[0]), .z = amplitude.z * std::sqrt(blue[0])};
+        const Double3 sensitivity = film_sensitivity(order * path_difference, {.x = order * phi.x, .y = order * phi.y, .z = order * phi.z});
+        reflectance = {.x = reflectance.x + amplitude.x * 2.0 * sensitivity.x, .y = reflectance.y + amplitude.y * 2.0 * sensitivity.y,
+                       .z = reflectance.z + amplitude.z * 2.0 * sensitivity.z};
+    }
+    return {.x = std::max(reflectance.x, 0.0), .y = std::max(reflectance.y, 0.0), .z = std::max(reflectance.z, 0.0)};
 }
 
 } // namespace gfx::renderer::shading

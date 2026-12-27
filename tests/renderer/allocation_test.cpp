@@ -191,13 +191,23 @@ TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
     // The post chain (render-design.md R11b, R11c): depth of field, motion blur, automatic exposure, bloom, a grading LUT, vignetting,
     // chromatic aberration and grain on a temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a
     // second view with PBR Neutral on SRGB; transparent surfaces in front (R12a: four layers peeled and composited, the reactive mask
-    // read by the temporal pass). The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
+    // read by the temporal pass), coated and sheened and anisotropic and iridescent surfaces among them (R12b: the material extensions of
+    // the opaque surfaces and of the layers). The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
     scene.build(renderer.scene());
-    const MaterialHandle glass =
-        renderer.scene().add_material({.base_color = {.x = 0.4F, .y = 0.6F, .z = 0.9F, .w = 0.4F}, .alpha_mode = AlphaMode::BLEND});
+    MaterialDescription coated_glass{.base_color = {.x = 0.4F, .y = 0.6F, .z = 0.9F, .w = 0.4F}, .alpha_mode = AlphaMode::BLEND};
+    coated_glass.clearcoat = {.factor = 1.0F, .roughness = 0.1F};
+    const MaterialHandle glass = renderer.scene().add_material(coated_glass);
+    MaterialDescription layered{.base_color = {.x = 0.6F, .y = 0.3F, .z = 0.2F, .w = 1.0F}, .metallic = 0.5F, .roughness = 0.4F};
+    layered.clearcoat = {.factor = 0.8F, .roughness = 0.05F};
+    layered.sheen = {.color = {.x = 0.5F, .y = 0.5F, .z = 0.9F}, .roughness = 0.5F};
+    layered.anisotropy = {.strength = 0.6F};
+    layered.iridescence = {.factor = 0.5F};
+    (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::SPHERE],
+                                         .material = renderer.scene().add_material(layered),
+                                         .transform = {.translation = {.x = 1.5, .y = 0.8, .z = -4.0}}});
     (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::SPHERE], .material = glass, .transform = {.translation = {.x = -0.5, .y = 1.0, .z = -2.0}}});
     (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::CUBE],
                                          .material = glass,
