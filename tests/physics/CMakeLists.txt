@@ -193,7 +193,7 @@ add_test(NAME PhysicsDecoupling.GpuBackendImportsOnlyPhysicsAndGraphics
                  -P ${_gfx_import_check})
 add_test(NAME PhysicsDecoupling.SharedGpuHelpersImportOnlyPhysicsAndGraphics
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/physics/gpu_common
-                 "-DALLOWED=gfx.core;gfx.profiler;gfx.physics.enums;gfx.physics.errors;gfx.physics.shapes;gfx.physics.gpu_common;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.physics.enums;gfx.physics.errors;gfx.physics.primitives;gfx.physics.shapes;gfx.physics.gpu_common;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
                  -P ${_gfx_import_check})
 set(_gfx_camera_imports "gfx.core;gfx.physics.enums;gfx.physics.handles;gfx.physics.errors;gfx.physics.primitives;gfx.camera")
 add_test(NAME PhysicsDecoupling.CameraImportsNoPhysicsInterface

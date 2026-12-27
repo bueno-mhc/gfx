@@ -165,6 +165,8 @@ flowchart TB
 | physics components | `source/physics/` | `gfx.physics.shapes`, `.narrow_phase`, `.tasks`, `.spatial`, `.interface`, `.dynamics`, `.world` (each with partitions) | `gfx::physics` |
 | physics | `source/physics/` | `gfx.physics` (re-exports the interface and the world framework), `gfx.physics.factory` | `gfx::physics` |
 | GPU physics backend | `source/physics/backends/gpu_xpbd/` | `gfx.physics.gpu_xpbd` (partitions `:settings`, `:primitives`, `:bvh`, `:narrow_phase`); built with `GFX_PHYSICS_BACKEND_GPU_XPBD` | `gfx::physics::gpu_xpbd` |
+| physics GPU common | `source/physics/gpu_common/` | `gfx.physics.gpu_common`: what the GPU physics backend and the water share (GPU arrays, passes, pipelines, the shape table) | `gfx::physics::gpu_common` |
+| water | `source/water/` | `gfx.water` = `gfx.water.enums`, `.handles`, `.errors` and its partitions (`Water`, `WaterSolver`, `WaterSimulation`) | `gfx::water` |
 | profiler | `source/profiler/` | `gfx.profiler` (partitions), `gfx.profiler.enums`, `.handles`, `.errors`; the macros of `<gfx/profiler.hpp>` | `gfx::profiler` |
 | profiler bridge | `source/profiler_graphics/` | `gfx.profiler.graphics` (`GpuTimer`) | `gfx::profiler` |
 | animation | `source/animation/` | `gfx.animation` = `gfx.animation.enums`, `.handles`, `.errors`, `.runtime`, `.format`, `.graph`, `.system`, `.inverse_kinematics`, `.procedural` | `gfx::animation` |
