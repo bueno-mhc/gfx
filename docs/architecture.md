@@ -15,7 +15,7 @@ on" unless a diagram says otherwise.
 
 ## 1. Libraries, modules and dependencies
 
-Twenty-seven libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
+Twenty-eight libraries (and build-time tools), each a CMake target whose public API is a set of C++ modules.
 Backends are modules of a **private** file set: only the factory of their library imports them, so no
 consumer can name a backend type or include a native header through gfx.
 
@@ -68,6 +68,9 @@ flowchart TB
     subgraph water_lib["gfx::water (§8.7)"]
         water["gfx.water<br/>shallow water in compute shaders,<br/>WaterSimulation"]
     end
+    subgraph water_drawing_lib["gfx::water_renderer (§8.7)"]
+        water_drawing["gfx.water.renderer<br/>WaterRenderer, NearWater"]
+    end
     subgraph animation_libs["gfx::animation and its bridges (§11)"]
         animation["gfx.animation<br/>runtime, graphs, system, IK, adaptive"]
         animation_bridges["gfx.animation.gpu, .physics, .import"]
@@ -103,6 +106,8 @@ flowchart TB
     gpu_physics --> gpu_common
     gpu_physics --> water
     water --> gpu_common
+    water_drawing --> water
+    sandbox --> water_drawing
     gpu_common --> gfx_module
     gpu_common --> physics_modules
     physics_modules --> profiler
@@ -167,6 +172,7 @@ flowchart TB
 | GPU physics backend | `source/physics/backends/gpu_xpbd/` | `gfx.physics.gpu_xpbd` (partitions `:settings`, `:primitives`, `:bvh`, `:narrow_phase`); built with `GFX_PHYSICS_BACKEND_GPU_XPBD` | `gfx::physics::gpu_xpbd` |
 | physics GPU common | `source/physics/gpu_common/` | `gfx.physics.gpu_common`: what the GPU physics backend and the water share (GPU arrays, passes, pipelines, the shape table) | `gfx::physics::gpu_common` |
 | water | `source/water/` | `gfx.water` = `gfx.water.enums`, `.handles`, `.errors` and its partitions (`Water`, `WaterSolver`, `WaterSimulation`) | `gfx::water` |
+| water drawing | `source/water/renderer/` | `gfx.water.renderer` (`WaterRenderer`, `NearWater`) | `gfx::water` |
 | profiler | `source/profiler/` | `gfx.profiler` (partitions), `gfx.profiler.enums`, `.handles`, `.errors`; the macros of `<gfx/profiler.hpp>` | `gfx::profiler` |
 | profiler bridge | `source/profiler_graphics/` | `gfx.profiler.graphics` (`GpuTimer`) | `gfx::profiler` |
 | animation | `source/animation/` | `gfx.animation` = `gfx.animation.enums`, `.handles`, `.errors`, `.runtime`, `.format`, `.graph`, `.system`, `.inverse_kinematics`, `.procedural` | `gfx::animation` |
@@ -1524,6 +1530,7 @@ active edges, compounds), and its manifolds are compared with the CPU's on rando
 | `gfx_physics_conformance_tests` | 27 scenarios on every simulating backend — Box3D, the reference backend, the GPU backend on each GPU with its optional features and in its portable configuration — with each backend's refusals required to name their capability |
 | `PhysicsExample.GPU_XPBD`, `PhysicsSandbox.GPU_XPBD` | the physics example through the factory, the sandbox's script on the sandbox's own device (§9.4) |
 | `gfx_water_tests` | the water library on its own (§8.7), with no physics backend linked: `WaterSimulation` on each GPU, on compute and graphics queues; what is refused |
+| `gfx_water_renderer_tests` | the water's drawing on its own (§8.7): offscreen pictures on each GPU, with no window, physics world or scene renderer |
 | `GpuXpbdWater*Test`, `WaterExample.{SDL3,GLFW}` | the water in the backend's worlds (§8.7), and the same bits as on its own: against analytic dam breaks, uniform flow and weir formulas; at rest to the bit; seams, obstacles, bodies, views; a minute of a river full of bodies; the water example's script |
 
 ### 8.7 Water
@@ -1638,6 +1645,10 @@ flowchart TB
 - **Nothing shown changes the simulation**: the surface's vertices, the curtains of falling water, the 26 debug views and the
   samples are written after the step from its result, into two copies that take turns, only when asked for. A renderer reads
   them through `gfx/water/water.glsl`: the same buffers, no copy.
+- **Its drawing is another library**, `gfx::water_renderer` (module `gfx.water.renderer`), which the simulation never depends on:
+  `WaterRenderer` draws what a water shows as it is, in a pass of the application; `NearWater` draws it finely around a player, from
+  what the water shows, what moves around (`NearWaterBody`: a name, a place, shapes) and the finished solids' color and depth. Neither
+  knows of a scene, a physics world or a window.
 
 ```mermaid
 sequenceDiagram

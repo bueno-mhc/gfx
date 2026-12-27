@@ -1,5 +1,5 @@
 #version 460
-// The window's triangles as lines (NearMesh), colored by their size: how many times the GPU cut their patch along a side of a meter;
+// The window's triangles as lines (NearWaterMesh), colored by their size: how many times the GPU cut their patch along a side of a meter;
 // the patches' own edges white.
 #extension GL_GOOGLE_include_directive : require
 #include "near_frame.glsl"

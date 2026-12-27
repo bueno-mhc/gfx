@@ -1134,7 +1134,8 @@ boat that goes around the lake's far half; a meadow that only a flood reaches. A
 debug view and changes what moves the water while it runs (discharge, crest, roughness, wind, relaxation, form drag, density,
 buoyancy, drag, added mass, damping). `--script` plays a fixed sequence and checks it (CTest `WaterExample.{SDL3,GLFW}`, with the
 validation layers); launch configurations for Debug and Release. The modules that draw the water (`physics_sandbox.water_renderer`
-and its shaders) are an application's: they read what W6 left, through `gfx/physics/water.glsl`.
+and its shaders) are an application's: they read what W6 left, through `gfx/physics/water.glsl` (since 2026-12-27 a library of their
+own, `gfx::water_renderer`: §F4).
 
 ```mermaid
 flowchart LR
@@ -1464,7 +1465,8 @@ flowchart TB
     wind --> far
 ```
 
-**Decisions** (`examples/physics_sandbox/near_water.cppm`, its shaders `near_*`; the library gained only `Water::set_viewers()`):
+**Decisions** (then `examples/physics_sandbox/near_water.cppm` and its shaders `near_*`, now `gfx::water_renderer`, §F4; the simulation gained
+only `Water::set_viewers()`):
 
 1. **The window** follows a place a little ahead of the player by whole steps of a cell, so that its texels and the simulation's corners
    stay on the same places of the world and nothing swims. Its last 2 m go over into the far mesh: at its edge the surface is
@@ -1550,7 +1552,7 @@ flowchart TB
 |---|---|---|
 | `gfx::physics_gpu_common` | `gfx.physics.gpu_common` | What both used from the backend's internals: `GpuArray`, `HostBuffer`, `PassTimer`, `make_pipeline()`, `GpuPipelineLibrary`, the barriers, and `GpuShapeTable` (taken out of `GpuNarrowPhase`), with their GLSL |
 | `gfx::water` | `gfx.water` (+ `.enums`, `.handles`, `.errors`) | `Water` and its descriptions, `WaterSolver` (what steps a water: the former `GpuWater`), `WaterSimulation` (steps waters without a physics world), `bake_bathymetry()`, `gfx/water/water.glsl` |
-| `gfx::water_renderer` | `gfx.water.renderer` | Drawing what a water shows (second step) |
+| `gfx::water_renderer` | `gfx.water.renderer` | Drawing what a water shows: `WaterRenderer` (as it is), `NearWater` (finely around a player) |
 | `gfx::physics_gpu_xpbd` | `gfx.physics.gpu_xpbd` | Unchanged for applications but for the names: `create_water(world, description)` makes a `water::Water` moving inside the world's steps |
 
 `gfx::water` must not depend on a physics backend, on the platform, the UI or the camera: checked at configure time
@@ -1593,3 +1595,52 @@ flowchart TB
   the same, obstacles added, moved, removed and filtered by layers, the cells ahead of a ship, several waters, what a water shows read
   by another queue between two steps, a device with a graphics queue only, refusals); `GpuXpbdWaterSimulationTest` compares the two ways
   of stepping; `WaterDecoupling.SourcesImportNoPhysicsBackend`.
+
+### F4. The second step as built: the drawing
+
+What drew the water was the examples' own (`physics_sandbox.water_renderer`, `physics_sandbox.near_water` and 26 shaders in
+examples/physics_sandbox): an application that wanted it had to copy it, and the finer half read the sandbox's `Scene`. It is
+`gfx::water_renderer` now (source/water/renderer, module `gfx.water.renderer`, built with `gfx::water`).
+
+```mermaid
+flowchart LR
+    subgraph application [the application]
+        bodies["what moves around the player:<br/>names, places, shapes"]
+        solids["its finished solids:<br/>color and depth"]
+        pass["its pass"]
+    end
+    subgraph simulation ["gfx::water"]
+        shown["render_data(), debug_data(),<br/>bodies()"]
+    end
+    subgraph drawing ["gfx::water_renderer"]
+        surface["WaterRenderer<br/>surface, curtains, heatmap, lines"]
+        near["NearWater<br/>window, ripples, caustics, spray, sky"]
+    end
+    shown --> surface
+    shown --> near
+    bodies --> near
+    solids --> near
+    surface --> pass
+    near --> pass
+```
+
+1. **The simulation does not know of it.** `gfx::water` neither links nor imports it (`WaterDecoupling.SourcesImportNoPhysicsBackend`
+   refuses the import); it reads what any renderer may read (`gfx/water/water.glsl`).
+2. **No scene.** `NearWater` used the sandbox's scene for two things: what moves around the player, and the solids' pictures. It takes
+   both as plain values: `NearWaterBody` (a name that stays the same from frame to frame, a place, shapes) in
+   `NearWaterView::around`, and `NearWaterBehind` (two sampled images). A name is a body of a physics world or an obstacle of a
+   `WaterSimulation`: the ripples need no physics world.
+3. **What the shaders and the C++ share by number** (the heatmap's palettes, the form of a body on the ripples) and the mesh shown
+   as lines are enumerations of `gfx.water.enums`: `WaterHeatColors`, `NearWaterBodyForm`, `NearWaterMesh` (was `NearMesh`).
+4. **It is no part of the renderer** (`gfx::renderer`): it records into the pass it is given, of any program of the graphics library. The
+   renderer's bridge (docs/render-design.md, R13) can build on it.
+5. **The same pictures**: nine fixed scenes of the two water examples drawn by the programs before and after, two or three times each.
+   Three are the same to the last bit (every debug view, the river with cells refined around the player, the water example on the Intel
+   UHD). The six others are not the same twice before the move either: two runs before it differ in 0.002 to 0.028 % of their values, a
+   run before and one after it in 0.003 to 0.033 %, by 44 of 255 at most in both. Where that comes from was not looked into: it is older
+   than this work, and the library's own pictures are the same each time.
+6. **Tests**: `gfx_water_renderer_tests` draws offscreen on every GPU with the validation layers, with no window, physics world or scene
+   renderer: the surface where the water is and nowhere else, a heatmap and arrows over it, water that falls over a drop, the water around a
+   player with and without a body that moves in it, known from one frame to the next by its name, the same picture twice; a device
+   without tessellation shaders is refused by name. Six mistakes put in on purpose are all caught.
+   `WaterDecoupling.DrawingImportsOnlyTheWaterAndGraphics`.

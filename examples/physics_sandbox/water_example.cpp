@@ -33,11 +33,11 @@ import gfx.ui;                  // the panel
 import gfx.ui.platform;         // the UI's input and services from the window
 import gfx.camera;              // the camera
 import gfx.physics.gpu_xpbd;    // the GPU world and its water
+import gfx.water.renderer;       // its drawing
 import physics_sandbox.font;    // the UI's font atlas, built by gfx_add_ui_atlas()
 import physics_sandbox.renderer;
 import physics_sandbox.scene;
 import physics_sandbox.interaction;
-import physics_sandbox.water_renderer;
 import physics_sandbox.water_scene;
 import physics_sandbox.water_interface;
 
@@ -48,6 +48,7 @@ using namespace physics_sandbox;
 using namespace gfx::platform::literals;
 using namespace std::chrono_literals;
 using gfx::water::WaterDebugView;
+using gfx::water::WaterRenderer;
 namespace physics = gfx::physics;
 namespace gpu = gfx::physics::gpu_xpbd;
 namespace camera = gfx::camera;

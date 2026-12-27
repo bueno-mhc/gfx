@@ -36,7 +36,7 @@
 //   --near M       how the water is shown around the player: off, the simulation's cells as they are; shading, the same mesh with the
 //                  near water's look; visual (the default, but for the stress test: off), a finely tessellated window with ripples of
 //                  its own over the same simulation; simulated, that window over a simulation whose cells are finer around the player
-//                  (near_water.cppm)
+//                  (gfx::water::NearWater)
 //   --finest-radius R  the simulation's cells of 25 cm reach R meters from the player (default 12), from there to twice as far they are
 //                  twice as large, and so on; 0: 25 cm wherever something moves or the water ends, however far
 //   --refined N    with simulated: the cells there halved N times (default 2: 6.25 cm), --focus R: within R meters (default 4)
@@ -60,16 +60,15 @@ import gfx.ui;                // the panel
 import gfx.ui.platform;       // the UI's input and services from the window
 import gfx.camera;            // the camera
 import gfx.physics.gpu_xpbd;  // the GPU world and its water
+import gfx.water.renderer;     // its drawing: as it is, or finely around the player
 import gfx.profiler;          // --profile, --trace
 import physics_sandbox.font;  // the UI's font atlas, built by gfx_add_ui_atlas()
 import physics_sandbox.renderer;
 import physics_sandbox.scene;
 import physics_sandbox.interaction;
-import physics_sandbox.water_renderer;
 import physics_sandbox.water_interface;
 import physics_sandbox.water_playground;
 import physics_sandbox.water_character;
-import physics_sandbox.near_water;
 
 namespace
 {
@@ -77,7 +76,12 @@ namespace
 using namespace physics_sandbox;
 using namespace gfx::platform::literals;
 using namespace std::chrono_literals;
+using gfx::water::NearWater;
+using gfx::water::NearWaterMesh;
+using gfx::water::NearWaterSettings;
+using gfx::water::NearWaterView;
 using gfx::water::WaterDebugView;
+using gfx::water::WaterRenderer;
 namespace physics = gfx::physics;
 namespace gpu = gfx::physics::gpu_xpbd;
 namespace camera = gfx::camera;
@@ -178,7 +182,32 @@ enum class NearMode : std::uint8_t
 
 constexpr std::array<std::string_view, 4> NEAR_MODES{"off", "shading", "visual", "simulated"};
 
-/// The names of NearMesh.
+/// The bodies of a scene that move, or may, as the near water takes them: where they are drawn, and their shapes.
+struct MovingBodies
+{
+    std::vector<gfx::water::NearWaterShape> shapes{};
+    std::vector<gfx::water::NearWaterBody> bodies{};
+
+    explicit MovingBodies(const Scene& scene)
+    {
+        const auto moves = [](const SceneBody& body) { return body.kind != physics::BodyKind::STATIC; };
+        for (const SceneBody& body : scene.bodies() | std::views::filter(moves))
+        {
+            for (const SceneCollider& collider : body.colliders)
+            {
+                shapes.push_back({.shape = collider.shape.get(), .pose = collider.pose});
+            }
+        }
+        std::size_t first = 0;
+        for (const SceneBody& body : scene.bodies() | std::views::filter(moves))
+        {
+            bodies.push_back({.name = body.body->handle(), .pose = scene.drawn_pose(body), .shapes = std::span{shapes}.subspan(first, body.colliders.size())});
+            first += body.colliders.size();
+        }
+    }
+};
+
+/// The names of NearWaterMesh.
 constexpr std::array<std::string_view, 4> NEAR_MESHES{"hidden", "drawn", "alone", "simulated"};
 
 /// A short scripted scene (--shot).
@@ -209,7 +238,7 @@ struct Options
     std::optional<std::uint64_t> measure_after{};
     std::optional<float> triangle_pixels{};
     std::optional<float> sides_a_meter{};
-    NearMesh mesh = NearMesh::HIDDEN;
+    NearWaterMesh mesh = NearWaterMesh::HIDDEN;
     PlaygroundLayout layout = PlaygroundLayout::PLAYGROUND;
     std::optional<platform::PlatformBackendKind> backend{};
     std::optional<std::size_t> physical_device{};
@@ -310,7 +339,7 @@ parse_options(std::span<char* const> arguments) -> std::optional<Options>
         }
         else if (argument == "--mesh" && has_value)
         {
-            const std::optional<NearMesh> mesh = named<NearMesh>("mesh", arguments[++index], NEAR_MESHES);
+            const std::optional<NearWaterMesh> mesh = named<NearWaterMesh>("mesh", arguments[++index], NEAR_MESHES);
             if (!mesh)
             {
                 return std::nullopt;
@@ -611,9 +640,9 @@ playground_panel(gfx::ui::UiFrame& frame,
         for (std::size_t index = 0; index < NEAR_MESHES.size(); ++index)
         {
             frame.same_line();
-            static_cast<void>(frame.radio_button(NEAR_MESHES[index], panel.near_settings.mesh, static_cast<NearMesh>(index)));
+            static_cast<void>(frame.radio_button(NEAR_MESHES[index], panel.near_settings.mesh, static_cast<NearWaterMesh>(index)));
         }
-        if (panel.near_settings.mesh != NearMesh::HIDDEN)
+        if (panel.near_settings.mesh != NearWaterMesh::HIDDEN)
         {
             static_cast<void>(frame.checkbox("hold the cutting (T)", panel.near_settings.hold_cutting));
             frame.item_tooltip("the window stays cut for the view it had: turn the camera, or go back with the wheel, to look at it");
@@ -956,7 +985,7 @@ public:
                 camera.set_distance(held ? std::lerp(3.2F, 15.0F, rise) : std::lerp(11.0F, 3.2F, closer));
                 commands.move = moving && !held ? gfx::Vector2{.x = 0.9F, .y = 0.45F} : gfx::Vector2{};
                 panel.near_settings.hold_cutting = held;
-                panel.near_settings.mesh = panel.near_settings.mesh == NearMesh::HIDDEN ? NearMesh::DRAWN : panel.near_settings.mesh;
+                panel.near_settings.mesh = panel.near_settings.mesh == NearWaterMesh::HIDDEN ? NearWaterMesh::DRAWN : panel.near_settings.mesh;
                 break;
             }
             case Shot::OVERVIEW:
@@ -965,7 +994,7 @@ public:
                 camera.set_distance(38.0F);
                 commands.move = moving ? gfx::Vector2{.x = 0.25F, .y = 1.0F} : gfx::Vector2{};
                 commands.run = true;
-                panel.near_settings.mesh = panel.near_settings.mesh == NearMesh::HIDDEN ? NearMesh::DRAWN : panel.near_settings.mesh;
+                panel.near_settings.mesh = panel.near_settings.mesh == NearWaterMesh::HIDDEN ? NearWaterMesh::DRAWN : panel.near_settings.mesh;
                 break;
         }
     }
@@ -1283,7 +1312,7 @@ run(Options options) -> int
             panel.shows_views ^= frame.was_action_just_pressed("views"_action);
             if (frame.was_action_just_pressed("mesh"_action))
             {
-                panel.near_settings.mesh = static_cast<NearMesh>((std::to_underlying(panel.near_settings.mesh) + 1) % NEAR_MESHES.size());
+                panel.near_settings.mesh = static_cast<NearWaterMesh>((std::to_underlying(panel.near_settings.mesh) + 1) % NEAR_MESHES.size());
             }
             panel.near_settings.hold_cutting ^= frame.was_action_just_pressed("hold_cutting"_action);
             panel.shown ^= frame.was_action_just_pressed("panel"_action);
@@ -1500,8 +1529,9 @@ run(Options options) -> int
             SceneView view{.view_projection = view_projection, .background = {0.42F, 0.58F, 0.74F, 1.0F}};
             // (A heatmap covers the simulation's cells: they are drawn as they are.)
             const bool near = panel.near_mode != NearMode::OFF && panel.surface && debug.heatmap == WaterDebugView::NONE && shown.tile_count > 0;
-            const bool shows_cells = !near && panel.near_settings.mesh != NearMesh::HIDDEN && shown.tile_count > 0;
+            const bool shows_cells = !near && panel.near_settings.mesh != NearWaterMesh::HIDDEN && shown.tile_count > 0;
             const std::vector<gfx::water::WaterBodyState> bodies_in_water = water.bodies();
+            const MovingBodies moving{scene};
             const NearWaterView near_view{.view_projection = view_projection,
                                           .inverse_view_projection = eye.inverse_view_projection(),
                                           .eye = eye.position(),
@@ -1512,16 +1542,17 @@ run(Options options) -> int
                                           .background = {view.background[0], view.background[1], view.background[2]},
                                           .seconds = time,
                                           .advanced = panel.paused ? 0.0 : advanced * static_cast<double>(static_cast<float>(repeats) * panel.time_scale),
+                                          .around = moving.bodies,
                                           .bodies = bodies_in_water};
             if (near)
             {
                 NearWaterSettings near_settings = panel.near_settings;
                 near_settings.window = panel.near_mode != NearMode::SHADING;
                 near_settings.relief = panel.relief;
-                near_water.prepare(recorder_commands, frame_number, shown, scene, near_view, near_settings, &drawing_timer);
+                near_water.prepare(recorder_commands, frame_number, shown, near_view, near_settings, &drawing_timer);
                 view.timer = &drawing_timer;
                 view.draw_over = [&](gfx::RenderingCommands& pass, const SceneBehind& behind) {
-                    near_water.draw(pass, behind);
+                    near_water.draw(pass, {.color = gfx::SampledImageIndex{behind.color}, .depth = gfx::SampledImageIndex{behind.depth}, .extent = behind.extent});
                     draw_simulated(pass, false);
                 };
             }
@@ -1533,10 +1564,10 @@ run(Options options) -> int
                     NearWaterSettings mesh_only = panel.near_settings;
                     mesh_only.window = false;
                     mesh_only.spray = false;
-                    near_water.prepare(recorder_commands, frame_number, shown, scene, near_view, mesh_only);
+                    near_water.prepare(recorder_commands, frame_number, shown, near_view, mesh_only);
                 }
                 view.draw_more = [&](gfx::RenderingCommands& pass) {
-                    draw_simulated(pass, panel.surface && (!shows_cells || panel.near_settings.mesh != NearMesh::ALONE));
+                    draw_simulated(pass, panel.surface && (!shows_cells || panel.near_settings.mesh != NearWaterMesh::ALONE));
                     if (shows_cells)
                     {
                         near_water.draw_mesh(pass, extent);

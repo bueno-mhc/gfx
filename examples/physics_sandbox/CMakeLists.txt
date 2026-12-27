@@ -20,7 +20,7 @@
 #                        [--shot wade|swim|splash|shore|river|mesh] [--mesh hidden|drawn|alone|simulated]
 #                        [--size <width>x<height>]
 #     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled; the
-#     ways to show the water around the player: near_water.cppm, compared by compare_near_water.py)
+#     ways to show the water around the player: gfx::water::NearWater, compared by compare_near_water.py)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -40,18 +40,10 @@ set(_gfx_sandbox_programs gfx_physics_sandbox gfx_physics_comparison)
 if(TARGET gfx_animation_physics)
     list(APPEND _gfx_sandbox_programs gfx_animation_example)
 endif()
-set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_scene.cpp water_interface.cpp)
-set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm water_interface.cppm)
-set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
-    INCLUDE_DIRECTORIES ${GFX_WATER_SHADER_INCLUDE_DIRECTORY})
-set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp near_water.cpp)
-set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm near_water.cppm)
-set(_gfx_shaders_gfx_water_playground
-    shaders/near_base.vert shaders/near_base.frag shaders/near_extend.comp shaders/near_waves.comp shaders/near_ripple_sources.comp shaders/near_ripples.comp
-    shaders/near_surface.comp shaders/near_caustics.vert shaders/near_caustics.frag shaders/near_patch.vert shaders/near_patch.tesc shaders/near_patch.tese
-    shaders/near_patch.frag shaders/near_far.vert shaders/near_far.frag shaders/near_sky.vert shaders/near_sky.frag shaders/near_spray.vert shaders/near_spray.frag
-    shaders/near_mesh_window.frag shaders/near_mesh_far.frag
-    ${_gfx_shaders_gfx_water_example})
+set(_gfx_sources_gfx_water_example water_example.cpp water_scene.cpp water_interface.cpp)
+set(_gfx_modules_gfx_water_example water_scene.cppm water_interface.cppm)
+set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_interface.cpp water_playground.cpp water_character.cpp)
+set(_gfx_modules_gfx_water_playground water_interface.cppm water_playground.cppm water_character.cppm)
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     list(APPEND _gfx_sandbox_programs gfx_water_example gfx_water_playground)
 endif()
@@ -82,6 +74,10 @@ foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
         else()
             target_compile_definitions(${_gfx_program} PRIVATE GFX_SANDBOX_GPU_ANIMATION=0)
         endif()
+    endif()
+
+    if(_gfx_program MATCHES "^gfx_water_")
+        target_link_libraries(${_gfx_program} PRIVATE gfx::water_renderer)
     endif()
 
     # The GPU backend's worlds on the program's own device (its direct entry, module gfx.physics.gpu_xpbd).
