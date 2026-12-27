@@ -8,7 +8,8 @@ import gfx.handles;
 import gfx.interface;
 import gfx.physics.enums;
 import gfx.physics.handles;
-import :water;
+import gfx.physics.gpu_common;
+import gfx.water;
 
 export namespace gfx::physics::gpu_xpbd
 {
@@ -92,10 +93,10 @@ public:
     [[nodiscard]] virtual auto step_signal() const noexcept -> TimelineSemaphoreWait = 0;
 
     /// @brief A water that moves with the world's steps until it is destroyed (gpu_xpbd::create_water()). Call between steps.
-    /// @throws PhysicsError if @p description is invalid (every problem named).
+    /// @throws water::WaterError if @p description is invalid (every problem named).
     /// @throws BackendCapabilityError if the device lacks what the water needs beyond the world's (workgroups of
     ///         WATER_WORKGROUP_SIZE invocations, WATER_STORAGE_BUFFERS free bindless storage buffers).
-    [[nodiscard]] virtual auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> = 0;
+    [[nodiscard]] virtual auto create_water(const water::WaterDescription& description) -> std::unique_ptr<water::Water> = 0;
 };
 
 /// @brief The backend's own settings (those PhysicsWorldDescription has no place for); worlds made by the factory use
@@ -115,13 +116,7 @@ struct GpuXpbdDescription
 };
 
 /// @brief What the GPU worlds of a device share with SHARED_PIPELINES (shared_pipeline_statistics()).
-struct SharedPipelineStatistics
-{
-    std::uint32_t worlds = 0;       ///< Worlds holding the device's pipelines (0: none, the rest is zero too).
-    std::uint32_t pipelines = 0;    ///< Compute pipelines made.
-    bool cache_file_loaded = false; ///< The cache file was read and its driver accepted it.
-    std::uint32_t cache_writes = 0; ///< Times the cache file was written (after pipelines were made).
-};
+using gpu_common::SharedPipelineStatistics;
 
 /// @brief What the backend found on a device and chose to run there.
 struct GpuXpbdCapabilities

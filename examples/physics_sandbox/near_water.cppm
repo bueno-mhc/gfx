@@ -29,7 +29,7 @@ struct NearWaterDescription
     gfx::Format depth_format = gfx::Format::D32_SFLOAT;    ///< of its depth (reversed, infinitely far),
     gfx::SampleCount samples = gfx::SampleCount::FOUR;     ///< and its samples a pixel.
     std::uint32_t frames_in_flight = 2;
-    gfx::physics::gpu_xpbd::WaterDomain domain{};          ///< The water's,
+    gfx::water::WaterDomain domain{};          ///< The water's,
     float cell_size = 0.25F;                               ///< and its finest cell, in m.
     std::uint32_t texels = 512;                            ///< Of a side of the window (a multiple of 16),
     float texel_size = 0.03125F;                           ///< each so many meters (a whole share of the cell): 16 m by default.
@@ -80,7 +80,7 @@ struct NearWaterView
     std::array<float, 3> background{0.42F, 0.58F, 0.74F};            ///< The sky at the horizon (linear).
     double seconds = 0.0;                                            ///< The time of the frame,
     double advanced = 0.0;                                           ///< and since the last one (0: paused).
-    std::span<const gfx::physics::gpu_xpbd::WaterBodyState> bodies{}; ///< The bodies in the water (Water::bodies()): drops fly where they
+    std::span<const gfx::water::WaterBodyState> bodies{}; ///< The bodies in the water (Water::bodies()): drops fly where they
                                                                      ///< hit it and run through it.
 };
 
@@ -113,7 +113,7 @@ public:
     /// @param timer When not null, times the passes ("near: ...").
     void prepare(gfx::GraphicsRecorder& recorder,
                  std::uint64_t frame,
-                 const gfx::physics::gpu_xpbd::WaterRenderData& shown,
+                 const gfx::water::WaterRenderData& shown,
                  const Scene& scene,
                  const NearWaterView& view,
                  const NearWaterSettings& settings,

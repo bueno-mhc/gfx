@@ -56,7 +56,7 @@ set(_gfx_file_reads_allowed
     "graphics/shaders/shader_compiler.cpp"              # Debug: GLSL includes compiled at run time
     "graphics/backends/vulkan/vulkan_pipelines.cpp"     # Debug: shader sources reloaded while editing
     "graphics/backends/vulkan/vulkan_diagnostics.cpp"   # device-fault reports written after a device loss
-    "physics/backends/gpu_xpbd/gpu_resources.cpp"       # the GPU physics backend's pipeline cache file
+    "physics/gpu_common/gpu_common.cpp"                 # the pipeline cache file of the GPU libraries of physics and water
     "profiler/binary_trace.cpp")                        # profiler traces written and read back
 add_test(NAME AssetMigration.SourcesOpenFilesOnlyThroughTheAssetManager
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source "-DALLOWED=${_gfx_file_reads_allowed}"

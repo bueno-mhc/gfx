@@ -1,7 +1,7 @@
 #version 460
-// The water's surface: an instance per tile, the grid of water_grid_indices() (gfx/physics/water.glsl).
+// The water's surface: an instance per tile, the grid of water_grid_indices() (gfx/water/water.glsl).
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "water_push.glsl"
 
 layout(location = 0) out vec3 world_position;

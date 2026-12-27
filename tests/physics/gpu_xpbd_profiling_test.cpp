@@ -14,6 +14,7 @@ namespace
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 namespace gpu = gfx::physics::gpu_xpbd;
 
 /// Every physical device of the machine that runs gfx.
@@ -71,7 +72,7 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     gfx::tests::ProfiledScene profiled = scene();
     // A water whose first fill leaves fine tiles along its edge, which the second makes useless (joined at the second step),
     // and whose region at the other end asks for fine ones (split then, with seams between the levels); a slab in its middle, a ball in it.
-    const std::unique_ptr<gpu::Water> water =
+    const std::unique_ptr<Water> water =
         gpu::create_water(*profiled.world, {.domain = {.minimum_x = 50.0F, .size_x = 128.0F, .size_z = 32.0F}, .coarsest_level = 2, .coarsen_delay = 0.0F});
     water->set_bathymetry({.minimum_x = 50.0F, .spacing = 64.0F, .count_x = 3, .count_z = 2, .heights = {0.0F, 0.25F, 0.0F, 0.0F, 0.25F, 0.0F}});
     water->fill({.area = {{.x = 40.0F, .z = -1.0F}, {.x = 60.0F, .z = -1.0F}, {.x = 60.0F, .z = 33.0F}, {.x = 40.0F, .z = 33.0F}}, .level = 1.0F});
@@ -84,7 +85,7 @@ TEST_P(GpuXpbdProfilingTest, TheTraceCoversEveryStage)
     water->set_rendering(true);
     water->set_debug_enabled(true);
     water->set_debug_view(WaterDebugView::HEIGHT | WaterDebugView::VELOCITY | WaterDebugView::LEVEL_SEAM_FLUX, true);
-    (void)water->request_samples(std::array{gpu::WaterPoint{.x = 100.0F, .z = 8.0F}});
+    (void)water->request_samples(std::array{WaterPoint{.x = 100.0F, .z = 8.0F}});
     const std::unique_ptr<gfx::Buffer> places = m_device->create_buffer(
         {.size = 256, .usage = gfx::BufferUsage::STORAGE | gfx::BufferUsage::TRANSFER_DESTINATION, .sharing = gfx::SharingMode::CONCURRENT, .debug_name = "water places"});
     run([&](gfx::GraphicsRecorder& recorder) { recorder.fill_buffer(places->handle(), 0, gfx::WHOLE_SIZE, 0); });

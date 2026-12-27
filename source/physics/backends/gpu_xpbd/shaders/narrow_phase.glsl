@@ -1,4 +1,4 @@
-// What the narrow-phase passes share (GpuNarrowPhase in gpu_narrow_phase.cppm): the shape table (convex shapes, triangle
+// What the narrow-phase passes share (GpuNarrowPhase in gpu_narrow_phase.cppm): the shape table (shape_table.glsl of gpu_common: convex shapes, triangle
 // meshes and height fields with their triangles, compounds with their children, the CPU's static hierarchies), poses and
 // boxes, the convex shapes' and triangles' support functions and supporting faces, the Minkowski difference, contact
 // features and manifolds. A port of the CPU's narrow phase (gfx.physics.shapes, gfx.physics.narrow_phase): the same

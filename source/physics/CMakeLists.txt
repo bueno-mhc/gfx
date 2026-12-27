@@ -7,6 +7,8 @@
 #                        spatial structures and the broad phase (`gfx.physics.spatial`), task schedulers (`gfx.physics.tasks`),
 #                        the world interface (`gfx.physics.interface`), integrators and XPBD soft bodies (`gfx.physics.dynamics`)
 #                        and the framework of backends (`gfx.physics.world`)
+#   gfx::physics_gpu_common  what the GPU libraries share (the GPU backend, gfx::water): buffers, passes, pipelines, the shape
+#                        table (`import gfx.physics.gpu_common;`), on graphics: only those link it
 #   gfx::physics         the above, the factory and its backends (`import gfx.physics;`)
 # ==============================================================================
 include(GfxDependencies)
@@ -177,6 +179,28 @@ target_link_libraries(gfx_physics_components
     PRIVATE gfx::project_options gfx::simde)
 gfx_require_decoupled(gfx_physics_components FORBIDDEN ${GFX_PHYSICS_FORBIDDEN_DEPENDENCIES} gfx_camera)
 
+# ------------------------------------------------------------------------------ what the GPU libraries share
+if(GFX_BUILD_WATER OR GFX_PHYSICS_BACKEND_GPU_XPBD)
+    add_library(gfx_physics_gpu_common)
+    add_library(gfx::physics_gpu_common ALIAS gfx_physics_gpu_common)
+    target_sources(gfx_physics_gpu_common
+        PUBLIC
+            FILE_SET public_modules TYPE CXX_MODULES
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES gpu_common/gpu_common.cppm
+        PRIVATE
+            gpu_common/gpu_common.cpp
+            gpu_common/shape_table.cpp)
+    target_compile_features(gfx_physics_gpu_common PUBLIC cxx_std_23)
+    target_link_libraries(gfx_physics_gpu_common
+        PUBLIC gfx::physics_components gfx::graphics gfx::profiler_graphics
+        PRIVATE gfx::project_options)
+    set(GFX_PHYSICS_GPU_COMMON_SHADER_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/gpu_common/shaders
+        CACHE INTERNAL "Include directory of the GLSL the GPU libraries of physics share")
+    gfx_require_decoupled(gfx_physics_gpu_common FORBIDDEN gfx_physics_gpu_xpbd gfx_water gfx_platform gfx_platform_graphics gfx_ui
+        gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
+endif()
+
 # The GPU backend (docs/gpu-xpbd-design.md): XPBD on the graphics library's compute, a target of its own because it
 # depends on graphics, which the rest of the physics library must not. With GFX_PHYSICS_BACKEND_GPU_XPBD, gfx::physics
 # links it for the factory's PhysicsBackendKind::GPU_XPBD, and applications running it on their own device link
@@ -194,7 +218,6 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_primitives.cppm
                 backends/gpu_xpbd/gpu_bvh.cppm
                 backends/gpu_xpbd/gpu_narrow_phase.cppm
-                backends/gpu_xpbd/gpu_water.cppm
         PRIVATE
             FILE_SET backend_modules TYPE CXX_MODULES
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
@@ -203,9 +226,6 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
                 backends/gpu_xpbd/gpu_resources.cppm
                 backends/gpu_xpbd/gpu_solver.cppm
                 backends/gpu_xpbd/gpu_soft_bodies.cppm
-                backends/gpu_xpbd/gpu_water_quadtree.cppm
-                backends/gpu_xpbd/gpu_water_state.cppm
-                backends/gpu_xpbd/gpu_water_views.cppm
                 backends/gpu_xpbd/gpu_xpbd_backend.cppm
         PRIVATE
             backends/gpu_xpbd/gpu_xpbd.cpp
@@ -217,10 +237,6 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/gpu_solver.cpp
             backends/gpu_xpbd/gpu_joints.cpp
             backends/gpu_xpbd/gpu_soft_bodies.cpp
-            backends/gpu_xpbd/gpu_water.cpp
-            backends/gpu_xpbd/gpu_water_quadtree.cpp
-            backends/gpu_xpbd/gpu_water_views.cpp
-            backends/gpu_xpbd/gpu_water_debug.cpp
             backends/gpu_xpbd/gpu_events.cpp
             backends/gpu_xpbd/gpu_queries.cpp
             backends/gpu_xpbd/gpu_xpbd_world.cpp)
@@ -228,7 +244,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     # Its GPU passes are timed through gfx::profiler_graphics (a GpuTimer: the step's phases always, the passes while a
     # profiler records them).
     target_link_libraries(gfx_physics_gpu_xpbd
-        PUBLIC gfx::physics_components gfx::graphics gfx::profiler_graphics
+        PUBLIC gfx::physics_components gfx::physics_gpu_common gfx::water gfx::graphics gfx::profiler_graphics
         PRIVATE gfx::project_options)
     gfx_add_shaders(gfx_physics_gpu_xpbd
         MODULE gfx.physics.gpu_xpbd.shaders
@@ -284,25 +300,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
             backends/gpu_xpbd/shaders/contacts_report.comp
             backends/gpu_xpbd/shaders/triggers_filter.comp
             backends/gpu_xpbd/shaders/query.comp
-            backends/gpu_xpbd/shaders/water_tiles.comp
-            backends/gpu_xpbd/shaders/water_marks.comp
-            backends/gpu_xpbd/shaders/water_obstacles.comp
-            backends/gpu_xpbd/shaders/water_couple.comp
-            backends/gpu_xpbd/shaders/water_body_cells.comp
-            backends/gpu_xpbd/shaders/water_bodies.comp
-            backends/gpu_xpbd/shaders/water_pressure.comp
-            backends/gpu_xpbd/shaders/water_ghosts.comp
-            backends/gpu_xpbd/shaders/water_seams.comp
-            backends/gpu_xpbd/shaders/water_update.comp
-            backends/gpu_xpbd/shaders/water_summaries.comp
-            backends/gpu_xpbd/shaders/water_render.comp
-            backends/gpu_xpbd/shaders/water_debug.comp
-            backends/gpu_xpbd/shaders/water_query.comp
-        INCLUDE_DIRECTORIES backends/gpu_xpbd/shaders)
-    # The GLSL include of what a water shows (gfx/physics/water.glsl): shaders drawing it add this directory to their
-    # gfx_add_shaders() include directories.
-    set(GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/backends/gpu_xpbd/shaders/include
-        CACHE INTERNAL "Include directory of the GPU physics backend's GLSL headers")
+        INCLUDE_DIRECTORIES backends/gpu_xpbd/shaders ${GFX_PHYSICS_GPU_COMMON_SHADER_DIRECTORY})
     gfx_require_decoupled(gfx_physics_gpu_xpbd FORBIDDEN gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform gfx_ui_atlas_tools gfx_camera)
 endif()
 

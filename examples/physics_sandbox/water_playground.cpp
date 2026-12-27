@@ -11,11 +11,11 @@ namespace physics_sandbox
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
 namespace gpu = gfx::physics::gpu_xpbd;
-using gpu::WaterPoint;
 
 namespace
 {
@@ -375,7 +375,7 @@ WaterPlayground::make_obstacles()
 }
 
 auto
-WaterPlayground::inflow(float discharge) const -> gpu::WaterBoundaryDescription
+WaterPlayground::inflow(float discharge) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::INFLOW_DISCHARGE,
             .first = {.x = WEST, .z = RIVER[0].z - RIVER_HALF_WIDTH - 0.5F},
@@ -384,7 +384,7 @@ WaterPlayground::inflow(float discharge) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterPlayground::weir(float crest) const -> gpu::WaterBoundaryDescription
+WaterPlayground::weir(float crest) const -> WaterBoundaryDescription
 {
     // Across the river where it nears the pond.
     const WaterPoint from = RIVER[4];
@@ -399,19 +399,19 @@ WaterPlayground::weir(float crest) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterPlayground::river_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::river_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::RIVER, .area = rectangle(WEST - 1.0F, NORTH - 1.0F, -18.0F, 4.0F), .parameters = parameters};
 }
 
 auto
-WaterPlayground::pond_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::pond_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::LAKE, .area = rectangle(-18.0F, -27.0F, EAST + 1.0F, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterPlayground::reservoir_region(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterPlayground::reservoir_region(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     // (Of cells of 25 cm where the distance to the player does not say: the gate closes their links.)
     return {.mode = WaterRegionMode::LAKE, .area = rectangle(RESERVOIR_WEST - 3.0F, NORTH - 1.0F, RESERVOIR_EAST + 3.0F, -27.0F), .parameters = parameters,
@@ -475,8 +475,8 @@ WaterPlayground::seen_from(Vector3 at)
 {
     // (The finest cells near the player, and those of 25 cm at least as far as without them.)
     const WaterPoint place{.x = at.x, .z = at.z};
-    const std::array viewers{gpu::WaterViewer{.position = place, .radius = std::max(m_finer.radius, 0.1F), .level = m_finer.refined},
-                             gpu::WaterViewer{.position = place, .radius = std::max(m_finer.focus_radius, 0.1F)}};
+    const std::array viewers{WaterViewer{.position = place, .radius = std::max(m_finer.radius, 0.1F), .level = m_finer.refined},
+                             WaterViewer{.position = place, .radius = std::max(m_finer.focus_radius, 0.1F)}};
     if (m_finer.radius > 0.0F)
     {
         m_water->set_viewers(std::span{viewers}.first(m_finer.refined > 0 ? 2 : 1));

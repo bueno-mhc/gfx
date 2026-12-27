@@ -303,7 +303,7 @@ struct NearWater::State
     std::array<WindWave, WAVES> wind = make_wind();
     NearFrame frame{};
     std::uint32_t slot = 0;
-    gpu::WaterRenderData shown{};
+    gfx::water::WaterRenderData shown{};
     bool window_drawn = false;
     std::optional<std::array<float, 2>> window_low{}; ///< The last frame's window with ripples (none: they start from nothing).
     std::unordered_map<gfx::physics::RigidBodyHandle, gfx::Transform> poses{}; ///< Of the bodies, last frame.
@@ -385,7 +385,7 @@ NearWater::NearWater(gfx::Device& device,
                                          .usage = gfx::BufferUsage::STORAGE,
                                          .location = gfx::MemoryLocation::HOST_UPLOAD,
                                          .debug_name = "near water frames"});
-    static constexpr auto INDICES = gpu::water_grid_indices();
+    static constexpr auto INDICES = gfx::water::water_grid_indices();
     state.indices = device.create_buffer(
         {.size = sizeof(INDICES), .usage = gfx::BufferUsage::INDEX, .location = gfx::MemoryLocation::HOST_UPLOAD, .bindless = false, .debug_name = "water grid"});
     std::memcpy(state.indices->mapped_memory().data(), INDICES.data(), sizeof(INDICES));
@@ -529,7 +529,7 @@ NearWater::State::draw_base(gfx::GraphicsRecorder& recorder)
         constants.a = shown.tiles.index;
         constants.b = shown.vertices.index;
         scope.push_constants(constants);
-        scope.draw_indexed({.index_count = static_cast<std::uint32_t>(gpu::water_grid_indices().size()), .instance_count = shown.tile_count});
+        scope.draw_indexed({.index_count = static_cast<std::uint32_t>(gfx::water::water_grid_indices().size()), .instance_count = shown.tile_count});
     }
     bring(recorder, {&base_heights, &base_shares}, ResourceState::SHADER_SAMPLED_READ);
     bring(recorder, {&heights, &shares}, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
@@ -548,7 +548,7 @@ NearWater::State::throw_drops(const Scene& scene,
 {
     // A splash where a body falls into the water, small ones along the way of what runs through it.
     std::unordered_map<physics::RigidBodyHandle, float> now;
-    for (const gpu::WaterBodyState& body : view.bodies)
+    for (const gfx::water::WaterBodyState& body : view.bodies)
     {
         now.emplace(body.body, body.submerged_share);
         const SceneBody* drawn = scene.find(body.body);
@@ -711,7 +711,7 @@ NearWater::State::step_ripples(gfx::GraphicsRecorder& recorder,
 void
 NearWater::prepare(gfx::GraphicsRecorder& recorder,
                    std::uint64_t frame_number,
-                   const gpu::WaterRenderData& shown,
+                   const gfx::water::WaterRenderData& shown,
                    const Scene& scene,
                    const NearWaterView& view,
                    const NearWaterSettings& settings,
@@ -908,7 +908,7 @@ NearWater::draw(gfx::RenderingCommands& commands,
         commands.bind_pipeline(state.far_pipeline->handle());
         commands.bind_index_buffer(state.indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_16);
         commands.push_constants(constants);
-        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gpu::water_grid_indices().size()), .instance_count = state.shown.tile_count});
+        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gfx::water::water_grid_indices().size()), .instance_count = state.shown.tile_count});
     }
     if (state.statistics.splashes > 0)
     {
@@ -944,7 +944,7 @@ NearWater::State::draw_lines(gfx::RenderingCommands& commands)
         commands.bind_pipeline(far_mesh_pipeline->handle());
         commands.bind_index_buffer(indices->handle(), 0, gfx::IndexType::UNSIGNED_INTEGER_16);
         commands.push_constants(tiles);
-        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gpu::water_grid_indices().size()), .instance_count = shown.tile_count});
+        commands.draw_indexed({.index_count = static_cast<std::uint32_t>(gfx::water::water_grid_indices().size()), .instance_count = shown.tile_count});
     }
     if (window)
     {

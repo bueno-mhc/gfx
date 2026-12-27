@@ -77,7 +77,7 @@ namespace
 using namespace physics_sandbox;
 using namespace gfx::platform::literals;
 using namespace std::chrono_literals;
-using gfx::physics::WaterDebugView;
+using gfx::water::WaterDebugView;
 namespace physics = gfx::physics;
 namespace gpu = gfx::physics::gpu_xpbd;
 namespace camera = gfx::camera;
@@ -464,10 +464,10 @@ struct PlaygroundPanel
 
 /// What the water says of a body (empty: it is not in the water).
 auto
-water_state_of(const gpu::Water& water,
-               physics::RigidBodyHandle body) -> std::optional<gpu::WaterBodyState>
+water_state_of(const gfx::water::Water& water,
+               physics::RigidBodyHandle body) -> std::optional<gfx::water::WaterBodyState>
 {
-    for (const gpu::WaterBodyState& state : water.bodies())
+    for (const gfx::water::WaterBodyState& state : water.bodies())
     {
         if (state.body == body)
         {
@@ -481,7 +481,7 @@ water_state_of(const gpu::Water& water,
 auto
 floating_share(float density) -> float
 {
-    return std::min(1.0F, density / gpu::WaterCoupling{}.density);
+    return std::min(1.0F, density / gfx::water::WaterCoupling{}.density);
 }
 
 void
@@ -502,7 +502,7 @@ playground_panel(gfx::ui::UiFrame& frame,
         frame.end_window();
         return;
     }
-    const gpu::Water& water = playground.water();
+    const gfx::water::Water& water = playground.water();
     water_figures(frame, scene, water, record, frame_seconds, device);
     frame.text("of it: work {:.2f} ms, the display {:.2f}, the step {:.2f}, the GPU {:.2f}; drawn in {:.2f} ms of GPU", parts.work, parts.display, parts.step, parts.gpu,
                parts.drawing);
@@ -511,7 +511,7 @@ playground_panel(gfx::ui::UiFrame& frame,
     {
         const gfx::Vector3 velocity = character.velocity();
         frame.text("{}, {:.1f} m/s; {:.0f} kg", motion_name(character.motion()), gfx::length(velocity), character.mass());
-        if (const std::optional<gpu::WaterBodyState>& in_water = character.in_water(); in_water)
+        if (const std::optional<gfx::water::WaterBodyState>& in_water = character.in_water(); in_water)
         {
             const float weight = character.mass() * 9.81F;
             frame.progress_bar(in_water->submerged_share, {.x = 260, .y = 0}, std::format("{:.0f} % under water ({:.3f} m3)", in_water->submerged_share * 100.0F, in_water->submerged_volume));
@@ -544,7 +544,7 @@ playground_panel(gfx::ui::UiFrame& frame,
         const ThrowableInformation chosen = throwable_information(panel.chosen);
         const float share = floating_share(chosen.density);
         frame.text("{} kg/m3: {}", chosen.density, share < 1.0F ? std::format("floats {:.0f} % under water", share * 100.0F) : std::string{"sinks"});
-        if (const std::optional<gpu::WaterBodyState> state = water_state_of(water, last_thrown); state)
+        if (const std::optional<gfx::water::WaterBodyState> state = water_state_of(water, last_thrown); state)
         {
             frame.text("the last thrown: {:.0f} % under water, lifted by {:.0f} N", state->submerged_share * 100.0F, state->force.y);
         }
@@ -554,7 +554,7 @@ playground_panel(gfx::ui::UiFrame& frame,
     {
         for (const DensityBlock& block : playground.density_blocks())
         {
-            const std::optional<gpu::WaterBodyState> state = water_state_of(water, block.body);
+            const std::optional<gfx::water::WaterBodyState> state = water_state_of(water, block.body);
             const float expected = floating_share(block.density);
             frame.text("{:5.0f} kg/m3: {:3.0f} % under water ({})", block.density, state ? state->submerged_share * 100.0F : 0.0F,
                        expected < 1.0F ? std::format("{:.0f} % expected", expected * 100.0F) : std::string{"it sinks"});
@@ -712,7 +712,7 @@ public:
                  const WaterCharacter& character,
                  const PlaygroundPanel& panel)
     {
-        gpu::Water& water = playground.water();
+        gfx::water::Water& water = playground.water();
         m_motions |= 1U << std::to_underlying(character.motion());
         if (frame > STOP + 40 && frame < THROWS && character.in_water())
         {
@@ -725,7 +725,7 @@ public:
             // (Each thing bobs: its mean share over the frames before.)
             for (std::size_t index = 0; index < THROWABLE_COUNT; ++index)
             {
-                const std::optional<gpu::WaterBodyState> state = water_state_of(water, m_thrown[index]);
+                const std::optional<gfx::water::WaterBodyState> state = water_state_of(water, m_thrown[index]);
                 const SceneBody* body = scene.find(m_thrown[index]);
                 // (What sank sleeps on the bottom, out of the water's list.)
                 const bool on_the_bottom = !state && body != nullptr && !body->awake && body->current.position.y < POND_LEVEL - 0.5F;
@@ -739,19 +739,19 @@ public:
         {
             for (const DensityBlock& block : playground.density_blocks())
             {
-                const std::optional<gpu::WaterBodyState> state = water_state_of(water, block.body);
+                const std::optional<gfx::water::WaterBodyState> state = water_state_of(water, block.body);
                 m_blocks.push_back({block.density, state ? state->submerged_share : -1.0F});
             }
         }
-        const gpu::WaterDebugData debug = water.debug_data();
+        const gfx::water::WaterDebugData debug = water.debug_data();
         m_views_shown |= panel.shows_views && debug.views != WaterDebugView::NONE && debug.step > 0;
         m_shown_when_off |= !panel.shows_views && frame > NO_VIEWS + 2 && debug.step != 0;
         m_steps_drawn += water.render_data().tile_count > 0 ? 1U : 0U;
-        if (const std::optional<std::vector<gpu::WaterSample>> samples = water.samples(m_ticket))
+        if (const std::optional<std::vector<gfx::water::WaterSample>> samples = water.samples(m_ticket))
         {
-            const gpu::WaterSample& foot = (*samples)[0];
-            const gpu::WaterSample& reservoir = (*samples)[1];
-            const gpu::WaterSample& waterline = (*samples)[2];
+            const gfx::water::WaterSample& foot = (*samples)[0];
+            const gfx::water::WaterSample& reservoir = (*samples)[1];
+            const gfx::water::WaterSample& waterline = (*samples)[2];
             m_foot_wet_before |= foot.wet && foot.depth > 0.05F && frame < GATE;
             if (foot.wet && foot.depth > 0.05F && frame >= GATE && m_flooded_at == 0)
             {
@@ -773,7 +773,7 @@ public:
     [[nodiscard]] auto checks(const WaterPlayground& playground,
                               const WaterRecord& record) const -> std::vector<ScriptCheck>
     {
-        const gpu::WaterStatistics water = playground.water().statistics();
+        const gfx::water::WaterStatistics water = playground.water().statistics();
         const double missing = record.unexplained() / water.volume;
         const auto seen = [this](CharacterMotion motion) { return (m_motions & (1U << std::to_underlying(motion))) != 0; };
         std::vector<ScriptCheck> checks;
@@ -831,7 +831,7 @@ private:
     bool m_views_shown = false;
     bool m_shown_when_off = false;
     std::uint64_t m_steps_drawn = 0;
-    gpu::WaterSampleTicket m_ticket{};
+    gfx::water::WaterSampleTicket m_ticket{};
     bool m_foot_wet_before = false;
     std::uint64_t m_flooded_at = 0;
     float m_reservoir_before = 0.0F;
@@ -1323,14 +1323,14 @@ run(Options options) -> int
             view_camera->set_aspect_ratio(static_cast<float>(extent.width) / static_cast<float>(extent.height));
         }
         // (--fast: a scripted run's frames take several steps each, the frame drawn after the last.)
-        gpu::Water& water = playground.water();
+        gfx::water::Water& water = playground.water();
         gfx::Vector3 head{};
         gfx::Vector3 aimed{};
         gfx::Vector3 hand{};
         gfx::Vector3 throwing{};
         float facing = 0.0F;
-        gpu::WaterRenderData shown{};
-        gpu::WaterDebugData debug{};
+        gfx::water::WaterRenderData shown{};
+        gfx::water::WaterDebugData debug{};
         physics::DebugLines debug_lines;
         gfx::TimelineSemaphoreWait step_done{};
         const std::uint32_t repeats = options.frames ? options.fast : 1U;
@@ -1361,7 +1361,7 @@ run(Options options) -> int
             }
             const SceneBody* drawn_character = scene.find(character.body());
             head = (drawn_character != nullptr ? scene.drawn_pose(*drawn_character).position : character.position()) + gfx::Vector3{0.0F, HEAD, 0.0F};
-            const std::optional<gpu::WaterBodyState>& in_water = character.in_water();
+            const std::optional<gfx::water::WaterBodyState>& in_water = character.in_water();
             follower.update(*view_camera, scene.world(), head, in_water ? std::optional{in_water->surface} : std::nullopt, static_cast<float>(advanced));
             character.update(commands, follower.yaw(), water);
             aimed = follower.aim(*view_camera, scene.world());
@@ -1501,7 +1501,7 @@ run(Options options) -> int
             // (A heatmap covers the simulation's cells: they are drawn as they are.)
             const bool near = panel.near_mode != NearMode::OFF && panel.surface && debug.heatmap == WaterDebugView::NONE && shown.tile_count > 0;
             const bool shows_cells = !near && panel.near_settings.mesh != NearMesh::HIDDEN && shown.tile_count > 0;
-            const std::vector<gpu::WaterBodyState> bodies_in_water = water.bodies();
+            const std::vector<gfx::water::WaterBodyState> bodies_in_water = water.bodies();
             const NearWaterView near_view{.view_projection = view_projection,
                                           .inverse_view_projection = eye.inverse_view_projection(),
                                           .eye = eye.position(),
@@ -1604,7 +1604,7 @@ run(Options options) -> int
     scene.finish();
     device->wait_idle();
     record.add(playground.water().statistics(), scene.statistics());
-    const gpu::WaterStatistics last = playground.water().statistics();
+    const gfx::water::WaterStatistics last = playground.water().statistics();
     const auto [water_middle, water_high] = middle_and_high(record.measured());
     const auto [step_middle, step_high] = middle_and_high(record.steps_measured());
     const auto [frame_middle, frame_high] = middle_and_high(frame_milliseconds);

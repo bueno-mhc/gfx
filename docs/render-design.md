@@ -67,7 +67,8 @@ flowchart TB
   `gfx::renderer_assets` (meshes, materials, textures, virtual textures, virtualized geometry, world cells → renderables),
   `gfx::renderer_physics` (bodies, soft bodies and cloth drawn from GPU XPBD buffers; debug views),
   `gfx::renderer_animation` (skinned vertex buffers and previous positions from the GPU resolver),
-  `gfx::renderer_water` (the water surface and curtains), `gfx::renderer_ui` (the UI as the last graph pass).
+  `gfx::renderer_water` (the water surface and curtains; since 2026-12-27 the water is a library of its own, `gfx::water`, and its
+  drawing another, `gfx::water_renderer`: [water-design.md](water-design.md) §F), `gfx::renderer_ui` (the UI as the last graph pass).
 
 ### 1.1 The render graph, from declaration to submission
 

@@ -867,6 +867,7 @@
                 { "label": "physics profiling - PhysicsProfilingTest.* (the framework's, the reference backend's and Box3D's stages traced)", "value": "physics/gfx_physics_profiling_tests.exe" },
                 { "label": "physics Box3D - Box3dTest.*, Box3dSoftBodyTest.*", "value": "physics/gfx_physics_box3d_tests.exe" },
                 { "label": "physics GPU - GpuXpbdTest.*, Gpu/GpuPrimitivesTest.*, Gpu/GpuBvhTest.*, Gpu/GpuNarrowPhaseTest.*, Gpu/GpuXpbdRigidTest.*, Gpu/GpuXpbdJointTest.*, Gpu/GpuXpbdSoftBodyTest.*, Gpu/GpuXpbdEventTest.*, Gpu/GpuXpbdProfilingTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_tests.exe" },
+                { "label": "water      - Gpu/WaterSimulationTest.*, Gpu/WaterGraphicsQueueTest.*, WaterErrorsTest.* (the water with no physics world, every GPU)", "value": "water/gfx_water_tests.exe" },
                 { "label": "physics GPU allocations - Gpu/GpuXpbdAllocationTest.* (every GPU)", "value": "physics/gfx_physics_gpu_xpbd_allocation_tests.exe" },
                 { "label": "physics conformance - Backends/RigidConformanceTest.*, Backends/JointConformanceTest.*, Backends/EventConformanceTest.*, Backends/SoftBodyConformanceTest.* (every backend)", "value": "physics/gfx_physics_conformance_tests.exe" },
                 { "label": "animation  - AnimationFoundationsTest.*, SkeletonTest.*, PoseTest.*, AnimationFormatTest.*, AnimationAssetSectionsTest.*, ClipTest.*, BlendTest.*, SkinningTest.*, EventTest.*, AnimationGraphTest.*, AnimationSystemTest.*", "value": "animation/gfx_animation_tests.exe" },

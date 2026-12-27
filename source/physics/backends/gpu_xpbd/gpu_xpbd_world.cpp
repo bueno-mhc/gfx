@@ -166,14 +166,6 @@ phase(StepPhase value) noexcept -> std::size_t
     return static_cast<std::size_t>(std::to_underlying(value));
 }
 
-/// How far a shape reaches from its frame's origin.
-[[nodiscard]] auto
-reach(const Shape& shape) noexcept -> float
-{
-    const Aabb bounds = shape.bounds();
-    return length(component_maximum(component_absolute(bounds.minimum), component_absolute(bounds.maximum)));
-}
-
 /// What decides the static tree: a static collider's data and its body's pose (no padding: compared as bytes).
 struct StaticSignature
 {
@@ -748,7 +740,7 @@ GpuXpbdBackend::~GpuXpbdBackend()
     }
 
     // The waters of the world that outlive it hold nothing of its device any more.
-    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
     {
         water->detach();
     }
@@ -1071,7 +1063,7 @@ GpuXpbdBackend::update_colliders(const WorldSnapshot& pending)
                           .filter = {static_cast<std::uint32_t>(category), static_cast<std::uint32_t>(category >> 32U), static_cast<std::uint32_t>(mask),
                                      static_cast<std::uint32_t>(mask >> 32U)},
                           .material = {friction.static_coefficient, friction.dynamic_coefficient, friction.rolling, configuration.material.restitution}};
-        m_body_radii[body_slot] = std::max(m_body_radii[body_slot], length(position) + reach(*configuration.shape));
+        m_body_radii[body_slot] = std::max(m_body_radii[body_slot], length(position) + water::reach_of(*configuration.shape));
         if (body->configuration.kind == BodyKind::STATIC)
         {
             statics.push_back(collider);
@@ -1528,7 +1520,7 @@ GpuXpbdBackend::simulate(float seconds,
     const auto body_count = static_cast<std::uint32_t>(pending.rigid_bodies.size());
     const bool soft_bodies = std::ranges::any_of(pending.soft_bodies, [](const SoftBodyRecord& record) { return record.handle.is_valid(); });
     const std::uint32_t substeps = std::max(pending.configuration.solver.sub_steps, 1U);
-    std::erase_if(m_waters, [this](const std::shared_ptr<GpuWater>& water) {
+    std::erase_if(m_waters, [this](const std::shared_ptr<water::WaterSolver>& water) {
         // (Bodies asleep in a water that goes have nothing to float on: they wake.)
         const bool released = water->released();
         m_water_wakes.append_range(released ? water->coupled_bodies() : std::vector<std::uint32_t>{});
@@ -1755,7 +1747,7 @@ GpuXpbdBackend::simulate(float seconds,
         }
         m_query_tree_current = m_solver.trigger_capacity() > 0 || m_batch.capacity > 0;
         m_solver.complete_step(counts);
-        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
         {
             water->complete_step();
         }
@@ -1775,121 +1767,6 @@ GpuXpbdBackend::simulate(float seconds,
     }
 }
 
-namespace
-{
-
-/// The least horizontal width of a convex shape turned by @p orientation.
-[[nodiscard]] auto
-least_width(const Shape& shape,
-            Quaternion orientation) -> float
-{
-    const Quaternion back = conjugate(orientation);
-    return std::visit(
-        [back]<class Geometry>(const Geometry& geometry) -> float {
-            if constexpr (ConvexShape<Geometry>)
-            {
-                const auto width = [&](float angle) {
-                    const Vector3 axis = rotate(back, Vector3{std::cos(angle), 0.0F, std::sin(angle)});
-                    return dot(geometry.support(axis) - geometry.support(-axis), axis) + 2.0F * geometry.margin();
-                };
-
-                // The narrowest of a few directions, then narrower ones around it (a long wall is thin in one only).
-                constexpr std::uint32_t DIRECTIONS = 32;
-                constexpr float APART = std::numbers::pi_v<float> / static_cast<float>(DIRECTIONS);
-                float best = 0.0F;
-                float least = std::numeric_limits<float>::infinity();
-                for (std::uint32_t direction = 0; direction < DIRECTIONS; ++direction)
-                {
-                    const float angle = static_cast<float>(direction) * APART;
-                    if (const float found = width(angle); found < least)
-                    {
-                        least = found;
-                        best = angle;
-                    }
-                }
-                float low = best - APART;
-                float high = best + APART;
-                for (int step = 0; step < 24; ++step)
-                {
-                    const float third = (high - low) / 3.0F;
-                    (width(low + third) < width(high - third) ? high : low) = width(low + third) < width(high - third) ? high - third : low + third;
-                }
-                return std::min(least, width(0.5F * (low + high)));
-            }
-            else
-            {
-                return std::numeric_limits<float>::infinity();
-            }
-        },
-        shape.geometry());
-}
-
-/// Lists the convex pieces of a collider (@p index: its shape's in the narrow phase's table). Meshes and height fields are
-/// ground, not obstacles.
-void
-append_obstacles(const GpuNarrowPhase& narrow_phase,
-                 const Shape& shape,
-                 std::uint32_t index,
-                 const Transform& pose,
-                 bool kinematic,
-                 LayerMask layers,
-                 std::vector<WaterObstacle>& obstacles)
-{
-    if (const auto* compound = shape.get_if<CompoundShape>())
-    {
-        for (std::uint32_t child = 0; child < compound->children().size(); ++child)
-        {
-            const CompoundChild& piece = compound->children()[child];
-            append_obstacles(narrow_phase, *piece.shape, narrow_phase.child_shape(index, child), pose * piece.pose, kinematic, layers, obstacles);
-        }
-        return;
-    }
-    if (!shape.is_convex())
-    {
-        return;
-    }
-    const Aabb box = shape.bounds(pose);
-    obstacles.push_back({.pose = pose,
-                         .shape = index,
-                         .minimum = box.minimum,
-                         .maximum = box.maximum,
-                         .width = least_width(shape, pose.orientation),
-                         .kinematic = kinematic,
-                         .layers = layers});
-}
-
-/// Lists the convex pieces of a dynamic body's collider, posed by @p pose about the body's center of mass.
-void
-append_pieces(const GpuNarrowPhase& narrow_phase,
-              const Shape& shape,
-              std::uint32_t index,
-              const Transform& pose,
-              LayerMask layers,
-              std::vector<WaterPiece>& pieces)
-{
-    if (const auto* compound = shape.get_if<CompoundShape>())
-    {
-        for (std::uint32_t child = 0; child < compound->children().size(); ++child)
-        {
-            const CompoundChild& piece = compound->children()[child];
-            append_pieces(narrow_phase, *piece.shape, narrow_phase.child_shape(index, child), pose * piece.pose, layers, pieces);
-        }
-        return;
-    }
-    if (shape.is_convex())
-    {
-        const Obb box = Obb::from_aabb(shape.bounds(), pose);
-        Aabb bounds = Aabb::empty();
-        for (std::size_t corner = 0; corner < 8; ++corner)
-        {
-            bounds = bounds.merged(box.corner(corner));
-        }
-        pieces.push_back({.pose = pose, .shape = index, .kind = shape.kind(), .volume = shape.mass_properties(1.0F).mass, .reach = reach(shape), .bounds = bounds, .layers = layers});
-    }
-}
-
-} // namespace
-
 void
 GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
 {
@@ -1897,8 +1774,8 @@ GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
     {
         PROFILE_SCOPE("GPU XPBD: water: list the bodies' pieces");
         // The pieces, body by body.
-        std::vector<std::pair<std::uint32_t, WaterPiece>> found;
-        std::vector<WaterPiece> pieces;
+        std::vector<std::pair<std::uint32_t, water::WaterPiece>> found;
+        std::vector<water::WaterPiece> pieces;
         const std::size_t collider_count = std::min(m_colliders.size(), pending.colliders.size());
         for (std::size_t collider = 0; collider < collider_count; ++collider)
         {
@@ -1910,14 +1787,15 @@ GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
             }
             const Transform& pose = record.configuration.pose;
             pieces.clear();
-            append_pieces(m_solver.narrow_phase(), *record.configuration.shape, m_colliders[collider].shape,
-                          {.position = pose.position - effective_mass(*body).center_of_mass, .orientation = pose.orientation}, record.configuration.filter.category, pieces);
-            for (const WaterPiece& piece : pieces)
+            water::append_pieces(m_solver.narrow_phase().shapes(), *record.configuration.shape, m_colliders[collider].shape,
+                                 {.position = pose.position - effective_mass(*body).center_of_mass, .orientation = pose.orientation},
+                                 record.configuration.filter.category, pieces);
+            for (const water::WaterPiece& piece : pieces)
             {
                 found.emplace_back(slot(record.body), piece);
             }
         }
-        std::ranges::stable_sort(found, {}, &std::pair<std::uint32_t, WaterPiece>::first);
+        std::ranges::stable_sort(found, {}, &std::pair<std::uint32_t, water::WaterPiece>::first);
         m_water_bodies.clear();
         m_water_pieces.clear();
         for (const auto& [body_slot, piece] : found)
@@ -1940,7 +1818,7 @@ GpuXpbdBackend::update_water_bodies(const WorldSnapshot& pending)
         }
         m_water_pieces_dirty = false;
     }
-    for (WaterBody& body : m_water_bodies)
+    for (water::WaterBody& body : m_water_bodies)
     {
         const BodyEntry& entry = m_bodies[body.slot];
         body.awake = pending.rigid_bodies[body.slot].state.awake;
@@ -2001,9 +1879,9 @@ GpuXpbdBackend::update_water_obstacles(const WorldSnapshot& pending)
             }
             // (A static or kinematic body's center is its origin.)
             const BodyEntry& entry = m_bodies[slot(record.body)];
-            append_obstacles(m_solver.narrow_phase(), *record.configuration.shape, m_colliders[collider].shape,
-                             Transform{.position = entry.center, .orientation = entry.orientation} * record.configuration.pose, kind == BodyKind::KINEMATIC,
-                             record.configuration.filter.category, m_water_obstacles);
+            water::append_obstacles(m_solver.narrow_phase().shapes(), *record.configuration.shape, m_colliders[collider].shape,
+                                    Transform{.position = entry.center, .orientation = entry.orientation} * record.configuration.pose,
+                                    kind == BodyKind::KINEMATIC, record.configuration.filter.category, m_water_obstacles);
         }
     };
     if (m_water_obstacles_dirty)
@@ -2032,13 +1910,12 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
     const std::size_t body_count = std::min({m_body_radii.size(), pending.rigid_bodies.size(), m_bodies.size()});
     update_water_bodies(pending);
     update_water_obstacles(pending);
-    m_parameters.reserve(m_device, sizeof(GpuStepParameters), m_retired); // (The waters name it.)
-    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
     {
         // The boxes of the bodies that may move, over the way they go: a falling one's, as it falls.
         const float ahead = water->description().look_ahead;
         PROFILE_SCOPE("GPU XPBD: water: the bodies' ways");
-        std::vector<WaterTrigger> triggers;
+        std::vector<water::WaterTrigger> triggers;
         for (std::size_t slot = 0; slot < body_count; ++slot)
         {
             const RigidBodyRecord& record = pending.rigid_bodies[slot];
@@ -2048,12 +1925,8 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
             }
             const BodyEntry& entry = m_bodies[slot];
             const bool falls = record.configuration.kind == BodyKind::DYNAMIC && record.state.awake;
-            const float fall = falls ? 0.5F * gravity * record.configuration.gravity_scale * ahead * ahead : 0.0F;
-            const Vector3 goes_to = entry.center + entry.linear_velocity * ahead - Vector3{0.0F, fall, 0.0F};
-            const Vector3 radius{m_body_radii[slot], m_body_radii[slot], m_body_radii[slot]};
-            triggers.push_back({.minimum = component_minimum(entry.center, goes_to) - radius,
-                                .maximum = component_maximum(entry.center, goes_to) + radius,
-                                .plunges = std::abs(entry.linear_velocity.y) > WATER_PLUNGE_SPEED});
+            triggers.push_back(water::way_of(entry.center, entry.linear_velocity, m_body_radii[slot], ahead,
+                                             falls ? gravity * record.configuration.gravity_scale : 0.0F));
         }
         water->begin_step(seconds / static_cast<float>(substeps), substeps, gravity,
                           {.triggers = triggers,
@@ -2061,7 +1934,6 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
                            .bodies = m_water_bodies,
                            .pieces = m_water_pieces,
                            .shape_tables = m_solver.narrow_phase().table_index(),
-                           .step_parameters = m_parameters.index(),
                            .several_waters = m_waters.size() > 1});
         m_water_wakes.append_range(water->wakes());
     }
@@ -2069,11 +1941,26 @@ GpuXpbdBackend::begin_waters(WorldSnapshot& pending,
 }
 
 auto
+GpuXpbdBackend::water_arrays(Vector3 gravity) const noexcept -> water::WaterBodyArrays
+{
+    return {.centers = m_centers.index(),
+            .orientations = m_orientations.index(),
+            .linear_velocities = m_linear_velocities.index(),
+            .angular_velocities = m_angular_velocities.index(),
+            .inverse_inertias = m_inverse_inertias.index(),
+            .forces = m_forces.index(),
+            .torques = m_torques.index(),
+            .water_forces = m_water_forces.index(),
+            .water_torques = m_water_torques.index(),
+            .gravity = gravity};
+}
+
+auto
 GpuXpbdBackend::accept_water() -> bool
 {
     // Every water's figures are read (each may need more updates).
     bool accepted = true;
-    for (const std::shared_ptr<GpuWater>& water : m_waters)
+    for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
     {
         accepted = water->accept_step() && accepted;
     }
@@ -2097,9 +1984,9 @@ GpuXpbdBackend::step_water_alone(std::uint32_t substeps,
                 ComputeRecorder recorder{*m_command_buffer};
                 m_gpu_timer.begin_frame(recorder);
                 m_phases.mark(recorder, StepPhase::WATER);
-                for (const std::shared_ptr<GpuWater>& water : m_waters)
+                for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
                 {
-                    water->record_begin(recorder, replay, m_retired);
+                    water->record_begin(recorder, replay, {}, m_retired);
                     for (std::uint32_t substep = 0; substep < substeps; ++substep)
                     {
                         water->record_substep(recorder, substep == 0);
@@ -2118,7 +2005,7 @@ GpuXpbdBackend::step_water_alone(std::uint32_t substeps,
             }
             PROFILE_MARKER("GPU XPBD: replay");
         }
-        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
         {
             water->complete_step();
         }
@@ -2155,11 +2042,10 @@ GpuXpbdBackend::run_between_steps(const std::function<void(ComputeRecorder&)>& r
 }
 
 auto
-GpuXpbdBackend::create_water(const WaterDescription& description) -> std::unique_ptr<Water>
+GpuXpbdBackend::create_water(const water::WaterDescription& description) -> std::unique_ptr<water::Water>
 {
     PipelineLibraryScope library{m_pipeline_library.get()};
-    auto water = std::make_shared<GpuWater>(m_device, m_capabilities, description,
-                                            [this](const std::function<void(ComputeRecorder&)>& record) { run_between_steps(record); });
+    auto water = std::make_shared<water::WaterSolver>(m_device, description, [this](const std::function<void(ComputeRecorder&)>& record) { run_between_steps(record); });
     library.end();
     if (m_pipeline_library != nullptr)
     {
@@ -2167,7 +2053,7 @@ GpuXpbdBackend::create_water(const WaterDescription& description) -> std::unique
     }
     water->set_timer(&m_gpu_timer);
     m_waters.push_back(water);
-    return std::make_unique<Water>(std::move(water));
+    return std::make_unique<water::Water>(std::move(water));
 }
 
 void
@@ -2395,11 +2281,11 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
                 clear_water_forces();
                 recorder.barrier({.memory_barriers = std::span{&BEFORE_PASSES, 1}});
             }
-            for (const std::shared_ptr<GpuWater>& water : m_waters)
+            for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
             {
                 if (substep == 0)
                 {
-                    water->record_begin(recorder, replay, m_retired);
+                    water->record_begin(recorder, replay, water_arrays(pending.configuration.gravity), m_retired);
                 }
                 water->record_substep(recorder, substep == 0);
             }
@@ -2464,7 +2350,7 @@ GpuXpbdBackend::record_step(std::uint32_t body_count,
     if (!m_waters.empty())
     {
         m_phases.mark(recorder, StepPhase::WATER);
-        for (const std::shared_ptr<GpuWater>& water : m_waters)
+        for (const std::shared_ptr<water::WaterSolver>& water : m_waters)
         {
             water->record_end(recorder, m_retired);
         }

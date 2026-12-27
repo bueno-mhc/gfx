@@ -8,12 +8,12 @@ namespace
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using namespace gfx::tests::water;
 namespace gpu = gfx::physics::gpu_xpbd;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
-using gpu::WaterPoint;
 
 /// A body in the water and its collider.
 struct Floating
@@ -67,21 +67,21 @@ text(Vector3 vector) -> std::string
 
 /// The state of a body among those in the water.
 auto
-in_water(const gpu::Water& water,
-         const Floating& floating) -> std::optional<gpu::WaterBodyState>
+in_water(const Water& water,
+         const Floating& floating) -> std::optional<WaterBodyState>
 {
-    const std::vector<gpu::WaterBodyState> bodies = water.bodies();
-    const auto found = std::ranges::find(bodies, floating.body->handle(), &gpu::WaterBodyState::body);
+    const std::vector<WaterBodyState> bodies = water.bodies();
+    const auto found = std::ranges::find(bodies, floating.body->handle(), &WaterBodyState::body);
     return found != bodies.end() ? std::optional{*found} : std::nullopt;
 }
 
 /// How far the water reaches above each cell's floor: its depth and what the bodies take of it.
 auto
-surfaces_of(const std::vector<gpu::WaterTileContents>& tiles) -> std::vector<Cell>
+surfaces_of(const std::vector<WaterTileContents>& tiles) -> std::vector<Cell>
 {
     std::vector<Cell> cells = cells_of(tiles);
     std::size_t cell = 0;
-    for (const gpu::WaterTileContents& tile : tiles)
+    for (const WaterTileContents& tile : tiles)
     {
         for (std::uint32_t index = 0; index < tile.depths.size(); ++index)
         {
@@ -101,7 +101,7 @@ protected:
     /// A closed lake around the origin, its bed @p depth meters down, its cells of 0.25 m.
     static auto lake(std::string name,
                      float size,
-                     float depth = 2.0F) -> gpu::WaterDescription
+                     float depth = 2.0F) -> WaterDescription
     {
         return {.domain = {.minimum_x = -0.5F * size, .minimum_z = -0.5F * size, .size_x = size, .size_z = size},
                 .coarsest_level = 0,
@@ -112,7 +112,7 @@ protected:
     }
 
     /// Lets a lake's waves out over its sides: what floats in it is not rocked by those it made long before.
-    static auto open_sides(gpu::Water& water,
+    static auto open_sides(Water& water,
                            float size) -> void
     {
         const float half = 0.5F * size;
@@ -217,8 +217,8 @@ TEST_P(GpuXpbdWaterBodiesTest, EveryShapeIsLiftedByTheWeightOfTheWaterItDisplace
                             hull,
                             make_shape(CompoundShape{{{.shape = box(0.9F, 0.15F, 0.4F)}, {.shape = ball(0.35F), .pose = {.position = {0.5F, 0.5F, 0.0F}}}}})};
     const std::unique_ptr<PhysicsWorld> simulated = world(1);
-    const gpu::WaterDomain domain{.minimum_x = 0.0F, .minimum_z = 0.0F, .size_x = 32.0F, .size_z = 48.0F};
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = domain, .coarsest_level = 0, .bed = -4.0F, .debug_name = "shapes"});
+    const WaterDomain domain{.minimum_x = 0.0F, .minimum_z = 0.0F, .size_x = 32.0F, .size_z = 48.0F};
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = domain, .coarsest_level = 0, .bed = -4.0F, .debug_name = "shapes"});
     water->fill({.level = 0.0F});
     std::vector<Floating> floating;
     std::vector<Transform> poses;
@@ -235,7 +235,7 @@ TEST_P(GpuXpbdWaterBodiesTest, EveryShapeIsLiftedByTheWeightOfTheWaterItDisplace
     for (std::size_t index = 0; index < floating.size(); ++index)
     {
         const Shape& shape = *shapes[index / 4];
-        const std::optional<gpu::WaterBodyState> state = in_water(*water, floating[index]);
+        const std::optional<WaterBodyState> state = in_water(*water, floating[index]);
         ASSERT_TRUE(state.has_value()) << index;
         const auto [volume, center] = submerged(shape, poses[index]);
         const MassProperties whole = shape.mass_properties(1.0F);
@@ -258,7 +258,7 @@ TEST_P(GpuXpbdWaterBodiesTest, EveryShapeIsLiftedByTheWeightOfTheWaterItDisplace
     // The cells around each hold as much as it displaces, whatever part of them it covers (but for the rounding of each to
     // WATER_BED_QUANTUM).
     std::vector<double> held(floating.size());
-    for (const gpu::WaterTileContents& tile : water->read_tiles())
+    for (const WaterTileContents& tile : water->read_tiles())
     {
         for (std::size_t cell = 0; cell < tile.displacements.size(); ++cell)
         {
@@ -285,7 +285,7 @@ TEST_P(GpuXpbdWaterBodiesTest, BallsFloatOrSinkByTheirDensity)
     // heavy almost under; one twice as heavy lies on the ground. (None may sleep: it would stay a wave's height off its place.)
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Floating bottom = ground(*simulated, -2.0F);
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("balls", 24.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("balls", 24.0F));
     open_sides(*water, 24.0F);
     water->fill({.level = 0.0F});
     const std::array densities{100.0F, 500.0F, 900.0F, 2000.0F};
@@ -298,7 +298,7 @@ TEST_P(GpuXpbdWaterBodiesTest, BallsFloatOrSinkByTheirDensity)
     const float volume = 4.0F / 3.0F * std::numbers::pi_v<float> * 0.125F;
     for (std::size_t index = 0; index < balls.size(); ++index)
     {
-        const std::optional<gpu::WaterBodyState> state = in_water(*water, balls[index]);
+        const std::optional<WaterBodyState> state = in_water(*water, balls[index]);
         ASSERT_TRUE(state.has_value());
         const float share = std::min(densities[index] / WATER_DENSITY, 1.0F);
         EXPECT_NEAR(state->submerged_share, share, 0.01F) << densities[index];
@@ -316,7 +316,7 @@ TEST_P(GpuXpbdWaterBodiesTest, SinkingBodiesReachTheirTerminalSpeed)
 {
     // Through 60 m of water: the speed at which the drag of a ball is its weight less that of the water it displaces.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("deep", 16.0F, 60.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("deep", 16.0F, 60.0F));
     water->fill({.level = 0.0F});
     const Floating heavy = put(*simulated, ball(0.25F), 2000.0F, {.pose = {.position = {0.0F, -1.0F, 0.0F}}});
     run(*simulated, 480);
@@ -334,7 +334,7 @@ TEST_P(GpuXpbdWaterBodiesTest, APlateThrownFlatOnTheWaterStopsWithoutBouncingBac
     // Two centimeters of foam, a square meter wide, at 30 m/s: the drag would take its speed three times over in a substep. It
     // takes what there is of it, and the plate rises no faster than its lightness takes it.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("plate", 24.0F, 4.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("plate", 24.0F, 4.0F));
     open_sides(*water, 24.0F);
     water->fill({.level = 0.0F});
     const Floating plate = put(*simulated, box(0.5F, 0.01F, 0.5F), 300.0F, {.pose = {.position = {0.1F, 0.3F, -0.05F}}, .linear_velocity = {0.0F, -30.0F, 0.0F}});
@@ -357,7 +357,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ATiltedBoxRightsItself)
 {
     // A raft half as heavy as water, dropped leaning by 45 degrees: it lies flat, half in the water.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("raft", 24.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("raft", 24.0F));
     open_sides(*water, 24.0F);
     water->fill({.level = 0.0F});
     const Floating raft = put(*simulated, box(1.0F, 0.25F, 0.75F), 500.0F,
@@ -365,7 +365,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ATiltedBoxRightsItself)
     run(*simulated, 1200);
     const Vector3 up = rotate(raft.body->state().pose.orientation, {0.0F, 1.0F, 0.0F});
     EXPECT_GT(up.y, 0.9995F);
-    const std::optional<gpu::WaterBodyState> state = in_water(*water, raft);
+    const std::optional<WaterBodyState> state = in_water(*water, raft);
     ASSERT_TRUE(state.has_value());
     EXPECT_NEAR(state->submerged_share, 0.5F, 0.01F);
     EXPECT_NEAR(raft.position().y, state->surface, 0.01F);
@@ -378,7 +378,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ARaftDroppedFlatStaysFlatInItsPlace)
     // In the middle of a lake, around which everything is the same on every side: what the water does to each part of the raft it
     // does to the part across from it, whoever of the GPU's invocations summed them.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("dropped raft", 24.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("dropped raft", 24.0F));
     water->fill({.level = 0.0F});
     const Floating raft = put(*simulated, box(1.5F, 0.25F, 1.5F), 500.0F, {.pose = {.position = {0.0F, 1.0F, 0.0F}}});
     float tilt = 0.0F;
@@ -401,7 +401,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ABodyRaisesTheLakeItEnters)
 {
     // Two cubic meters of raft put in a lake of 8 m x 8 m: its water stands 3.125 cm higher, not a drop more.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("basin", 8.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("basin", 8.0F));
     water->fill({.level = 0.0F});
     simulated->step(STEP);
     const double whole = water->statistics().volume;
@@ -432,7 +432,7 @@ TEST_P(GpuXpbdWaterBodiesTest, BodiesDriftWithARiver)
 {
     // 1 m of water at 1.5 m/s: what floats in it goes with it, a crate let go at rest as a ball that came faster.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -4.0F, .size_x = 64.0F, .size_z = 8.0F},
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -4.0F, .size_x = 64.0F, .size_z = 8.0F},
                                                                              .coarsest_level = 0,
                                                                              .parameters = {.manning_coefficient = 0.0F},
                                                                              .debug_name = "river"});
@@ -448,7 +448,7 @@ TEST_P(GpuXpbdWaterBodiesTest, BodiesDriftWithARiver)
     EXPECT_LT(length(round.body->state().angular_velocity), 1.0F) << "the water turns a ball";
     EXPECT_GT(crate.position().x, -10.0F);
     EXPECT_NEAR(crate.position().z, -1.5F, 0.75F);
-    const std::optional<gpu::WaterBodyState> state = in_water(*water, crate);
+    const std::optional<WaterBodyState> state = in_water(*water, crate);
     ASSERT_TRUE(state.has_value());
     EXPECT_NEAR(state->water_velocity.x, 1.5F, 0.1F);
     RecordProperty("crate", std::to_string(crate.body->state().linear_velocity.x));
@@ -461,7 +461,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ALakeRestsAroundWhatFloatsAndWakesIt)
     // filled higher wakes it, and it floats there until it sleeps again; a lake that goes drops it.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Floating bottom = ground(*simulated, -2.0F);
-    std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("rest", 16.0F));
+    std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("rest", 16.0F));
     water->fill({.level = 0.0F});
     const Floating raft = put(*simulated, box(0.5F, 0.25F, 0.5F), 500.0F, {.pose = {.position = {0.375F, 0.0F, 0.125F}}});
     for (int step = 0; step < 120; ++step)
@@ -498,7 +498,7 @@ TEST_P(GpuXpbdWaterBodiesTest, TheWaterTakesWhatABodyLoses)
     // A boat let go at 3 m/s in a wide lake: in two seconds (no wave is back from the shores) the water's momentum along its
     // way is what it and the water moving with it lost, and it left a wake.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("wake", 48.0F, 1.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("wake", 48.0F, 1.0F));
     water->fill({.level = 0.0F});
     const Floating boat = put(*simulated, box(1.0F, 0.3F, 0.5F), 500.0F, {.pose = {.position = {-4.0F, 0.0F, 0.0F}}, .linear_velocity = {3.0F, 0.0F, 0.0F}});
     run(*simulated, 120);
@@ -530,10 +530,10 @@ TEST_P(GpuXpbdWaterBodiesTest, ABodyFallingIntoCoarseWaterRefinesItWithoutLoss)
     // goes, then nor later, when they are joined again.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Floating bottom = ground(*simulated, -4.0F);
-    gpu::WaterDescription description = lake("splash", 128.0F, 4.0F);
+    WaterDescription description = lake("splash", 128.0F, 4.0F);
     description.coarsest_level = 3;
     description.coarsen_delay = 0.25F;
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
     water->fill({.level = 0.0F});
     simulated->step(STEP);
     const double whole = water->statistics().volume;
@@ -545,12 +545,12 @@ TEST_P(GpuXpbdWaterBodiesTest, ABodyFallingIntoCoarseWaterRefinesItWithoutLoss)
     for (int step = 0; step < 600; ++step)
     {
         simulated->step(STEP);
-        const gpu::WaterStatistics now = water->statistics();
+        const WaterStatistics now = water->statistics();
         ASSERT_NEAR(now.volume + now.dropped_volume, whole, 2e-5 * whole) << "step " << step;
         ASSERT_EQ(now.non_finite_cells, 0U);
         highest = std::max(highest, now.maximum_surface);
         finest = std::max(finest, now.level_tiles[0]);
-        if (const std::optional<gpu::WaterBodyState> state = in_water(*water, rock); state.has_value())
+        if (const std::optional<WaterBodyState> state = in_water(*water, rock); state.has_value())
         {
             EXPECT_GT(now.level_tiles[0], 0U) << "the ball is in coarse water at step " << step;
         }
@@ -568,13 +568,13 @@ TEST_P(GpuXpbdWaterBodiesTest, OnlyTheLayersOfTheWaterFloat)
     // them in denser water beside it.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Floating bottom = ground(*simulated, -2.0F);
-    gpu::WaterDescription first = lake("fresh", 8.0F);
+    WaterDescription first = lake("fresh", 8.0F);
     first.coupling.layers = LayerMask::LAYER_1;
-    gpu::WaterDescription second = lake("heavy", 8.0F);
+    WaterDescription second = lake("heavy", 8.0F);
     second.domain.minimum_x = 4.0F;
     second.coupling = {.density = 2000.0F};
-    const std::unique_ptr<gpu::Water> fresh = gpu::create_water(*simulated, first);
-    const std::unique_ptr<gpu::Water> heavy = gpu::create_water(*simulated, second);
+    const std::unique_ptr<Water> fresh = gpu::create_water(*simulated, first);
+    const std::unique_ptr<Water> heavy = gpu::create_water(*simulated, second);
     fresh->fill({.level = 0.0F});
     heavy->fill({.level = 0.0F});
     const Floating known = put(*simulated, ball(0.4F), 500.0F, {.pose = {.position = {-2.0F, 0.5F, 0.0F}}}, {.category = LayerMask::LAYER_1});
@@ -594,13 +594,13 @@ TEST_P(GpuXpbdWaterBodiesTest, WhatBodiesAndWaterDoToEachOtherChangesWhileItRuns
 {
     // A ball half as heavy as the water, which then becomes twice as heavy (brine), then lifts nothing; and what cannot be.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("changing lake", 16.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("changing lake", 16.0F));
     open_sides(*water, 16.0F);
     water->fill({.level = 0.0F});
     const Floating floating = put(*simulated, ball(0.4F), 500.0F);
     const Floating bottom = ground(*simulated, -2.0F);
     run(*simulated, 600);
-    EXPECT_EQ(water->coupling(), gpu::WaterCoupling{});
+    EXPECT_EQ(water->coupling(), WaterCoupling{});
     EXPECT_NEAR(in_water(*water, floating).value().submerged_share, 0.5F, 0.01F);
     water->set_coupling({.density = 2000.0F});
     EXPECT_EQ(water->coupling().density, 2000.0F);
@@ -610,9 +610,9 @@ TEST_P(GpuXpbdWaterBodiesTest, WhatBodiesAndWaterDoToEachOtherChangesWhileItRuns
     water->set_coupling({.buoyancy = 0.0F});
     run(*simulated, 300);
     EXPECT_NEAR(floating.position().y, -1.6F, 0.02F) << "on the ground";
-    EXPECT_THROW(water->set_coupling({.density = 0.0F}), PhysicsError);
-    EXPECT_THROW(water->set_coupling({.drag = -1.0F}), PhysicsError);
-    EXPECT_THROW(water->set_coupling({.added_mass = std::numeric_limits<float>::quiet_NaN()}), PhysicsError);
+    EXPECT_THROW(water->set_coupling({.density = 0.0F}), WaterError);
+    EXPECT_THROW(water->set_coupling({.drag = -1.0F}), WaterError);
+    EXPECT_THROW(water->set_coupling({.added_mass = std::numeric_limits<float>::quiet_NaN()}), WaterError);
     EXPECT_EQ(water->coupling().buoyancy, 0.0F) << "a refused one changes nothing";
     EXPECT_TRUE(take_validation_messages().empty());
 }
@@ -625,12 +625,12 @@ TEST_P(GpuXpbdWaterBodiesTest, StillWaterIsNotSimulatedUntilSomethingComes)
     struct Lake
     {
         std::unique_ptr<PhysicsWorld> world{};
-        std::unique_ptr<gpu::Water> water{};
+        std::unique_ptr<Water> water{};
         Floating ball{};
     };
     const auto make = [this](float still_speed, float reach) {
         Lake made{.world = world()};
-        gpu::WaterDescription description = lake("still", 64.0F);
+        WaterDescription description = lake("still", 64.0F);
         description.still_speed = still_speed;
         description.parameters.ripple_reach = reach;
         made.water = gpu::create_water(*made.world, description);
@@ -683,13 +683,13 @@ TEST_P(GpuXpbdWaterBodiesTest, StillWaterIsNotSimulatedUntilSomethingComes)
     EXPECT_NEAR(fading.ball.position().y, 0.0F, 0.3F);
 
     // Nothing of it changes while it is still, whichever of its states a step ends in: not a bit.
-    const std::vector<gpu::WaterTileContents> kept = fading.water->read_tiles();
+    const std::vector<WaterTileContents> kept = fading.water->read_tiles();
     for (int step = 0; step < 3; ++step)
     {
         run(*fading.world, 1);
         ASSERT_EQ(fading.water->statistics().still_tiles, 64U);
-        const std::vector<gpu::WaterTileContents> now = fading.water->read_tiles();
-        EXPECT_TRUE(std::ranges::equal(kept, now, [](const gpu::WaterTileContents& first, const gpu::WaterTileContents& second) {
+        const std::vector<WaterTileContents> now = fading.water->read_tiles();
+        EXPECT_TRUE(std::ranges::equal(kept, now, [](const WaterTileContents& first, const WaterTileContents& second) {
             return first.depths == second.depths && first.momenta_x == second.momenta_x && first.momenta_z == second.momenta_z;
         })) << "step "
             << step;
@@ -715,10 +715,10 @@ TEST_P(GpuXpbdWaterBodiesTest, StillWaterIsNotSimulatedUntilSomethingComes)
     ASSERT_GE(frozen.water->statistics().still_tiles, 56U);
     ASSERT_LT(frozen.water->statistics().still_tiles, 64U);
     const auto still_ones = [&frozen] {
-        return frozen.water->read_tiles() | std::views::filter(&gpu::WaterTileContents::still) | std::ranges::to<std::vector>();
+        return frozen.water->read_tiles() | std::views::filter(&WaterTileContents::still) | std::ranges::to<std::vector>();
     };
-    const std::vector<gpu::WaterTileContents> waves = still_ones();
-    EXPECT_TRUE(std::ranges::any_of(waves, [](const gpu::WaterTileContents& tile) { return std::ranges::any_of(tile.momenta_x, [](float value) { return std::abs(value) > 1e-4F; }); }))
+    const std::vector<WaterTileContents> waves = still_ones();
+    EXPECT_TRUE(std::ranges::any_of(waves, [](const WaterTileContents& tile) { return std::ranges::any_of(tile.momenta_x, [](float value) { return std::abs(value) > 1e-4F; }); }))
         << "no wave was frozen";
     for (int step = 0; step < 3; ++step)
     {
@@ -735,11 +735,11 @@ TEST_P(GpuXpbdWaterBodiesTest, StillWaterWakesWhereSomethingChanges)
     // made or lost. (Still below 2 cm/s: the pillar's place makes the whole lake slosh, a wave as long as it, which no bed
     // nor fading slows down — as a real lake's seiches last for hours.)
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    gpu::WaterDescription description = lake("waking", 60.0F);
+    WaterDescription description = lake("waking", 60.0F);
     description.coarsest_level = 1;
     description.still_speed = 0.02F;
     description.parameters.ripple_reach = 2.0F;
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
     water->fill({.level = 0.0F});
     const Floating raft = put(*simulated, box(0.5F, 0.25F, 0.5F), 500.0F, {.pose = {.position = {-20.375F, 0.0F, -20.125F}}});
     std::optional<Floating> pillar = put(*simulated, box(0.5F, 2.0F, 0.5F), 1000.0F, {.kind = BodyKind::STATIC, .pose = {.position = {20.0F, 0.0F, 20.0F}}});
@@ -786,7 +786,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ADamThatBreaksFloodsTheDryValleyBelow)
     // into blocks of concrete: its collider goes, theirs come, and the water finds its way: tiles appear before it, the
     // blocks are pushed along, not a liter is lost.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -40.0F, .minimum_z = -12.0F, .size_x = 160.0F, .size_z = 24.0F},
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -40.0F, .minimum_z = -12.0F, .size_x = 160.0F, .size_z = 24.0F},
                                                                              .coarsest_level = 3,
                                                                              .obstacle_layers = ~LayerMask::LAYER_2,
                                                                              .parameters = {.manning_coefficient = 0.02F},
@@ -823,7 +823,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ADamThatBreaksFloodsTheDryValleyBelow)
     for (int step = 0; step < 540; ++step)
     {
         simulated->step(STEP);
-        const gpu::WaterStatistics now = water->statistics();
+        const WaterStatistics now = water->statistics();
         most = std::max(most, now.active_tiles);
         dropped += now.dropped_volume;
         ASSERT_EQ(now.non_finite_cells, 0U) << "step " << step;
@@ -854,10 +854,10 @@ TEST_P(GpuXpbdWaterBodiesTest, ManyBodiesOnABeachStayWhereBodiesMay)
     }
     const auto simulate = [&](int steps) {
         const std::unique_ptr<PhysicsWorld> simulated = world();
-        gpu::WaterDescription description = lake("beach", 32.0F, 2.5F);
+        WaterDescription description = lake("beach", 32.0F, 2.5F);
         description.coarsest_level = 2;
         description.coarsen_delay = 0.25F;
-        const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+        const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
         water->set_bathymetry({.minimum_x = -16.0F, .minimum_z = -16.0F, .spacing = 4.0F, .count_x = 9, .count_z = 2, .heights = heights});
         water->set_bathymetry({.minimum_x = -16.0F, .minimum_z = -16.0F, .spacing = 4.0F, .count_x = 9, .count_z = 9, .heights = [&] {
                                    std::vector<float> all;
@@ -900,7 +900,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ManyBodiesOnABeachStayWhereBodiesMay)
         for (int step = 1; step < steps; ++step)
         {
             simulated->step(STEP);
-            const gpu::WaterStatistics now = water->statistics();
+            const WaterStatistics now = water->statistics();
             dropped += now.dropped_volume;
             EXPECT_EQ(now.non_finite_cells, 0U) << "step " << step;
             EXPECT_NEAR(now.volume + dropped, whole, 3e-5 * whole) << "step " << step;
@@ -912,7 +912,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ManyBodiesOnABeachStayWhereBodiesMay)
                 if (!std::isfinite(place.x) || above < -0.1F || place.y > 6.0F || length(state.linear_velocity) > 20.0F)
                 {
                     ADD_FAILURE() << "body " << index << " at step " << step << ": " << text(place) << ", " << text(state.linear_velocity) << " m/s";
-                    return std::pair{std::vector<gpu::WaterTileContents>{}, std::vector<RigidBodyState>{}};
+                    return std::pair{std::vector<WaterTileContents>{}, std::vector<RigidBodyState>{}};
                 }
             }
         }
@@ -942,7 +942,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ABodyOverTheSeamOfTilesLeavesTheSameInBoth)
     // A raft drifting over the corner of four tiles: what it takes of a cell is the same whichever tile holds it, so a lake at
     // rest with it stays at rest, and its place in the water goes with it without a trace.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("corner", 32.0F));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("corner", 32.0F));
     water->fill({.level = 0.0F});
     const Floating raft = put(*simulated, box(1.0F, 0.25F, 1.0F), 500.0F,
                               {.pose = {.position = {0.0625F, 0.0F, -0.1875F}, .orientation = Quaternion::from_axis_angle({0.0F, 1.0F, 0.0F}, 0.3F)}});
@@ -956,7 +956,7 @@ TEST_P(GpuXpbdWaterBodiesTest, ABodyOverTheSeamOfTilesLeavesTheSameInBoth)
     raft.body->set_pose({.position = {10.0F, 0.0F, 10.0F}});
     run(*simulated, 3);
     double held = 0.0;
-    for (const gpu::WaterTileContents& tile : water->read_tiles())
+    for (const WaterTileContents& tile : water->read_tiles())
     {
         for (std::uint32_t index = 0; index < tile.displacements.size(); ++index)
         {

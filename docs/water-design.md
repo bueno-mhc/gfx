@@ -1,6 +1,6 @@
 # gfx physics: shallow water on the GPU, coupled to GPU XPBD — architecture, decisions and plan
 
-Status: **built: W1 to W8, 2026-12-19 and 20**, then a third-person playground and a stress test (§E, "Follow-up after W8"; how to use it: the [README](../README.md#water-on-the-gpu), how it is
+Status: **built: W1 to W8, 2026-12-19 and 20** (a library of its own since 2026-12-27: §F), then a third-person playground and a stress test (§E, "Follow-up after W8"; how to use it: the [README](../README.md#water-on-the-gpu), how it is
 made: [architecture.md §8.7](architecture.md#87-water), what it costs: [PERFORMANCE.md §13](PERFORMANCE.md#13-water-on-the-gpu-2026-12-20)).
 Accepted 2026-12-19: every answer of §D as recommended. The user, the same day: "Always accept everything as
 recommended. After each step, commit the changes and proceed. Do not wait for user input. Register every important decision
@@ -396,6 +396,9 @@ cost is in dispatches and barriers (≈ 40 a step, 5–15 µs each on NVIDIA, 10
 is measured and reported (§D17). Render data and debug views are timed apart.
 
 ### A16. Modules, files, naming
+
+> Since 2026-12-27 the water is a library of its own, `gfx::water` (source/water): §F has the new places and names; the sections
+> above and below keep those it was built with.
 
 - `source/physics/backends/gpu_xpbd/`: `gpu_water.cppm` (exported partition `:water`: `Water`, descriptions, statistics),
   `gpu_water_state.cppm` (internal: arrays, pipelines, tile pool), `gpu_water.cpp` (object, edits, step hooks),
@@ -1514,3 +1517,79 @@ flowchart TB
 8. **One step a frame is compared**, water and drawing together: approach B moves the cost from the drawing to the physics.
 
 The figures, the pictures' verdict and what remains to be measured on the RTX 5060 are in [PERFORMANCE.md §13.2](PERFORMANCE.md).
+
+
+## F. The water as a library of its own (2026-12-27)
+
+User, 2026-12-26: the water should run with whatever backend an application uses; no Direct3D or Metal backend now; separate
+the simulation from GPU XPBD, and the drawing from both, in libraries of their own.
+
+What tied it to GPU XPBD was where its code lived, not what it computes: 11 of its 14 passes never read a body, and it names
+no graphics backend (it is written against `gfx`'s interfaces). The seam between the world and the water existed already
+(`WaterSurroundings` and the calls around a step); this work makes it the public border between two libraries.
+
+### F1. The libraries
+
+```mermaid
+flowchart TB
+    graphics["gfx::graphics<br/>any backend of gfx"]
+    components["gfx::physics_components<br/>shapes, layers, worlds' interface: no backend"]
+    common["gfx::physics_gpu_common<br/>GPU arrays, passes, pipelines, the shape table"]
+    water["gfx::water<br/>the simulation"]
+    drawing["gfx::water_renderer<br/>its drawing"]
+    xpbd["gfx::physics_gpu_xpbd<br/>the GPU physics backend"]
+    graphics --> common
+    components --> common
+    common --> water
+    common --> xpbd
+    water --> xpbd
+    water --> drawing
+```
+
+| Library | Module | What it holds |
+|---|---|---|
+| `gfx::physics_gpu_common` | `gfx.physics.gpu_common` | What both used from the backend's internals: `GpuArray`, `HostBuffer`, `PassTimer`, `make_pipeline()`, `GpuPipelineLibrary`, the barriers, and `GpuShapeTable` (taken out of `GpuNarrowPhase`), with their GLSL |
+| `gfx::water` | `gfx.water` (+ `.enums`, `.handles`, `.errors`) | `Water` and its descriptions, `WaterSolver` (what steps a water: the former `GpuWater`), `WaterSimulation` (steps waters without a physics world), `bake_bathymetry()`, `gfx/water/water.glsl` |
+| `gfx::water_renderer` | `gfx.water.renderer` | Drawing what a water shows (second step) |
+| `gfx::physics_gpu_xpbd` | `gfx.physics.gpu_xpbd` | Unchanged for applications but for the names: `create_water(world, description)` makes a `water::Water` moving inside the world's steps |
+
+`gfx::water` must not depend on a physics backend, on the platform, the UI or the camera: checked at configure time
+(`gfx_require_decoupled()`) and by a scan of its imports.
+
+### F2. Decisions
+
+1. **It keeps using the physics library's shapes, layers and body handles** (`gfx::physics_components`), which belong to no
+   backend: obstacles and floating bodies are described by the same `Shape`s everywhere, and `bake_bathymetry()` takes any
+   `PhysicsWorld`.
+2. **The bodies reach the GPU passes as `WaterBodyArrays`**: the bindless indices of nine arrays (centers with inverse masses,
+   orientations, velocities, inverse inertias, forces, torques, and the two the water writes), the gravity and the substep.
+   Before, three passes read them out of GPU XPBD's own step parameters. Whoever steps a water gives them; none: no body.
+3. **`WaterSolver` is public**, for whoever steps waters: a physics backend, `WaterSimulation`, an engine of the application.
+   Applications use `Water`.
+4. **`WaterSimulation`** runs waters on a device's queue with no physics world: obstacles are added, moved and removed as
+   shapes; `step(seconds)` records, submits, waits, and runs a step again when its water got too fast, as a world does.
+   A water stepped by it and by a GPU world that holds nothing else is the same to the last bit (a test). An obstacle that moves
+   tells where it is heading (its velocity, given or taken from its last move), as a world's kinematic bodies do: the cells ahead of
+   it are fine before it gets there. The comparison with a world found that this was missing.
+5. **Errors are `WaterError`s** (`[gfx::water::SIMULATION] Water::fill: ...`), no longer `PhysicsError`s of GPU XPBD; both are
+   `gfx::Error`s. A device that lacks something still gives a `BackendCapabilityError`.
+6. **No bit of the simulation changes**: hashes of every cell, body and figure of four scenes on both GPUs are compared before
+   and after, besides the existing tests.
+7. **Not in this work**: bodies of Box3D and the reference backend floating (their forces would have to come back to the
+   CPU each step). `WaterBodyArrays` is what that would build on.
+
+### F3. The first step as built: the simulation
+
+- `gfx::physics_gpu_common` (source/physics/gpu_common), `gfx::water` (source/water), option `GFX_BUILD_WATER` (ON; always built with
+  the GPU backend). The names of what moved: `physics::Water...` and `physics::gpu_xpbd::Water...` → `water::Water...`,
+  `gpu_xpbd::bake_bathymetry()` → `water::bake_bathymetry()`, `physics::WATER_...` → `water::WATER_...`,
+  `gfx/physics/water.glsl` → `gfx/water/water.glsl`, `GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY` →
+  `GFX_WATER_SHADER_INCLUDE_DIRECTORY`. `gpu_xpbd::create_water()` keeps its place, and `import gfx.physics.gpu_xpbd;` still
+  brings the water's names (in `gfx::water`).
+- **The same bits**: a program hashed every cell, body, figure, debug line and sample of four scenes (a valley with every kind of
+  region, boundary and view; obstacles that stand and move; twelve bodies; two waters in a world) before and after, on the RTX 5060 and
+  the Intel UHD: equal. The 163 tests of the water pass before and after.
+- **Tests**: `gfx_water_tests` links no physics backend (rest to the last bit, a dam run again when it outran its updates and twice
+  the same, obstacles added, moved, removed and filtered by layers, the cells ahead of a ship, several waters, what a water shows read
+  by another queue between two steps, a device with a graphics queue only, refusals); `GpuXpbdWaterSimulationTest` compares the two ways
+  of stepping; `WaterDecoupling.SourcesImportNoPhysicsBackend`.

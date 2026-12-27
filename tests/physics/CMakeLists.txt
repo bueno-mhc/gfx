@@ -108,7 +108,7 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
         SOURCES gpu_xpbd_test.cpp gpu_primitives_test.cpp gpu_bvh_test.cpp gpu_narrow_phase_test.cpp gpu_xpbd_rigid_test.cpp gpu_xpbd_joint_test.cpp
             gpu_xpbd_soft_body_test.cpp gpu_xpbd_event_test.cpp gpu_xpbd_profiling_test.cpp gpu_xpbd_water_test.cpp gpu_xpbd_water_levels_test.cpp
             gpu_xpbd_water_obstacles_test.cpp gpu_xpbd_water_bodies_test.cpp gpu_xpbd_water_views_test.cpp
-            gpu_xpbd_water_measurement_test.cpp
+            gpu_xpbd_water_measurement_test.cpp gpu_xpbd_water_simulation_test.cpp
         MODULES ${PROJECT_SOURCE_DIR}/tests/graphics/interface/fake_backend.cppm
         MODULE_BASE_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/graphics/interface
         LIBRARIES gfx::physics gfx::physics_gpu_xpbd gfx::gfx
@@ -119,13 +119,13 @@ if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     endif()
     target_compile_definitions(gfx_physics_gpu_xpbd_tests PRIVATE GFX_TEST_VULKAN_LAYER_DIRECTORY="${_gfx_physics_layer_directory}"
                                                                   GFX_TEST_TETRAHEDRAL_DIRECTORY="${_gfx_tetrahedral_directory}"
-                                                                  GFX_TEST_WATER_GLSL="${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY}/gfx/physics/water.glsl")
+                                                                  GFX_TEST_WATER_GLSL="${GFX_WATER_SHADER_INCLUDE_DIRECTORY}/gfx/water/water.glsl")
     # What a water shows, read through the include applications use.
     include(GfxShaders)
     gfx_add_shaders(gfx_physics_gpu_xpbd_tests
         MODULE gfx.tests.water_shaders
         NAMESPACE gfx::tests::water_shaders
-        INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY}
+        INCLUDE_DIRECTORIES ${GFX_WATER_SHADER_INCLUDE_DIRECTORY}
         SHADERS shaders/water_probe.comp)
     if(Python3_Interpreter_FOUND)
         # The tetrahedralized torus on the GPU needs the fixture too.
@@ -184,12 +184,16 @@ gfx_add_test(gfx_physics_world_tests
 set(_gfx_import_check ${PROJECT_SOURCE_DIR}/cmake/scripts/GfxCheckModuleImports.cmake)
 add_test(NAME PhysicsDecoupling.SourcesImportOnlyCoreAndPhysics
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/physics "-DALLOWED=gfx.core;gfx.profiler;gfx.physics;gfx.camera"
-                 -DEXCLUDE=backends/gpu_xpbd -P ${_gfx_import_check})
-# The GPU backend imports graphics too, and only its interface (no platform, UI or camera), and the profiler (its GPU
-# timings through gfx.profiler.graphics).
+                 "-DEXCLUDE=backends/gpu_xpbd;gpu_common" -P ${_gfx_import_check})
+# The GPU backend and what the GPU libraries share import graphics too, and only its interface (no platform, UI or camera), and
+# the profiler (their GPU timings through gfx.profiler.graphics); the backend the water its worlds hold.
 add_test(NAME PhysicsDecoupling.GpuBackendImportsOnlyPhysicsAndGraphics
          COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/physics/backends/gpu_xpbd
-                 "-DALLOWED=gfx.core;gfx.profiler;gfx.physics;gfx.enums;gfx.errors;gfx.handles;gfx.interface;gfx.backend_factory"
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.physics;gfx.water;gfx.enums;gfx.errors;gfx.handles;gfx.interface;gfx.backend_factory"
+                 -P ${_gfx_import_check})
+add_test(NAME PhysicsDecoupling.SharedGpuHelpersImportOnlyPhysicsAndGraphics
+         COMMAND ${CMAKE_COMMAND} -DDIRECTORY=${PROJECT_SOURCE_DIR}/source/physics/gpu_common
+                 "-DALLOWED=gfx.core;gfx.profiler;gfx.physics.enums;gfx.physics.errors;gfx.physics.shapes;gfx.physics.gpu_common;gfx.enums;gfx.errors;gfx.handles;gfx.interface"
                  -P ${_gfx_import_check})
 set(_gfx_camera_imports "gfx.core;gfx.physics.enums;gfx.physics.handles;gfx.physics.errors;gfx.physics.primitives;gfx.camera")
 add_test(NAME PhysicsDecoupling.CameraImportsNoPhysicsInterface

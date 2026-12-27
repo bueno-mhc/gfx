@@ -255,48 +255,16 @@ gpu_world_services(PhysicsWorld& world) noexcept -> GpuWorldServices*
 
 auto
 create_water(PhysicsWorld& world,
-             const WaterDescription& description) -> std::unique_ptr<Water>
+             const water::WaterDescription& description) -> std::unique_ptr<water::Water>
 {
     GpuWorldServices* services = gpu_world_services(world);
     if (services == nullptr)
     {
-        throw_unsupported(world.backend(), "gpu_xpbd::create_water", PhysicsCapability::WATER, "water is simulated by the GPU backend's worlds only",
-                          "make the world with gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD");
+        throw_unsupported(world.backend(), "gpu_xpbd::create_water", PhysicsCapability::WATER, "water moves inside the steps of the GPU backend's worlds only",
+                          "make the world with gpu_xpbd::create_physics_world() or PhysicsBackendKind::GPU_XPBD, or step the water on its own "
+                          "(water::WaterSimulation)");
     }
     return services->create_water(description);
-}
-
-auto
-bake_bathymetry(const PhysicsWorld& world,
-                const BathymetryBakeDescription& description) -> Bathymetry
-{
-    const WaterDomain& area = description.area;
-    const bool finite = std::ranges::all_of(std::array{area.minimum_x, area.minimum_z, area.size_x, area.size_z, description.spacing, description.highest,
-                                                       description.lowest, description.missing},
-                                            [](float value) { return std::isfinite(value); });
-    if (!finite || area.size_x <= 0.0F || area.size_z <= 0.0F || description.spacing <= 0.0F || description.lowest >= description.highest)
-    {
-        throw PhysicsError({.backend = world.backend(),
-                            .operation = "gpu_xpbd::bake_bathymetry",
-                            .problem = std::format("an area of {} m x {} m at ({}, {}) sampled every {} m between the heights {} and {}", area.size_x, area.size_z,
-                                                   area.minimum_x, area.minimum_z, description.spacing, description.lowest, description.highest),
-                            .suggestion = "give an area and a spacing of positive sizes, and finite heights"});
-    }
-    const auto points = [&description](float size) { return static_cast<std::uint32_t>(std::ceil(size / description.spacing)) + 1; };
-    Bathymetry bed{.minimum_x = area.minimum_x, .minimum_z = area.minimum_z, .spacing = description.spacing, .count_x = points(area.size_x), .count_z = points(area.size_z)};
-    bed.heights.reserve(std::size_t{bed.count_x} * bed.count_z);
-    const QueryOptions options{.filter = {.category = ALL_LAYERS, .mask = description.layers}, .engine = QueryEngine::ABSTRACTION};
-    for (std::uint32_t z = 0; z < bed.count_z; ++z)
-    {
-        for (std::uint32_t x = 0; x < bed.count_x; ++x)
-        {
-            const Ray down{.origin = {bed.minimum_x + static_cast<float>(x) * bed.spacing, description.highest, bed.minimum_z + static_cast<float>(z) * bed.spacing},
-                           .direction = {0.0F, -1.0F, 0.0F}};
-            const QueryResult<RayHit> hit = world.ray_cast(down, description.highest - description.lowest, options);
-            bed.heights.push_back(hit ? hit->point.y : description.missing);
-        }
-    }
-    return bed;
 }
 
 auto

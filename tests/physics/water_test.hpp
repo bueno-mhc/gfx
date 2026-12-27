@@ -11,8 +11,8 @@ namespace gfx::tests::water
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 namespace gpu = gfx::physics::gpu_xpbd;
-using gpu::WaterPoint;
 
 inline constexpr float STEP = 1.0F / 60.0F;
 inline constexpr float GRAVITY = 9.81F;
@@ -48,10 +48,10 @@ struct Cell
 
 /// Every cell of @p tiles inside the domain.
 inline auto
-cells_of(const std::vector<gpu::WaterTileContents>& tiles) -> std::vector<Cell>
+cells_of(const std::vector<WaterTileContents>& tiles) -> std::vector<Cell>
 {
     std::vector<Cell> cells;
-    for (const gpu::WaterTileContents& tile : tiles)
+    for (const WaterTileContents& tile : tiles)
     {
         for (std::uint32_t index = 0; index < tile.depths.size(); ++index)
         {
@@ -178,10 +178,10 @@ protected:
 
     /// A channel 64 m long and 8 m wide of 0.25 m cells, the dam across its middle (@p along_x: the water runs along x).
     /// (Simulated whole though it rests.)
-    static auto channel(bool along_x) -> gpu::WaterDescription
+    static auto channel(bool along_x) -> WaterDescription
     {
-        const gpu::WaterDomain domain = along_x ? gpu::WaterDomain{.minimum_x = -32.0F, .minimum_z = 0.0F, .size_x = 64.0F, .size_z = 8.0F}
-                                                : gpu::WaterDomain{.minimum_x = 0.0F, .minimum_z = -32.0F, .size_x = 8.0F, .size_z = 64.0F};
+        const WaterDomain domain = along_x ? WaterDomain{.minimum_x = -32.0F, .minimum_z = 0.0F, .size_x = 64.0F, .size_z = 8.0F}
+                                                : WaterDomain{.minimum_x = 0.0F, .minimum_z = -32.0F, .size_x = 8.0F, .size_z = 64.0F};
         return {.domain = domain, .coarsest_level = 0, .still_speed = 0.0F, .parameters = {.manning_coefficient = 0.0F}, .debug_name = "channel"};
     }
 

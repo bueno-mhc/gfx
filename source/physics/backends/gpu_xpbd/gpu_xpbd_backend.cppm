@@ -16,12 +16,11 @@ import gfx.physics.handles;
 import gfx.physics.interface;
 import gfx.physics.world;
 import gfx.physics.shapes;
+import gfx.water;
 import :settings;
 import :resources;
 import :solver;
 import :soft_bodies;
-import :water;
-import :water_state;
 
 namespace gfx::physics::gpu_xpbd
 {
@@ -455,7 +454,7 @@ private:
     void wait_before_next_step(TimelineSemaphoreHandle semaphore,
                                std::uint64_t value) noexcept override;
     [[nodiscard]] auto step_signal() const noexcept -> TimelineSemaphoreWait override;
-    [[nodiscard]] auto create_water(const WaterDescription& description) -> std::unique_ptr<Water> override;
+    [[nodiscard]] auto create_water(const water::WaterDescription& description) -> std::unique_ptr<water::Water> override;
 
     /// Records @p record's commands with the queries' command buffer and runs them (between steps), waiting for them.
     void run_between_steps(const std::function<void(ComputeRecorder&)>& record);
@@ -480,7 +479,10 @@ private:
                       float seconds,
                       std::uint32_t substeps);
 
-    /// Reads whether every water's updates were short enough (GpuWater::accept_step()); false: the step is run again.
+    /// Where the waters' passes find the bodies, and write what they do to them.
+    [[nodiscard]] auto water_arrays(Vector3 gravity) const noexcept -> water::WaterBodyArrays;
+
+    /// Reads whether every water's updates were short enough (WaterSolver::accept_step()); false: the step is run again.
     [[nodiscard]] auto accept_water() -> bool;
 
     /// Reads the @p reported contacts of the step: the touching pairs and their contacts into @p pending (with last step's
@@ -615,13 +617,13 @@ private:
     HostBuffer m_batch_template{"query batch template", MemoryLocation::HOST_UPLOAD, BufferUsage::STORAGE};
     std::optional<TimelineSemaphoreWait> m_next_step_wait{};
     GpuBodyFeedDescription m_feed{}; ///< The body feed (AG5).
-    std::vector<std::shared_ptr<GpuWater>> m_waters{}; ///< Those whose Water lives (dropped at the step after it goes).
-    std::vector<WaterObstacle> m_water_obstacles{};    ///< What stands in them: the static pieces, then the kinematic ones.
+    std::vector<std::shared_ptr<water::WaterSolver>> m_waters{}; ///< Those whose Water lives (dropped at the step after it goes).
+    std::vector<water::WaterObstacle> m_water_obstacles{};    ///< What stands in them: the static pieces, then the kinematic ones.
     std::size_t m_static_water_obstacles = 0;
     bool m_water_obstacles_dirty = true;               ///< A static collider changed since the static ones were listed.
     bool m_water_pieces_dirty = true;                  ///< A collider changed since the dynamic bodies' pieces were listed.
-    std::vector<WaterBody> m_water_bodies{};           ///< The dynamic bodies with convex pieces, in slot order,
-    std::vector<WaterPiece> m_water_pieces{};          ///< and these.
+    std::vector<water::WaterBody> m_water_bodies{};           ///< The dynamic bodies with convex pieces, in slot order,
+    std::vector<water::WaterPiece> m_water_pieces{};          ///< and these.
     std::vector<std::uint32_t> m_water_wakes{};        ///< Slots of sleeping bodies the waters wake.
     GpuArray m_water_forces{"water forces", sizeof(GpuVector)}; ///< What the waters do to each body in a substep.
     GpuArray m_water_torques{"water torques", sizeof(GpuVector)};

@@ -13,6 +13,7 @@ namespace physics_sandbox
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using gfx::Quaternion;
 using gfx::Vector2;
 using gfx::Vector3;
@@ -101,7 +102,7 @@ WaterCharacter::put(Vector3 at)
 void
 WaterCharacter::update(const CharacterCommands& commands,
                        float camera_yaw,
-                       const gpu::Water& water)
+                       const Water& water)
 {
     const SceneBody* body = m_scene->find(m_body);
     const std::uint64_t step = m_scene->world().statistics().step;
@@ -122,7 +123,7 @@ WaterCharacter::update(const CharacterCommands& commands,
         m_ground_distance = below->distance - CHARACTER_HALF_HEIGHT - CHARACTER_RADIUS;
     }
     m_in_water.reset();
-    for (const gpu::WaterBodyState& in_water : water.bodies())
+    for (const WaterBodyState& in_water : water.bodies())
     {
         if (in_water.body == m_body)
         {

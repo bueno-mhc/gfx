@@ -2,7 +2,7 @@
 // Water: what its depth lets through of the ground, the sky it mirrors (Fresnel), the light's glint, foam that drifts with it
 // where it runs fast or meets the shore; or a heatmap of its cells.
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "water_push.glsl"
 
 layout(location = 0) in vec3 world_position;

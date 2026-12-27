@@ -1,7 +1,7 @@
 #version 460
 // The water beyond the window: the simulation's tiles, an instance each, as the simulation gives them.
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "near_frame.glsl"
 
 layout(location = 0) out vec3 world_position;

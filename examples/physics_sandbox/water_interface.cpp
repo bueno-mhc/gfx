@@ -81,11 +81,11 @@ write_capture(const std::string& path,
 
 auto
 bodies_stirring(const Scene& scene,
-                const gpu::Water& water) -> std::vector<physics::RigidBodyHandle>
+                const gfx::water::Water& water) -> std::vector<physics::RigidBodyHandle>
 {
     constexpr float STIRRING = 0.25F; // m/s
     std::vector<physics::RigidBodyHandle> found;
-    for (const gpu::WaterBodyState& in_water : water.bodies())
+    for (const gfx::water::WaterBodyState& in_water : water.bodies())
     {
         if (const SceneBody* body = scene.find(in_water.body); body != nullptr)
         {
@@ -113,12 +113,12 @@ middle_and_high(std::vector<float> values) -> std::pair<float, float>
 void
 water_figures(gfx::ui::UiFrame& frame,
               const Scene& scene,
-              const gpu::Water& water,
+              const gfx::water::Water& water,
               const WaterRecord& record,
               double frame_seconds,
               std::string_view device)
 {
-    const gpu::WaterStatistics figures = water.statistics();
+    const gfx::water::WaterStatistics figures = water.statistics();
     const physics::StepStatistics step = scene.statistics();
     const std::array<float, PLOTTED_STEPS> milliseconds = record.water_milliseconds();
     frame.text_unformatted(device);
@@ -139,13 +139,13 @@ water_figures(gfx::ui::UiFrame& frame,
 
 void
 debug_views_section(gfx::ui::UiFrame& frame,
-                    const gpu::Water& water,
+                    const gfx::water::Water& water,
                     const WaterRecord& record,
                     bool& shows_views,
                     WaterDebugView& views)
 {
-    const gpu::WaterStatistics figures = water.statistics();
-    const gpu::WaterDebugData debug = water.debug_data();
+    const gfx::water::WaterStatistics figures = water.statistics();
+    const gfx::water::WaterDebugData debug = water.debug_data();
     if (frame.collapsing_header("Debug views", shows_views ? gfx::ui::TreeNodeFlag::DEFAULT_OPEN : gfx::ui::TreeNodeFlag::NONE))
     {
         static_cast<void>(frame.checkbox("show the views (V)", shows_views));
@@ -193,7 +193,7 @@ debug_views_section(gfx::ui::UiFrame& frame,
         }
         if ((debug.views & (WaterDebugView::SUBMERGED_VOLUME | WaterDebugView::ADDED_MASS | WaterDebugView::BUOYANCY_FORCES)) != WaterDebugView::NONE)
         {
-            for (const gpu::WaterBodyState& body : water.bodies() | std::views::take(8))
+            for (const gfx::water::WaterBodyState& body : water.bodies() | std::views::take(8))
             {
                 frame.text("{}: {:3.0f} % under water, {:7.0f} N, {:5.0f} kg of water with it", body.body, body.submerged_share * 100.0F, gfx::length(body.force), body.added_mass);
             }
@@ -203,7 +203,7 @@ debug_views_section(gfx::ui::UiFrame& frame,
 
 void
 coupling_section(gfx::ui::UiFrame& frame,
-                 gpu::WaterCoupling& coupling,
+                 gfx::water::WaterCoupling& coupling,
                  float& time_scale)
 {
     if (frame.collapsing_header("Bodies in the water"))

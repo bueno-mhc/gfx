@@ -47,7 +47,7 @@ namespace
 using namespace physics_sandbox;
 using namespace gfx::platform::literals;
 using namespace std::chrono_literals;
-using gfx::physics::WaterDebugView;
+using gfx::water::WaterDebugView;
 namespace physics = gfx::physics;
 namespace gpu = gfx::physics::gpu_xpbd;
 namespace camera = gfx::camera;
@@ -451,8 +451,8 @@ public:
         }
         if (frame % 10 == 0)
         {
-            const gpu::WaterPoint meadow = WaterScene::meadow();
-            m_ticket = valley.water().request_samples(std::array{meadow, gpu::WaterPoint{.x = meadow.x, .z = WaterScene::river_center(meadow.x)}});
+            const gfx::water::WaterPoint meadow = WaterScene::meadow();
+            m_ticket = valley.water().request_samples(std::array{meadow, gfx::water::WaterPoint{.x = meadow.x, .z = WaterScene::river_center(meadow.x)}});
         }
     }
 
@@ -469,9 +469,9 @@ public:
                  WaterScene& valley,
                  const WaterPanel& panel)
     {
-        gpu::Water& water = valley.water();
-        const gpu::WaterDebugData debug = water.debug_data();
-        const gpu::WaterRenderData drawn = water.render_data();
+        gfx::water::Water& water = valley.water();
+        const gfx::water::WaterDebugData debug = water.debug_data();
+        const gfx::water::WaterRenderData drawn = water.render_data();
         if (debug.step > 0 && std::popcount(std::to_underlying(debug.views)) == 1)
         {
             // One view alone: a heatmap of it, or lines (some step of its turn), or figures.
@@ -487,9 +487,9 @@ public:
         {
             m_shown_when_off |= debug.step != 0;
         }
-        if (const std::optional<std::vector<gpu::WaterSample>> samples = water.samples(m_ticket))
+        if (const std::optional<std::vector<gfx::water::WaterSample>> samples = water.samples(m_ticket))
         {
-            const gpu::WaterSample& meadow = samples->front();
+            const gfx::water::WaterSample& meadow = samples->front();
             m_meadow_covered = m_meadow_covered && meadow.covered;
             m_meadow_wet_before |= meadow.wet && frame < FLOOD;
             m_river_level = std::max(m_river_level, samples->back().surface);
@@ -508,14 +508,14 @@ public:
                               const WaterScene& valley,
                               const WaterRecord& record) const -> std::vector<ScriptCheck>
     {
-        const gpu::WaterStatistics water = valley.water().statistics();
+        const gfx::water::WaterStatistics water = valley.water().statistics();
         const auto in_water = [&valley](physics::RigidBodyHandle body) {
-            const std::vector<gpu::WaterBodyState> bodies = valley.water().bodies();
-            const auto found = std::ranges::find(bodies, body, &gpu::WaterBodyState::body);
+            const std::vector<gfx::water::WaterBodyState> bodies = valley.water().bodies();
+            const auto found = std::ranges::find(bodies, body, &gfx::water::WaterBodyState::body);
             return found != bodies.end() ? std::optional{*found} : std::nullopt;
         };
-        const std::optional<gpu::WaterBodyState> buoy = in_water(valley.buoy());
-        const std::optional<gpu::WaterBodyState> stone = in_water(valley.stone());
+        const std::optional<gfx::water::WaterBodyState> buoy = in_water(valley.buoy());
+        const std::optional<gfx::water::WaterBodyState> stone = in_water(valley.stone());
         const SceneBody* sunk = scene.find(valley.stone());
         const float bottom = sunk != nullptr ? WaterScene::ground(sunk->current.position.x, sunk->current.position.z) : 0.0F;
         const double missing = record.unexplained() / water.volume;
@@ -548,7 +548,7 @@ private:
     bool m_shown_when_off = false;
     float m_worst_imbalance = 0.0F;
     std::uint64_t m_steps_drawn = 0;
-    gpu::WaterSampleTicket m_ticket{};
+    gfx::water::WaterSampleTicket m_ticket{};
     bool m_meadow_covered = true;
     bool m_meadow_wet_before = false;
     std::uint64_t m_meadow_flooded_at = 0;
@@ -758,8 +758,8 @@ run(Options options) -> int
         valley.water().set_debug_enabled(panel.shows_views);
         valley.water().set_debug_view(every_view() & ~panel.views, false);
         valley.water().set_debug_view(panel.views, true);
-        const gpu::WaterRenderData shown = valley.water().render_data();
-        const gpu::WaterDebugData debug = valley.water().debug_data();
+        const gfx::water::WaterRenderData shown = valley.water().render_data();
+        const gfx::water::WaterDebugData debug = valley.water().debug_data();
         const physics::DebugLines debug_lines = valley.water().debug_lines();
         const gfx::TimelineSemaphoreWait step_done = services.step_signal();
         if (last_submitted > 0)
@@ -900,7 +900,7 @@ run(Options options) -> int
     scene.finish();
     device->wait_idle();
     record.add(valley.water().statistics(), scene.statistics());
-    const gpu::WaterStatistics last = valley.water().statistics();
+    const gfx::water::WaterStatistics last = valley.water().statistics();
     const auto [water_middle, water_high] = middle_and_high(record.measured());
     const auto [step_middle, step_high] = middle_and_high(record.steps_measured());
     const auto [frame_middle, frame_high] = middle_and_high(frame_milliseconds);

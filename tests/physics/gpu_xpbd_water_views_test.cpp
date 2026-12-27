@@ -2,7 +2,7 @@
 // layers: the surface a renderer draws is the cells' water, without cracks between tiles of different levels; curtains hang
 // where water falls over weirs and drops; places asked for find the water of the step; each heatmap shows what it names, the
 // fluxes of the two sides of every seam are the same, a lake at rest has no residual; what is off records no pass; and the
-// simulation is the same, to the last bit, whatever is shown. A test shader reads it all through gfx/physics/water.glsl.
+// simulation is the same, to the last bit, whatever is shown. A test shader reads it all through gfx/water/water.glsl.
 #include "water_test.hpp"
 
 import gfx.profiler;
@@ -13,10 +13,10 @@ namespace
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using namespace gfx::tests::water;
 namespace gpu = gfx::physics::gpu_xpbd;
 using gfx::Vector3;
-using gpu::WaterPoint;
 
 constexpr std::uint32_t GRID = WATER_TILE_CELLS + 1;
 
@@ -109,7 +109,7 @@ every_view() -> WaterDebugView
 /// The water of a place, as the tiles read back hold it.
 struct Found
 {
-    const gpu::WaterTileContents* tile = nullptr;
+    const WaterTileContents* tile = nullptr;
     std::size_t cell = 0;
     float center_x = 0.0F;
     float center_z = 0.0F;
@@ -150,7 +150,7 @@ struct Found
 class Ground
 {
 public:
-    explicit Ground(const std::vector<gpu::WaterTileContents>& tiles)
+    explicit Ground(const std::vector<WaterTileContents>& tiles)
         : m_tiles{&tiles}
     {
     }
@@ -158,7 +158,7 @@ public:
     [[nodiscard]] auto at(float x,
                           float z) const -> Found
     {
-        for (const gpu::WaterTileContents& tile : *m_tiles)
+        for (const WaterTileContents& tile : *m_tiles)
         {
             const float place_x = (x - tile.minimum_x) / tile.cell_size;
             const float place_z = (z - tile.minimum_z) / tile.cell_size;
@@ -176,7 +176,7 @@ public:
     }
 
 private:
-    const std::vector<gpu::WaterTileContents>* m_tiles;
+    const std::vector<WaterTileContents>* m_tiles;
 };
 
 /// A world with a water and what is in it.
@@ -185,7 +185,7 @@ struct Valley
     std::unique_ptr<PhysicsWorld> world{};
     std::vector<std::unique_ptr<RigidBody>> bodies{};
     std::vector<std::unique_ptr<Collider>> colliders{};
-    std::unique_ptr<gpu::Water> water{};
+    std::unique_ptr<Water> water{};
 
     Valley() = default;
     Valley(Valley&&) = default;
@@ -236,7 +236,7 @@ protected:
                                                      .influence_cells = 4,
                                                      .coarsen_delay = 0.1F,
                                                      .debug_name = "valley"});
-        gpu::Bathymetry bed{.minimum_x = -32.25F, .minimum_z = -16.25F, .spacing = 0.5F, .count_x = 258, .count_z = 66};
+        Bathymetry bed{.minimum_x = -32.25F, .minimum_z = -16.25F, .spacing = 0.5F, .count_x = 258, .count_z = 66};
         for (std::uint32_t z = 0; z < bed.count_z; ++z)
         {
             for (std::uint32_t x = 0; x < bed.count_x; ++x)
@@ -265,7 +265,7 @@ protected:
 
     /// @p count elements of a buffer a water shows, from the first.
     template<class Element>
-    auto shown(const gpu::WaterBuffer& buffer,
+    auto shown(const WaterBuffer& buffer,
                std::size_t count) -> std::vector<Element>
     {
         if (count == 0)
@@ -292,18 +292,18 @@ protected:
         return elements;
     }
 
-    auto tiles_of(const gpu::WaterRenderData& data) -> std::vector<DrawnTile>
+    auto tiles_of(const WaterRenderData& data) -> std::vector<DrawnTile>
     {
         return shown<DrawnTile>(data.tiles, data.tile_count);
     }
 
-    auto vertices_of(const gpu::WaterRenderData& data) -> std::vector<DrawnVertex>
+    auto vertices_of(const WaterRenderData& data) -> std::vector<DrawnVertex>
     {
         return shown<DrawnVertex>(data.vertices, std::size_t{data.tile_count} * GRID * GRID);
     }
 
     /// The curtains of a step, how many their draw says.
-    auto curtains_of(const gpu::WaterRenderData& data) -> std::vector<DrawnCurtain>
+    auto curtains_of(const WaterRenderData& data) -> std::vector<DrawnCurtain>
     {
         const std::vector<std::uint32_t> arguments = shown<std::uint32_t>(data.curtain_arguments, 4);
         EXPECT_EQ(arguments[0], 6 * WATER_CURTAIN_SEGMENTS);
@@ -321,8 +321,8 @@ TEST_P(GpuXpbdWaterViewsTest, TheSurfaceDrawnIsTheWaterOfTheCells)
     const Valley scene = valley();
     scene.water->set_rendering(true);
     run(*scene.world, 60);
-    const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
-    const gpu::WaterRenderData data = scene.water->render_data();
+    const std::vector<WaterTileContents> contents = scene.water->read_tiles();
+    const WaterRenderData data = scene.water->render_data();
     ASSERT_EQ(data.step, 60U);
     ASSERT_EQ(data.tile_count, contents.size());
     const std::vector<DrawnTile> tiles = tiles_of(data);
@@ -336,7 +336,7 @@ TEST_P(GpuXpbdWaterViewsTest, TheSurfaceDrawnIsTheWaterOfTheCells)
     for (std::size_t index = 0; index < tiles.size(); ++index)
     {
         const DrawnTile& tile = tiles[index];
-        const gpu::WaterTileContents& read = contents[index];
+        const WaterTileContents& read = contents[index];
         ASSERT_EQ(tile.minimum, (WaterPoint{.x = read.minimum_x, .z = read.minimum_z}));
         ASSERT_EQ(tile.cell_size, read.cell_size);
         ASSERT_EQ(tile.level, read.level);
@@ -417,10 +417,10 @@ TEST_P(GpuXpbdWaterViewsTest, TheSurfaceDrawnIsTheWaterOfTheCells)
 
     // A frame may still draw this step while the next one is made: it is written elsewhere, this one stays as it was.
     run(*scene.world, 1);
-    const gpu::WaterRenderData next = scene.water->render_data();
+    const WaterRenderData next = scene.water->render_data();
     EXPECT_EQ(next.step, 61U);
     EXPECT_NE(next.copy, data.copy);
-    for (const auto member : {&gpu::WaterRenderData::tiles, &gpu::WaterRenderData::vertices, &gpu::WaterRenderData::curtains, &gpu::WaterRenderData::curtain_arguments})
+    for (const auto member : {&WaterRenderData::tiles, &WaterRenderData::vertices, &WaterRenderData::curtains, &WaterRenderData::curtain_arguments})
     {
         EXPECT_NE((next.*member).buffer, (data.*member).buffer);
     }
@@ -445,9 +445,9 @@ TEST_P(GpuXpbdWaterViewsTest, NoCrackOpensBetweenTiles)
     for (int round = 0; round < 3; ++round)
     {
         run(*scene.world, 20);
-        const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+        const std::vector<WaterTileContents> contents = scene.water->read_tiles();
         const Ground ground{contents};
-        const gpu::WaterRenderData data = scene.water->render_data();
+        const WaterRenderData data = scene.water->render_data();
         const std::vector<DrawnTile> tiles = tiles_of(data);
         const std::vector<DrawnVertex> vertices = vertices_of(data);
         std::map<std::pair<long, long>, float> heights;
@@ -513,21 +513,21 @@ TEST_P(GpuXpbdWaterViewsTest, CurtainsHangWhereWaterFalls)
     // A weir across a channel, water 0.3 m over its crest and 0.2 m deep behind; another channel whose bed drops by 2 m, dry
     // ground behind. One curtain per cell of the edge, falling that way, from the water over it to the water under it.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> weir =
+    const std::unique_ptr<Water> weir =
         gpu::create_water(*simulated, {.domain = {.minimum_x = -16.0F, .minimum_z = 0.0F, .size_x = 32.0F, .size_z = 8.0F}, .coarsest_level = 0, .debug_name = "weir"});
     (void)weir->add_boundary({.kind = WaterBoundaryKind::WEIR, .first = {0.0F, 0.0F}, .second = {0.0F, 8.0F}, .level = 1.0F});
     weir->fill({.area = rectangle(-17.0F, -1.0F, 0.0F, 9.0F), .level = 1.3F});
     weir->fill({.area = rectangle(0.0F, -1.0F, 17.0F, 9.0F), .level = 0.2F});
-    const std::unique_ptr<gpu::Water> cliff =
+    const std::unique_ptr<Water> cliff =
         gpu::create_water(*simulated, {.domain = {.minimum_x = -8.0F, .minimum_z = 100.0F, .size_x = 8.0F, .size_z = 16.0F}, .coarsest_level = 0, .debug_name = "cliff"});
-    gpu::Bathymetry bed{.minimum_x = -8.125F, .minimum_z = 99.875F, .spacing = 0.25F, .count_x = 36, .count_z = 68};
+    Bathymetry bed{.minimum_x = -8.125F, .minimum_z = 99.875F, .spacing = 0.25F, .count_x = 36, .count_z = 68};
     for (std::uint32_t z = 0; z < bed.count_z; ++z)
     {
         bed.heights.insert(bed.heights.end(), bed.count_x, bed.minimum_z + static_cast<float>(z) * bed.spacing < 108.0F ? -1.0F : 1.0F);
     }
     cliff->set_bathymetry(bed);
     cliff->fill({.area = rectangle(-9.0F, 108.0F, 1.0F, 117.0F), .level = 1.5F});
-    for (gpu::Water* water : {weir.get(), cliff.get()})
+    for (Water* water : {weir.get(), cliff.get()})
     {
         water->set_rendering(true);
     }
@@ -535,9 +535,9 @@ TEST_P(GpuXpbdWaterViewsTest, CurtainsHangWhereWaterFalls)
     for (const bool over_weir : {true, false})
     {
         SCOPED_TRACE(over_weir ? "over the weir" : "over the cliff");
-        const gpu::Water& water = over_weir ? *weir : *cliff;
+        const Water& water = over_weir ? *weir : *cliff;
         const std::vector<DrawnCurtain> curtains = curtains_of(water.render_data());
-        const std::vector<gpu::WaterTileContents> contents = water.read_tiles();
+        const std::vector<WaterTileContents> contents = water.read_tiles();
         const Ground ground{contents};
         ASSERT_EQ(curtains.size(), 32U);
         std::set<float> places;
@@ -598,17 +598,17 @@ TEST_P(GpuXpbdWaterViewsTest, PlacesAskedForFindTheWaterOfTheStep)
     }
     requests->flush_mapped_range();
     scene.water->set_query_batch({.requests = requests.get(), .requests_offset = 32, .results = results.get(), .results_offset = 16, .capacity = CAPACITY});
-    const gpu::WaterSampleTicket ticket = scene.water->request_samples(points);
-    const gpu::WaterSampleTicket none = scene.water->request_samples({});
+    const WaterSampleTicket ticket = scene.water->request_samples(points);
+    const WaterSampleTicket none = scene.water->request_samples({});
     EXPECT_NE(ticket, none);
     EXPECT_FALSE(scene.water->samples(ticket).has_value()) << "before the step";
     run(*scene.world, 1);
-    const std::optional<std::vector<gpu::WaterSample>> samples = scene.water->samples(ticket);
+    const std::optional<std::vector<WaterSample>> samples = scene.water->samples(ticket);
     ASSERT_TRUE(samples.has_value());
     ASSERT_EQ(samples->size(), points.size());
     EXPECT_FALSE(scene.water->samples(ticket).has_value()) << "given once";
     EXPECT_TRUE(scene.water->samples(none).has_value());
-    const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+    const std::vector<WaterTileContents> contents = scene.water->read_tiles();
     const Ground ground{contents};
     const std::vector<std::array<std::uint32_t, 8>> batch =
         read_buffer<std::array<std::uint32_t, 8>>(*results, CAPACITY / 2, gfx::ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
@@ -618,7 +618,7 @@ TEST_P(GpuXpbdWaterViewsTest, PlacesAskedForFindTheWaterOfTheStep)
     std::uint32_t telling = 0;
     for (std::size_t index = 0; index < points.size(); ++index)
     {
-        const gpu::WaterSample& sample = (*samples)[index];
+        const WaterSample& sample = (*samples)[index];
         const Found cell = ground.at(points[index].x, points[index].z);
         ASSERT_EQ(sample.covered, cell.tile != nullptr) << "point " << index;
         if (index + 1 < batch.size())
@@ -699,11 +699,11 @@ TEST_P(GpuXpbdWaterViewsTest, PlacesAskedForFindTheWaterOfTheStep)
     EXPECT_GT(telling, 10U) << "places between cells whose water differs";
 
     // What cannot be.
-    EXPECT_THROW(scene.water->set_query_batch({.capacity = 4}), PhysicsError);
-    EXPECT_THROW(scene.water->set_query_batch({.requests = requests.get(), .requests_offset = 8, .results = results.get(), .capacity = 4}), PhysicsError);
-    EXPECT_THROW(scene.water->set_query_batch({.requests = requests.get(), .results = results.get(), .capacity = CAPACITY + 10}), PhysicsError);
+    EXPECT_THROW(scene.water->set_query_batch({.capacity = 4}), WaterError);
+    EXPECT_THROW(scene.water->set_query_batch({.requests = requests.get(), .requests_offset = 8, .results = results.get(), .capacity = 4}), WaterError);
+    EXPECT_THROW(scene.water->set_query_batch({.requests = requests.get(), .results = results.get(), .capacity = CAPACITY + 10}), WaterError);
     const std::vector<WaterPoint> too_many(WATER_MAXIMUM_QUERIES + 1);
-    EXPECT_THROW((void)scene.water->request_samples(too_many), PhysicsError);
+    EXPECT_THROW((void)scene.water->request_samples(too_many), WaterError);
     scene.water->set_query_batch({});
     run(*scene.world, 1);
 }
@@ -722,14 +722,14 @@ TEST_P(GpuXpbdWaterViewsTest, EachHeatmapShowsWhatItNames)
         scene.water->set_debug_view(every_view(), false);
         scene.water->set_debug_view(view, true);
         run(*scene.world, 1);
-        const gpu::WaterDebugData data = scene.water->debug_data();
-        const gpu::WaterRenderData drawn = scene.water->render_data();
+        const WaterDebugData data = scene.water->debug_data();
+        const WaterRenderData drawn = scene.water->render_data();
         ASSERT_EQ(data.heatmap, view);
         ASSERT_EQ(data.views, view);
         ASSERT_EQ(drawn.step, data.step);
-        const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+        const std::vector<WaterTileContents> contents = scene.water->read_tiles();
         const Ground ground{contents};
-        const gpu::WaterStatistics statistics = scene.water->statistics();
+        const WaterStatistics statistics = scene.water->statistics();
         const std::vector<float> heat = shown<float>(data.heat, std::size_t{drawn.tile_count} * WATER_TILE_CELLS * WATER_TILE_CELLS);
         ASSERT_EQ(drawn.tile_count, contents.size());
         ASSERT_LT(data.heat_minimum, data.heat_maximum);
@@ -878,9 +878,9 @@ TEST_P(GpuXpbdWaterViewsTest, LinesShowTheWaterAndWhatItMeets)
     scene.water->set_debug_view(every_view(), false);
     scene.water->set_debug_view(WaterDebugView::VELOCITY | WaterDebugView::LEVEL_SEAM_FLUX, true);
     run(*scene.world, 1);
-    const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+    const std::vector<WaterTileContents> contents = scene.water->read_tiles();
     const Ground ground{contents};
-    const gpu::WaterDebugData data = scene.water->debug_data();
+    const WaterDebugData data = scene.water->debug_data();
     const std::size_t arrow_vertices = contents.size() * 64 * 6;
     ASSERT_GT(data.line_vertices, arrow_vertices) << "no seam";
     EXPECT_EQ((data.line_vertices - arrow_vertices) % WATER_TILE_CELLS, 0U);
@@ -923,9 +923,9 @@ TEST_P(GpuXpbdWaterViewsTest, ALakeAtRestHasNoResidual)
 {
     // A lake over an uneven bed around islands, tiles of three levels: not a bit of its depth changes.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    const std::unique_ptr<gpu::Water> water =
+    const std::unique_ptr<Water> water =
         gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F}, .coarsest_level = 3, .still_speed = 0.0F, .debug_name = "rest"});
-    gpu::Bathymetry bed{.minimum_x = -33.0F, .minimum_z = -33.0F, .spacing = 1.0F, .count_x = 67, .count_z = 67};
+    Bathymetry bed{.minimum_x = -33.0F, .minimum_z = -33.0F, .spacing = 1.0F, .count_x = 67, .count_z = 67};
     for (std::uint32_t point = 0; point < bed.count_x * bed.count_z; ++point)
     {
         bed.heights.push_back(-1.5F + 1.9F * std::sin(0.21F * static_cast<float>(point % bed.count_x)) * std::cos(0.17F * static_cast<float>(point / bed.count_x)));
@@ -975,7 +975,7 @@ TEST_P(GpuXpbdWaterViewsTest, NothingPassesBetweenStillWaterAndTheRest)
     for (int step = 0; step < 240; ++step)
     {
         run(*scene.world, 1);
-        const gpu::WaterStatistics now = scene.water->statistics();
+        const WaterStatistics now = scene.water->statistics();
         both += now.still_tiles > 0 && now.still_tiles < now.active_tiles ? 1 : 0;
         ASSERT_EQ(scene.water->debug_data().seam_imbalance, 0.0F) << "step " << step << ", " << now.still_tiles << " still";
         ASSERT_NEAR(now.volume, volume, 1e-6 * volume) << "step " << step;
@@ -997,14 +997,14 @@ TEST_P(GpuXpbdWaterViewsTest, RipplesSpreadFromWhatFallsIn)
     scene.water->set_debug_view(WaterDebugView::RIPPLES, true);
     run(*scene.world, 5);
     const auto heat_at = [&](auto&& visit) {
-        const gpu::WaterDebugData data = scene.water->debug_data();
+        const WaterDebugData data = scene.water->debug_data();
         EXPECT_EQ(data.heatmap, WaterDebugView::RIPPLES);
         EXPECT_EQ(data.heat_minimum, -data.heat_maximum);
-        const std::vector<gpu::WaterTileContents> contents = scene.water->read_tiles();
+        const std::vector<WaterTileContents> contents = scene.water->read_tiles();
         const std::vector<float> heat = shown<float>(data.heat, contents.size() * WATER_TILE_CELLS * WATER_TILE_CELLS);
         for (std::size_t index = 0; index < heat.size(); ++index)
         {
-            const gpu::WaterTileContents& tile = contents[index / (std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS)];
+            const WaterTileContents& tile = contents[index / (std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS)];
             const std::size_t cell = index % (std::size_t{WATER_TILE_CELLS} * WATER_TILE_CELLS);
             visit(tile.minimum_x + (static_cast<float>(cell % WATER_TILE_CELLS) + 0.5F) * tile.cell_size, tile.minimum_z + (static_cast<float>(cell / WATER_TILE_CELLS) + 0.5F) * tile.cell_size, heat[index]);
         }
@@ -1115,10 +1115,10 @@ TEST_P(GpuXpbdWaterViewsTest, NothingShownChangesTheSimulation)
 {
     // The same valley twice: nothing shown, or everything: the surface, every line, each heatmap in turn, places asked for on
     // the CPU and through a batch. The cells, the bodies: the same bits.
-    std::array<std::vector<gpu::WaterTileContents>, 2> tiles;
-    std::array<std::vector<gpu::WaterBodyState>, 2> loads;
+    std::array<std::vector<WaterTileContents>, 2> tiles;
+    std::array<std::vector<WaterBodyState>, 2> loads;
     std::array<std::vector<RigidBodyState>, 2> bodies;
-    std::array<gpu::WaterStatistics, 2> statistics;
+    std::array<WaterStatistics, 2> statistics;
     const std::unique_ptr<gfx::Buffer> requests = m_device->create_buffer(
         {.size = 1024, .usage = gfx::BufferUsage::STORAGE, .location = gfx::MemoryLocation::HOST_UPLOAD, .sharing = gfx::SharingMode::CONCURRENT, .debug_name = "water requests"});
     const std::unique_ptr<gfx::Buffer> results =
@@ -1183,8 +1183,8 @@ TEST_P(GpuXpbdWaterViewsTest, ShadersReadItAllThroughTheInclude)
     scene.water->set_debug_enabled(true);
     scene.water->set_debug_view(WaterDebugView::HEIGHT | WaterDebugView::VELOCITY, true);
     run(*scene.world, 30);
-    const gpu::WaterRenderData data = scene.water->render_data();
-    const gpu::WaterDebugData debug = scene.water->debug_data();
+    const WaterRenderData data = scene.water->render_data();
+    const WaterDebugData debug = scene.water->debug_data();
     const std::vector<DrawnTile> tiles = tiles_of(data);
     const std::vector<DrawnVertex> vertices = vertices_of(data);
     const std::vector<DrawnCurtain> curtains = curtains_of(data);
@@ -1286,7 +1286,7 @@ TEST(GpuXpbdWaterIncludeTest, TheIncludeDefinesTheLibrarysConstants)
 
 TEST(GpuXpbdWaterIncludeTest, TheGridsTrianglesFaceUpAndCoverTheTile)
 {
-    static constexpr auto INDICES = gpu::water_grid_indices();
+    static constexpr auto INDICES = water_grid_indices();
     double covered = 0.0;
     for (std::size_t triangle = 0; triangle < INDICES.size(); triangle += 3)
     {

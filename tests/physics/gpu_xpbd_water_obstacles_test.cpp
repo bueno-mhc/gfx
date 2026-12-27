@@ -9,12 +9,12 @@ namespace
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using namespace gfx::tests::water;
 namespace gpu = gfx::physics::gpu_xpbd;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
-using gpu::WaterPoint;
 
 /// What stands in the water: its body and its collider.
 struct Standing
@@ -108,14 +108,14 @@ head_at(const std::vector<Cell>& cells,
 
 /// Checks that two waters are the same to the last bit, and names the first value that is not.
 void
-expect_same(const std::vector<gpu::WaterTileContents>& first,
-            const std::vector<gpu::WaterTileContents>& second)
+expect_same(const std::vector<WaterTileContents>& first,
+            const std::vector<WaterTileContents>& second)
 {
     ASSERT_EQ(first.size(), second.size());
     for (std::size_t tile = 0; tile < first.size(); ++tile)
     {
-        const gpu::WaterTileContents& one = first[tile];
-        const gpu::WaterTileContents& other = second[tile];
+        const WaterTileContents& one = first[tile];
+        const WaterTileContents& other = second[tile];
         ASSERT_EQ(std::tie(one.level, one.minimum_x, one.minimum_z), std::tie(other.level, other.minimum_x, other.minimum_z));
         const auto expect_plane = [&](std::string_view name, const std::vector<float>& a, const std::vector<float>& b) {
             const auto found = std::ranges::mismatch(a, b);
@@ -136,7 +136,7 @@ class GpuXpbdWaterObstaclesTest : public WaterTest
 {
 protected:
     /// 64 m x 64 m around the origin, as fine as 0.25 m, its bed 2 m down.
-    static auto lake(std::string name) -> gpu::WaterDescription
+    static auto lake(std::string name) -> WaterDescription
     {
         return {.domain = {.minimum_x = -32.0F, .minimum_z = -32.0F, .size_x = 64.0F, .size_z = 64.0F},
                 .coarsest_level = 3,
@@ -148,7 +148,7 @@ protected:
     }
 
     /// A channel of 1 m cells, 64 m long and 8 m wide, along x.
-    static auto coarse_channel(std::string name) -> gpu::WaterDescription
+    static auto coarse_channel(std::string name) -> WaterDescription
     {
         return {.domain = {.minimum_x = -32.0F, .minimum_z = 0.0F, .size_x = 64.0F, .size_z = 8.0F},
                 .finest_cell_size = 1.0F,
@@ -176,7 +176,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, ARockSplitsARiver)
     // 1 m of water at 1.5 m/s around a round rock 4 m across, in a river 16 m wide.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Standing rock = stand(*simulated, make_shape(CylinderShape{.half_height = 2.0F, .radius = 2.0F}), {});
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -8.0F, .size_x = 64.0F, .size_z = 16.0F},
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -32.0F, .minimum_z = -8.0F, .size_x = 64.0F, .size_z = 16.0F},
                                                                              .coarsest_level = 1,
                                                                              .parameters = {.manning_coefficient = 0.02F},
                                                                              .debug_name = "river with a rock"});
@@ -238,7 +238,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, ARockSplitsARiver)
 TEST_P(GpuXpbdWaterObstaclesTest, ABridgeAboveTheWaterChangesNotOneBit)
 {
     // A dam breaks under a bridge whose deck stays above the water, and beside a wall of another layer: as without them.
-    std::array<std::vector<gpu::WaterTileContents>, 2> left{};
+    std::array<std::vector<WaterTileContents>, 2> left{};
     for (const bool bridged : {false, true})
     {
         const std::unique_ptr<PhysicsWorld> simulated = world();
@@ -249,10 +249,10 @@ TEST_P(GpuXpbdWaterObstaclesTest, ABridgeAboveTheWaterChangesNotOneBit)
             standing.push_back(stand(*simulated, box(0.2F, 2.0F, 20.0F), {.position = {-6.0F, 0.0F, 0.0F}}, BodyKind::STATIC, {.category = LayerMask::LAYER_3}));
             standing.push_back(stand(*simulated, make_shape(SphereShape{.radius = 0.5F}), {.position = {10.0F, 3.0F, 4.0F}}, BodyKind::KINEMATIC));
         }
-        gpu::WaterDescription description = lake("under a bridge");
+        WaterDescription description = lake("under a bridge");
         description.bed = 0.0F;
         description.obstacle_layers = ALL_LAYERS ^ LayerMask::LAYER_3;
-        const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+        const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
         water->fill({.area = rectangle(-33.0F, -33.0F, 0.0F, 33.0F), .level = 1.4F});
         water->fill({.area = rectangle(0.0F, -33.0F, 33.0F, 33.0F), .level = 0.4F});
         run(*simulated, 120);
@@ -269,7 +269,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, PiersTakeTheHeadTheirDragDoes)
     const std::unique_ptr<PhysicsWorld> simulated = world();
     std::vector<Standing> piers;
     add_posts(*simulated, 0.5F, 0.125F, piers);
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, coarse_channel("piers"));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, coarse_channel("piers"));
     (void)water->add_boundary({.kind = WaterBoundaryKind::INFLOW_DISCHARGE, .first = {-32.0F, 0.0F}, .second = {-32.0F, 8.0F}, .discharge = 8.0F});
     (void)water->add_boundary({.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {32.0F, 0.0F}, .second = {32.0F, 8.0F}, .level = 1.0F, .sponge_width = 10.0F});
     (void)water->add_region({.parameters = {.manning_coefficient = 0.0F, .form_drag_coefficient = 4.0F}});
@@ -296,9 +296,9 @@ TEST_P(GpuXpbdWaterObstaclesTest, FencesLetThroughWhatTheirGapsAreWorth)
         const std::unique_ptr<PhysicsWorld> simulated = world();
         std::vector<Standing> fence;
         add_posts(*simulated, 0.5F, radius, fence);
-        gpu::WaterDescription description = coarse_channel("fence");
+        WaterDescription description = coarse_channel("fence");
         description.parameters.form_drag_coefficient = 0.0F;
-        const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+        const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
         std::vector<float> heights;
         for (std::size_t place = 0; place < std::size_t{64 * 8}; ++place)
         {
@@ -310,14 +310,14 @@ TEST_P(GpuXpbdWaterObstaclesTest, FencesLetThroughWhatTheirGapsAreWorth)
         water->fill({.area = rectangle(-33.0F, -1.0F, 1.0F, 9.0F), .level = 1.0F});
         water->fill({.area = rectangle(1.0F, -1.0F, 33.0F, 9.0F), .level = -2.0F});
         run(*simulated, 7200);
-        const std::vector<gpu::WaterTileContents> tiles = water->read_tiles();
+        const std::vector<WaterTileContents> tiles = water->read_tiles();
         const std::vector<Cell> cells = cells_of(tiles);
         const double share = 1.0 - 2.0 * static_cast<double>(radius);
         const double head = head_at(cells, -3.6F);
         const double worth = 8.0 * share * std::pow(2.0 / 3.0, 1.5) * std::sqrt(static_cast<double>(GRAVITY)) * std::pow(head, 1.5);
         const double passing = discharge_at(cells, -3.6F);
         EXPECT_NEAR(passing, worth, 0.05 * worth) << "posts " << 2.0F * radius << " m wide, a head of " << head << " m";
-        for (const gpu::WaterTileContents& tile : tiles)
+        for (const WaterTileContents& tile : tiles)
         {
             for (std::uint32_t index = 0; index < tile.open_x.size(); ++index)
             {
@@ -341,7 +341,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, WhatPassesUnderADeckIsTheSameFromBothItsTiles)
     // difference between the two would show as water made or lost.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Standing deck = stand(*simulated, box(0.6F, 1.0F, 5.0F), {.position = {0.0F, 1.8F, 4.0F}});
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -8.0F, .size_x = 16.0F, .size_z = 8.0F},
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -8.0F, .size_x = 16.0F, .size_z = 8.0F},
                                                                              .coarsest_level = 0,
                                                                              .parameters = {.manning_coefficient = 0.0F},
                                                                              .debug_name = "under a deck"});
@@ -357,7 +357,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, WhatPassesUnderADeckIsTheSameFromBothItsTiles)
         ASSERT_NEAR(water->statistics().volume, whole, 3e-7 * whole) << "step " << step;
         if (step == 0)
         {
-            for (const gpu::WaterTileContents& tile : water->read_tiles())
+            for (const WaterTileContents& tile : water->read_tiles())
             {
                 narrowest = std::min(narrowest, *std::ranges::min_element(tile.open_x));
             }
@@ -375,16 +375,16 @@ TEST_P(GpuXpbdWaterObstaclesTest, PostsNeedNoFinerTiles)
     {
         posts.push_back(stand(*simulated, post(0.1F), {.position = {-27.0F + 6.0F * static_cast<float>(index % 10), 0.0F, -27.0F + 6.0F * static_cast<float>(index / 10)}}));
     }
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("posts"));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("posts"));
     water->fill({.level = 0.0F});
     run(*simulated, 60);
-    const gpu::WaterStatistics now = water->statistics();
+    const WaterStatistics now = water->statistics();
     EXPECT_EQ(now.level_tiles[3], now.active_tiles);
     EXPECT_EQ(now.maximum_speed, 0.0F);
     EXPECT_EQ(now.obstacles, 100U);
     std::ptrdiff_t narrowed_x = 0;
     std::ptrdiff_t narrowed_z = 0;
-    for (const gpu::WaterTileContents& tile : water->read_tiles())
+    for (const WaterTileContents& tile : water->read_tiles())
     {
         // (2 m cells.)
         narrowed_x += std::ranges::count_if(tile.open_x, [](float share) { return std::abs(share - 0.9F) < 1e-3F; });
@@ -399,10 +399,10 @@ TEST_P(GpuXpbdWaterObstaclesTest, AFloodRisesOverARockAndFallsBack)
     // A rock 1 m high in 0.5 m of water; the water outside rises to 1.5 m, then falls back.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     Standing rock = stand(*simulated, box(2.0F, 0.5F, 1.5F), {.position = {0.0F, 0.5F, 4.0F}});
-    gpu::WaterDescription description = channel(true);
+    WaterDescription description = channel(true);
     description.parameters.manning_coefficient = 0.03F;
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
-    gpu::WaterBoundaryDescription outside{.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {32.0F, 0.0F}, .second = {32.0F, 8.0F}, .level = 0.5F, .velocity = WaterPoint{}, .sponge_width = 8.0F};
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
+    WaterBoundaryDescription outside{.kind = WaterBoundaryKind::OUTFLOW_LEVEL, .first = {32.0F, 0.0F}, .second = {32.0F, 8.0F}, .level = 0.5F, .velocity = WaterPoint{}, .sponge_width = 8.0F};
     const WaterBoundaryHandle edge = water->add_boundary(outside);
     water->fill({.level = 0.5F});
     run(*simulated, 60);
@@ -448,9 +448,9 @@ TEST_P(GpuXpbdWaterObstaclesTest, WallsSlowTheWaterBesideThem)
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Standing first = stand(*simulated, box(40.0F, 4.0F, 1.0F), {});
     const Standing second = stand(*simulated, box(40.0F, 4.0F, 1.0F), {.position = {0.0F, 0.0F, 8.0F}});
-    gpu::WaterDescription description = channel(true);
+    WaterDescription description = channel(true);
     description.parameters.manning_coefficient = ROUGHNESS;
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
     water->set_bathymetry({.minimum_x = -32.0F, .minimum_z = 0.0F, .spacing = 64.0F, .count_x = 2, .count_z = 1, .heights = {32.0F * SLOPE, -32.0F * SLOPE}});
     const auto manning = [](float radius) { return std::pow(radius, 2.0F / 3.0F) * std::sqrt(SLOPE) / ROUGHNESS; };
     const float open = manning(DEPTH);
@@ -481,7 +481,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, GatesHoldWaterBackAndLetItGo)
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Transform closed{.position = {0.05F, 1.0F, 4.0F}};
     const Standing gate = stand(*simulated, box(0.05F, 1.5F, 5.0F), closed, BodyKind::KINEMATIC);
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, channel(true));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, channel(true));
     water->fill({.area = reservoir(true), .level = 1.5F});
     water->fill({.area = rectangle(0.0F, -1.0F, 33.0F, 9.0F), .level = 0.5F});
     const auto upstream = [&] {
@@ -519,7 +519,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, ABlockMovesThroughALakeAndTheWaterStays)
     // A kinematic block 3 m wide pushed through 2 m of water at 1.5 m/s, turning: the same water before and after.
     const std::unique_ptr<PhysicsWorld> simulated = world();
     const Standing block = stand(*simulated, box(1.5F, 2.0F, 1.0F), {.position = {-12.0F, -0.5F, 1.0F}}, BodyKind::KINEMATIC);
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("block"));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("block"));
     water->fill({.level = 0.0F});
     simulated->step(STEP);
     const double whole = water->statistics().volume;
@@ -530,7 +530,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, ABlockMovesThroughALakeAndTheWaterStays)
         const float time = static_cast<float>(step) * STEP;
         block.body->move_kinematic({.position = {-12.0F + 1.5F * time, -0.5F, 1.0F}, .orientation = turned(0.4F * time)}, STEP);
         simulated->step(STEP);
-        const gpu::WaterStatistics now = water->statistics();
+        const WaterStatistics now = water->statistics();
         if (step % 60 == 0)
         {
             // (Beside the block: what its corners still hold stands in it.)
@@ -553,7 +553,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, ABlockMovesThroughALakeAndTheWaterStays)
     // Taken out: its place fills again, and the ground there is the bed.
     block.body->set_pose({.position = {0.0F, 20.0F, 0.0F}});
     run(*simulated, 300);
-    for (const gpu::WaterTileContents& tile : water->read_tiles())
+    for (const WaterTileContents& tile : water->read_tiles())
     {
         ASSERT_EQ(tile.floors, tile.beds);
         ASSERT_TRUE(std::ranges::all_of(tile.open_x, [](float share) { return share == 1.0F; }));
@@ -583,14 +583,14 @@ TEST_P(GpuXpbdWaterObstaclesTest, LakesStayAtRestAroundWhatStandsInThem)
     standing.push_back(stand(*simulated, box(5.0F, 2.5F, 0.08F), {.position = {10.0F, -1.0F, 15.0F}, .orientation = turned(-0.9F)}, BodyKind::KINEMATIC));
     standing.push_back(stand(*simulated, box(1.5F, 0.4F, 1.5F), {.position = {-15.0F, -0.3F, 15.0F}}, BodyKind::KINEMATIC));
     standing.push_back(stand(*simulated, make_shape(BoxShape{.half_extents = {1.0F, 1.5F, 1.0F}, .radius = 0.2F}), {.position = {-25.0F, -1.0F, 20.0F}, .orientation = turned(0.3F)}, BodyKind::KINEMATIC));
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("lake with obstacles"));
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("lake with obstacles"));
     water->fill({.level = 0.0F});
     simulated->step(STEP);
     const double whole = water->statistics().volume;
     for (int step = 0; step < 240; ++step)
     {
         simulated->step(STEP);
-        const gpu::WaterStatistics now = water->statistics();
+        const WaterStatistics now = water->statistics();
         ASSERT_EQ(now.maximum_speed, 0.0F) << "step " << step;
         ASSERT_EQ(now.minimum_surface, 0.0F) << "step " << step;
         ASSERT_EQ(now.maximum_surface, 0.0F) << "step " << step;
@@ -607,8 +607,8 @@ TEST_P(GpuXpbdWaterObstaclesTest, WaterRunsAroundObstaclesWithoutLossTheSameWayT
 {
     // A dam breaks around a block, a post, a deck hanging to near the bed over several tiles and a moving wall: not a liter is
     // made or lost (what a face lets through is the same from both its tiles), and the second run has the first one's bits.
-    std::array<std::vector<gpu::WaterTileContents>, 2> left{};
-    for (std::vector<gpu::WaterTileContents>& tiles : left)
+    std::array<std::vector<WaterTileContents>, 2> left{};
+    for (std::vector<WaterTileContents>& tiles : left)
     {
         const std::unique_ptr<PhysicsWorld> simulated = world();
         std::vector<Standing> standing;
@@ -616,7 +616,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, WaterRunsAroundObstaclesWithoutLossTheSameWayT
         standing.push_back(stand(*simulated, post(0.08F), {.position = {2.0F, -1.0F, -3.0F}}));
         standing.push_back(stand(*simulated, box(12.0F, 1.3F, 1.0F), {.position = {0.0F, -0.3F, -8.0F}}));
         const Standing& moving = standing.emplace_back(stand(*simulated, box(0.8F, 2.0F, 0.1F), {.position = {-6.0F, -1.0F, 0.0F}}, BodyKind::KINEMATIC));
-        const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, lake("twice"));
+        const std::unique_ptr<Water> water = gpu::create_water(*simulated, lake("twice"));
         water->fill({.area = rectangle(-33.0F, -33.0F, 0.0F, 33.0F), .level = 0.0F});
         water->fill({.area = rectangle(0.0F, -33.0F, 33.0F, 33.0F), .level = -1.0F});
         double whole = 0.0;
@@ -639,19 +639,19 @@ TEST_P(GpuXpbdWaterObstaclesTest, GroundWaterMayRiseOverKeepsItsTiles)
 {
     // A river's bed beside a plain that floods to 1 m: the plain's tiles are there before the water, as coarse as may be.
     const std::unique_ptr<PhysicsWorld> simulated = world();
-    gpu::WaterDescription description = lake("flood plain");
+    WaterDescription description = lake("flood plain");
     description.bed = 0.5F;
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, description);
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, description);
     water->set_bathymetry({.minimum_x = -30.0F, .minimum_z = -32.0F, .spacing = 4.0F, .count_x = 3, .count_z = 17, .heights = std::vector<float>(std::size_t{3 * 17}, -1.0F)});
     water->fill({.area = rectangle(-33.0F, -33.0F, -19.0F, 33.0F), .level = 0.0F});
     run(*simulated, 60);
     const std::uint32_t without = water->statistics().active_tiles;
     const WaterRegionHandle plain = water->add_region({.area = rectangle(-33.0F, -33.0F, 20.0F, 33.0F), .parameters = {.manning_coefficient = 0.0F}, .flood_level = 1.0F});
     run(*simulated, 120);
-    const gpu::WaterStatistics kept = water->statistics();
+    const WaterStatistics kept = water->statistics();
     EXPECT_GT(kept.active_tiles, without);
     float covered = 0.0F;
-    for (const gpu::WaterTileContents& tile : water->read_tiles())
+    for (const WaterTileContents& tile : water->read_tiles())
     {
         covered += tile.cell_size * tile.cell_size * static_cast<float>(tile.cells_x * tile.cells_z);
     }
@@ -685,8 +685,8 @@ TEST_P(GpuXpbdWaterObstaclesTest, TheBakedBedIsTheGround)
     const Standing slab = stand(*simulated, box(1.0F, 1.0F, 1.0F), {.position = {5.0F, 1.0F, 5.0F}});
     const Standing rock = stand(*simulated, box(1.0F, 3.0F, 1.0F), {.position = {-5.0F, 0.0F, -5.0F}}, BodyKind::STATIC, {.category = LayerMask::LAYER_3});
     simulated->step(STEP);
-    const gpu::WaterDomain area{.minimum_x = -10.0F, .minimum_z = -10.0F, .size_x = 24.0F, .size_z = 20.0F};
-    const gpu::Bathymetry bed = gpu::bake_bathymetry(*simulated, {.area = area, .spacing = 0.5F, .layers = ALL_LAYERS ^ LayerMask::LAYER_3, .missing = -7.0F});
+    const WaterDomain area{.minimum_x = -10.0F, .minimum_z = -10.0F, .size_x = 24.0F, .size_z = 20.0F};
+    const Bathymetry bed = bake_bathymetry(*simulated, {.area = area, .spacing = 0.5F, .layers = ALL_LAYERS ^ LayerMask::LAYER_3, .missing = -7.0F});
     ASSERT_EQ(bed.count_x, 49U);
     ASSERT_EQ(bed.count_z, 41U);
     for (std::uint32_t index = 0; index < bed.heights.size(); ++index)
@@ -704,7 +704,7 @@ TEST_P(GpuXpbdWaterObstaclesTest, TheBakedBedIsTheGround)
     }
 
     // As a water's bed: the mesh is no obstacle, the slab stands on it all the same.
-    const std::unique_ptr<gpu::Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -8.0F, .minimum_z = -8.0F, .size_x = 16.0F, .size_z = 16.0F},
+    const std::unique_ptr<Water> water = gpu::create_water(*simulated, {.domain = {.minimum_x = -8.0F, .minimum_z = -8.0F, .size_x = 16.0F, .size_z = 16.0F},
                                                                              .coarsest_level = 1,
                                                                              .obstacle_layers = ALL_LAYERS ^ LayerMask::LAYER_3});
     water->set_bathymetry(bed);
@@ -712,8 +712,8 @@ TEST_P(GpuXpbdWaterObstaclesTest, TheBakedBedIsTheGround)
     run(*simulated, 30);
     EXPECT_EQ(water->statistics().maximum_speed, 0.0F);
     EXPECT_EQ(water->statistics().obstacles, 1U);
-    EXPECT_THROW((void)gpu::bake_bathymetry(*simulated, {.area = area, .spacing = 0.0F}), PhysicsError);
-    EXPECT_THROW((void)gpu::bake_bathymetry(*simulated, {.area = {}, .spacing = 1.0F}), PhysicsError);
+    EXPECT_THROW((void)bake_bathymetry(*simulated, {.area = area, .spacing = 0.0F}), WaterError);
+    EXPECT_THROW((void)bake_bathymetry(*simulated, {.area = {}, .spacing = 1.0F}), WaterError);
 }
 
 INSTANTIATE_TEST_SUITE_P(Gpu,

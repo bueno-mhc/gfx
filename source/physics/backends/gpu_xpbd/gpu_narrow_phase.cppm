@@ -23,6 +23,7 @@ import gfx.handles;
 import gfx.interface;
 import gfx.profiler.graphics;
 import gfx.physics.enums;
+import gfx.physics.gpu_common;
 import gfx.physics.narrow_phase;
 import gfx.physics.shapes;
 import :settings;
@@ -118,6 +119,9 @@ public:
     /// @brief The index of child @p child of the compound @p compound (an index add_shape() returned for it, or this).
     [[nodiscard]] auto child_shape(std::uint32_t compound,
                                    std::uint32_t child) const noexcept -> std::uint32_t;
+
+    /// @brief The shape table itself (gfx.physics.gpu_common), for the other passes that read it.
+    [[nodiscard]] auto shapes() const noexcept -> const gpu_common::GpuShapeTable&;
 
     /// @brief Shapes in the table (a compound's children count).
     [[nodiscard]] auto shape_count() const noexcept -> std::uint32_t;

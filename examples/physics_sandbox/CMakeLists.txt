@@ -43,7 +43,7 @@ endif()
 set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_scene.cpp water_interface.cpp)
 set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm water_interface.cppm)
 set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
-    INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY})
+    INCLUDE_DIRECTORIES ${GFX_WATER_SHADER_INCLUDE_DIRECTORY})
 set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp near_water.cpp)
 set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm near_water.cppm)
 set(_gfx_shaders_gfx_water_playground

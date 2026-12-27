@@ -2,7 +2,7 @@
 // The simulation's surface seen from above, a texel of the base images per finest cell's corner: the tiles as the renderer
 // draws them (coarser ones interpolated), so that the near water starts from the very surface the simulation shows.
 #extension GL_GOOGLE_include_directive : require
-#include "gfx/physics/water.glsl"
+#include "gfx/water/water.glsl"
 #include "near_frame.glsl"
 
 layout(location = 0) out vec4 height_flow;

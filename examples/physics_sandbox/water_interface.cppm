@@ -13,7 +13,7 @@ export import physics_sandbox.scene;
 export namespace physics_sandbox
 {
 
-using gfx::physics::WaterDebugView;
+using gfx::water::WaterDebugView;
 
 /// Steps plotted.
 inline constexpr std::size_t PLOTTED_STEPS = 180;
@@ -125,7 +125,7 @@ public:
     }
 
     /// Takes the figures of a completed step.
-    void add(const gfx::physics::gpu_xpbd::WaterStatistics& water,
+    void add(const gfx::water::WaterStatistics& water,
              const gfx::physics::StepStatistics& step)
     {
         if (water.step == m_last_step || water.step == 0)
@@ -145,7 +145,7 @@ public:
         ++m_plotted;
         if (water.step > m_measured_after)
         {
-            m_cell_updates.push_back(static_cast<float>(water.active_tiles - water.still_tiles) * static_cast<float>(gfx::physics::WATER_TILE_CELLS * gfx::physics::WATER_TILE_CELLS)
+            m_cell_updates.push_back(static_cast<float>(water.active_tiles - water.still_tiles) * static_cast<float>(gfx::water::WATER_TILE_CELLS * gfx::water::WATER_TILE_CELLS)
                                      * static_cast<float>(water.updates_per_substep));
             m_measured.push_back(milliseconds);
             double total = 0.0;
@@ -271,7 +271,7 @@ void write_capture(const std::string& path,
 
 /// @brief The bodies that move through the water around them, faster than floating bodies at rest do.
 [[nodiscard]] auto bodies_stirring(const Scene& scene,
-                                   const gfx::physics::gpu_xpbd::Water& water) -> std::vector<gfx::physics::RigidBodyHandle>;
+                                   const gfx::water::Water& water) -> std::vector<gfx::physics::RigidBodyHandle>;
 
 /// @brief The middle of a series, and the value 95 % of it stay under.
 [[nodiscard]] auto middle_and_high(std::vector<float> values) -> std::pair<float, float>;
@@ -280,7 +280,7 @@ void write_capture(const std::string& path,
 ///        tiles, updates, volume and bodies (a warning when the water is not kept).
 void water_figures(gfx::ui::UiFrame& frame,
                    const Scene& scene,
-                   const gfx::physics::gpu_xpbd::Water& water,
+                   const gfx::water::Water& water,
                    const WaterRecord& record,
                    double frame_seconds,
                    std::string_view device);
@@ -288,7 +288,7 @@ void water_figures(gfx::ui::UiFrame& frame,
 /// @brief The panel's section "Debug views" (a collapsing header): their master switch @p shows_views and each of @p views,
 ///        with what the views measure.
 void debug_views_section(gfx::ui::UiFrame& frame,
-                         const gfx::physics::gpu_xpbd::Water& water,
+                         const gfx::water::Water& water,
                          const WaterRecord& record,
                          bool& shows_views,
                          WaterDebugView& views);
@@ -296,7 +296,7 @@ void debug_views_section(gfx::ui::UiFrame& frame,
 /// @brief The panel's section "Bodies in the water" (a collapsing header): what the bodies and the water do to each other
 ///        (@p coupling), and the time's scale.
 void coupling_section(gfx::ui::UiFrame& frame,
-                      gfx::physics::gpu_xpbd::WaterCoupling& coupling,
+                      gfx::water::WaterCoupling& coupling,
                       float& time_scale);
 
 } // namespace physics_sandbox

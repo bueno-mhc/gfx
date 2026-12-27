@@ -105,18 +105,6 @@ struct ContactManifoldTag
     static constexpr std::string_view NAME = "ContactManifold";
 };
 
-/// @brief Tag of WaterRegionHandle.
-struct WaterRegionTag
-{
-    static constexpr std::string_view NAME = "WaterRegion"; ///< Used in messages.
-};
-
-/// @brief Tag of WaterBoundaryHandle.
-struct WaterBoundaryTag
-{
-    static constexpr std::string_view NAME = "WaterBoundary"; ///< Used in messages.
-};
-
 /// @brief Tag of CameraHandle.
 struct CameraTag
 {
@@ -148,8 +136,6 @@ using IntegratorHandle = Handle<IntegratorTag>;             ///< Names an integr
 using ContactManifoldHandle = Handle<ContactManifoldTag>;   ///< Names a contact manifold of a world.
 using CameraHandle = Handle<CameraTag>;                     ///< Names a camera.
 using CameraControllerHandle = Handle<CameraControllerTag>; ///< Names a camera controller.
-using WaterRegionHandle = Handle<WaterRegionTag>;           ///< Names a region of a water (gpu_xpbd::Water).
-using WaterBoundaryHandle = Handle<WaterBoundaryTag>;       ///< Names an inflow, an outflow or a weir of a water.
 
 // ================================================================================================= Concepts
 
@@ -204,6 +190,4 @@ template class gfx::Handle<gfx::physics::SolverTag>;
 template class gfx::Handle<gfx::physics::IntegratorTag>;
 template class gfx::Handle<gfx::physics::ContactManifoldTag>;
 template class gfx::Handle<gfx::physics::CameraTag>;
-template class gfx::Handle<gfx::physics::WaterRegionTag>;
-template class gfx::Handle<gfx::physics::WaterBoundaryTag>;
 template class gfx::Handle<gfx::physics::CameraControllerTag>;

@@ -11,11 +11,11 @@ namespace physics_sandbox
 {
 
 using namespace gfx::physics;
+using namespace gfx::water;
 using gfx::Quaternion;
 using gfx::Transform;
 using gfx::Vector3;
 namespace gpu = gfx::physics::gpu_xpbd;
-using gpu::WaterPoint;
 
 namespace
 {
@@ -209,7 +209,7 @@ WaterScene::make_obstacles()
 }
 
 auto
-WaterScene::inflow(float discharge) const -> gpu::WaterBoundaryDescription
+WaterScene::inflow(float discharge) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::INFLOW_DISCHARGE,
             .first = {.x = WEST, .z = river_center(WEST) - RIVER_HALF_WIDTH},
@@ -218,7 +218,7 @@ WaterScene::inflow(float discharge) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterScene::weir(float crest) const -> gpu::WaterBoundaryDescription
+WaterScene::weir(float crest) const -> WaterBoundaryDescription
 {
     return {.kind = WaterBoundaryKind::WEIR,
             .first = {.x = MOUTH + 0.25F, .z = river_center(MOUTH) - 8.0F},
@@ -227,19 +227,19 @@ WaterScene::weir(float crest) const -> gpu::WaterBoundaryDescription
 }
 
 auto
-WaterScene::river(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::river(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::RIVER, .area = rectangle(WEST - 1.0F, NORTH - 1.0F, MOUTH, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterScene::lake(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::lake(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     return {.mode = WaterRegionMode::LAKE, .area = rectangle(MOUTH, NORTH - 1.0F, EAST + 1.0F, SOUTH + 1.0F), .parameters = parameters};
 }
 
 auto
-WaterScene::flooded(const gpu::WaterParameters& parameters) const -> gpu::WaterRegionDescription
+WaterScene::flooded(const WaterParameters& parameters) const -> WaterRegionDescription
 {
     // (The ground a flood may reach keeps its tiles while it is dry.)
     return {.mode = WaterRegionMode::RIVER,
@@ -378,7 +378,7 @@ WaterScene::seen_from(Vector3 eye,
     const Vector3 place = meets ? eye + forward * away : eye;
 
     // The farther the eye, the more of the water is worth its finest cells, and the larger their pixels may be.
-    const gpu::WaterViewer viewer{.position = {.x = place.x, .z = place.z}, .radius = std::max(12.0F, 0.4F * distance)};
+    const WaterViewer viewer{.position = {.x = place.x, .z = place.z}, .radius = std::max(12.0F, 0.4F * distance)};
     m_water->set_viewers({&viewer, 1});
 }
 
