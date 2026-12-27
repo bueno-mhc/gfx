@@ -81,10 +81,8 @@ struct ShadePush
 {
     std::uint32_t constants{0};
     std::uint32_t view_word{0};
-    std::uint32_t instances{0};
     std::uint32_t materials{0};
     std::uint32_t lights{0};
-    std::uint32_t ies_tables{0};
     std::uint32_t clusters{0};
     std::uint32_t tiles{0};
     std::uint32_t visibility{0};
@@ -110,7 +108,9 @@ struct ShadePush
     std::uint32_t shadow_rays{NO_TEXTURE};
     std::uint32_t probe_irradiance{NO_TEXTURE};
     std::uint32_t probe_distance{NO_TEXTURE};
-    std::uint32_t extension{NO_TEXTURE}; // the material extensions (sampled unsigned; render-design.md R12b)
+    std::uint32_t extension{NO_TEXTURE};           // the material extensions (sampled unsigned; render-design.md R12b)
+    std::uint32_t transmission{NO_TEXTURE};        // a layer's transmission and thickness (render-design.md R12b2)
+    std::uint32_t transmission_levels{NO_TEXTURE}; // the opaque picture's levels seen through transmissive surfaces
 };
 static_assert(sizeof(ShadePush) <= 128, "push constants are at most 128 bytes");
 
@@ -553,6 +553,7 @@ struct ResolvePush
     std::uint32_t motion{0};
     std::uint32_t coverage{NO_TEXTURE};
     std::uint32_t extension{NO_TEXTURE}; // the material extensions (render-design.md R12b; NO_TEXTURE: none)
+    std::uint32_t transmission{NO_TEXTURE}; // a layer's transmission and thickness (render-design.md R12b2; NO_TEXTURE: none)
 };
 
 // renderer_transparency_peel.frag's push constants (renderer_visibility.vert reads the first five).
@@ -931,6 +932,7 @@ struct Renderer::State : private HandleIssuer
         std::array<std::string, std::to_underlying(ViewName::COUNT)> names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> pyramid_names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> nearest_names{};
+        std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> transmission_level_names{};
         std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_down_names{};
         std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_up_names{};
         std::array<std::string, std::size_t{RENDERER_MAXIMUM_TRANSPARENCY_LAYERS} * TRANSPARENCY_LAYER_PASSES> transparency_names{};
@@ -966,6 +968,7 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> prepare{};
     std::unique_ptr<ComputePipeline> cull{};
     std::unique_ptr<ComputePipeline> depth_pyramid{};
+    std::unique_ptr<ComputePipeline> transmission_levels_pipeline{}; // the opaque picture's levels (render-design.md R12b2)
     std::unique_ptr<ComputePipeline> resolve{};
     std::unique_ptr<ComputePipeline> output{};
     std::unique_ptr<ComputePipeline> temporal{};
@@ -1484,6 +1487,7 @@ struct Renderer::State : private HandleIssuer
         {
             slot.pyramid_names[level] = std::format("{}: depth pyramid {}", slot.name, level);
             slot.nearest_names[level] = std::format("{}: nearest depth {}", slot.name, level);
+            slot.transmission_level_names[level] = std::format("{}: transmission level {}", slot.name, level);
         }
         for (std::uint32_t level = 0; level < RENDERER_MAXIMUM_BLOOM_LEVELS; ++level)
         {
@@ -2951,6 +2955,57 @@ struct Renderer::State : private HandleIssuer
                 .size = TextureSize::absolute(extent.width, extent.height),
                 .mip_level_count = hierarchical_depth_levels(extent.width, extent.height),
                 .debug_name = "renderer: depth pyramid"};
+    }
+
+    /// The opaque picture @p color's levels, seen through transmissive surfaces (render-design.md R12b2): level 0 a copy, each level the
+    /// mean of the one above, every level of the view's extent's image within the render extent's corner.
+    auto transmission_level_passes(RenderGraph& graph,
+                                   ViewSlot& slot,
+                                   GraphTexture color) -> GraphTexture
+    {
+        struct Level
+        {
+            GraphTexture source{};
+            GraphTexture destination{};
+            std::uint32_t level{0};
+            Extent area{};
+        };
+        const Extent extent = slot.render_extent;
+        const std::uint32_t levels = hierarchical_depth_levels(slot.description.extent.width, slot.description.extent.height);
+        GraphTexture picture = graph.create_texture({.format = RENDERER_COLOR_FORMAT,
+                                                     .size = TextureSize::absolute(slot.description.extent.width, slot.description.extent.height),
+                                                     .mip_level_count = levels,
+                                                     .debug_name = "renderer: transmission levels"});
+        for (std::uint32_t level = 0; level < levels; ++level)
+        {
+            const Level& made = graph.add_compute_pass<Level>(
+                slot.transmission_level_names[level],
+                [&](PassBuilder& pass, Level& data)
+                {
+                    data.level = level;
+                    data.area = extent;
+                    data.source = level == 0 ? color : picture;
+                    pass.read(data.source, ResourceState::COMPUTE_SHADER_SAMPLED_READ, level == 0 ? TextureRange::mip(0) : TextureRange::mip(level - 1));
+                    data.destination = pass.write(picture, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, TextureRange::mip(level));
+                },
+                [this](const Level& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    const std::uint32_t source_level = data.level == 0 ? 0 : data.level - 1;
+                    const std::uint32_t width = std::max(data.area.width >> data.level, 1U);
+                    const std::uint32_t height = std::max(data.area.height >> data.level, 1U);
+                    recorder.bind_pipeline(transmission_levels_pipeline->handle());
+                    recorder.push_constants(DepthPyramidPush{.source = context.sampled_index(data.source, TextureRange::mip(source_level)).value(),
+                                                             .destination = context.storage_index(data.destination, data.level).value(),
+                                                             .source_width = std::max(data.area.width >> source_level, 1U),
+                                                             .source_height = std::max(data.area.height >> source_level, 1U),
+                                                             .width = width,
+                                                             .height = height,
+                                                             .mode = data.level == 0 ? 0U : 1U});
+                    recorder.dispatch(groups(width, RENDERER_IMAGE_WORKGROUP), groups(height, RENDERER_IMAGE_WORKGROUP));
+                });
+            picture = made.destination;
+        }
+        return picture;
     }
 
     /// The hierarchical depth of @p depth into @p target (a history's this frame's version; invalid: a new texture): the farthest depth
@@ -4917,10 +4972,8 @@ struct Renderer::State : private HandleIssuer
                 const SkyInputs& sky = data.inputs.sky;
                 const ShadePush push{.constants = context.storage_index(data.inputs.constants).value(),
                                      .view_word = data.view_word,
-                                     .instances = context.storage_index(data.inputs.instances).value(),
                                      .materials = context.storage_index(data.inputs.materials).value(),
                                      .lights = context.storage_index(data.inputs.lights).value(),
-                                     .ies_tables = context.storage_index(data.inputs.ies_tables).value(),
                                      .clusters = context.storage_index(data.clusters).value(),
                                      .tiles = context.storage_index(data.tiles).value(),
                                      .visibility = context.sampled_index(data.visibility).value(),
@@ -4975,9 +5028,14 @@ struct Renderer::State : private HandleIssuer
         std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_depth{};
         std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_color{};
         std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_coverage{};
+        GraphTexture transmission_levels{};
         if (transparency_layers > 0)
         {
             opaque_color = color;
+            if (scene.transmissive_materials() > 0)
+            {
+                transmission_levels = transmission_level_passes(graph, slot, color);
+            }
             GraphTexture accumulation{};
             const auto layer_name = [&](std::uint32_t layer, TransparencyPass kind) -> std::string_view
             { return slot.transparency_names[layer * TRANSPARENCY_LAYER_PASSES + std::to_underlying(kind)]; };
@@ -5099,6 +5157,7 @@ struct Renderer::State : private HandleIssuer
                     GraphTexture motion{};
                     GraphTexture coverage{};
                     GraphTexture extension{};
+                    GraphTexture transmission{};
                     std::uint32_t view_word{0};
                     std::uint32_t width{0};
                     std::uint32_t height{0};
@@ -5134,6 +5193,10 @@ struct Renderer::State : private HandleIssuer
                         {
                             data.extension = target(RENDERER_EXTENSION_FORMAT, "renderer: transparency material extensions");
                         }
+                        if (transmission_levels.is_valid())
+                        {
+                            data.transmission = target(RENDERER_TRANSMISSION_FORMAT, "renderer: transparency transmission");
+                        }
                     },
                     [this](const LayerResolve& data, PassContext& context, ComputeRecorder& recorder)
                     {
@@ -5163,7 +5226,9 @@ struct Renderer::State : private HandleIssuer
                                                             .motion = context.storage_index(data.motion).value(),
                                                             .coverage = context.storage_index(data.coverage).value(),
                                                             .extension = data.extension.is_valid() ? context.storage_index(data.extension).value()
-                                                                                                   : NO_TEXTURE});
+                                                                                                   : NO_TEXTURE,
+                                                            .transmission = data.transmission.is_valid() ? context.storage_index(data.transmission).value()
+                                                                                                         : NO_TEXTURE});
                         recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
                     });
 
@@ -5186,6 +5251,8 @@ struct Renderer::State : private HandleIssuer
                     GraphTexture probe_irradiance{};
                     GraphTexture probe_distance{};
                     GraphTexture extension{};
+                    GraphTexture transmission{};
+                    GraphTexture transmission_levels{};
                     std::uint32_t view_word{0};
                     std::uint32_t tile_count{0};
                 };
@@ -5219,6 +5286,13 @@ struct Renderer::State : private HandleIssuer
                         {
                             data.extension = resolved.extension;
                             pass.read(resolved.extension, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        }
+                        if (resolved.transmission.is_valid())
+                        {
+                            data.transmission = resolved.transmission;
+                            data.transmission_levels = transmission_levels;
+                            pass.read(resolved.transmission, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                            pass.read(transmission_levels, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                         }
                         pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                         if (inputs.sky.enabled)
@@ -5260,10 +5334,8 @@ struct Renderer::State : private HandleIssuer
                         const SkyInputs& sky = data.inputs.sky;
                         const ShadePush push{.constants = context.storage_index(data.inputs.constants).value(),
                                              .view_word = data.view_word,
-                                             .instances = context.storage_index(data.inputs.instances).value(),
                                              .materials = context.storage_index(data.inputs.materials).value(),
                                              .lights = context.storage_index(data.inputs.lights).value(),
-                                             .ies_tables = context.storage_index(data.inputs.ies_tables).value(),
                                              .clusters = context.storage_index(data.clusters).value(),
                                              .tiles = context.storage_index(data.tiles).value(),
                                              .visibility = context.sampled_index(data.visibility).value(),
@@ -5289,7 +5361,11 @@ struct Renderer::State : private HandleIssuer
                                              .shadow_rays = NO_TEXTURE,
                                              .probe_irradiance = data.probe_irradiance.is_valid() ? context.sampled_index(data.probe_irradiance).value() : NO_TEXTURE,
                                              .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE,
-                                             .extension = data.extension.is_valid() ? context.sampled_index(data.extension).value() : NO_TEXTURE};
+                                             .extension = data.extension.is_valid() ? context.sampled_index(data.extension).value() : NO_TEXTURE,
+                                             .transmission = data.transmission.is_valid() ? context.sampled_index(data.transmission).value() : NO_TEXTURE,
+                                             .transmission_levels = data.transmission_levels.is_valid()
+                                                                        ? context.sampled_index(data.transmission_levels, TextureRange::all()).value()
+                                                                        : NO_TEXTURE};
                         for (std::uint32_t model = std::to_underlying(ShadingModel::UNLIT); model < RENDERER_SHADING_MODELS; ++model)
                         {
                             recorder.bind_pipeline(shade[model]->handle());
@@ -6202,6 +6278,7 @@ struct Renderer::State : private HandleIssuer
                                    .depth_of_field = focused,
                                    .motion_blur = blurred,
                                    .opaque_color = opaque_color,
+                                   .transmission_levels = transmission_levels,
                                    .reactive = reactive,
                                    .transparency_layers = layer_count,
                                    .layer_visibility = layer_visibility,
@@ -6282,6 +6359,7 @@ Renderer::Renderer(Device& device,
     state.prepare = compute(shaders::renderer_prepare_comp, "renderer: prepare culling");
     state.cull = compute(shaders::renderer_cull_comp, "renderer: cull");
     state.depth_pyramid = compute(shaders::renderer_depth_pyramid_comp, "renderer: depth pyramid");
+    state.transmission_levels_pipeline = compute(shaders::renderer_transmission_levels_comp, "renderer: transmission levels");
     state.resolve = compute(shaders::renderer_resolve_comp, "renderer: resolve");
     state.output = compute(shaders::renderer_output_comp, "renderer: output");
     state.temporal = compute(shaders::renderer_temporal_comp, "renderer: temporal anti-aliasing");
@@ -6314,24 +6392,6 @@ Renderer::Renderer(Device& device,
                                                   .address_mode_w = SamplerAddressMode::CLAMP_TO_EDGE,
                                                   .compare_operation = CompareOperation::GREATER_OR_EQUAL,
                                                   .debug_name = "renderer: shadow comparison"});
-    const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
-    const ShaderModuleHandle shade_extended_module = module(shaders::renderer_shade_extended_comp);
-    static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
-                                                                                       "renderer: shade (standard)", "renderer: shade (extended)"};
-    for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
-    {
-        const std::array constants{specialization_constant(0, model),
-                                   specialization_constant(1, state.atmosphere_word()),
-                                   specialization_constant(2, state.probe_word()),
-                                   specialization_constant(3, state.shadow_word()),
-                                   specialization_constant(4, state.volume_word()),
-                                   specialization_constant(5, std::max(description.scene.maximum_probe_volumes, 1U)),
-                                   specialization_constant(6, state.linear_sampler->bindless_index().value()),
-                                   specialization_constant(7, state.shadow_sampler->bindless_index().value())};
-        const bool extended = model == std::to_underlying(ShadingModel::EXTENDED);
-        state.shade[model] = device.create_compute_pipeline(
-            {.shader = extended ? shade_extended_module : shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
-    }
     // The visibility pipelines, one per draw list: back faces culled or not, alpha tested or not; the same for the clusters of
     // virtualized geometry (vertex pulling, an instance per cluster).
     static constexpr std::array VISIBILITY_FORMATS{RENDERER_VISIBILITY_FORMAT};
@@ -6557,6 +6617,28 @@ Renderer::Renderer(Device& device,
                                            .extent = {.width = RENDERER_DFG_SIZE, .height = RENDERER_DFG_SIZE, .depth = 1},
                                            .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE | ImageUsage::TRANSFER_DESTINATION,
                                            .debug_name = "renderer: DFG table"});
+    // The shading pipelines (after the scene's buffers: their photometric tables and instances are specialization constants, their
+    // bindless indices fixed for the renderer's life — the push constants are full; render-design.md R12b2).
+    const ShaderModuleHandle shade_module = module(shaders::renderer_shade_comp);
+    const ShaderModuleHandle shade_extended_module = module(shaders::renderer_shade_extended_comp);
+    static constexpr std::array<std::string_view, RENDERER_SHADING_MODELS> SHADE_NAMES{"renderer: shade (background)", "renderer: shade (unlit)",
+                                                                                       "renderer: shade (standard)", "renderer: shade (extended)"};
+    for (std::uint32_t model = 0; model < RENDERER_SHADING_MODELS; ++model)
+    {
+        const std::array constants{specialization_constant(0, model),
+                                   specialization_constant(1, state.atmosphere_word()),
+                                   specialization_constant(2, state.probe_word()),
+                                   specialization_constant(3, state.shadow_word()),
+                                   specialization_constant(4, state.volume_word()),
+                                   specialization_constant(5, std::max(description.scene.maximum_probe_volumes, 1U)),
+                                   specialization_constant(6, state.linear_sampler->bindless_index().value()),
+                                   specialization_constant(7, state.shadow_sampler->bindless_index().value()),
+                                   specialization_constant(8, state.ies_tables->bindless_index().value()),
+                                   specialization_constant(9, state.instances->bindless_index().value())};
+        const bool extended = model == std::to_underlying(ShadingModel::EXTENDED);
+        state.shade[model] = device.create_compute_pipeline(
+            {.shader = extended ? shade_extended_module : shade_module, .specialization_constants = constants, .debug_name = SHADE_NAMES[model]});
+    }
     // The sky's images.
     const auto image = [&device](std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::uint32_t levels, Format format, std::string_view name)
     {

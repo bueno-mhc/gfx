@@ -439,6 +439,9 @@ the opaque picture, and the first layer's motion and depth handed to temporal an
 **Extended materials** add glTF's clearcoat (its own normal map and roughness), sheen (Charlie's distribution), anisotropy and
 iridescence (a thin film's interference), and specular textures; the layers below a coat or a sheen keep what it does not reflect
 (a white furnace still reflects 1), and only scenes holding such materials pay for their G-buffer target and shading pipeline.
+**Transmissive** materials (glTF's transmission, volume and dispersion) are drawn by the transparency layers: they refract the opaque
+picture behind them (blurred by their roughness, tinted by their volume over the distance through it, split into colors by their
+dispersion), read from a chain of its levels made only while the scene holds such a material.
 Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
 lights per cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the
 irradiance, the reflections, the probes' weights, the shadow factor, the cascades or levels read, the virtual pages and the
@@ -532,7 +535,7 @@ int main()
 }
 ```
 
-It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Transmission, particles, decals and
+It prints `frame 1: 100 instances tested, 7 drawn, 93 outside the view` and the same for frame 2. Particles, decals and
 volumetrics (R12), the bridges to the other libraries (R13) and the showcase (R14) come with the next phases of the plan.
 
 ## Platform library: windows and input

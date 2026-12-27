@@ -30,6 +30,8 @@ layout(constant_id = 4) const uint PROBE_VOLUME_WORD = 0u;  // the probe volumes
 layout(constant_id = 5) const uint PROBE_VOLUME_SLOTS = 1u; // their slots
 layout(constant_id = 6) const uint PROBE_SAMPLER = 0u;      // the renderer's linear sampler (the probe atlases)
 layout(constant_id = 7) const uint SHADOW_SAMPLER = 0u;     // a comparison sampler (GREATER_OR_EQUAL: 1 where the point is at least as near the light)
+layout(constant_id = 8) const uint IES_TABLES = 0u;         // the photometric tables (storage; the renderer's buffer: its index never changes)
+layout(constant_id = 9) const uint INSTANCES = 0u;          // the instance records (storage; likewise)
 
 layout(set = 0, binding = 1, rgba16f) uniform image2D gfx_storage_images_rgba16f[];
 layout(set = 0, binding = 0) uniform texture3D gfx_sampled_volumes[];
@@ -38,10 +40,8 @@ layout(push_constant) uniform Push
 {
     uint constants;
     uint view_word;
-    uint instances;
     uint materials;
     uint lights;
-    uint ies_tables;
     uint clusters;
     uint tiles;
     uint visibility;  // sampled (unsigned)
@@ -68,6 +68,8 @@ layout(push_constant) uniform Push
     uint probe_irradiance;    // sampled: the probe volumes' irradiance atlas (NO_TEXTURE: no volumes)
     uint probe_distance;      // sampled: their distance atlas
     uint extension;           // sampled (unsigned): the material extensions (EXTENDED; NO_TEXTURE: none)
+    uint transmission;        // sampled: a layer's transmission and thickness at transmissive pixels (NO_TEXTURE: none)
+    uint transmission_levels; // sampled: the opaque picture's levels, seen through transmissive surfaces (NO_TEXTURE: none)
 } push;
 
 // The screen-space ambient occlusion at `pixel` (1: none).
@@ -94,8 +96,9 @@ vec3 view_vector3(uint word)
     return load_vector3(push.constants, push.view_word + word);
 }
 
-// The material of the pixel pixel_model() looked at last (its slot).
+// The material and the instance of the pixel pixel_model() looked at last (their slots).
 uint g_material = 0u;
+uint g_instance = 0u;
 
 // The shading model of pixel `pixel`: background where the visibility buffer holds nothing, else its material's.
 uint pixel_model(uvec2 pixel)
@@ -110,8 +113,9 @@ uint pixel_model(uvec2 pixel)
         instance = load_word(push.candidates, RENDERER_CANDIDATE_HEADER_WORDS + ((instance & ~RENDERER_VISIBILITY_GEOMETRY_BIT) - 1u) * GFX_RENDERER_GEOMETRY_CLUSTER_WORDS +
                                                   GFX_RENDERER_GEOMETRY_CLUSTER_INSTANCE_WORD) + 1u;
     }
-    const uint material = load_word(push.instances, (instance - 1u) * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MATERIAL_WORD);
+    const uint material = load_word(INSTANCES, (instance - 1u) * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MATERIAL_WORD);
     g_material = material;
+    g_instance = instance - 1u;
     return material_shading_model(push.materials, material);
 }
 
@@ -564,6 +568,88 @@ ExtendedSurface load_extended_surface(uvec2 pixel)
 }
 #endif
 
+#ifdef RENDERER_EXTENDED_SHADING
+// The opaque picture at `uv` (normalized over the levels' image) blurred to level `lod`: the two levels around it, each read bilinearly.
+vec3 behind_picture(vec2 uv, float lod)
+{
+    const float clamped = clamp(lod, 0.0, float(textureQueryLevels(gfx_sampled_images[nonuniformEXT(push.transmission_levels)]) - 1));
+    const float lower = floor(clamped);
+    const vec3 first = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.transmission_levels)], gfx_samplers[nonuniformEXT(PROBE_SAMPLER)]), uv, lower).rgb;
+    const vec3 second = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.transmission_levels)], gfx_samplers[nonuniformEXT(PROBE_SAMPLER)]), uv, lower + 1.0).rgb;
+    return mix(first, second, clamped - lower);
+}
+
+// Where the ray refracted into the surface at `position` with the index `ior` leaves its volume (thickness `thickness` along it,
+// scaled by the instance's scale), seen on the screen: the opaque picture's coordinates there (normalized over the levels' image,
+// within the render extent's corner); `exit` the point.
+vec2 refracted_coordinates(vec3 position, vec3 normal, vec3 view, float ior, float thickness, vec3 scale, uvec2 size, out vec3 exit)
+{
+    const vec3 ray = refract(-view, normal, 1.0 / ior);
+    exit = position + normalize(ray) * thickness * scale;
+    const mat4 view_projection = load_matrix(push.constants, push.view_word + GFX_RENDERER_VIEW_VIEW_PROJECTION_0_WORD);
+    const vec4 clip = view_projection * vec4(exit, 1.0);
+    const vec2 device = clip.xy / max(clip.w, 1e-6);
+    const vec2 image = vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.transmission_levels)], 0));
+    const vec2 pixel = (device * 0.5 + 0.5) * vec2(size);
+    return clamp(pixel, vec2(0.5), vec2(size) - 0.5) / image;
+}
+
+// The light a transmissive surface lets through toward the view (render-design.md R12b2; KHR_materials_transmission, _volume,
+// _dispersion as Khronos' sample viewer): the opaque picture behind it at the refracted ray's exit, blurred by the roughness scaled by
+// the index (log2(width) × roughness × clamp(2 ior − 2, 0, 1) levels), attenuated over the distance through the volume, tinted by
+// the base color, less what the specular lobe reflects, for the dielectric part; per channel with its own index when dispersive.
+// `transmission` the factor (0 when the material lets nothing through).
+vec3 transmitted_light(uvec2 pixel, uvec2 size, vec3 position, vec3 normal, vec3 view, Surface surface, Lobes lobes, out float transmission)
+{
+    transmission = 0.0;
+    const uint extensions = bitfieldExtract(load_word(push.materials, g_material * GFX_RENDERER_MATERIAL_WORDS + GFX_RENDERER_MATERIAL_EXTENSIONS_WORD),
+                                            GFX_RENDERER_MATERIAL_EXTENSIONS_SHIFT, GFX_RENDERER_MATERIAL_EXTENSIONS_BITS);
+    if ((extensions & MATERIAL_EXTENSION_TRANSMISSION) == 0u || push.transmission == NO_TEXTURE || push.transmission_levels == NO_TEXTURE)
+    {
+        return vec3(0.0);
+    }
+    const vec2 values = texelFetch(gfx_sampled_images[nonuniformEXT(push.transmission)], ivec2(pixel), 0).rg;
+    transmission = values.x;
+    const uint block = g_material * GFX_RENDERER_MATERIAL_WORDS + RENDERER_MATERIAL_EXTENSION_WORD;
+    const float ior = load_float(push.materials, g_material * GFX_RENDERER_MATERIAL_WORDS + GFX_RENDERER_MATERIAL_IOR_WORD);
+    // The instance's scale along each axis (its model matrix's columns).
+    const uint model_word = g_instance * GFX_RENDERER_INSTANCE_WORDS + GFX_RENDERER_INSTANCE_MODEL_0_WORD;
+    const vec4 row_0 = vec4(load_float(INSTANCES, model_word), load_float(INSTANCES, model_word + 1u), load_float(INSTANCES, model_word + 2u), 0.0);
+    const vec4 row_1 = vec4(load_float(INSTANCES, model_word + 4u), load_float(INSTANCES, model_word + 5u), load_float(INSTANCES, model_word + 6u), 0.0);
+    const vec4 row_2 = vec4(load_float(INSTANCES, model_word + 8u), load_float(INSTANCES, model_word + 9u), load_float(INSTANCES, model_word + 10u), 0.0);
+    const vec3 scale = vec3(length(vec3(row_0.x, row_1.x, row_2.x)), length(vec3(row_0.y, row_1.y, row_2.y)), length(vec3(row_0.z, row_1.z, row_2.z)));
+    const float lod = log2(float(size.x)) * surface.roughness * clamp(ior * 2.0 - 2.0, 0.0, 1.0);
+    vec3 exit;
+    vec3 behind;
+    if ((extensions & MATERIAL_EXTENSION_DISPERSION) != 0u)
+    {
+        // KHR_materials_dispersion: the index spread over the colors, (ior − 1) × RENDERER_DISPERSION_SPREAD × dispersion either side
+        // of green's.
+        const float spread = (ior - 1.0) * RENDERER_DISPERSION_SPREAD * load_float(push.materials, block + GFX_RENDERER_MATERIAL_EXTENSION_DISPERSION_WORD);
+        vec3 red_exit;
+        vec3 blue_exit;
+        behind.r = behind_picture(refracted_coordinates(position, normal, view, ior - spread, values.y, scale, size, red_exit), lod).r;
+        behind.g = behind_picture(refracted_coordinates(position, normal, view, ior, values.y, scale, size, exit), lod).g;
+        behind.b = behind_picture(refracted_coordinates(position, normal, view, ior + spread, values.y, scale, size, blue_exit), lod).b;
+    }
+    else
+    {
+        behind = behind_picture(refracted_coordinates(position, normal, view, ior, values.y, scale, size, exit), lod);
+    }
+    // KHR_materials_volume: what remains after the distance through the volume (the attenuation color after its distance).
+    vec3 attenuation = vec3(1.0);
+    const float attenuation_distance = load_float(push.materials, block + GFX_RENDERER_MATERIAL_EXTENSION_ATTENUATION_DISTANCE_WORD);
+    if ((extensions & MATERIAL_EXTENSION_VOLUME) != 0u && attenuation_distance > 0.0)
+    {
+        const vec3 color = vec3(load_float(push.materials, block + GFX_RENDERER_MATERIAL_EXTENSION_ATTENUATION_COLOR_WORD),
+                                load_float(push.materials, block + GFX_RENDERER_MATERIAL_EXTENSION_ATTENUATION_COLOR_WORD + 1u),
+                                load_float(push.materials, block + GFX_RENDERER_MATERIAL_EXTENSION_ATTENUATION_COLOR_WORD + 2u));
+        attenuation = exp(log(max(color, vec3(1e-6))) / attenuation_distance * distance(exit, position));
+    }
+    return transmission * (1.0 - surface.metallic) * max(1.0 - lobes.specular_albedo, vec3(0.0)) * surface.base_color * attenuation * behind;
+}
+#endif
+
 // What the environment debug views show of a surface (zero for the shaded view).
 vec3 g_environment_view;
 float g_shadow_visibility = 1.0;
@@ -591,7 +677,11 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
     const float n_dot_v = max(dot(normal, view), RENDERER_MINIMUM_COSINE);
 #ifdef RENDERER_EXTENDED_SHADING
     const ExtendedSurface extended = load_extended_surface(pixel);
-    const Lobes lobes = extended_lobes(surface, extended, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v, normal, view, push.dfg);
+    Lobes lobes = extended_lobes(surface, extended, dfg_lookup(push.dfg, n_dot_v, surface.roughness), n_dot_v, normal, view, push.dfg);
+    // Transmission (render-design.md R12b2): the light let through replaces that much of the diffuse lobe.
+    float transmission;
+    const vec3 transmitted = transmitted_light(pixel, size, position, normal, view, surface, lobes, transmission);
+    lobes.diffuse_color *= 1.0 - transmission;
     // What the sheen leaves of the layers below at the view; an anisotropic lobe reflects the environment along its bent normal.
     const float view_scaling = 1.0 - lobes.sheen_maximum * lobes.sheen_view_albedo;
     vec3 reflection_normal = normal;
@@ -639,7 +729,9 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
                        atmosphere.environment_intensity +
                    lobes.diffuse_color * probe_irradiance * occlusion;
 #ifdef RENDERER_EXTENDED_SHADING
-        // The sheen lit by the irradiance (its albedo times the light around the normal), all of it under the coat, the coat's reflection.
+        // The transmitted light; the sheen lit by the irradiance (its albedo times the light around the normal), all of it under the
+        // coat, the coat's reflection.
+        radiance += transmitted;
         radiance = radiance * view_scaling +
                    lobes.sheen_color * lobes.sheen_view_albedo * (irradiance * (1.0 - probe_coverage) * atmosphere.environment_intensity + probe_irradiance) * occlusion;
         radiance *= lobes.clearcoat_attenuation;
@@ -672,6 +764,7 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
         radiance = ambient * (1.0 - probe_coverage) * lobes.diffuse_color + lobes.specular_albedo * mix(ambient, screen.rgb, screen.a) +
                    lobes.diffuse_color * probe_irradiance * occlusion;
 #ifdef RENDERER_EXTENDED_SHADING
+        radiance += transmitted;
         radiance = radiance * view_scaling + lobes.sheen_color * lobes.sheen_view_albedo * (ambient * (1.0 - probe_coverage) + probe_irradiance * occlusion);
         radiance = radiance * lobes.clearcoat_attenuation + coat_albedo * mix(ambient, screen.rgb, screen.a);
 #endif
@@ -693,7 +786,7 @@ vec3 shade_standard(uvec2 pixel, uvec2 size)
         {
             const uint slot = load_word(push.clusters, list + 1u + entry);
             const GfxRendererLight light = load_light(push.lights, slot);
-            vec3 light_part = light_radiance(light, position, normal, view, lobes, push.ies_tables);
+            vec3 light_part = light_radiance(light, position, normal, view, lobes, IES_TABLES);
             if (physical && slot == atmosphere.sun_light)
             {
                 light_part *= sun_transmittance(atmosphere, planet_position);

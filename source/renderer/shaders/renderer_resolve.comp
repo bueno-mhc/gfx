@@ -18,6 +18,7 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_imag
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D gfx_storage_images_rgba8[];
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D gfx_storage_images_r32f[];
 layout(set = 0, binding = 1, rgba32ui) uniform writeonly uimage2D gfx_storage_uimages_rgba32ui[];
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D gfx_storage_images_rg16f[];
 
 layout(push_constant) uniform Push
 {
@@ -46,6 +47,7 @@ layout(push_constant) uniform Push
     uint motion;         // storage rgba16f: motion vectors (render pixels)
     uint coverage;       // storage r32f: each pixel's opacity (a transparency layer's: render-design.md R12a; NO_TEXTURE: none)
     uint extension;      // storage rgba32ui: the material extensions at extended materials' pixels (NO_TEXTURE: none)
+    uint transmission;   // storage rg16f: transmission and thickness at transmissive pixels (a layer's; NO_TEXTURE: none)
 } push;
 
 shared uint g_models;
@@ -348,6 +350,8 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
     // clearcoat, sheen, anisotropy and iridescence go to the material extensions (their textures read at the mesh's coordinates).
     vec4 specular_values = vec4(material.dielectric_f0, material.dielectric_f90);
     vec4 extension_factors = vec4(0.0); // clearcoat, the sheen's largest channel, anisotropy, iridescence (the debug view)
+    bool transmissive = false;
+    vec2 transmission_values = vec2(0.0); // the transmission factor, the thickness (the instance's units; render-design.md R12b2)
     if (material.extensions != 0u)
     {
         const GfxRendererMaterialExtension extension =
@@ -408,12 +412,25 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
                                  pack_extension_direction(anisotropy_tangent) | ((thickness_bits >> 8u) << 24u)));
             }
         }
+        if ((material.extensions & MATERIAL_EXTENSION_TRANSMISSION) != 0u)
+        {
+            transmissive = true;
+            transmission_values.x = clamp(extension.transmission * EXTENSION_TEXEL(EXTENSION_SLOT_TRANSMISSION).r, 0.0, 1.0);
+            transmission_values.y = (material.extensions & MATERIAL_EXTENSION_VOLUME) != 0u
+                                        ? extension.thickness * EXTENSION_TEXEL(EXTENSION_SLOT_THICKNESS).g
+                                        : 0.0;
+        }
 #undef EXTENSION_TEXEL
     }
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.specular)], ivec2(pixel), specular_values);
+    if (transmissive && push.transmission != NO_TEXTURE)
+    {
+        imageStore(gfx_storage_images_rg16f[nonuniformEXT(push.transmission)], ivec2(pixel), vec4(transmission_values, 0.0, 0.0));
+    }
     if (push.coverage != NO_TEXTURE)
     {
-        imageStore(gfx_storage_images_r32f[nonuniformEXT(push.coverage)], ivec2(pixel), vec4(clamp(base_color.a, 0.0, 1.0)));
+        // A transmissive surface covers its pixel: its color holds what is seen through it (render-design.md R12b2).
+        imageStore(gfx_storage_images_r32f[nonuniformEXT(push.coverage)], ivec2(pixel), vec4(transmissive ? 1.0 : clamp(base_color.a, 0.0, 1.0)));
     }
 
     if (gbuffer_view)

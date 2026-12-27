@@ -230,6 +230,7 @@ struct Scene::State
         bool changed{false}; // its content changed (not only the origin its world-mapped slots are relative to)
         bool blend{false};   // alpha mode BLEND: transparent (render-design.md R12a)
         bool extended{false}; // shaded by the EXTENDED model (render-design.md R12b)
+        bool transmissive{false}; // lets light through (render-design.md R12b2; `blend` too: drawn by the transparency layers)
         GpuMaterial record{};
         std::uint32_t references{0};
         std::uint32_t world_mapped{0};
@@ -389,6 +390,7 @@ struct Scene::State
     std::uint32_t live_virtualized_meshes{0};
     std::uint32_t live_materials{0};
     std::uint32_t extended_materials{0};
+    std::uint32_t transmissive_materials{0};
     std::uint32_t live_instances{0};
     std::uint32_t live_lights{0};
     std::uint32_t live_profiles{0};
@@ -535,8 +537,8 @@ struct Scene::State
         if (materials[material].blend && (meshes[mesh].record.flags & GPU_MESH_VIRTUALIZED) != 0)
         {
             throw_invalid_usage(RendererSubsystem::SCENE, operation,
-                                std::format("mesh '{}' is virtualized geometry and the material's alpha mode is BLEND (transparency draws "
-                                            "traditional meshes only: render-design.md R12a)",
+                                std::format("mesh '{}' is virtualized geometry and the material is transparent (its alpha mode is BLEND or it "
+                                            "is transmissive: transparency draws traditional meshes only, render-design.md R12a)",
                                             meshes[mesh].name),
                                 "use a SOLID or MASK material on virtualized geometry, or an ordinary mesh for the transparent surface");
         }
@@ -998,6 +1000,12 @@ Scene::extended_materials() const noexcept -> std::uint32_t
 }
 
 auto
+Scene::transmissive_materials() const noexcept -> std::uint32_t
+{
+    return m_state->transmissive_materials;
+}
+
+auto
 Scene::mesh_resident(MeshHandle mesh) const -> bool
 {
     State& state = *m_state;
@@ -1029,6 +1037,14 @@ texture_slot(const MaterialTexture& texture) noexcept -> GpuTextureSlot
     slot.transform_u = {cosine * transform.scale.x, sine * transform.scale.y, transform.offset.x};
     slot.transform_v = {-sine * transform.scale.x, cosine * transform.scale.y, transform.offset.y};
     return slot;
+}
+
+/// Whether a material's record lets light through (its extensions name TRANSMISSION).
+[[nodiscard]] auto
+is_transmissive(const GpuMaterial& record) noexcept -> bool
+{
+    const GpuRecordField& field = records::MATERIAL.field("extensions");
+    return (((record.flags >> field.shift) & ((1U << field.bits) - 1U)) & std::to_underlying(MaterialExtension::TRANSMISSION)) != 0U;
 }
 
 /// The shading model a material's record names.
@@ -1076,6 +1092,18 @@ make_material_record(const MaterialDescription& description,
         problems.emplace_back("the clearcoat's factor and roughness, the sheen's color and roughness, the anisotropy's strength and the "
                               "iridescence's factor must lie in [0, 1]");
     }
+    // Transmission, volume, dispersion (render-design.md R12b2).
+    const VolumeDescription& volume = description.volume;
+    if (!unit(description.transmission) || !unit(volume.attenuation_color.x) || !unit(volume.attenuation_color.y) || !unit(volume.attenuation_color.z))
+    {
+        problems.emplace_back("the transmission and the volume's attenuation color must lie in [0, 1]");
+    }
+    if (!(volume.thickness >= 0.0F) || !std::isfinite(volume.thickness) || !(volume.attenuation_distance >= 0.0F) ||
+        !std::isfinite(volume.attenuation_distance) || !(description.dispersion >= 0.0F) || !std::isfinite(description.dispersion))
+    {
+        problems.push_back(std::format("the volume's thickness {} and attenuation distance {} and the dispersion {} must be finite and at least 0",
+                                       volume.thickness, volume.attenuation_distance, description.dispersion));
+    }
     if (!std::isfinite(description.clearcoat.normal_scale) || !std::isfinite(description.anisotropy.rotation))
     {
         problems.emplace_back("the clearcoat's normal scale or the anisotropy's rotation is not finite");
@@ -1112,10 +1140,6 @@ make_material_record(const MaterialDescription& description,
         {
             problems.push_back(std::format("the {} extension texture is read at the world's x and z (extension textures follow the mesh's coordinates)",
                                            name));
-        }
-        if (used && (slot == std::to_underlying(ExtensionTextureSlot::TRANSMISSION) || slot == std::to_underlying(ExtensionTextureSlot::THICKNESS)))
-        {
-            problems.push_back(std::format("the {} extension texture belongs to transmission, which the renderer does not draw yet (R12b2)", name));
         }
         if (!std::isfinite(texture.transform.rotation) || !std::isfinite(texture.transform.offset.x) || !std::isfinite(texture.transform.offset.y) ||
             !std::isfinite(texture.transform.scale.x) || !std::isfinite(texture.transform.scale.y))
@@ -1225,6 +1249,11 @@ make_material_record(const MaterialDescription& description,
                       (std::max({sheen.color.x, sheen.color.y, sheen.color.z}) > 0.0F ? MaterialExtension::SHEEN : MaterialExtension::NONE) |
                       (description.anisotropy.strength > 0.0F ? MaterialExtension::ANISOTROPY : MaterialExtension::NONE) |
                       (description.iridescence.factor > 0.0F ? MaterialExtension::IRIDESCENCE : MaterialExtension::NONE);
+        if (description.transmission > 0.0F)
+        {
+            extensions |= MaterialExtension::TRANSMISSION | (description.volume.thickness > 0.0F ? MaterialExtension::VOLUME : MaterialExtension::NONE) |
+                          (description.dispersion > 0.0F ? MaterialExtension::DISPERSION : MaterialExtension::NONE);
+        }
     }
     const bool extended = (extensions & ~MaterialExtension::SPECULAR) != MaterialExtension::NONE;
     if (extensions != MaterialExtension::NONE)
@@ -1244,6 +1273,11 @@ make_material_record(const MaterialDescription& description,
         block.iridescence_ior = description.iridescence.ior;
         block.iridescence_thickness_minimum = description.iridescence.thickness_minimum;
         block.iridescence_thickness_maximum = description.iridescence.thickness_maximum;
+        block.transmission = description.transmission;
+        block.thickness = description.volume.thickness;
+        block.attenuation_distance = description.volume.attenuation_distance;
+        block.attenuation_color = {description.volume.attenuation_color.x, description.volume.attenuation_color.y, description.volume.attenuation_color.z};
+        block.dispersion = description.dispersion;
         for (std::size_t slot = 0; slot < description.extension_textures.size(); ++slot)
         {
             block.textures[slot] = texture_slot(description.extension_textures[slot]);
@@ -1278,9 +1312,11 @@ Scene::add_material(const MaterialDescription& description) -> MaterialHandle
     material.record = record;
     material.references = 0;
     material.changed = true;
-    material.blend = description.alpha_mode == AlphaMode::BLEND;
+    material.transmissive = is_transmissive(record);
+    material.blend = description.alpha_mode == AlphaMode::BLEND || material.transmissive;
     material.extended = shading_model_of(record) == ShadingModel::EXTENDED;
     state.extended_materials += material.extended ? 1U : 0U;
+    state.transmissive_materials += material.transmissive ? 1U : 0U;
     state.set_world_mappings(material, description);
     state.mark_material(*slot);
     ++state.live_materials;
@@ -1294,7 +1330,8 @@ Scene::update_material(MaterialHandle material,
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.materials, material, "Scene::update_material");
     const GpuMaterial record = make_material_record(description, "Scene::update_material");
-    const bool blend = description.alpha_mode == AlphaMode::BLEND;
+    const bool transmissive = is_transmissive(record);
+    const bool blend = description.alpha_mode == AlphaMode::BLEND || transmissive;
     if (blend != state.materials[slot].blend)
     {
         // Transparent surfaces are drawn by the transparency's layers, which draw no virtualized geometry; they are not traced.
@@ -1317,6 +1354,8 @@ Scene::update_material(MaterialHandle material,
     const bool extended = shading_model_of(record) == ShadingModel::EXTENDED;
     state.extended_materials = state.extended_materials - (state.materials[slot].extended ? 1U : 0U) + (extended ? 1U : 0U);
     state.materials[slot].extended = extended;
+    state.transmissive_materials = state.transmissive_materials - (state.materials[slot].transmissive ? 1U : 0U) + (transmissive ? 1U : 0U);
+    state.materials[slot].transmissive = transmissive;
     state.materials[slot].record = record;
     state.materials[slot].blend = blend;
     state.materials[slot].changed = true;
@@ -1340,6 +1379,8 @@ Scene::remove_material(MaterialHandle material)
     state.materials[slot].live = false;
     state.extended_materials -= state.materials[slot].extended ? 1U : 0U;
     state.materials[slot].extended = false;
+    state.transmissive_materials -= state.materials[slot].transmissive ? 1U : 0U;
+    state.materials[slot].transmissive = false;
     state.material_slots.release(slot);
     --state.live_materials;
 }

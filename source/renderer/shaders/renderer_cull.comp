@@ -192,7 +192,8 @@ void main()
     const Model model = instance_model(record);
     const GfxRendererMaterial material = load_material(push.materials, record.material);
     const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
-    const bool transparent = material.alpha_mode == ALPHA_MODE_BLEND;
+    // Transparent: BLEND, or transmissive (the scene behind it is seen through it: render-design.md R12b2).
+    const bool transparent = material.alpha_mode == ALPHA_MODE_BLEND || (material.extensions & MATERIAL_EXTENSION_TRANSMISSION) != 0u;
     if (transparent && (view_uint(VIEW_FLAGS) & GPU_VIEW_SHADOW) != 0u)
     {
         return; // transparent surfaces cast no shadow

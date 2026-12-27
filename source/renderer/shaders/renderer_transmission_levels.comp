@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A level of the opaque picture seen through transmissive surfaces (render-design.md R12b2). Mode 0: level 0 from the view's color
+// (a copy). Mode 1: level k from level k − 1, each texel the mean of the texels it covers: columns 2x and 2x + 1, and 2x + 2 too for
+// the last column when the level above has an odd width (Vulkan's mip sizes round down); rows alike.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint source;        // sampled index: the view's color (mode 0) or the level above (mode 1)
+    uint destination;   // storage index of the level written
+    uint source_width;
+    uint source_height;
+    uint width;         // of the level written
+    uint height;
+    uint mode;
+} push;
+
+void main()
+{
+    const uvec2 texel = gl_GlobalInvocationID.xy;
+    if (texel.x >= push.width || texel.y >= push.height)
+    {
+        return;
+    }
+    vec4 value;
+    if (push.mode == 0u)
+    {
+        value = texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], ivec2(texel), 0);
+    }
+    else
+    {
+        const uint last_x = (texel.x == push.width - 1u && (push.source_width & 1u) != 0u) ? 2u : 1u;
+        const uint last_y = (texel.y == push.height - 1u && (push.source_height & 1u) != 0u) ? 2u : 1u;
+        value = vec4(0.0);
+        for (uint dy = 0u; dy <= last_y; ++dy)
+        {
+            for (uint dx = 0u; dx <= last_x; ++dx)
+            {
+                const uvec2 source = min(texel * 2u + uvec2(dx, dy), uvec2(push.source_width - 1u, push.source_height - 1u));
+                value += texelFetch(gfx_sampled_images[nonuniformEXT(push.source)], ivec2(source), 0);
+            }
+        }
+        value /= float((last_x + 1u) * (last_y + 1u));
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], ivec2(texel), value);
+}

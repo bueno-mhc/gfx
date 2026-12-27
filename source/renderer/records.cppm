@@ -163,7 +163,12 @@ struct GpuMaterialExtension
     float iridescence_ior = DEFAULT_IRIDESCENCE_IOR;       ///< The film's index of refraction.
     float iridescence_thickness_minimum = DEFAULT_IRIDESCENCE_THICKNESS_MINIMUM; ///< Its thickness where the thickness texture reads 0 (nm).
     float iridescence_thickness_maximum = DEFAULT_IRIDESCENCE_THICKNESS_MAXIMUM; ///< Where it reads 1, or with no texture (nm).
-    std::array<std::uint32_t, 14> reserved{};              ///< Unused (0): R12b2's transmission and volume.
+    float transmission = 0.0F;                             ///< KHR_materials_transmission's factor.
+    float thickness = 0.0F;                                ///< KHR_materials_volume's thickness (the instance's units; 0: thin-walled).
+    float attenuation_distance = 0.0F;                     ///< The distance light travels before keeping attenuation_color (0: none).
+    std::array<float, 3> attenuation_color{1.0F, 1.0F, 1.0F}; ///< What remains of the light after attenuation_distance (linear).
+    float dispersion = 0.0F;                               ///< KHR_materials_dispersion (20 / Abbe number).
+    std::array<std::uint32_t, 7> reserved{};               ///< Unused (0).
     std::array<GpuTextureSlot, MATERIAL_EXTENSION_TEXTURE_SLOTS> textures{}; ///< By ExtensionTextureSlot.
 };
 
@@ -495,6 +500,11 @@ inline constexpr std::array MATERIAL_EXTENSION_FIELDS{
     GpuRecordField{.name = "iridescence_ior", .type = GpuFieldType::FLOAT, .offset = 60, .description = "the film's index of refraction"},
     GpuRecordField{.name = "iridescence_thickness_minimum", .type = GpuFieldType::FLOAT, .offset = 64, .description = "thickness at 0 (nm)"},
     GpuRecordField{.name = "iridescence_thickness_maximum", .type = GpuFieldType::FLOAT, .offset = 68, .description = "thickness at 1 (nm)"},
+    GpuRecordField{.name = "transmission", .type = GpuFieldType::FLOAT, .offset = 72, .description = "the transmission's factor"},
+    GpuRecordField{.name = "thickness", .type = GpuFieldType::FLOAT, .offset = 76, .description = "the volume's thickness (instance units)"},
+    GpuRecordField{.name = "attenuation_distance", .type = GpuFieldType::FLOAT, .offset = 80, .description = "the attenuation's distance (0: none)"},
+    GpuRecordField{.name = "attenuation_color", .type = GpuFieldType::FLOAT_3, .offset = 84, .description = "the attenuation's color"},
+    GpuRecordField{.name = "dispersion", .type = GpuFieldType::FLOAT, .offset = 96, .description = "the dispersion (20 / Abbe number)"},
 };
 
 inline constexpr std::array INSTANCE_FIELDS{
@@ -792,7 +802,12 @@ static_assert(mirrors(MATERIAL_EXTENSION, std::array{MemberOffset{"specular_colo
                                                      MemberOffset{"iridescence", offsetof(GpuMaterialExtension, iridescence)},
                                                      MemberOffset{"iridescence_ior", offsetof(GpuMaterialExtension, iridescence_ior)},
                                                      MemberOffset{"iridescence_thickness_minimum", offsetof(GpuMaterialExtension, iridescence_thickness_minimum)},
-                                                     MemberOffset{"iridescence_thickness_maximum", offsetof(GpuMaterialExtension, iridescence_thickness_maximum)}}));
+                                                     MemberOffset{"iridescence_thickness_maximum", offsetof(GpuMaterialExtension, iridescence_thickness_maximum)},
+                                                     MemberOffset{"transmission", offsetof(GpuMaterialExtension, transmission)},
+                                                     MemberOffset{"thickness", offsetof(GpuMaterialExtension, thickness)},
+                                                     MemberOffset{"attenuation_distance", offsetof(GpuMaterialExtension, attenuation_distance)},
+                                                     MemberOffset{"attenuation_color", offsetof(GpuMaterialExtension, attenuation_color)},
+                                                     MemberOffset{"dispersion", offsetof(GpuMaterialExtension, dispersion)}}));
 static_assert(mirrors(INSTANCE, std::array{MemberOffset{"model_0", offsetof(GpuInstance, model)}, MemberOffset{"model_1", offsetof(GpuInstance, model) + 16},
                                            MemberOffset{"model_2", offsetof(GpuInstance, model) + 32},
                                            MemberOffset{"previous_model_0", offsetof(GpuInstance, previous_model)},

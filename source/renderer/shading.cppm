@@ -518,4 +518,67 @@ thin_film_fresnel(double film_ior,
     return {.x = std::max(reflectance.x, 0.0), .y = std::max(reflectance.y, 0.0), .z = std::max(reflectance.z, 0.0)};
 }
 
+// ------------------------------------------------------------------- transmission, volume, dispersion (render-design.md R12b2)
+
+/// @brief The roughness of the transmitted light for a surface of perceptual roughness @p roughness and index @p ior (Khronos' sample
+///        viewer): roughness × clamp(2 ior − 2, 0, 1) — no blur through a surface of index 1.
+[[nodiscard]] constexpr auto
+transmission_roughness(double roughness,
+                       double ior) noexcept -> double
+{
+    return roughness * std::clamp(ior * 2.0 - 2.0, 0.0, 1.0);
+}
+
+/// @brief The level of the opaque picture's levels the transmitted light reads for a picture @p width pixels wide:
+///        log2(width) × transmission_roughness().
+[[nodiscard]] inline auto
+transmission_level(double width,
+                   double roughness,
+                   double ior) noexcept -> double
+{
+    return std::log2(width) * transmission_roughness(roughness, ior);
+}
+
+/// @brief What remains of light after @p distance through a volume whose light keeps @p color after @p attenuation_distance
+///        (KHR_materials_volume; Beer–Lambert): color^(distance / attenuation_distance) per channel; 1 without attenuation.
+[[nodiscard]] inline auto
+volume_attenuation(Double3 color,
+                   double attenuation_distance,
+                   double distance) noexcept -> Double3
+{
+    if (!(attenuation_distance > 0.0))
+    {
+        return {.x = 1.0, .y = 1.0, .z = 1.0};
+    }
+    const auto channel = [&](double value) { return std::exp(std::log(std::max(value, 1e-6)) / attenuation_distance * distance); };
+    return {.x = channel(color.x), .y = channel(color.y), .z = channel(color.z)};
+}
+
+/// @brief KHR_materials_dispersion's indices of refraction for red, green and blue: the index @p ior spread by
+///        (ior − 1) × RENDERER_DISPERSION_SPREAD × @p dispersion either side of green's.
+[[nodiscard]] constexpr auto
+dispersion_iors(double ior,
+                double dispersion) noexcept -> Double3
+{
+    const double spread = (ior - 1.0) * RENDERER_DISPERSION_SPREAD * dispersion;
+    return {.x = ior - spread, .y = ior, .z = ior + spread};
+}
+
+/// @brief The direction of @p incident (unit) refracted at a surface of unit normal @p normal with the ratio of indices @p eta
+///        (GLSL's refract(): zero on total internal reflection).
+[[nodiscard]] inline auto
+refracted(Double3 incident,
+          Double3 normal,
+          double eta) noexcept -> Double3
+{
+    const double cosine = dot(normal, incident);
+    const double k = 1.0 - eta * eta * (1.0 - cosine * cosine);
+    if (k < 0.0)
+    {
+        return {};
+    }
+    const double factor = eta * cosine + std::sqrt(k);
+    return {.x = eta * incident.x - factor * normal.x, .y = eta * incident.y - factor * normal.y, .z = eta * incident.z - factor * normal.z};
+}
+
 } // namespace gfx::renderer::shading
