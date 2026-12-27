@@ -139,6 +139,18 @@ struct WaterCoupling
     constexpr bool operator==(const WaterCoupling&) const = default;
 };
 
+/// @brief Where a water is seen from, or a player is in it (Water::set_viewers()): its cells are finest there and grow with the
+///        distance, twice as large each time it doubles.
+struct WaterViewer
+{
+    WaterPoint position{};   ///< Where.
+    float radius = 12.0F;    ///< In m: the water within it has cells of `level`, from there to twice as far of the next level,
+                             ///< to four times as far of the one after it, and so on.
+    std::uint32_t level = 0; ///< The level of the cells around it.
+
+    constexpr bool operator==(const WaterViewer&) const = default;
+};
+
 /// @brief What create_water() makes.
 struct WaterDescription
 {
@@ -151,6 +163,11 @@ struct WaterDescription
     std::uint32_t body_level = 0;                 ///< The level around moving bodies in the water,
     std::uint32_t influence_cells = 8;            ///< this many finest cells around them,
     float look_ahead = 0.5F;                      ///< and over the way they go in this many seconds.
+    std::uint32_t far_shoreline_level = 1;        ///< Away from the viewers (Water::set_viewers()) shorelines, obstacles above the
+                                                  ///< surface, boundaries and weirs may have cells up to this level: a river
+                                                  ///< needs a few across,
+    std::uint32_t far_body_level = 2;             ///< and what surrounds the bodies up to this one — but for those that plunge
+                                                  ///< (WATER_PLUNGE_SPEED), whose splash starts in cells of `body_level` anywhere.
     float coarsen_delay = 1.0F;                   ///< Seconds after which tiles nothing needs as fine are joined, and dry ones
                                                   ///< dropped.
     LayerMask obstacle_layers = ALL_LAYERS;       ///< The static and kinematic colliders of these layers (a category in it) stand
@@ -432,6 +449,16 @@ public:
 
     /// @brief What the bodies and the water do to each other, as last asked for.
     [[nodiscard]] auto coupling() const -> WaterCoupling;
+
+    /// @brief Names the places the water's cells grow with the distance from (WaterViewer; the nearest one counts), from the next
+    ///        step on, instead of those named before. Every tile that holds water then has the level its distance gives it;
+    ///        shorelines and bodies far away no longer ask for the finest cells (WaterDescription::far_shoreline_level,
+    ///        far_body_level), regions that name a level still have it. Without viewers the cells are as fine as the water's own rules
+    ///        ask, wherever something happens. Tiles split a level a step where a viewer comes, and are joined
+    ///        WaterDescription::coarsen_delay after it left. Every update of the water is as short as its finest cells ask, whatever
+    ///        their number: cells half as large around a player take twice the updates everywhere.
+    /// @throws PhysicsError for a place that is not finite, a radius that is not positive or not finite, a level above the coarsest.
+    void set_viewers(std::span<const WaterViewer> viewers);
 
     /// @brief The last completed step's figures.
     [[nodiscard]] auto statistics() const -> WaterStatistics;

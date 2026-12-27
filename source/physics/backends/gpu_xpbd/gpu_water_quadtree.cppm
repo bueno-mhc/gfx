@@ -85,7 +85,8 @@ struct PooledTile
     bool approached = false;                        ///< Water runs toward it (this step's fronts).
     TileWater water = TileWater::DRY;               ///< After the last step.
     std::uint32_t fronts = 0;                       ///< After the last step: bit 2 side + half: water running toward that edge.
-    std::uint32_t standing_need = WATER_MAXIMUM_LEVEL; ///< The level regions and boundaries want there.
+    std::uint32_t standing_need = WATER_MAXIMUM_LEVEL; ///< The level regions want there.
+    bool bounded = false;                           ///< A boundary or a weir runs through it: cells of a shoreline.
     std::uint32_t need = WATER_MAXIMUM_LEVEL;       ///< The coarsest level everything allows this step.
     std::uint32_t idle_steps = 0;                   ///< Steps since it was needed as fine as it is (or had water).
     float bed_minimum = 0.0F;                       ///< Bounds of its bed,
@@ -170,9 +171,9 @@ public:
     /// Activates the dry ground water runs toward (PooledTile::fronts), at the level of the tile it comes from.
     void follow_fronts();
 
-    /// Activates the inactive ground @p classify wants: wholly covered ground as it is, partly covered ground at
-    /// @p finest_level, or at the finest one above it the pool has room for.
-    void cover(std::uint32_t finest_level,
+    /// Activates the inactive ground @p classify wants: wholly covered ground as it is, partly covered ground at the level
+    /// @p finest gives a place, or at the finest one above it the pool has room for.
+    void cover(const std::function<std::uint32_t(const TilePlace&)>& finest,
                const std::function<TileCover(const TilePlace&)>& classify);
 
     /// Splits the tiles that are needed finer than they are (PooledTile::need), the most needed first, then what the balance
@@ -180,9 +181,9 @@ public:
     void split_needed();
 
     /// Joins four tiles none of which was needed as fine for @p delay_steps, where their water would not become a shoreline
-    /// coarser than @p shoreline_level.
+    /// coarser than the level @p shoreline gives the place they become.
     void join_idle(std::uint32_t delay_steps,
-                   std::uint32_t shoreline_level);
+                   const std::function<std::uint32_t(const TilePlace&)>& shoreline);
 
     /// Drops the tiles dry for @p delay_steps no water runs toward; calls @p dropped with each.
     void drop_dry(std::uint32_t delay_steps,
@@ -307,13 +308,13 @@ private:
     /// Whether an active leaf along one of a tile's sides is more than a level finer.
     [[nodiscard]] auto unbalanced(const PooledTile& tile) const noexcept -> bool;
 
-    /// The tiles @p classify needs under an inactive leaf, partly covered ground at @p finest_level.
+    /// The tiles @p classify needs under an inactive leaf, partly covered ground at the level @p finest gives a place.
     [[nodiscard]] auto count_cover(const TilePlace& place,
-                                   std::uint32_t finest_level,
+                                   const std::function<std::uint32_t(const TilePlace&)>& finest,
                                    const std::function<TileCover(const TilePlace&)>& classify) const -> std::uint32_t;
 
     void cover_leaf(const TilePlace& place,
-                    std::uint32_t finest_level,
+                    const std::function<std::uint32_t(const TilePlace&)>& finest,
                     const std::function<TileCover(const TilePlace&)>& classify);
 
     /// Calls @p function with every inactive leaf (a copy of their places: it may change the tree).

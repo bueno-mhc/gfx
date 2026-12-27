@@ -43,6 +43,14 @@ struct GpuInstances
     std::uint32_t count = 0;      ///< Instances.
 };
 
+/// The scene's solids as what is drawn over them reads them (SceneView::draw_over): bindless sampled images of the target's size.
+struct SceneBehind
+{
+    std::uint32_t color = 0; ///< Their color, resolved, in the target's format.
+    std::uint32_t depth = 0; ///< Their depth (reversed: the near plane's distance over theirs, 0 where nothing is), one sample a pixel.
+    gfx::Extent extent{};    ///< Their size.
+};
+
 /// A frame's camera and light.
 struct SceneView
 {
@@ -53,6 +61,12 @@ struct SceneView
     bool wireframe = false;                                                  ///< The meshes' edges drawn over them.
     std::function<void(gfx::RenderingCommands&)> draw_more{};                ///< Draws more in the scene's pass, after the meshes and
                                                                              ///< before the lines (the water example's water).
+    std::function<void(gfx::RenderingCommands&, const SceneBehind&)> draw_over{}; ///< Draws over the finished solids, which it reads (water
+                                                                             ///< that refracts and mirrors them): the scene's pass ends
+                                                                             ///< after draw_more, a second one goes on with the same depth
+                                                                             ///< and samples. Empty: one pass.
+    gfx::GpuProfiler* timer = nullptr;                                       ///< With draw_over: times the passes ("solids", "the solids read",
+                                                                             ///< "drawn over them").
 };
 
 /// What the last frame drew.

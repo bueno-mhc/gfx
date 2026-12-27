@@ -153,6 +153,9 @@ public:
     void set_angles(float yaw,
                     float pitch) noexcept;
 
+    /// @brief Sets how far behind the character it is (at once), for scripts.
+    void set_distance(float distance) noexcept;
+
 private:
     float m_yaw = 0.0F;
     float m_pitch = -0.28F;

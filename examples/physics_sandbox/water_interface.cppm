@@ -112,6 +112,18 @@ private:
 class WaterRecord
 {
 public:
+    /// Measures the steps after @p steps (MEASURED_AFTER at first).
+    void measure_after(std::uint64_t steps) noexcept
+    {
+        m_measured_after = steps;
+    }
+
+    /// The cells updated in a substep, each time one is, of the steps measured.
+    [[nodiscard]] auto cell_updates() const noexcept -> const std::vector<float>&
+    {
+        return m_cell_updates;
+    }
+
     /// Takes the figures of a completed step.
     void add(const gfx::physics::gpu_xpbd::WaterStatistics& water,
              const gfx::physics::StepStatistics& step)
@@ -131,8 +143,10 @@ public:
         m_water_milliseconds[m_plotted % PLOTTED_STEPS] = milliseconds;
         m_changes[m_plotted % PLOTTED_STEPS] = static_cast<float>(water.volume_change * 1000.0);
         ++m_plotted;
-        if (water.step > MEASURED_AFTER)
+        if (water.step > m_measured_after)
         {
+            m_cell_updates.push_back(static_cast<float>(water.active_tiles - water.still_tiles) * static_cast<float>(gfx::physics::WATER_TILE_CELLS * gfx::physics::WATER_TILE_CELLS)
+                                     * static_cast<float>(water.updates_per_substep));
             m_measured.push_back(milliseconds);
             double total = 0.0;
             for (const double seconds : step.phase_seconds)
@@ -234,6 +248,8 @@ private:
     std::array<float, PLOTTED_STEPS> m_changes{};
     std::vector<float> m_measured{};
     std::vector<float> m_steps_measured{};
+    std::vector<float> m_cell_updates{};
+    std::uint64_t m_measured_after = MEASURED_AFTER;
     double m_unexplained = 0.0;
     double m_worst_change = 0.0;
     std::uint64_t m_replays = 0;

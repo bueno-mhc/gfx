@@ -2617,6 +2617,30 @@ Original hard requirements (from the user's initial specification):
   the look around, a hull's four reaches in one pass, a separate surroundings pass (0.233 + 0.120 = the old 0.37: each per-body
   pass starts with ~0.04 ms of dependent reads for 530 bodies), pressure without its barrier beside the ghosts, graphics queue
   priority 0 (ignored). Now: water GPU 1.26–1.39 ms alone, 1.97–2.05 beside a drawn frame, CPU 0.40–0.44 ms.
+- **Water around the player (2026-12-26; branch `claude/festive-wozniak-liesco`, awaiting validation and the RTX 5060's figures)** —
+  water-design.md §E "Follow-up after W8 (2026-12-26)", PERFORMANCE.md §13.2. User: near-player water too coarse to look at; wanted both
+  a visual-only tessellation and a finer simulation tested, profiled and pictured. `gfx_water_playground --near off|shading|visual|simulated`
+  (default **visual**): module `physics_sandbox.near_water` (NearWater: prepare() before the scene's pass, draw() through the renderer's new
+  `SceneView::draw_over` — a second MSAA pass over the finished solids, whose color and depth it reads (`SceneBehind`) —; passes near_base
+  (the simulation's surface from above, a texel per cell corner) → near_extend (under the shore) → near_ripple_sources/near_ripples (512²
+  texels of 1/32 m, w² = g k, 9 × 9 kernel, bodies press with their shapes; only seen) → near_surface (cubic B-spline + ripples) →
+  near_caustics → tessellated patches of 1 m (near_patch.*, `triangle_pixels` 10) + near_far (the other tiles, same look) + near_spray).
+  **User (2026-12-26)**: "the meshes are in a type of quadtree, very dense near the player and lower resolution distan[t] from it. Do all simulations
+  work like that? ... It should" → **every water names its viewers**. Library: `Water::set_viewers(span<const WaterViewer{position, radius 12 m,
+  level 0}>)`: cells of `level` within radius, a level more each time the distance doubles (nearest viewer); far shorelines/boundaries/obstacles ≤
+  `WaterDescription::far_shoreline_level` (1), bodies ≤ `far_body_level` (2), regions naming a level keep it; no viewers = W3's rules, same bits
+  (asked by the user: far impacts do reach the player; a plunging body (`WATER_PLUNGE_SPEED` 1.5 m/s vertical, `WaterTrigger::plunges`) lands in
+  `body_level` cells anywhere: crest 60 m away of a 2 m block: 23.5 mm uniform, 10.8 without that rule, 13.2 with it) (`State::levels_at(place)` → {water, shoreline, bodies}; `WaterQuadtree::cover/join_idle` take level functions). Playground: `seen_from(player)`,
+  81 → 39 tiles; valley: `WaterScene::seen_from(eye, forward)`. The window's cut also has a floor by the distance to the player
+  (`sides_a_meter` 16, halved each doubling, ≥ 4; `--sides`; 32 drew 12 % slower). `--finest-radius R` (0 = the old uniform cells), `--refined N`, `--focus R`, `--ripples on|off`,
+  `--shot wade|swim|splash|shore|river|mesh|overview` (short scenes from close by; overview = the whole tree from high up),
+  `--mesh drawn|alone|simulated` (key M: the triangles as lines, one scale of colors by size, near_mesh_color.glsl; key T holds the cut), `--capture-every N`, `--size`, `--measure-after`, `--triangles`; **`compare_near_water.py`** (all ways × shots × rounds → comparison.md + PNGs; launch "gfx: Water around the
+  player, compared (pictures and costs)"). CTest WaterPlayground.{SimulatedNear, ShadedNear}; tests GpuXpbdWaterLevelsTest.{CellsGrowWithTheDistanceToTheViewers, ShorelinesAndBodiesFar…,
+  RiversFar…, ASplashFarAwayReachesTheViewer, ViewersGiveNoTilesToDryGround}.
+  Built and measured in a Linux container on a software Vulkan driver (llvmpipe): **no RTX 5060 figures yet**. Gotchas: the llvmpipe
+  timestamps of single graphics passes do not hold their rasterization (compare whole frames); `texture()` after a `discard` has no
+  derivatives (sample first); narrow folded caustic triangles leave beads (read the image through its mips); an "Illegal instruction" in
+  llvmpipe = its shader cache comes from another host's CPU (new MESA_SHADER_CACHE_DIR).
 - **Render graph R1 as built (2026-12-23)** — docs/render-design.md §E "R1". Target `gfx::render_graph` (source/render_graph, option
   `GFX_BUILD_RENDER_GRAPH` ON, graphics only, decoupled): modules gfx.render_graph.enums/handles/errors + gfx.render_graph
   (:descriptions, :plan, :graph, internal :state); compiler.cpp (validate → pieces (texture mip×layer cells, buffer segments at
@@ -3542,7 +3566,9 @@ benchmark, fixed; the Intel water fence timeout under load, passes alone). After
 the Intel water fence timeout), Release 2481/2482 (the fence timeout); both pass alone. After R4: 2448 (+ 35); Debug 2447/2448, Release 2446/2448 (the Intel fence
 timeout under load again, and GlfwEventsTest's key once; both 3/3 alone). After R3 (2026-12-24): 2413 (+ 17); Debug 2411/2413, Release 2411/2413 (load failures
 passing alone; the Intel water fence test times out in every full run today with or without R3: render-design.md §E R3). After R2: 2396 (+ 20), Debug 2396/2396 (835 s), Release 2391/2394 in the full run
-(3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
+(3 load failures passing alone, see render-design.md §E R2) then + 2 resize tests. Before: water around the player (2026-12-26, branch `claude/festive-wozniak-liesco`; + 5 water level tests a GPU, + CTest
+WaterPlayground.{SimulatedNear, ShadedNear}): only in a Linux container on a software Vulkan driver, where the water tests (measurements aside)
+and the playground's and the valley's scripted runs pass; **the full suites on Windows are still to be run**. Before: in the water worktree after the playground follow-up (+ 3: WaterPlayground.{SDL3,GLFW,Stress}), Debug
 1829/1829 (728 s), Release 1827/1829 (697 s: ProfilerOverheadTest's budget and Gpu/GpuTimerTest.CalibratedTimestampsFollowSteadyClock/
 Device0 missed under the full load, 3/3 alone; 2026-12-21). Before: the main checkout's 2173 + 155 water tests (W7: + 28; in the worktree, whose build now has the UI, the
 examples and the profiler, Debug 1826/1826 (732 s), Release 1826/1826 (642 s); 2026-12-20). Before: 2173 + 127

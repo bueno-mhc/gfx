@@ -207,6 +207,13 @@ ThirdPersonCamera::set_angles(float yaw,
 }
 
 void
+ThirdPersonCamera::set_distance(float distance) noexcept
+{
+    m_distance = std::clamp(distance, 2.0F, 40.0F);
+    m_pulled = std::min(m_pulled, m_distance);
+}
+
+void
 ThirdPersonCamera::update(gfx::camera::Camera& camera,
                           const PhysicsWorld& world,
                           Vector3 target,

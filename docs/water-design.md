@@ -750,7 +750,8 @@ region, not textures.
 
 **Built.** Only ground with water has tiles, each as fine as something there asks: `WaterDescription::shoreline_level` (where the
 water ends, boundaries, weirs), `body_level` around moving bodies (`influence_cells` around them, over the way they go in
-`look_ahead` seconds), `WaterRegionDescription::level`; nothing: `coarsest_level`. Tiles nothing needs as fine for
+`look_ahead` seconds), `WaterRegionDescription::level`; nothing: `coarsest_level` (since 2026-12-26 the distance to the viewers too:
+"Follow-up after W8 (2026-12-26)", decision 6). Tiles nothing needs as fine for
 `coarsen_delay` seconds are joined, dry ones dropped. `WaterStatistics` gains the tiles of each level and what a step did:
 tiles activated, split, joined, dropped (with the films on them), refused. The tree is the CPU's (`WaterQuadtree`, internal
 partition `:water_quadtree`), changed once a step before the passes are recorded:
@@ -1285,6 +1286,8 @@ for what the last column names:
 | `influence_cells` (the radius refined around a body) | 8 finest cells | default |
 | `look_ahead`, `coarsen_delay` (the hysteresis) | 0.5 s, 1 s | default; 0 s where tiles must join at once |
 | `shoreline_level`, `body_level` | 0 | default; 1 where the test is about them |
+| `far_shoreline_level`, `far_body_level` (since 2026-12-26, with viewers) | 1, 2 | default |
+| `WaterViewer::radius` (since 2026-12-26) | 12 m | default; 12 m the playground, 0.4 × the camera's distance (12 m at least) the valley |
 | `obstacle_clearance` | 0.1 m | default |
 | sponges | 0 m | 6 to 10 m at the rivers' outlets, 3 m at the valley's |
 
@@ -1416,3 +1419,98 @@ stress test). What would go further is structural: fewer passes of a workgroup p
 the cells and the pressure each start with the same chain of dependent reads; the sums between them need every body's shares, so
 merging them means a body's workgroup writing its own cells' shares), or the coupling taken less often than every substep (a
 change of the model).
+
+### Follow-up after W8 (2026-12-26): the water around the player, finer than the simulation
+
+Asked by the user: "near player interactions [are] less visual than they should [be] ... I would prefer to have a highly tessellated
+render grid only near the player ... from either the fixed calculation size grid and a tessellation for visual only, or just
+tessellate near the player for both calculation and graphics ... test both approaches, profile them". Both are in the water
+playground, on the same drawing, chosen with `--near`:
+
+| `--near` | the simulation | what is drawn around the player |
+|---|---|---|
+| `off` | cells of 25 cm near the player, larger with the distance (decision 6) | its mesh, as W7 drew it |
+| `shading` | the same | its mesh in the near water's look (what the look alone gives and costs) |
+| **`visual`** (the default): approach A | **the same** | **a tessellated window of 16 m with ripples of its own** |
+| `simulated`: approach B | cells halved N times within a few meters of the player (`--refined`, default 2: 6.25 cm) | the window, over those cells (`--ripples on` adds its ripples) |
+
+```mermaid
+flowchart TB
+    subgraph step ["the world's step"]
+        water["the water's tiles: a quadtree<br/>around the player (approach B:<br/>finer near them)"]
+    end
+    subgraph before ["before the scene's pass"]
+        base["the surface from above,<br/>a texel per cell's corner"]
+        extend["carried on under<br/>the ground beside it"]
+        ripples["ripples of the window<br/>(bodies press, waves run)"]
+        surface["heights and slopes,<br/>a texel per 3 cm"]
+        light["caustics"]
+        wind["the wind's waves"]
+    end
+    subgraph scene ["the scene"]
+        solids["solids, 4x MSAA"] --> behind["their color and depth, read"]
+        behind --> window["the window, tessellated"]
+        behind --> far["the other tiles"]
+        window --> spray["spray"]
+    end
+    water --> base --> extend --> surface
+    extend --> ripples --> surface
+    surface --> light --> window
+    surface --> window
+    wind --> window
+    wind --> far
+```
+
+**Decisions** (`examples/physics_sandbox/near_water.cppm`, its shaders `near_*`; the library gained only `Water::set_viewers()`):
+
+1. **The window** follows a place a little ahead of the player by whole steps of a cell, so that its texels and the simulation's corners
+   stay on the same places of the world and nothing swims. Its last 2 m go over into the far mesh: at its edge the surface is
+   the simulation's, straight between corners, shore included, and the far mesh leaves the window's inside out: no crack, no step.
+2. **The simulation's surface is smoothed, not only cut finer**: a cubic B-spline through the cells' corners. Triangles alone, however small,
+   show the 25 cm facets again in every reflection. Under the ground beside the water the surface goes on (`near_extend.comp`), so the
+   shore is where the drawn ground cuts it, at the texels' size, not a staircase of cells.
+3. **The GPU cuts the mesh** (tessellation shaders on patches of 1 m): an edge as many times as it is long on the screen
+   (`triangle_pixels`), and at least by its distance to the player whatever the camera shows (`sides_a_meter`: 16 edges a meter beside them, half as
+   many each time the distance doubles, never larger than the simulation's 25 cm; 32 drew 12 % slower on the software driver, 16 no slower than none), never finer than the texels; an edge's cut depends on the edge alone, so its two patches agree; patches off the screen
+   are dropped. The slopes that shade come from the texels, so the triangles only carry the outline and the parallax: 10 pixels an
+   edge look as 6 do (0.8 % of the pixels differ by more than 8 of 255) and draw 19 % faster on the software driver.
+4. **Ripples of its own** (approach A's motion). Shallow water has one speed for every wave, `sqrt(g h)`: a body running through it leaves a
+   front, not a wake, and 25 cm cells hold no wave shorter than about a meter. The window has a second simulation, of what is missing: waves of
+   deep water, `w^2 = g k`, on its 512 × 512 texels (after Tessendorf's interactive waves), whose `|k|` is a kernel of 9 × 9 texels fitted
+   over the whole band the texels hold — never negative, at most 3.72 / texel, so a step of 1/60 s stays below the explicit step's limit (`w dt`
+   = 0.57 of 2). The bodies press on it by their own shapes (spheres, capsules, boxes, hulls... four places a texel) and drag it down as they
+   plunge; it is carried by the simulated current, slower over a shallow bed, faded within 2 m of the edge. **It is only seen**: the bodies
+   float on the physics' water, whose bits do not change.
+5. **What is seen**: refraction by the waves' slopes, of the solids already drawn (the scene's pass is cut in two: `SceneView::draw_over`), taken
+   back where it would show what stands in front; absorption by the way through the water; the light the waves gather on the bed (a grid of
+   the window's surface refracted onto it and added up); solids mirrored along the reflected ray on the screen, else a procedural sky with
+   clouds; the wind's waves on a repeating tile, whose steepness too small to see widens the sun's glitter instead of flickering; foam where the water falls,
+   runs up a shore or is stirred, in bubbles' threads that the current carries; drops thrown up by what falls in, flying by their age alone.
+6. **The simulation's cells grow with the distance to the player** (asked by the user, who saw the whole pond at 25 cm in the pictures of the mesh:
+   "very dense near the player and lower resolution distan[t] from it ... Do all simulations work like that? It should"). W3's tree asked *what
+   happens* — shorelines and bodies had the finest cells however far —, so a scene full of shores and floating things was fine everywhere (the
+   playground: 81 tiles, all of level 0). `Water::set_viewers()` adds *from where it is seen*: a `WaterViewer` {position, radius, level} gives the
+   water within its radius cells of its level, and a level more each time the distance doubles; the nearest of several counts. What W3
+   refined still asks, but no more than the distance allows: far shorelines, weirs and obstacles up to `far_shoreline_level` (1: a river needs a few
+   cells across), what surrounds far bodies up to `far_body_level` (2); a region's own level stays. A tile's level comes from its nearest
+   point, so four tiles are joined exactly when the one they become may stay. Without viewers nothing changed, to the bit.
+   All waters here name one now: the playground and its stress test the character, the valley where the camera looks (a radius that grows as it
+   backs away). The playground went from 81 tiles to 39. **Approach B** is the same call: a viewer of finer cells
+   (`--refined`), beside the 25 cm ones. Finer cells take more than their number: every update is as short as the finest cell asks.
+   A shore whose tiles are joined moves its water by centimeters (its ground is averaged over larger cells); the water is kept to rounding.
+   **What falls in far away is still felt here** (asked by the user). The large cells are the same simulation: the wave runs through them at
+   `sqrt(g h)` whatever their size, and what leaves one level enters the next. But a cell holds no wave shorter than about four of it, so a
+   far splash arrives when it should, smoother and lower. Measured 60 m away in 2 m of water, a block of 2 m falling 1.5 m: a crest of 23.5 mm through 25 cm
+   cells everywhere; 10.8 mm through cells that grow with the distance; 13.2 mm once the block lands in the finest cells, 0.2 s from the moment of
+   the first. Hence one more rule: **a body that plunges** (`WATER_PLUNGE_SPEED`, 1.5 m/s up or down) has the finest cells around it however far, for as long as it
+   falls and `coarsen_delay` after; what floats or drifts there does not. What is still lost is lost on the way, in cells of 50 cm: a larger
+   `WaterViewer::radius` keeps more of it. The window's
+   own ripples (approach A) start only from what moves inside the window.
+7. **The mesh can be seen** (asked by the user: `NearWaterSettings::mesh`, key M, `--mesh`): the same patches, cut by the same shaders, once more as lines
+   (`near_mesh_window.frag`), patches' borders white; the simulation's triangles beside them
+   (`near_mesh_far.frag`), or everywhere; both on one scale of colors by their size (`near_mesh_color.glsl`: gray 2 m, violet, blue, cyan 25 cm, green,
+   yellow, red 3 cm). `--shot overview` shows the whole tree from high up. `hold_cutting` (key T) keeps the view the patches are cut and dropped for while the camera
+   goes elsewhere: what is missing behind the held camera is what the GPU never draws. The debug launch configuration starts with it.
+8. **One step a frame is compared**, water and drawing together: approach B moves the cost from the drawing to the physics.
+
+The figures, the pictures' verdict and what remains to be measured on the RTX 5060 are in [PERFORMANCE.md §13.2](PERFORMANCE.md).
