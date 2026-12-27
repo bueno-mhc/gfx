@@ -1,0 +1,91 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Transparency's compositing (render-design.md R12a), front to back over the layers the peeling found (layer 0 the nearest):
+//   mode 0, a layer: the accumulation (rgb: the light the layers so far let through to the camera, a: the share of what lies behind
+//           them still seen, T) takes the layer's surface — rgb += T × coverage × color, T ×= 1 − coverage —; the first layer starts it
+//           from (0, 0, 0, 1). Where the layer covers nothing (coverage 0) its color is not read (the shading wrote none there).
+//   mode 1, the composite: color = rgb + T × the opaque color; the motion vectors and the depth: the first layer's where its coverage
+//           is at least RENDERER_TRANSPARENCY_MOTION_COVERAGE, else the opaque surface's (the temporal pass takes each pixel's motion from
+//           its nearest neighbor by that depth); the reactive mask = 1 − T less the first layer's coverage
+//           when its motion is used (the share of the pixel the motion vectors do not describe: the temporal anti-aliasing trusts last
+//           frame less there); the TRANSPARENCY_LAYERS debug view colors each pixel by the layers covering it over the opaque color's
+//           gray.
+// Back to front "over" and front to back "under" give the same picture: rgb_n = Σ_k (Π_{j<k} (1 − α_j)) α_k c_k, T_n = Π (1 − α_k).
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+layout(set = 0, binding = 1, rgba32f) uniform image2D gfx_storage_images_rgba32f[];
+layout(set = 0, binding = 1, r32f) uniform image2D gfx_storage_images_r32f[];
+layout(set = 0, binding = 1, r32ui) uniform uimage2D gfx_storage_images_r32ui[];
+
+layout(push_constant) uniform Push
+{
+    uint color;         // sampled: the layer's shaded color (mode 0), the opaque color (mode 1)
+    uint coverage;      // sampled r32f: the layer's coverage (mode 0), the first layer's (mode 1)
+    uint accumulation;  // storage rgba32f: the accumulation (read and written in mode 0, read in mode 1; single precision: one rounding to
+                        // half floats, the output's)
+    uint layers;        // storage r32ui: the layers covering each pixel (counted in mode 0, read in mode 1)
+    uint output_image;  // storage rgba16f: the composited color (mode 1)
+    uint reactive;      // storage r32f: the reactive mask (mode 1)
+    uint width;
+    uint height;
+    uint mode;
+    uint first;         // mode 0: the first layer (the accumulation starts here)
+    uint debug_layers;  // mode 1: 1 for the TRANSPARENCY_LAYERS debug view
+    uint opaque_motion; // mode 1, sampled rgba16f: the opaque surfaces' motion vectors
+    uint layer_motion;  // mode 1, sampled rgba16f: the first layer's
+    uint motion;        // mode 1, storage rgba16f: the motion vectors the temporal anti-aliasing and motion blur read
+    uint opaque_depth;  // mode 1, sampled: the opaque surfaces' depth
+    uint layer_depth;   // mode 1, sampled: the first layer's
+    uint depth;         // mode 1, storage r32f: the depth the temporal anti-aliasing and motion blur read
+} push;
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(push.width) || pixel.y >= int(push.height))
+    {
+        return;
+    }
+    if (push.mode == 0u)
+    {
+        const float coverage = clamp(texelFetch(gfx_sampled_images[nonuniformEXT(push.coverage)], pixel, 0).r, 0.0, 1.0);
+        if (push.first == 0u && coverage == 0.0)
+        {
+            return; // a later layer covering nothing here leaves the accumulation as it is
+        }
+        vec4 accumulated = push.first != 0u ? vec4(0.0, 0.0, 0.0, 1.0) : imageLoad(gfx_storage_images_rgba32f[nonuniformEXT(push.accumulation)], pixel);
+        uint count = push.first != 0u ? 0u : imageLoad(gfx_storage_images_r32ui[nonuniformEXT(push.layers)], pixel).r;
+        if (coverage > 0.0)
+        {
+            const vec3 color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], pixel, 0).rgb;
+            accumulated.rgb += accumulated.a * coverage * color;
+            accumulated.a *= 1.0 - coverage;
+            ++count;
+        }
+        imageStore(gfx_storage_images_rgba32f[nonuniformEXT(push.accumulation)], pixel, accumulated);
+        imageStore(gfx_storage_images_r32ui[nonuniformEXT(push.layers)], pixel, uvec4(count));
+        return;
+    }
+    const vec4 accumulated = imageLoad(gfx_storage_images_rgba32f[nonuniformEXT(push.accumulation)], pixel);
+    const vec3 opaque = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], pixel, 0).rgb;
+    vec3 result = accumulated.rgb + accumulated.a * opaque;
+    if (push.debug_layers != 0u)
+    {
+        // Gray: no layer; blue, green, yellow, orange, red: one to five layers and more.
+        const uint count = imageLoad(gfx_storage_images_r32ui[nonuniformEXT(push.layers)], pixel).r;
+        const vec3 colors[6] = vec3[6](vec3(0.0), vec3(0.15, 0.35, 1.0), vec3(0.2, 0.85, 0.25), vec3(1.0, 0.9, 0.15), vec3(1.0, 0.5, 0.1), vec3(1.0, 0.1, 0.1));
+        const float gray = dot(opaque, vec3(0.2126, 0.7152, 0.0722));
+        result = count == 0u ? vec3(gray * 0.3) : colors[min(count, 5u)] * (0.35 + 0.65 * clamp(gray, 0.0, 1.0));
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], pixel, vec4(result, 1.0));
+    const float first_coverage = clamp(texelFetch(gfx_sampled_images[nonuniformEXT(push.coverage)], pixel, 0).r, 0.0, 1.0);
+    const bool follows_layer = first_coverage >= RENDERER_TRANSPARENCY_MOTION_COVERAGE;
+    const vec4 motion = texelFetch(gfx_sampled_images[nonuniformEXT(follows_layer ? push.layer_motion : push.opaque_motion)], pixel, 0);
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.motion)], pixel, motion);
+    const float depth = texelFetch(gfx_sampled_images[nonuniformEXT(follows_layer ? push.layer_depth : push.opaque_depth)], pixel, 0).r;
+    imageStore(gfx_storage_images_r32f[nonuniformEXT(push.depth)], pixel, vec4(depth));
+    imageStore(gfx_storage_images_r32f[nonuniformEXT(push.reactive)], pixel, vec4(max(1.0 - accumulated.a - (follows_layer ? first_coverage : 0.0), 0.0)));
+}

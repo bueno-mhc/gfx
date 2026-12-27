@@ -15,6 +15,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D gfx_storage_images_rgba8[];
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D gfx_storage_images_r32f[];
 
 layout(push_constant) uniform Push
 {
@@ -41,6 +42,7 @@ layout(push_constant) uniform Push
     uint feedback;       // the frame's streaming feedback buffer (virtual textures' tiles; NO_TEXTURE: none)
     uint runtime_feedback; // the runtime virtual textures' feedback buffer (NO_TEXTURE: none)
     uint motion;         // storage rgba16f: motion vectors (render pixels)
+    uint coverage;       // storage r32f: each pixel's opacity (a transparency layer's: render-design.md R12a; NO_TEXTURE: none)
 } push;
 
 shared uint g_models;
@@ -144,6 +146,13 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
                               debug_view != DEBUG_VIEW_AMBIENT_OCCLUSION && debug_view != DEBUG_VIEW_SCREEN_SPACE_REFLECTIONS &&
                               debug_view != DEBUG_VIEW_PROBE_VOLUMES;
     const uvec2 visibility = texelFetch(gfx_sampled_uimages[nonuniformEXT(push.visibility)], ivec2(pixel), 0).xy;
+    if (visibility.x == 0u && push.coverage != NO_TEXTURE)
+    {
+        // A transparency layer's empty pixel: only its coverage (0) is read — the layer's shading skips background pixels, its
+        // accumulation and the composite read nothing else there.
+        imageStore(gfx_storage_images_r32f[nonuniformEXT(push.coverage)], ivec2(pixel), vec4(0.0));
+        return SHADING_MODEL_BACKGROUND;
+    }
     if (visibility.x == 0u)
     {
         imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.normal)], ivec2(pixel), vec4(0.0));
@@ -314,6 +323,10 @@ uint resolve_pixel(uvec2 pixel, uint width, uint height)
     imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.base_color)], ivec2(pixel), vec4(clamp(base_color.rgb, 0.0, 1.0), metallic));
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.emissive)], ivec2(pixel), vec4(emissive, occlusion));
     imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.specular)], ivec2(pixel), vec4(material.dielectric_f0, material.dielectric_f90));
+    if (push.coverage != NO_TEXTURE)
+    {
+        imageStore(gfx_storage_images_r32f[nonuniformEXT(push.coverage)], ivec2(pixel), vec4(clamp(base_color.a, 0.0, 1.0)));
+    }
 
     if (gbuffer_view)
     {

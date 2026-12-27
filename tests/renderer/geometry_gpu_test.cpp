@@ -497,6 +497,34 @@ TEST_P(GeometryRendererTest, VirtualizedCastersShadowAsTheirMeshesDo)
     EXPECT_GT(clusters.statistics().virtual_shadow_levels, 0U);
 }
 
+TEST_P(GeometryRendererTest, TransparentMaterialsAreRefusedOnVirtualizedGeometry)
+{
+    // Transparency draws ordinary meshes only (render-design.md R12a): a BLEND material is refused for an instance of virtualized
+    // geometry by add_instance, set_material and update_material alike, and the scene keeps what it had.
+    std::unique_ptr<Cooked> cooked = cook(1, torus(64, 24, 1.0F, 0.35F));
+    const std::array<Cooked*, 1> geometries{cooked.get()};
+    stream(geometries, cooked->view.page_count());
+    m_first = cooked->handle;
+
+    Renderer renderer{*m_device, description()};
+    renderer.set_virtual_geometry_source(m_source.get());
+    const MaterialHandle solid = renderer.scene().add_material({.base_color = {.x = 0.6F, .y = 0.6F, .z = 0.65F, .w = 1.0F}});
+    const MaterialHandle glass =
+        renderer.scene().add_material({.base_color = {.x = 0.6F, .y = 0.7F, .z = 0.9F, .w = 0.4F}, .alpha_mode = AlphaMode::BLEND});
+    const MeshHandle mesh = renderer.scene().add_virtualized_mesh(m_source->mesh_description(cooked->handle, 0));
+    EXPECT_THROW((void)renderer.scene().add_instance({.mesh = mesh, .material = glass}), InvalidUsageError);
+    EXPECT_EQ(renderer.scene().statistics().instances, 0U);
+    const InstanceHandle instance = renderer.scene().add_instance({.mesh = mesh, .material = solid});
+    EXPECT_THROW(renderer.scene().set_material(instance, glass), InvalidUsageError);
+    EXPECT_THROW(renderer.scene().update_material(solid, {.base_color = {.x = 0.6F, .y = 0.6F, .z = 0.65F, .w = 0.5F}, .alpha_mode = AlphaMode::BLEND}),
+                 InvalidUsageError);
+    // The material is still SOLID and still the instance's: it can be removed only with the instance gone, glass at once.
+    EXPECT_THROW(renderer.scene().remove_material(solid), InvalidUsageError);
+    renderer.scene().remove_material(glass);
+    EXPECT_EQ(renderer.scene().statistics().instances, 1U);
+    EXPECT_TRUE(take_validation_messages().empty());
+}
+
 TEST_P(GeometryRendererTest, ProxiesAreClosedMeshesNearTheSurfaceWithinTheirBudgets)
 {
     // A torus's ray-tracing proxies: within budgets with its pages read from the pack (and the same from memory), and of the root

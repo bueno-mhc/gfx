@@ -1,6 +1,6 @@
 # Render graph and PBR renderer — design and log
 
-Status: **R0–R10d, R11a (temporal anti-aliasing, upscaling, dynamic resolution), R11b (automatic exposure, bloom, grading, tonemappers, lens effects, HDR outputs) and R11c (depth of field, motion blur) built** (2026-12-23 to 2026-12-26); R12–R14 follow (R13, and R14 after it, wait for the water library's separation from the GPU physics backend, which another session does: its request of 2026-12-26),
+Status: **R0–R10d, R11a (temporal anti-aliasing, upscaling, dynamic resolution), R11b (automatic exposure, bloom, grading, tonemappers, lens effects, HDR outputs), R11c (depth of field, motion blur) and R12a (transparency by depth peeling) built** (2026-12-23 to 2026-12-27); R12b–R12d, R13 and R14 follow (R13, and R14 after it, wait for the water library's separation from the GPU physics backend, which another session does: its request of 2026-12-26),
 each committed on branch `claude/render` and fast-forwarded into `main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
 log: one "as built" section per phase.
 
@@ -2330,3 +2330,126 @@ focused at 7.2 m on a 0.35 m sensor with a 32-pixel maximum radius, a half-open 
 | **depth of field + motion blur** | **19.77 ms** | **1.27 ms** |
 
 **Test counts.** 2737 (+ 23: the CPU thin-lens test, 11 GPU tests × 2 GPUs); Debug 2737/2737 (24 min), Release 2626 passed and 111 skipped (Debug-only and opt-in tests), none failed (19 min).
+
+### R12 — transparency, extended materials, particles, decals, volumetrics (started 2026-12-27)
+
+#### R12a as built (2026-12-27)
+
+R12 is split in four committed steps: **R12a** transparency (this one), **R12b** transmission/refraction and the extended material
+models (clearcoat, sheen, anisotropy, iridescence, transmission, volume, dispersion), **R12c** particles and decals, **R12d** volumetrics
+(froxel fog, volumetric clouds).
+
+**Decision (options and recommendation taken).** How transparent (BLEND) surfaces are drawn:
+1. *Forward pass sorted per object* (the classic): wrong wherever objects overlap or intersect; a second shading path to keep equal to
+   the deferred one.
+2. *Weighted blended order-independent transparency* (McGuire–Bavoil 2013): one pass, but an approximation whose colors depend on
+   depth-weight tuning; never exact.
+3. *Per-pixel lists / k-buffers*: exact up to k, atomics and memory proportional to the depth complexity, forward shading again.
+4. **Depth peeling into visibility layers, each resolved and shaded by the opaque passes' pipelines (recommended, taken)**: exact per
+   pixel for the nearest K transparent surfaces (K = `TransparencyDescription::layers`, default 4, at most 8), intersecting surfaces
+   sorted per pixel, and a layer's surface shaded to the bit as the same surface opaque (same resolve, same classification, same shade
+   pipelines, same clusters, shadows, sky and probes); the cost is K raster + resolve + shade passes on the view's transparent draws.
+
+**As built.**
+- *Culling.* `renderer_cull.comp`: an instance whose material is BLEND goes to the transparent lists (`RENDERER_TRANSPARENT_LISTS` 2:
+  single-sided, double-sided) after the `RENDERER_DRAW_LISTS` of the pass that tests every instance (mode 0 single pass, mode 2 second
+  phase), counts at `RENDERER_TRANSPARENT_LIST_COUNTERS` 20/21 and `RendererCounter::TRANSPARENT_DRAWS` 19
+  (`ViewCounters::transparent_draws`). Transparent instances are frustum and occlusion tested like the others, but never drawn by the
+  first phase, never counted VISIBLE and set no visibility bit: they hide nothing. Shadow views (cascades, `renderer_virtual_cull.comp`)
+  skip them: they cast no shadow. `Scene::traced_instances` leaves them out (rays meet no transparent surface); a material changing
+  to or from BLEND counts as a change of what is traced.
+- *Peel* (`renderer_transparency_peel.frag` on the visibility vertex shader, pipelines per transparent list, depth GREATER written):
+  layer k keeps at each pixel the nearest transparent fragment nearer than the opaque depth and farther than layer k − 1's depth
+  (strict comparisons), into its own visibility buffer + depth.
+- *Resolve and shade.* The opaque resolve (with a new `coverage` output: the material's opacity; where the layer has no surface it writes
+  only the coverage 0 — the shading skips background pixels, nothing else reads them) and
+  the shade pipelines (UNLIT and STANDARD tiles; no background) on each layer, its own counters and tiles cleared by a prepare pass.
+  Layers get no screen-space or traced ambient occlusion, reflections or traced shadows (the opaque surfaces' passes); contact shadows
+  march the layer's own depth; no virtual-texture feedback from layers.
+- *Composite* (`renderer_transparency.comp`): mode 0 accumulates each layer front to back (single-precision accumulation:
+  rgb += T α c, T ×= 1 − α; the first layer initializes every pixel, later layers touch only the pixels they cover), mode 1 writes
+  color = rgb + T × opaque; the TRANSPARENCY_LAYERS debug view colors pixels by their layer count over the opaque gray (the shaders
+  see it as SHADED until the composite).
+- *Motion and depth for what follows* (found by the moving-bars test, see Tests). Where the first layer's coverage reaches
+  `RENDERER_TRANSPARENCY_MOTION_COVERAGE` 0.5, the composite writes its motion vectors and depth in place of the opaque surface's
+  (`ViewOutputs::motion` is that "scene motion"): temporal anti-aliasing reprojects the transparent surface (and takes each pixel's
+  motion from its nearest neighbor by that depth) and motion blur streaks it. With the opaque surface's motion the moving bars' temporal
+  output was 2.45 times one sample a pixel's error (2.0 with the reactive mask alone); with the layer's motion but the opaque depth, the
+  neighbor chosen by depth missed the bars' edges.
+- *Reactive mask* = 1 − T less the first layer's coverage where its motion is followed (the part of the pixel the motion vectors do not
+  describe). The temporal pass makes the current share at least mask × `RENDERER_TEMPORAL_REACTIVE_SHARE`, **1.0** as FSR 2's mask
+  (a mask of 1 discards last frame's picture); measured on faint bars (opacity 0.3, the wall's motion): near trail 0.0484 without the
+  mask, 0.0426 with a factor 0.6, 0.0363 with 1.0 (error 3.76, 3.31 and 2.85 times one sample a pixel's).
+- *Outputs.* `ViewOutputs::opaque_color`, `reactive`, `transparency_layers`, `layer_visibility/depth/color/coverage[8]`; `motion` is
+  the scene motion above (the opaque surfaces' where no layer is followed).
+- *Refusals.* More than 8 layers; BLEND on virtualized geometry (add_instance, set_material, update_material: transparency draws ordinary
+  meshes only).
+
+**Deviations.** Coplanar transparent surfaces at the same depth keep one; surfaces beyond the K-th layer at a pixel are not seen; no
+transparency in reflection-probe captures or path-traced views; depth of field and motion blur see transparent surfaces at the opaque
+depth behind them (motion blur follows the first layer where it is mostly opaque); no virtual-texture feedback from layers (their tiles are requested by opaque surfaces only); transparent virtualized
+geometry refused.
+
+**Tests.** `tests/renderer/transparency_gpu_test.cpp` (13 × 2 GPUs, synchronization validation on):
+- *peeling*: stacked rectangles (some behind the wall or behind an opaque square) — every pixel's layers (4 and 2) are its k-th nearest
+  transparent surfaces in front of the opaque one, coverages the materials' opacities, counts capped at the layers: 0 wrong;
+  *intersecting surfaces* (a rectangle facing the camera, one turned 35° through it) — the first layer the nearer by ray casts at
+  every pixel, 3064 pixels, 0 wrong;
+- *composite*: the output against the layers composited on the CPU from their read-back colors and coverages (largest difference
+  6.76e-4) and the reactive mask against its formula;
+- *shading*: a transparent sphere's first layer against the same sphere opaque (1336 pixels, 0 channels apart), a pane likewise;
+- *hides nothing, casts no shadow*: a wide pane in front of the camera and under the sun — the opaque color (cascaded shadows) equal to
+  the bit to the scene's without it, as many instances occluded, the pane drawn by the transparency and never by the first phase;
+- *double-sided surfaces*: a double-sided box gives two layers inside its outline, a single-sided one one;
+- *debug view*: TRANSPARENCY_LAYERS colors by layer count, the shaded picture elsewhere;
+- *not traced*: the traced instances leave transparent ones out; a material turned from BLEND to SOLID is a trace change and its
+  instance is traced from then on;
+- *refusals*: more than 8 layers; BLEND on virtualized geometry (`GeometryRendererTest`, add/set/update);
+- *no layers*: `layers = 0` draws no transparent surface;
+- *moving bars under temporal anti-aliasing*: bars of opacity 0.9 moving 1.3 pixels a frame — temporal output 0.97 × one sample a
+  pixel's error against 4 × 4 supersampling, nothing far from them lit; bars of opacity 0.3 (the wall's motion, reactive 0.3) — the
+  trail just behind them below 0.042 through T and the error below 3.3 × one sample's (0.0363 and 2.85 with the mask, 0.0484 and 3.76
+  without: the bounds sit between);
+- *picture* `references/transparency.png` (RTX 5060; Intel UHD within ΔE p99 0.35, SSIM 0.9998) and the debug view's
+  `references/transparency_layers.png`; the measurement below.
+The renderer's allocation test draws two transparent instances (0 allocations a frame); the include test compares the new
+constants.
+
+**Mutations** (scratchpad r12a_mutate.py: each test listed must fail): 22, 21 caught, 1 equivalent. Caught: transparent instances
+drawn as opaque, counted visible; the peel ignoring the opaque depth, ignoring the previous layer, keeping the previous layer's
+depth (≤); coverage not the opacity; accumulation over instead of under, transmittance kept, the opaque color not seen through, the
+first layer skipping its empty pixels; the layer count not capped; the reactive mask ignored; the motion never following the first
+layer; the scene depth always the opaque surfaces'; the layers' metallic-roughness tiles not shaded; double-sided transparent
+surfaces culled; too many layers accepted; transparent instances traced; a material turned transparent not a trace change;
+transparency accepted on virtualized geometry; the layers' debug view seen by every shader — not caught at first (the test
+compared the composite with the same frame's opaque color), caught once the test also compares the debug view's opaque color and
+counts with the shaded view's to the bit. **Equivalent**: cascades not skipping transparent instances — every view's draw buffer
+has room for the transparent lists and cascades draw only the opaque ones, so the skip only saves draws nobody makes.
+
+**Measurements.** Release, no validation, the test scene at 1920 × 1080 with four layers (a sphere, a pane, a box, a ring of
+glass among the opaque objects), temporal anti-aliasing on, 24 frames timed after 8, every layer's passes summed:
+
+| Pass | Intel UHD | RTX 5060 |
+|---|---|---|
+| prepare (4) | 0.01 ms | 0.01 ms |
+| peel (4) | 1.41 ms | 0.06 ms |
+| resolve (4) | 9.38 ms | 0.62 ms |
+| shade (4) | 0.71 ms | 0.08 ms |
+| accumulate (4) | 1.48 ms | 0.15 ms |
+| composite | 2.46 ms | 0.11 ms |
+| **transparency** | **15.45 ms** | **1.03 ms** |
+
+Before measuring, a layer's resolve wrote the whole thin G-buffer of its empty pixels and later layers' accumulation passes rewrote
+every pixel (23.07 / 1.46 ms): empty pixels now write only their coverage, and a later layer leaves the pixels it does not cover
+alone. The resolve of a layer still walks every pixel of the view (the opaque resolve's tile classification); resolving only the
+peeled pixels' tiles is left to R14.
+
+**Test counts.** 2765 (+ 28: 13 transparency tests × 2 GPUs, the refusal on virtualized geometry × 2; the debug-view, allocation
+and include tests extended). Both runs overlapped another session's full suites on the same GPUs: Debug 2754 passed or skipped, 11
+failed (10 water simulation tests timed out on both GPUs, the compile launcher's held-file test); Release 2649 passed, 111 skipped, 5
+failed (a water test's timeout, two segmentation faults at the start of a GPU test — GpuXpbdTest and this phase's
+ALayerIsShadedAsTheSameSurfaceOpaque on the Intel GPU —, the shared-mutex timing, a TetGen cook). Run again alone, every one passes
+(the transparency test 5 times out of 5) except the water fence test pair, which timed out again while the other session's GPU tests
+ran; this phase changes no physics or water code, and the suites ran again on the tree merged with main.
+
+**On the tree merged with main** (8a3a44f and 255832d: the water's simulation `gfx::water` and its drawing `gfx::water_renderer`, 2809 tests), alone on the GPUs: Release 2698 passed and 111 skipped, none failed (14 min); Debug 2807 of 2809 (25 min) — the two were GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth's timeouts beside the whole suite, as in every full run since R3; alone they pass (51 and 60 s).

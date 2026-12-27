@@ -98,7 +98,7 @@ struct MaterialDescription
     float roughness = 0.5F;                                          ///< Perceptual roughness in [0, 1].
     float normal_scale = 1.0F;                                       ///< Scales the normal map's X and Y.
     float occlusion_strength = 1.0F;                                 ///< Blends the occlusion map in, in [0, 1].
-    AlphaMode alpha_mode = AlphaMode::SOLID;                         ///< SOLID or MASK (BLEND: R12).
+    AlphaMode alpha_mode = AlphaMode::SOLID;                         ///< SOLID, MASK or BLEND (transparent: ordinary meshes only).
     float alpha_cutoff = 0.5F;                                       ///< MASK's threshold.
     bool double_sided = false;                                       ///< Drawn from both sides (back faces lit with the normal flipped).
     float ior = 1.5F;                                                ///< Index of refraction, at least 1 (KHR_materials_ior).

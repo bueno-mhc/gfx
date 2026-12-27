@@ -93,6 +93,15 @@ struct MotionBlurDescription
                                                         ///< RENDERER_MAXIMUM_MOTION_BLUR_RADIUS).
 };
 
+/// @brief Transparency (render-design.md R12a): the transparent (BLEND) surfaces in front of the opaque ones, peeled into layers (the
+///        nearest at each pixel first), each resolved and shaded as the opaque surfaces are, and composited front to back.
+struct TransparencyDescription
+{
+    std::uint32_t layers = DEFAULT_TRANSPARENCY_LAYERS; ///< Layers peeled (0 to RENDERER_MAXIMUM_TRANSPARENCY_LAYERS; 0: transparent
+                                                        ///< surfaces not drawn): at each pixel the nearest so many transparent
+                                                        ///< surfaces are seen, those behind them not.
+};
+
 /// @brief What the view's output encodes for (render-design.md R11b).
 struct DisplayDescription
 {
@@ -140,6 +149,7 @@ struct ViewDescription
     DisplayDescription display{};                                            ///< What the output encodes for.
     DepthOfFieldDescription depth_of_field{};                                ///< Depth of field (SHADED views with a perspective camera).
     MotionBlurDescription motion_blur{};                                     ///< Motion blur (SHADED views).
+    TransparencyDescription transparency{};                                  ///< Transparent surfaces (SHADED and TRANSPARENCY_LAYERS views).
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -261,7 +271,9 @@ struct ViewOutputs
     render_graph::GraphTexture path_accumulation{};  ///< The path tracer's sums (radiance, samples), R32G32B32A32_SFLOAT (invalid: no path tracing).
     std::uint32_t path_samples = 0;                  ///< Paths a pixel the color averages (0: no path tracing).
     render_graph::GraphTexture motion{};             ///< Motion vectors (render pixels: this frame's unjittered place minus last frame's),
-                                                     ///< RENDERER_MOTION_FORMAT, the render extent.
+                                                     ///< RENDERER_MOTION_FORMAT, the render extent: the opaque surfaces', or the first
+                                                     ///< transparency layer's where its coverage reaches RENDERER_TRANSPARENCY_MOTION_COVERAGE
+                                                     ///< (what temporal anti-aliasing and motion blur read).
     render_graph::GraphTexture temporal{};           ///< Temporal anti-aliasing's output (the view's extent), RENDERER_TEMPORAL_FORMAT
                                                      ///< (invalid without it).
     Extent render_extent{};                          ///< The extent the view rendered at (the G-buffer's, the color's).
@@ -270,6 +282,18 @@ struct ViewOutputs
                                                      ///< valid in the shown corner (invalid without depth of field).
     render_graph::GraphTexture depth_of_field{};     ///< Depth of field's color, RENDERER_TEMPORAL_FORMAT, the shown corner (invalid: none).
     render_graph::GraphTexture motion_blur{};        ///< Motion blur's color, RENDERER_TEMPORAL_FORMAT, the shown corner (invalid: none).
+    render_graph::GraphTexture opaque_color{};       ///< The opaque surfaces' shaded color before transparency (invalid: no layer drawn;
+                                                     ///< color is then the same).
+    render_graph::GraphTexture reactive{};           ///< The transparent surfaces' total opacity per pixel (1 − Π (1 − coverage)),
+                                                     ///< RENDERER_COVERAGE_FORMAT (invalid: no layer).
+    render_graph::GraphTexture transparency_layers{}; ///< The layers covering each pixel, RENDERER_LAYER_COUNT_FORMAT (invalid: no layer).
+    std::array<render_graph::GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_visibility{}; ///< Each layer's visibility buffer
+                                                     ///< (as `visibility`; invalid past the view's layers).
+    std::array<render_graph::GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_depth{};     ///< Each layer's depth.
+    std::array<render_graph::GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_color{};     ///< Each layer's shaded color (as
+                                                     ///< `color`; where its coverage is 0, undefined).
+    std::array<render_graph::GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_coverage{};  ///< Each layer's coverage (the
+                                                     ///< material's opacity; 0 where the layer has no surface), RENDERER_COVERAGE_FORMAT.
 };
 
 /// @brief A view's counters of one frame (RendererCounter).
@@ -294,6 +318,7 @@ struct ViewCounters
     std::uint32_t geometry_second_phase = 0;     ///< Clusters the second phase drew.
     std::uint32_t geometry_triangles = 0;        ///< Triangles of the clusters drawn.
     std::uint32_t geometry_software = 0;         ///< Of the clusters drawn, those the software rasterizer drew.
+    std::uint32_t transparent_draws = 0;         ///< Transparent instances the transparency's layers drew (render-design.md R12a).
 };
 
 /// @brief The radical inverse of @p index in base @p base (the Halton sequence's @p index-th element, in [0, 1)).

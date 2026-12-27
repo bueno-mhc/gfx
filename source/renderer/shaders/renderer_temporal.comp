@@ -11,7 +11,9 @@
 // is RENDERER_TEMPORAL_BLEND (up to RENDERER_TEMPORAL_RESAMPLED_BLEND where the history is read between its texels) times the weight
 // of its nearest sample (an
 // output pixel far from every sample takes more history when upscaling); everything is current where the history is not valid or
-// reprojects outside the view.
+// reprojects outside the view. Where transparent surfaces make part of the pixel that the motion vectors do not describe (the reactive
+// mask, the largest of the 3 × 3 render pixels': render-design.md R12a) the current share is at least the mask ×
+// RENDERER_TEMPORAL_REACTIVE_SHARE: they do not move as the motion vectors say, so last frame's picture is trusted less there.
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -33,6 +35,7 @@ layout(push_constant) uniform Push
     float jitter_x;      // this frame's jitter in render pixels
     float jitter_y;
     uint history_valid;  // 0: the history holds nothing usable
+    uint reactive;       // sampled r32f: the reactive mask (render extent; NO_TEXTURE: none)
 } push;
 
 float luma(vec3 color)
@@ -122,6 +125,7 @@ void main()
     vec3 second_moment = vec3(0.0);
     float nearest_depth = -1.0;
     ivec2 nearest_pixel = center;
+    float reactive = 0.0;
     for (int y = -1; y <= 1; ++y)
     {
         for (int x = -1; x <= 1; ++x)
@@ -145,6 +149,10 @@ void main()
                 nearest_depth = depth;
                 nearest_pixel = clamped;
             }
+            if (push.reactive != NO_TEXTURE)
+            {
+                reactive = max(reactive, texelFetch(gfx_sampled_images[nonuniformEXT(push.reactive)], clamped, 0).r);
+            }
         }
     }
     const vec3 current = reconstructed / max(total, 1.0e-6);
@@ -164,7 +172,8 @@ void main()
         // farther from a texel's center the history was read (each read between texels blurs it).
         const vec2 between = fract(previous_uv * vec2(push.output_width, push.output_height) - 0.5);
         const float resampled = 2.0 * max(min(between.x, 1.0 - between.x), min(between.y, 1.0 - between.y));
-        const float share = mix(RENDERER_TEMPORAL_BLEND, RENDERER_TEMPORAL_RESAMPLED_BLEND, resampled) * nearest_weight;
+        const float share = max(mix(RENDERER_TEMPORAL_BLEND, RENDERER_TEMPORAL_RESAMPLED_BLEND, resampled) * nearest_weight,
+                                clamp(reactive, 0.0, 1.0) * RENDERER_TEMPORAL_REACTIVE_SHARE);
         const float current_weight = share / (1.0 + luma(current));
         const float history_weight = (1.0 - share) / (1.0 + luma(history));
         result = (current * current_weight + history * history_weight) / (current_weight + history_weight);

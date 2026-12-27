@@ -228,6 +228,7 @@ struct Scene::State
         bool live{false};
         bool dirty{false};
         bool changed{false}; // its content changed (not only the origin its world-mapped slots are relative to)
+        bool blend{false};   // alpha mode BLEND: transparent (render-design.md R12a)
         GpuMaterial record{};
         std::uint32_t references{0};
         std::uint32_t world_mapped{0};
@@ -521,6 +522,21 @@ struct Scene::State
         {
             instances[slot].dirty = true;
             dirty_instances.push_back(slot);
+        }
+    }
+
+    // Refuses a transparent material on virtualized geometry (the transparency's layers draw traditional meshes only).
+    void check_transparency(std::uint32_t mesh,
+                            std::uint32_t material,
+                            std::string_view operation) const
+    {
+        if (materials[material].blend && (meshes[mesh].record.flags & GPU_MESH_VIRTUALIZED) != 0)
+        {
+            throw_invalid_usage(RendererSubsystem::SCENE, operation,
+                                std::format("mesh '{}' is virtualized geometry and the material's alpha mode is BLEND (transparency draws "
+                                            "traditional meshes only: render-design.md R12a)",
+                                            meshes[mesh].name),
+                                "use a SOLID or MASK material on virtualized geometry, or an ordinary mesh for the transparent surface");
         }
     }
 
@@ -1035,10 +1051,6 @@ make_material_record(const MaterialDescription& description,
     {
         problems.emplace_back("BACKGROUND is no material's shading model");
     }
-    if (description.alpha_mode == AlphaMode::BLEND)
-    {
-        problems.emplace_back("alpha mode BLEND (transparency) arrives with R12");
-    }
     for (std::size_t slot = 0; slot < description.textures.size(); ++slot)
     {
         const MaterialTexture& texture = description.textures[slot];
@@ -1146,6 +1158,7 @@ Scene::add_material(const MaterialDescription& description) -> MaterialHandle
     material.record = record;
     material.references = 0;
     material.changed = true;
+    material.blend = description.alpha_mode == AlphaMode::BLEND;
     state.set_world_mappings(material, description);
     state.mark_material(*slot);
     ++state.live_materials;
@@ -1158,7 +1171,29 @@ Scene::update_material(MaterialHandle material,
 {
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.materials, material, "Scene::update_material");
-    state.materials[slot].record = make_material_record(description, "Scene::update_material");
+    const GpuMaterial record = make_material_record(description, "Scene::update_material");
+    const bool blend = description.alpha_mode == AlphaMode::BLEND;
+    if (blend != state.materials[slot].blend)
+    {
+        // Transparent surfaces are drawn by the transparency's layers, which draw no virtualized geometry; they are not traced.
+        if (blend)
+        {
+            for (std::uint32_t instance = 0; instance < state.instances.size(); ++instance)
+            {
+                if (state.instances[instance].live && state.instances[instance].material == slot &&
+                    (state.meshes[state.instances[instance].mesh].record.flags & GPU_MESH_VIRTUALIZED) != 0)
+                {
+                    throw_invalid_usage(RendererSubsystem::SCENE, "Scene::update_material",
+                                        "alpha mode BLEND for a material instances of virtualized geometry use (transparency draws traditional "
+                                        "meshes only)",
+                                        "give those instances another material first, or keep the material SOLID or MASK");
+                }
+            }
+        }
+        ++state.trace_changes;
+    }
+    state.materials[slot].record = record;
+    state.materials[slot].blend = blend;
     state.materials[slot].changed = true;
     state.set_world_mappings(state.materials[slot], description);
     state.mark_material(slot);
@@ -1189,6 +1224,7 @@ Scene::add_instance(const InstanceDescription& description) -> InstanceHandle
     State& state = *m_state;
     const std::uint32_t mesh = state.resolve(state.meshes, description.mesh, OPERATION);
     const std::uint32_t material = state.resolve(state.materials, description.material, OPERATION);
+    state.check_transparency(mesh, material, OPERATION);
     const Vector3 scale = description.transform.scale;
     if (!(scale.x > 0.0F && scale.y > 0.0F && scale.z > 0.0F) || !finite(scale))
     {
@@ -1255,6 +1291,7 @@ Scene::set_material(InstanceHandle instance,
     State& state = *m_state;
     const std::uint32_t slot = state.resolve(state.instances, instance, "Scene::set_material");
     const std::uint32_t material_slot = state.resolve(state.materials, material, "Scene::set_material");
+    state.check_transparency(state.instances[slot].mesh, material_slot, "Scene::set_material");
     --state.materials[state.instances[slot].material].references;
     ++state.materials[material_slot].references;
     state.instances[slot].material = material_slot;
@@ -2559,9 +2596,9 @@ Scene::traced_instances(const WorldPoint& origin,
     {
         // Live, shown instances of meshes uploaded whole with a hierarchy (a virtualized mesh's through its proxy).
         const State::InstanceSlot& instance = state.instances[slot];
-        if (!instance.live || has_any(instance.flags, InstanceFlag::HIDDEN))
+        if (!instance.live || has_any(instance.flags, InstanceFlag::HIDDEN) || state.materials[instance.material].blend)
         {
-            continue;
+            continue; // transparent surfaces are not traced (render-design.md R12a)
         }
         std::uint32_t mesh_slot = instance.mesh;
         if ((state.meshes[mesh_slot].record.flags & GPU_MESH_VIRTUALIZED) != 0)
