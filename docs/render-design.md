@@ -2450,4 +2450,6 @@ failed (10 water simulation tests timed out on both GPUs, the compile launcher's
 failed (a water test's timeout, two segmentation faults at the start of a GPU test — GpuXpbdTest and this phase's
 ALayerIsShadedAsTheSameSurfaceOpaque on the Intel GPU —, the shared-mutex timing, a TetGen cook). Run again alone, every one passes
 (the transparency test 5 times out of 5) except the water fence test pair, which timed out again while the other session's GPU tests
-ran; this phase changes no physics or water code, and the suites run again on the tree merged with main (below).
+ran; this phase changes no physics or water code, and the suites ran again on the tree merged with main.
+
+**On the tree merged with main** (8a3a44f and 255832d: the water's simulation `gfx::water` and its drawing `gfx::water_renderer`, 2809 tests), alone on the GPUs: Release 2698 passed and 111 skipped, none failed (14 min); Debug 2807 of 2809 (25 min) — the two were GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth's timeouts beside the whole suite, as in every full run since R3; alone they pass (51 and 60 s).
