@@ -2655,6 +2655,12 @@ Original hard requirements (from the user's initial specification):
   `WaterSurroundings`; `reach_of()` / `way_of()` shared by both steppers. Errors: `WaterError` (`[gfx::water::SIMULATION] …`); inside
   `world->step()` still PhysicsError. Proof: hashes of four scenes equal before/after on both GPUs; GpuXpbdWaterSimulationTest compares
   world and WaterSimulation bit for bit (found that moving obstacles must say where they head). New tests: gfx_water_tests (tests/water).
+  **Second step, the drawing**: target **`gfx::water_renderer`** (source/water/renderer, module `gfx.water.renderer`, namespace
+  `gfx::water`): `WaterRenderer` (surface, curtains, heatmap, lines in the application's pass) and `NearWater` (the window around the
+  player), moved out of examples/physics_sandbox with their shaders (`water.vert/.frag` → `water_surface.*`, own `water_line.frag`); no
+  `Scene`: `NearWaterView::around` = span of `NearWaterBody` {name (variant RigidBodyHandle | WaterObstacleHandle), pose, shapes},
+  `NearWaterBehind` {color, depth, extent}; the playground builds them (`MovingBodies`). Enumerations WaterHeatColors, NearWaterMesh
+  (was NearMesh), NearWaterBodyForm in gfx.water.enums. The simulation must not import it (CTest). Tests: gfx_water_renderer_tests.
 - **Render graph R1 as built (2026-12-23)** — docs/render-design.md §E "R1". Target `gfx::render_graph` (source/render_graph, option
   `GFX_BUILD_RENDER_GRAPH` ON, graphics only, decoupled): modules gfx.render_graph.enums/handles/errors + gfx.render_graph
   (:descriptions, :plan, :graph, internal :state); compiler.cpp (validate → pieces (texture mip×layer cells, buffer segments at
@@ -3397,7 +3403,8 @@ gfx/
 ├── examples/physics_sandbox/ gfx_physics_sandbox (sandbox S2: renderer.cppm/.cpp, scene.cppm/.cpp, physics_sandbox.cpp, shaders/;
 │                       S3 interaction.cppm/.cpp; S4 presets.cppm/.cpp; S5 controls.cppm/.cpp) and gfx_physics_comparison (PF6:
 │                       physics_comparison.cpp, large_scenes.cppm/.cpp); each program compiles the shared modules itself;
-│                       gfx_water_example (W7: water_example.cpp, water_scene.cppm/.cpp, water_renderer.cppm/.cpp)
+│                       gfx_water_example (W7: water_example.cpp, water_scene.cppm/.cpp), gfx_water_playground; their water drawn by
+│                       gfx::water_renderer
 ├── source/ CMakeLists.txt (add_subdirectory core, graphics)
 │   ├── core/      gfx.core: core.cppm, enums.cppm, errors.cppm/.cpp, handles.cppm, types.cppm,
 │   │              native_window.cppm, slot_table.cppm, handle_table.cppm, include/gfx/windows_headers.hpp,
@@ -3429,7 +3436,8 @@ gfx/
 │                  U5: text/boundaries.cppm, text_editor.cppm/.cpp
 │   └── water/     gfx.water (2026-12-27; gfx::water): water.cppm, enums/handles/errors, interface/water_object.cppm, solver/
 │                  (solver/shared/quadtree/views .cppm + .cpp units), simulation/ (WaterSimulation), bathymetry.cpp, shaders/,
-│                  shaders/include/gfx/water/water.glsl; tests/water
+│                  shaders/include/gfx/water/water.glsl; renderer/ (gfx::water_renderer: WaterRenderer, NearWater, their shaders);
+│                  tests/water
 │   └── physics/   gpu_common/ (gfx::physics_gpu_common, 2026-12-27: what the GPU backend and the water share);
 │                  gfx.physics (PH0): CMakeLists (gfx_physics_common, gfx_camera + gfx_require_decoupled), enums.cppm, handles.cppm,
 │                  errors.cppm/.cpp, primitives/ (gfx.physics.primitives: primitives.cppm + partitions, convex_hull.cpp,
@@ -3587,7 +3595,7 @@ they take of the cells, sleep) committed**; **W6 (what it shows: surface and cur
 query batches, the include for applications' shaders) committed**; **W7 (gfx_water_example, the request's budget met: 0.47 ms a step
 on the RTX 5060, set_coupling(), the ripples view, ripples that fade and still tiles the user asked for) committed**; **W8 (README
 section with a compiled snippet, architecture.md §8.7, PERFORMANCE.md §13) committed** — every phase of the water plan is built and
-merged into main; **the water separated from GPU XPBD into libraries of its own (user, 2026-12-26; design §F): `gfx::water` (the simulation) built** |
+merged into main; **the water separated from GPU XPBD into libraries of its own (user, 2026-12-26; design §F): `gfx::water` (the simulation) and `gfx::water_renderer` (its drawing) built** |
 | RG | **Render graph + PBR renderer** (user prompt 2026-12-23: autonomous, commit + fast-forward main per phase) | design [docs/render-design.md](../docs/render-design.md) (R0); **R0 + R1 (compiler) committed (f5b8413)**; **R2 (execution, benchmark, interface additions) committed (0d94e7b)**; **R3 (examples/render_graph: seven pipelines, screenshot tests on both GPUs, the Intel driver's sync2 read bits worked around) committed (a0ca007)**; **R4 (gfx::renderer foundations: scene, GPU-driven two-phase culling, visibility buffer, resolve, debug views; a render graph allocation fixed) committed (2959d42)**; **R5 (material table, metallic-roughness shading, clustered lights in physical units, IES, tile classification, MaterialAsset v2 + glTF material extensions; the Vulkan ALIASED flag fixed) committed (48d76b3)**; **R6 (physical sky, aerial perspective, IBL with GPU prefilter and SH irradiance, reflection probes with parallax; render graph keeps several plans; resolve barycentrics fixed) committed (525bab6)**; **R7 (cascaded shadow maps + contact shadows (R7a, e46d59b); virtual shadow maps: clipmap of pages cached across frames, invalidated by moved instances (R7b, 0766390)) committed**; **R8 (virtualized geometry in the renderer: GPU-selected clusters culled and drawn by vertex pulling or mesh shading, a software rasterizer for small clusters, clusters in both shadow methods, ray-tracing proxies) committed (a189fa6)**; **R9 (virtual textures in materials: streamed and UDIM through the asset bridge, runtime virtual textures rendered by the application's passes, world-mapped slots; one feedback list) committed (e2301af)**; **R10a (ground-truth ambient occlusion, screen-space reflections on a nearest-depth hierarchy) committed (ff58426)**; **R10b (the tracer: software hierarchies on every GPU, ray queries over acceleration structures where offered, `gfx/renderer/tracing.glsl`) committed (389773c)**; **R10c (ray-traced shadows, ambient occlusion and reflections per view, with fallbacks; shadow maps left out when no view reads them) committed (da45dfd)**; **R10d (DDGI probe volumes with classification, lit by every directional light; the progressive reference path tracer with interpolated normals) committed (be110b8)**; **R11a (jitter, motion vectors, temporal anti-aliasing and upscaling, per-view dynamic resolution in the render extent's corner of view-sized images) committed (1aada18)**; **R11b (automatic exposure, dual-filter bloom, grading LUTs, tonemappers ACES/AgX/PBR Neutral, lens effects, HDR10 and scRGB outputs) committed (2f27581)**; **R11c (thin-lens gather depth of field, McGuire motion blur, after TAA on the shown picture) committed**; R12–R14 to do (user 2026-12-24: continue without stopping) |
 | 5 | Samples (headless + windowed) — scope to confirm | **windowed done in P6** (`examples/windowed`), **UI editor in U10** (`examples/ui_editor`), **headless physics in PH8** (`examples/physics`), **headless graphics (compute + transfer + offscreen rendering, all read back and checked) on 2026-11-30** (`examples/headless`, committed at the user's request, 62402b1) |
 | 6 | Final README, architecture overview **with diagrams** of the code as built | **README + docs/architecture.md written in P6** (whole project), UI library added in U10 (+ THIRD_PARTY_LICENSES.md); left: CI (MSVC/Clang/Linux), packaging, Doxygen HTML |

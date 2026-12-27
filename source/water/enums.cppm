@@ -95,6 +95,36 @@ enum class WaterDebugView : std::uint64_t
     RIPPLES = 1ULL << 25, ///< Heatmap: how fast the surface rises or falls (the waves; 0 over water that only flows). Lines: a box around each body in the water, the brighter the faster it moves through it, and an arrow along that motion.
 };
 
+/// @brief How WaterRenderer colors a debug heatmap (values its shaders share).
+enum class WaterHeatColors : std::uint32_t
+{
+    SCALE = 0,   ///< A palette over its range.
+    LEVELS = 1,  ///< A color a level.
+    CLASSES = 2, ///< A color a class of cell.
+    WET = 3,     ///< Dry, a film, wet.
+    FAULT = 4,   ///< Magenta where it is not 0.
+    BOTH = 5,    ///< Dark in the middle of its range, warm above, cold below.
+};
+
+/// @brief The triangles of a NearWater shown as lines, to see what is drawn and how the GPU cuts it.
+enum class NearWaterMesh : std::uint8_t
+{
+    HIDDEN,
+    DRAWN,     ///< Over the water: the window's, colored by how finely they are cut, and the simulation's tiles beyond it.
+    ALONE,     ///< The same without the water.
+    SIMULATED, ///< Over the water: the simulation's cells, two triangles each, inside the window too.
+};
+
+/// @brief What a piece of a body is to the ripples of a NearWater (values its shaders share).
+enum class NearWaterBodyForm : std::uint8_t
+{
+    SPHERE = 0,
+    CAPSULE = 1,
+    CYLINDER = 2,
+    BOX = 3,
+    HULL = 4,
+};
+
 /// @brief What a cell of water is (WaterDebugView::OBSTACLE_FLAGS).
 enum class WaterCellClass : std::uint8_t
 {
@@ -325,6 +355,45 @@ struct EnumerationTraits<water::WaterDebugView>
 };
 
 template<>
+struct EnumerationTraits<water::WaterHeatColors>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{water::WaterHeatColors::SCALE, "SCALE"},
+        EnumeratorName{water::WaterHeatColors::LEVELS, "LEVELS"},
+        EnumeratorName{water::WaterHeatColors::CLASSES, "CLASSES"},
+        EnumeratorName{water::WaterHeatColors::WET, "WET"},
+        EnumeratorName{water::WaterHeatColors::FAULT, "FAULT"},
+        EnumeratorName{water::WaterHeatColors::BOTH, "BOTH"},
+    };
+};
+
+template<>
+struct EnumerationTraits<water::NearWaterMesh>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{water::NearWaterMesh::HIDDEN, "HIDDEN"},
+        EnumeratorName{water::NearWaterMesh::DRAWN, "DRAWN"},
+        EnumeratorName{water::NearWaterMesh::ALONE, "ALONE"},
+        EnumeratorName{water::NearWaterMesh::SIMULATED, "SIMULATED"},
+    };
+};
+
+template<>
+struct EnumerationTraits<water::NearWaterBodyForm>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{water::NearWaterBodyForm::SPHERE, "SPHERE"},
+        EnumeratorName{water::NearWaterBodyForm::CAPSULE, "CAPSULE"},
+        EnumeratorName{water::NearWaterBodyForm::CYLINDER, "CYLINDER"},
+        EnumeratorName{water::NearWaterBodyForm::BOX, "BOX"},
+        EnumeratorName{water::NearWaterBodyForm::HULL, "HULL"},
+    };
+};
+
+template<>
 struct EnumerationTraits<water::WaterCellClass>
 {
     static constexpr bool IS_BITMASK = false;
@@ -348,5 +417,8 @@ static_assert(verify<water::WaterBoundaryKind>(), "EnumerationTraits<water::Wate
 static_assert(verify<water::WaterFlux>(), "EnumerationTraits<water::WaterFlux>::NAMES is out of sync with the enumeration");
 static_assert(verify<water::WaterDebugView>(), "EnumerationTraits<water::WaterDebugView>::NAMES is out of sync with the enumeration");
 static_assert(verify<water::WaterCellClass>(), "EnumerationTraits<water::WaterCellClass>::NAMES is out of sync with the enumeration");
+static_assert(verify<water::WaterHeatColors>(), "EnumerationTraits<water::WaterHeatColors>::NAMES is out of sync with the enumeration");
+static_assert(verify<water::NearWaterMesh>(), "EnumerationTraits<water::NearWaterMesh>::NAMES is out of sync with the enumeration");
+static_assert(verify<water::NearWaterBodyForm>(), "EnumerationTraits<water::NearWaterBodyForm>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification

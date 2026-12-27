@@ -1,4 +1,4 @@
-// The push constants of the water example's passes over a water (WaterPush in water_renderer.cpp).
+// The push constants of WaterRenderer's passes (WaterPush in surface_renderer.cpp).
 layout(push_constant) uniform Push
 {
     mat4 view_projection; // world space to clip space
@@ -17,7 +17,7 @@ layout(push_constant) uniform Push
 const uint TARGET_SRGB = 1u;
 const uint SHOWS_HEAT = 2u;
 
-// How a heatmap is colored (HeatColors in water_renderer.cpp).
+// How a heatmap is colored (gfx::water::WaterHeatColors).
 const uint HEAT_SCALE = 0u;   // a palette over its range
 const uint HEAT_LEVELS = 1u;  // a color a level
 const uint HEAT_CLASSES = 2u; // a color a class of cell

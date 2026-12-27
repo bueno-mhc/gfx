@@ -4,6 +4,7 @@
 #   gfx::water   waters, what steps them on their own (WaterSimulation), and what lets others step them (WaterSolver: the GPU
 #                physics backend's worlds) (`import gfx.water;`). It takes the physics library's shapes and layers, and no
 #                physics backend: the build checks what it links (gfx_require_decoupled) and what its sources import (tests/water).
+#   gfx::water_renderer   drawing them: the surface as it is, or finely around a player (`import gfx.water.renderer;`)
 # Shaders that read what a water shows include gfx/water/water.glsl: they add GFX_WATER_SHADER_INCLUDE_DIRECTORY to their
 # gfx_add_shaders() include directories.
 # ==============================================================================
@@ -67,3 +68,57 @@ set(GFX_WATER_SHADER_INCLUDE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/shaders/inclu
     CACHE INTERNAL "Include directory of the water library's GLSL header")
 gfx_require_decoupled(gfx_water FORBIDDEN gfx_physics gfx_physics_gpu_xpbd gfx_platform gfx_platform_graphics gfx_ui gfx_ui_platform
     gfx_ui_atlas_tools gfx_camera)
+
+# ------------------------------------------------------------------------------ drawing
+# What a water shows, drawn with the graphics library (`import gfx.water.renderer;`): on the simulation, which never depends on it.
+add_library(gfx_water_renderer)
+add_library(gfx::water_renderer ALIAS gfx_water_renderer)
+target_sources(gfx_water_renderer
+    PUBLIC
+        FILE_SET public_modules TYPE CXX_MODULES
+        BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+        FILES
+            renderer/renderer.cppm
+            renderer/surface_renderer.cppm
+            renderer/near_water.cppm
+    PRIVATE
+        renderer/surface_renderer.cpp
+        renderer/near_water.cpp)
+target_compile_features(gfx_water_renderer PUBLIC cxx_std_23)
+target_link_libraries(gfx_water_renderer
+    PUBLIC gfx::water
+    PRIVATE gfx::project_options)
+gfx_add_shaders(gfx_water_renderer
+    MODULE gfx.water.renderer.shaders
+    NAMESPACE gfx::water::drawing_shaders
+    SHADERS
+        renderer/shaders/near_base.frag
+        renderer/shaders/near_base.vert
+        renderer/shaders/near_caustics.frag
+        renderer/shaders/near_caustics.vert
+        renderer/shaders/near_extend.comp
+        renderer/shaders/near_far.frag
+        renderer/shaders/near_far.vert
+        renderer/shaders/near_mesh_far.frag
+        renderer/shaders/near_mesh_window.frag
+        renderer/shaders/near_patch.frag
+        renderer/shaders/near_patch.tesc
+        renderer/shaders/near_patch.tese
+        renderer/shaders/near_patch.vert
+        renderer/shaders/near_ripple_sources.comp
+        renderer/shaders/near_ripples.comp
+        renderer/shaders/near_sky.frag
+        renderer/shaders/near_sky.vert
+        renderer/shaders/near_spray.frag
+        renderer/shaders/near_spray.vert
+        renderer/shaders/near_surface.comp
+        renderer/shaders/near_waves.comp
+        renderer/shaders/water_curtain.frag
+        renderer/shaders/water_curtain.vert
+        renderer/shaders/water_line.frag
+        renderer/shaders/water_line.vert
+        renderer/shaders/water_surface.frag
+        renderer/shaders/water_surface.vert
+    INCLUDE_DIRECTORIES renderer/shaders ${GFX_WATER_SHADER_INCLUDE_DIRECTORY})
+gfx_require_decoupled(gfx_water_renderer FORBIDDEN gfx_physics gfx_physics_gpu_xpbd gfx_platform gfx_platform_graphics gfx_ui
+    gfx_ui_platform gfx_ui_atlas_tools gfx_camera)

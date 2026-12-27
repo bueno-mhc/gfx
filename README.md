@@ -18,6 +18,7 @@ to present frames.
 | ui | `import gfx.ui;` | immediate-mode UI over retained state (widgets, tables, docking, navigation, accessibility), every text through SDF/MSDF atlases built at build time ([design](docs/ui-design.md)) |
 | physics | `import gfx.physics;` | physics worlds over Box3D, the abstraction's own replaceable components, or the GPU (XPBD on the graphics library's compute shaders): rigid bodies, joints, XPBD soft bodies, triggers, queries; on the GPU, with rivers and lakes in its worlds ([Physics](#physics), [on the GPU](#physics-on-the-gpu)) |
 | water | `import gfx.water;` | rivers and lakes as shallow water simulated by compute passes, on any device of the graphics library: on their own, or in the GPU physics backend's worlds with bodies floating in them ([Water on the GPU](#water-on-the-gpu)) |
+| water drawing | `import gfx.water.renderer;` | draws what a water shows with the graphics library, in the application's own pass: as it is, or finely around a player ([Drawing it](#drawing-it)) |
 | camera | `import gfx.camera;` | cameras independent of any renderer: projections for any clip conventions, frustums, screen rays, controllers ([Camera](#camera)) |
 | profiler | `import gfx.profiler;` and `<gfx/profiler.hpp>` | CPU scopes, counters and markers from any library, sessions, Chrome and binary traces, reports; compiled out when off ([Profiler](#profiler)) |
 | profiler bridge | `import gfx.profiler.graphics;` | GPU timing with the graphics library's query pools, on the CPU's timeline ([Profiler](#profiler)) |
@@ -1857,6 +1858,38 @@ int main()
   them, forces, volumes, conservation...), each a switch of its own under a master switch; what is off records nothing, and the simulation is the same to the last
   bit whatever is shown.
 
+### Drawing it
+
+`gfx::water_renderer` (`import gfx.water.renderer;`) draws a water with the graphics library, whatever steps it and whatever draws
+the rest of the scene; the simulation does not know of it. An application that would rather draw it itself reads `gfx/water/water.glsl`.
+
+- **`WaterRenderer`** draws what the water shows as it is, inside a pass of the application, after its solids: the surface, falling
+  water, the heatmap of a debug view, the debug lines.
+- **`NearWater`** draws it finely around a player, over the finished solids: a tessellated window of 16 m with ripples, foam and
+  spray of what moves in it, the wind's waves, what lies under it refracted and lit through them, what stands beside it mirrored; and the
+  rest of the water in the same look. It needs `DeviceFeature::TESSELLATION_SHADER`.
+
+```cpp
+using namespace gfx::water;
+
+// Once: the formats of the application's pass (its depth reversed: nearer is greater).
+WaterRenderer renderer{device, {.color_format = gfx::Format::R8G8B8A8_UNORM, .samples = gfx::SampleCount::ONE}};
+water.set_rendering(true);
+
+// Each frame: a step, then its water in the pass.
+simulation.step(1.0F / 60);
+{
+    gfx::RenderingScope pass = recorder.begin_rendering({.area = area, .color_attachments = colors, .depth_stencil_attachment = depth});
+    pass.set_viewport({.width = 1280, .height = 720});
+    pass.set_scissor(area);
+    // ... the solids ...
+    renderer.draw(pass, water.render_data(), water.debug_data(), {.view_projection = view_projection, .eye = eye, .seconds = time});
+}
+// The submission waits for the step, and signals `frames`; the step after next, which writes the same buffers again, waits for that.
+const gfx::TimelineSemaphoreWait after_the_step = simulation.step_signal();
+simulation.wait_before_next_step(frames.handle(), frame);
+```
+
 The **water example** (`gfx_water_example`, [Examples](#examples)) shows all of it; what it costs is in
 [PERFORMANCE.md §13](docs/PERFORMANCE.md).
 
@@ -2580,7 +2613,7 @@ own work, the waits for the display, the step and the GPU, and its drawing's GPU
 build/profile/examples/physics_sandbox/gfx_water_playground.exe --scene stress --profile --budget 2
 ```
 
-Around its player the playground draws the water **much finer than it is simulated** (`near_water.cppm`): a window of 16 m that moves
+Around its player the playground draws the water **much finer than it is simulated** (`gfx::water::NearWater`): a window of 16 m that moves
 with them, cut by the GPU's tessellator into triangles of about ten pixels, the denser the nearer the player whatever the camera shows, over a surface with a texel every 3 cm — the simulation's
 surface smoothed through its cells' corners, ripples of the window's own (a second small simulation, of waves whose speed depends
 on their length, stirred by what moves in the water; only to be seen) and the wind's waves —, with what lies under it refracted and
@@ -2703,7 +2736,7 @@ its version, its license and what of it ends up in a program.
 | `GFX_PHYSICS_BACKEND_BOX3D` | `ON` | The Box3D physics backend (Box3D fetched, pinned by SHA-256 and linked statically) |
 | `GFX_PHYSICS_BACKEND_GPU_XPBD` | `OFF` (`ON` in the presets and `build.py`) | The GPU physics backend (`gfx::physics_gpu_xpbd`, `import gfx.physics.gpu_xpbd;`; needs `GFX_BACKEND_VULKAN`): with it, `gfx::physics` links the graphics library through this backend, for the factory's `PhysicsBackendKind::GPU_XPBD` |
 | `GFX_PHYSICS_CUSTOM_BACKEND_TARGET` | (empty) | A target whose module `gfx.physics.backends.custom` becomes the factory's `PhysicsBackendKind::CUSTOM` (it links `gfx::physics_components` and exports `gfx::physics::custom_backend::unavailable_reason()` and `create_physics_world(description)`) |
-| `GFX_BUILD_WATER` | `ON` | The water library (`gfx::water`, `import gfx.water;`), on the graphics library and `gfx::physics_components`, with no physics backend, platform or UI — the build checks it. Built whatever this says with `GFX_PHYSICS_BACKEND_GPU_XPBD`, whose worlds hold waters |
+| `GFX_BUILD_WATER` | `ON` | The water library (`gfx::water`, `import gfx.water;`), on the graphics library and `gfx::physics_components`, with no physics backend, platform or UI — the build checks it. Built whatever this says with `GFX_PHYSICS_BACKEND_GPU_XPBD`, whose worlds hold waters. With it, `gfx::water_renderer` (`import gfx.water.renderer;`), its drawing |
 | `GFX_BUILD_ANIMATION` | `ON` | The animation runtime (`gfx::animation`, `import gfx.animation;`: skeletons, poses, clips, blending, skinning, the `.gfxanim` format — [docs/animation-design.md](docs/animation-design.md)), which depends on the core library and the profiler only — the build checks it |
 | `GFX_BUILD_ANIMATION_GPU` | `ON` | The GPU resolver (`gfx::animation_gpu`, `import gfx.animation.gpu;`), on the graphics library |
 | `GFX_BUILD_ANIMATION_PHYSICS` | `ON` | The physics bridge (`gfx::animation_physics`, `import gfx.animation.physics;`): ground probes, ragdolls, active ragdolls |
@@ -2871,7 +2904,7 @@ gfx/
 │                         physics_factory (create_physics_world())
 │   └── water/            gfx.water: interface/ (Water), solver/ (WaterSolver: tiles, bodies, views, its passes),
 │                         simulation/ (WaterSimulation), bathymetry.cpp; shaders/ (its passes; include/:
-│                         gfx/water/water.glsl, for an application's)
+│                         gfx/water/water.glsl, for an application's); renderer/ (gfx.water.renderer: its drawing)
 └── tests/
     ├── toolchain/        toolchain conformance; defects/ proves each workaround is still needed
     ├── core/             gfx.core (imports gfx.core only), its math, the shared mutex and the slot table
