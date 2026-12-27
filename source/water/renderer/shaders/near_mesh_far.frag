@@ -1,5 +1,5 @@
 #version 460
-// The simulation's triangles as lines (NearMesh), two a cell, colored by the size of its cells: they grow with the distance to the
+// The simulation's triangles as lines (NearWaterMesh), two a cell, colored by the size of its cells: they grow with the distance to the
 // player.
 #extension GL_GOOGLE_include_directive : require
 #include "near_frame.glsl"

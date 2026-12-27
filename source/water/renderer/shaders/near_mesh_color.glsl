@@ -1,4 +1,4 @@
-// The color of a triangle by its size (NearMesh), the same for the window's and for the simulation's: by how many sides of it a meter
+// The color of a triangle by its size (NearWaterMesh), the same for the window's and for the simulation's: by how many sides of it a meter
 // holds, a level each time that doubles. Gray 2 m, violet 1 m, blue 50 cm, cyan 25 cm, green 12 cm, yellow 6 cm, red 3 cm.
 vec3 mesh_color(float sides_a_meter)
 {

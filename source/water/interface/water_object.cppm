@@ -290,7 +290,7 @@ struct WaterBuffer
 };
 
 /// @brief What a renderer draws of a water (Water::set_rendering()), as a completed step left it; shaders read it through
-///        `gfx/water/water.glsl` (the CMake variable GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY names its directory). Two copies take
+///        `gfx/water/water.glsl` (the CMake variable GFX_WATER_SHADER_INCLUDE_DIRECTORY names its directory). Two copies take
 ///        turns: this one stays as it is while the next step runs; the one after writes it again — it waits for the frames that
 ///        read it when told so (GpuWorldServices::wait_before_next_step()). Submissions that read it wait for
 ///        GpuWorldServices::step_signal().
