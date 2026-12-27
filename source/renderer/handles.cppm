@@ -60,6 +60,12 @@ struct ProbeVolumeTag
     static constexpr std::string_view NAME = "ProbeVolume";
 };
 
+/// @brief Tag of GradingLutHandle.
+struct GradingLutTag
+{
+    static constexpr std::string_view NAME = "GradingLut";
+};
+
 /// @brief Tag of RuntimeTextureHandle.
 struct RuntimeTextureTag
 {
@@ -88,6 +94,9 @@ using IesProfileHandle = Handle<IesProfileTag>;
 using ReflectionProbeHandle = Handle<ReflectionProbeTag>;
 using ProbeVolumeHandle = Handle<ProbeVolumeTag>;
 
+/// @brief A grading LUT views may grade their colors with (Scene::add_grading_lut()).
+using GradingLutHandle = Handle<GradingLutTag>;
+
 /// @brief A runtime virtual texture: tiles rendered on the GPU when views sample them (Renderer::add_runtime_texture()).
 using RuntimeTextureHandle = Handle<RuntimeTextureTag>;
 
@@ -96,7 +105,7 @@ template<class Type>
 concept RendererHandle = std::same_as<Type, MeshHandle> || std::same_as<Type, MaterialHandle> || std::same_as<Type, InstanceHandle> ||
                          std::same_as<Type, ViewHandle> || std::same_as<Type, LightHandle> || std::same_as<Type, IesProfileHandle> ||
                          std::same_as<Type, ReflectionProbeHandle> || std::same_as<Type, ProbeVolumeHandle> ||
-                         std::same_as<Type, RuntimeTextureHandle>;
+                         std::same_as<Type, RuntimeTextureHandle> || std::same_as<Type, GradingLutHandle>;
 
 } // namespace gfx::renderer
 
@@ -111,3 +120,4 @@ template class gfx::Handle<gfx::renderer::IesProfileTag>;
 template class gfx::Handle<gfx::renderer::ReflectionProbeTag>;
 template class gfx::Handle<gfx::renderer::ProbeVolumeTag>;
 template class gfx::Handle<gfx::renderer::RuntimeTextureTag>;
+template class gfx::Handle<gfx::renderer::GradingLutTag>;

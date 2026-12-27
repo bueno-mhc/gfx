@@ -122,6 +122,31 @@ enum class AntiAliasingMethod : std::uint8_t
               ///< output reprojected by the motion vectors (SHADED only; path-traced views accumulate instead).
 };
 
+/// @brief How an SRGB output maps a view's exposed, scene-referred color to the display's [0, 1] (render-design.md A31, R11b). HDR
+///        outputs map it with ITU-R BT.2390's display mapping instead (OutputEncoding).
+enum class Tonemapper : std::uint8_t
+{
+    NONE,        ///< Clamped to [0, 1].
+    ACES_FITTED, ///< Narkowicz's fit of the ACES reference rendering and output transforms (2015).
+    AGX,         ///< AgX (Sobotka, as in Blender 4) through Wrensch's minimal fit (2023).
+    PBR_NEUTRAL, ///< Khronos PBR Neutral (2024): colors below 0.76 kept, brighter ones compressed toward white.
+};
+
+/// @brief What a view's output image holds (render-design.md A31, R11b).
+enum class OutputEncoding : std::uint8_t
+{
+    SRGB,  ///< RENDERER_OUTPUT_FORMAT: tonemapped, the sRGB transfer function (SDR displays).
+    HDR10, ///< RENDERER_HDR10_FORMAT: cd/m² (1 = the display's paper white) brought within its peak luminance, BT.2020 primaries, PQ.
+    SCRGB, ///< RENDERER_SCRGB_FORMAT: cd/m² brought within the peak, linear BT.709 primaries, 1 = 80 cd/m².
+};
+
+/// @brief How a view's exposure is chosen (render-design.md A31, R11b).
+enum class ExposureMode : std::uint8_t
+{
+    MANUAL,    ///< ViewDescription::exposure.
+    AUTOMATIC, ///< Metered each frame from a histogram of the view's luminance, adapted over time (AutomaticExposureDescription).
+};
+
 /// @brief The index of a virtual shadow map counter (VirtualShadowCounter order) in its counters.
 enum class VirtualShadowCounter : std::uint8_t
 {
@@ -216,6 +241,7 @@ enum class GeometryTarget : std::uint8_t
     INDICES,           ///< The index pool.
     IES_TABLES,        ///< The photometric profiles' tables.
     TRACE_HIERARCHIES, ///< The trace pool: each mesh's bounding volume hierarchy (render-design.md R10b).
+    GRADING_LUTS,      ///< The grading LUTs' table (render-design.md R11b).
 };
 
 /// @brief How a renderer traces rays (render-design.md R10): the scene keeps what its tracer reads, and the ray-traced effects use it.
@@ -652,6 +678,51 @@ inline constexpr std::uint32_t RENDERER_JITTER_PHASES = 8;
 
 /// @brief The most jitter phases a view cycles through.
 inline constexpr std::uint32_t RENDERER_MAXIMUM_JITTER_PHASES = 64;
+
+/// @brief Format of a view's output when it encodes HDR10 (PQ, BT.2020).
+inline constexpr Format RENDERER_HDR10_FORMAT = Format::A2B10G10R10_UNORM_PACK32;
+
+/// @brief Format of a view's output when it encodes scRGB (linear BT.709, 1 = 80 cd/m²).
+inline constexpr Format RENDERER_SCRGB_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief Format of the bloom's levels.
+inline constexpr Format RENDERER_BLOOM_FORMAT = Format::R16G16B16A16_SFLOAT;
+
+/// @brief Bins of automatic exposure's histogram of log2 luminance.
+inline constexpr std::uint32_t RENDERER_EXPOSURE_BINS = 256;
+
+/// @brief Words of a view's exposure buffer: the exposure, its EV100, the EV100 it adapts toward, 1 once written.
+inline constexpr std::uint32_t RENDERER_EXPOSURE_WORDS = 4;
+
+/// @brief Levels of the bloom's chains by default (the first at half the view's extent).
+inline constexpr std::uint32_t DEFAULT_BLOOM_LEVELS = 6;
+
+/// @brief Most levels of the bloom's chains.
+inline constexpr std::uint32_t RENDERER_MAXIMUM_BLOOM_LEVELS = 8;
+
+/// @brief The luminance of an HDR output's paper white by default, cd/m² (ITU-R BT.2408's reference white).
+inline constexpr float DEFAULT_PAPER_WHITE = 203.0F;
+
+/// @brief The display's peak luminance HDR outputs are brought within by default, cd/m².
+inline constexpr float DEFAULT_PEAK_LUMINANCE = 1000.0F;
+
+/// @brief The luminance of PQ's largest signal (SMPTE ST 2084), cd/m².
+inline constexpr float PQ_MAXIMUM_LUMINANCE = 10000.0F;
+
+/// @brief The luminance scRGB's 1 stands for, cd/m².
+inline constexpr float SCRGB_REFERENCE_WHITE = 80.0F;
+
+/// @brief Texels along each side of a scene's grading LUTs by default.
+inline constexpr std::uint32_t DEFAULT_GRADING_LUT_SIZE = 32;
+
+/// @brief Most texels along each side of a grading LUT.
+inline constexpr std::uint32_t MAXIMUM_GRADING_LUT_SIZE = 64;
+
+/// @brief Grading LUTs a scene holds at once by default.
+inline constexpr std::uint32_t DEFAULT_MAXIMUM_GRADING_LUTS = 2;
+
+/// @brief Seconds between frames until Renderer::set_frame_time() says otherwise (automatic exposure's adaptation).
+inline constexpr float DEFAULT_FRAME_SECONDS = 1.0F / 60.0F;
 
 /// @brief Words of the atmosphere's record (GpuAtmosphere), after the views' constants.
 inline constexpr std::uint32_t RENDERER_ATMOSPHERE_WORDS = 64;
@@ -1173,6 +1244,39 @@ struct EnumerationTraits<renderer::AntiAliasingMethod>
 };
 
 template<>
+struct EnumerationTraits<renderer::Tonemapper>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::Tonemapper::NONE, "NONE"},
+        EnumeratorName{renderer::Tonemapper::ACES_FITTED, "ACES_FITTED"},
+        EnumeratorName{renderer::Tonemapper::AGX, "AGX"},
+        EnumeratorName{renderer::Tonemapper::PBR_NEUTRAL, "PBR_NEUTRAL"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::OutputEncoding>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::OutputEncoding::SRGB, "SRGB"},
+        EnumeratorName{renderer::OutputEncoding::HDR10, "HDR10"},
+        EnumeratorName{renderer::OutputEncoding::SCRGB, "SCRGB"},
+    };
+};
+
+template<>
+struct EnumerationTraits<renderer::ExposureMode>
+{
+    static constexpr bool IS_BITMASK = false;
+    static constexpr std::array NAMES{
+        EnumeratorName{renderer::ExposureMode::MANUAL, "MANUAL"},
+        EnumeratorName{renderer::ExposureMode::AUTOMATIC, "AUTOMATIC"},
+    };
+};
+
+template<>
 struct EnumerationTraits<renderer::ShadowSource>
 {
     static constexpr bool IS_BITMASK = false;
@@ -1301,6 +1405,7 @@ struct EnumerationTraits<renderer::GeometryTarget>
         EnumeratorName{renderer::GeometryTarget::INDICES, "INDICES"},
         EnumeratorName{renderer::GeometryTarget::IES_TABLES, "IES_TABLES"},
         EnumeratorName{renderer::GeometryTarget::TRACE_HIERARCHIES, "TRACE_HIERARCHIES"},
+        EnumeratorName{renderer::GeometryTarget::GRADING_LUTS, "GRADING_LUTS"},
     };
 };
 
@@ -1339,5 +1444,8 @@ static_assert(verify<renderer::AmbientOcclusionMethod>(), "EnumerationTraits<Amb
 static_assert(verify<renderer::ReflectionMethod>(), "EnumerationTraits<ReflectionMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::AntiAliasingMethod>(), "EnumerationTraits<AntiAliasingMethod>::NAMES is out of sync with the enumeration");
 static_assert(verify<renderer::ShadowSource>(), "EnumerationTraits<ShadowSource>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::Tonemapper>(), "EnumerationTraits<Tonemapper>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::OutputEncoding>(), "EnumerationTraits<OutputEncoding>::NAMES is out of sync with the enumeration");
+static_assert(verify<renderer::ExposureMode>(), "EnumerationTraits<ExposureMode>::NAMES is out of sync with the enumeration");
 
 } // namespace gfx::enumeration_verification

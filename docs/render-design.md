@@ -1,6 +1,6 @@
 # Render graph and PBR renderer — design and log
 
-Status: **R0–R10d and R11a (temporal anti-aliasing, upscaling, dynamic resolution) built** (2026-12-23 to 2026-12-26); R11b–R14 follow,
+Status: **R0–R10d, R11a (temporal anti-aliasing, upscaling, dynamic resolution) and R11b (automatic exposure, bloom, grading, tonemappers, lens effects, HDR outputs) built** (2026-12-23 to 2026-12-26); R11c (depth of field, motion blur) and R12–R14 follow,
 each committed on branch `claude/render` and fast-forwarded into `main` (the user's prompt of 2026-12-23: do not wait, commit and merge each phase, record every decision). §E is the resumable
 log: one "as built" section per phase.
 
@@ -301,7 +301,7 @@ documents; a commit on `claude/render`; local `main` fast-forwarded.
 | R8 | Virtualized geometry in the renderer: cluster culling, vertex pulling / mesh shaders / software raster, tangents, material slots, shadows, RT proxies | Cut vs CPU; watertightness; image tests on both GPUs |
 | R9 | Virtual texturing in materials: anisotropic sampling, combined feedback, UDIM, runtime virtual textures | VT vs reference sampling; feedback coexistence |
 | R10 | GTAO, SSR, probe GI, RT shadows/reflections/GI/AO with fallbacks, reference path tracer | Path tracer vs real time; furnace |
-| R11 | TAA, upscaling, dynamic resolution, post chain, HDR output | Temporal stability metrics; image tests |
+| R11 | TAA, upscaling, dynamic resolution, post chain, HDR output (built as R11a TAA/upscaling/dynamic resolution, R11b exposure/bloom/grading/tonemappers/lens/HDR outputs, R11c depth of field/motion blur) | Temporal stability metrics; image tests |
 | R12 | Transparency (sorted, OIT), refraction, particles, extended material models, decals, volumetrics | Image tests |
 | R13 | Bridges: assets, physics, animation, water, world streaming, UI | Integration tests; streaming stress |
 | R14 | Showcase, performance pass and gates, soak, README, architecture diagrams, final report | Benchmarks in PERFORMANCE.md; soak; allocation-free |
@@ -2012,6 +2012,10 @@ GPU, about 0.4 s for 128 paths on the RTX with ray queries).
 **Test counts.** 2655 (+ 28); Debug 2655/2655; Release 2654/2655 (GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/Device0
 timed out under the full run's load; 48.5 s alone).
 
+### R11 — temporal reconstruction, the post chain, displays (started 2026-12-26)
+
+Built in three parts (R11b's split): R11a, R11b, R11c.
+
 #### R11a as built (2026-12-26)
 
 **Jitter and motion vectors.** `ViewDescription::anti_aliasing` (`AntiAliasingMethod` NONE / TEMPORAL). A temporally anti-aliased view
@@ -2109,5 +2113,137 @@ The temporal pass costs its output's pixels whatever the scale; the rest of the 
 21.2 → 5.0 ms and the resolve 15.8 → 3.9 ms on the Intel GPU at half the resolution).
 
 **Test counts.** 2683 (+ 28); Debug 2683/2683; Release 2682/2683 (GpuXpbdWaterMeasurementTest.AWideLakeCostsWhatMovesInIt/Device0 failed
-under the full run's load; 10.5 s alone, passing).
+under the full run's load; 10.5 s alone, passing). Commit 1aada18.
+
+#### R11b as built (2026-12-26)
+
+**Split.** R11 is built in three parts: R11a (temporal anti-aliasing, upscaling, dynamic resolution), **R11b** (automatic exposure,
+bloom, grading, tonemappers, lens effects, HDR outputs) and R11c (depth of field, motion blur). Depth of field and motion blur read the
+motion vectors and the depth R11a made and want their own tests of focus and of streaks; the rest of A31 is one chain ending in the
+output pass.
+
+**The chain** (each view whose debug view is SHADED; the pass names end in the view's name): the shown color — the temporal output when
+the view is temporally anti-aliased, else its color's render-extent corner — → automatic exposure (a transfer pass clearing the
+histogram, `renderer_exposure.comp` mode 0 building it, mode 1 metering it into the exposure history) → bloom (`renderer_bloom.comp`:
+mode 0 the first downsample, mode 1 the other downsamples, mode 2 the upsamples) → `renderer_output.comp`: chromatic aberration's taps →
+the bloom's mix → × exposure → vignette → grain → grading LUT → the tonemapper and sRGB, or the HDR mapping and encoding. Debug views
+only clamp (× paper white on HDR outputs). With every option at its default the output pass performs R11a's operations in R11a's
+order: **every earlier reference picture is unchanged** (the renderer's 2683 tests pass without a new reference).
+
+**Tonemappers** (`Tonemapper`, SRGB outputs): NONE (clamp to [0, 1]), ACES_FITTED (Narkowicz's fit, the default: the earlier bits),
+AGX (Wrensch's minimal polynomial fit of Sobotka's AgX base, display gamma 2.2), PBR_NEUTRAL (Khronos PBR Neutral: hues and base colors
+kept up to its start of compression, 0.76). The CPU references are `gfx.renderer:post` (`tonemap_*`, `tonemap()`), operation for
+operation the shader's.
+
+**HDR outputs** (`DisplayDescription` {encoding, paper_white 203, peak_luminance 1000}; `OutputEncoding` SRGB / HDR10 / SCRGB,
+`output_format(encoding)`): the exposed color counts 1 as paper white; in nits it goes through ITU-R BT.2390's EETF (exact below the knee
+at 1.5 × peak − 0.5 in PQ, a Hermite spline to the peak above it) applied to the largest component and the others scaled with it (hues
+kept, as the reference shows). HDR10 = BT.2020 primaries, PQ, A2B10G10R10_UNORM; scRGB = BT.709 primaries, nits / 80, RGBA16F (a
+compositor maps it). The tonemapper is the SDR mapping only: an HDR output is the display mapping alone (choosing an SDR curve for an HDR
+display is a look, a grading LUT does that). The output's format must be a storage image the device writes (else BackendCapabilityError
+at add_view/update_view, naming the format). Applications create swapchains of `output_format(encoding)` with the matching color space
+and copy or blit the output into them (R13's presentation bridge will).
+
+**Automatic exposure** (`ExposureMode::AUTOMATIC`, `AutomaticExposureDescription` {compensation, minimum/maximum EV100 −6/18,
+low/high fractions 0.4/0.9, adaptation to light/dark 3/1 per second}): a 256-bin histogram of log2 of each shown pixel's luminance over
+[minimum_ev100 − 3, maximum_ev100 − 3] (EV100 = log2 L + 3 for K = 12.5; shared-memory bins per 16 × 16 workgroup, added to the
+buffer's), metered by one invocation as the mean of the bin centers between the low and high fractions of the pixels (darkest and
+brightest ignored: the sky or a lamp do not swing the exposure); target = metered + 3 − compensation, clamped to the range; the EV100
+moves toward it by 1 − e^(−rate × seconds) of the way (rate to the light when brightening), seconds from `Renderer::set_frame_time()`
+(default 1/60), the first frame (and after the view's history is lost) at its target; exposure = 1 / (1.2 × 2^EV100). The output pass reads
+it from the exposure buffer the same frame. `ViewOutputs::exposure` (4 floats: exposure, EV100, target, valid) and `exposure_histogram`.
+The view's manual `exposure` is ignored while automatic.
+
+**Bloom** (`BloomDescription` {intensity 0 = off, levels 6, maximum 8}): Bjørge's dual filter (Siggraph 2015) without a threshold —
+energy kept: down chain level l at half the view's extent's level l, its valid corner max(1, shown >> (l + 1)) texels (the shown extent
+being the render extent, or the extent after temporal upscaling); downsample = bilinear taps at the destination texel's center × 4 and
+at its four diagonal source texels × 1, ÷ 8; the first downsample also weights each tap by Karis' 1 / (1 + exposed luma) and divides by
+the weights' sum (a lone bright pixel does not flicker the bloom); upsample = the finer down level + 8 taps of the coarser up level (the
+four neighbors one coarse texel away × 1, the four diagonals half a coarse texel away × 2) ÷ 12; taps clamped half a texel inside the
+valid corner (no energy from texels outside the shown picture). The output reads up level 0 with the same 8 taps ÷ levels and mixes `color + (bloom − color) × intensity` before the
+exposure (the bloom is scene-referred light spread). `ViewOutputs::bloom` = the finest up level.
+
+**Grading LUTs** (`Scene::add_grading_lut(span<const float>)` → `GradingLutHandle`, `remove_grading_lut`, `grading_lut_ready`;
+`SceneDescription::maximum_grading_luts` 2, `grading_lut_size` 32 in [2, 64]; `ViewDescription::grading`): size³ RGB texels, red fastest;
+each holds the graded color of its coordinates in a **log2 encoding** v = (log2 x + 15) / 23 over [2^−15, 2^8] (`grading_shaper()`), so
+`identity_grading_lut()` holds its own coordinates and an identity LUT reproduces the ungraded picture to rounding; the shader filters
+trilinearly in float and decodes with exp2(23 v − 15). The LUT applies to the exposed scene-referred color before the tonemapper (a
+look independent of the display; the same LUT on SDR and HDR outputs). LUTs live in one storage buffer of the scene, uploaded through the
+geometry staging budget in pieces (`GeometryTarget::GRADING_LUTS`); a view grades only once the whole LUT is uploaded (until then the
+ungraded picture); a view naming a removed LUT is refused when the frame is declared.
+
+**Lens** (`LensDescription`): vignette = the cos⁴ law (cos²θ = 1 / (1 + k² r²), r the distance from the center relative to the
+half-diagonal, k² = 1/√(1 − v) − 1 so the corners keep 1 − v); chromatic aberration = red read r × amount output pixels outward, blue
+inward, green in place (bilinear, within the shown corner); grain = c × (1 + g × (hash − 0.5)), a hash of the output pixel and the frame
+(`grain_noise()`), after the exposure and before the grading.
+
+**Decisions.** (1) R11 split in three (above). (2) HDR through BT.2390's EETF on the largest component, the tonemappers SDR only (Unreal
+and Frostbite map to the display in the output transform; a per-channel EETF would shift hues). (3) Grading LUT texels in a log2 shaper
+over 23 stops: a first draft stored linear values, whose trilinear interpolation bent an identity LUT by up to 2 % between texels. (4)
+LUTs are scene objects in a storage buffer filtered in the shader (exact bits on both GPUs, no 3D image or sampler, uploads through the
+existing staging budget). (5) The histogram is cleared by its own transfer pass (the graph orders and synchronizes it) rather than by a
+fill and a hand-written barrier inside the compute pass. (6) Metering = a single invocation summing 256 bins in a fixed order (exact on
+both GPUs and the CPU) rather than a parallel reduction: 256 adds. (7) Defaults keep the R11a picture to the bit (intensity 0, manual
+exposure, ACES fitted, SRGB): the post chain costs nothing unless asked for.
+
+**Deviations.** Depth of field and motion blur moved to R11c. No local exposure (Unreal's local exposure, R14 if measured worthwhile), no
+lens flares or streaks, no film-like grain sizes (one pixel), no 3D-image LUT path (a storage buffer filtered in the shader), no presentation
+of HDR outputs (no swapchain here: R13's presentation bridge; the outputs' bits are tested against the CPU).
+
+**Tests.** post_test.cpp (gfx_renderer_tests, 7 CPU): the tonemappers' published points (ACES fitted, AgX, PBR Neutral keeping colors
+below 0.76), PQ against ST 2084's published values (100 cd/m² → 0.50808, 1000 → 0.75183) and its inverse, BT.2390's mapping (exact below
+the knee, monotonic, the peak reached), every output encoding, an identity LUT giving the color back (8-bit coordinates exact, any value
+within float rounding) and a gain LUT, metering (fractions, bins, target, adaptation at either rate, first frame at its target), the
+cos⁴ vignette and the grain's statistics. post_gpu_test.cpp (gfx_renderer_gpu_tests, 11 × 2 GPUs, validation + synchronization
+validation): `TheOutputEncodesEachTonemapperAndDisplayAsTheCpuDoes` (the emitter grid, 2^−5 to 2^7 in every hue, through every tonemapper
+on SRGB and HDR10/scRGB at two peaks and paper whites: every pixel within a step of the CPU's encode_output() of its read-back color —
+largest 0.48–0.56 of an 8- or 10-bit step, 0.75–0.94 of a half-float step); `HdrOutputsKeepPaperWhiteAndReachThePeak` (an exposed 1 =
+PQ(203) on HDR10, 203/80 on scRGB; a patch far past the display = its peak); `AutomaticExposureMetersTheHistogramAndAdapts` (histogram =
+the CPU's binning of the read-back color, target and EV100 to 1e-4, the first frame at its target, sixteen times brighter adapted at the
+light's rate, back at the dark's, the output using each frame's exposure); `MeteringIgnoresTheDarkestAndBrightestPixels` (the grid on
+black: 32 bins filled, black pixels not counted, two pairs of fractions 4.7 stops apart, each the CPU's of the read-back histogram);
+`BloomKeepsTheEnergyAndSpreadsLikeTheCpuReference` (the finest up level within 1 % of the peak of the CPU's chain in double, its
+energy at a negligible exposure the color's within 1 % — 197.0 / 198.4 red —, at exposure 0.5 the Karis weights' share: 115.9 / 198.4);
+`BloomAtARenderScaleReadsOnlyTheShownCornerAndTheOutputMixesIt` (render scale 0.5: the CPU's chain of the 64 × 48 corner alone, within
+0.0035 of a peak 3.4; the output's eight taps ÷ levels × exposure within 0.50–0.56 of a step); `GradingLutsGradeAsTheCpuDoes` (an identity
+LUT = the ungraded picture, permuted channels permuted, a curve = the CPU's graded(); a 128 KiB staging budget uploads a 32³ LUT in 3
+frames, ungraded until whole); `LensEffectsFollowTheirDefinitions` (vignette and grain per pixel against vignette_factor()/grain_noise(),
+a new grain pattern each frame, chromatic aberration at render scales 1 and 0.5 against the CPU's taps of the read-back color within 2
+steps, fringes shown); refusals (bloom, lens, display, metering ranges, LUT sizes, frame time, a removed LUT at add_view and at declare);
+`PostProcessedPictureAgainstItsReference` (post_processed.png: automatic exposure, bloom, a warm LUT, vignette, AgX; Intel against the RTX
+reference ΔE p99 0.21, SSIM 0.9998); `ThePostPassesAreMeasured`. `RendererAllocationTest.PostProcessedFramesAllocateNothing` (every
+post effect, HDR10 + AgX on one view whose render scale changes every frame, PBR Neutral on another: 0 allocations, 0 history remakes).
+The renderer's 148 earlier GPU tests pass with their references unchanged (the post chain at its defaults is R11a's output pass).
+
+**Mutations** (scratchpad r11b_mutate.py, r11b_mutate2.py): 34, all caught — AgX replaced by ACES, PBR Neutral without its
+desaturation, the display mapping left out or applied per channel, HDR10 without BT.2020 primaries, scRGB's reference white 100,
+PQ's m1 off by 1 %, the view's paper white ignored; the histogram shifted three stops, black pixels counted, the fractions ignored, the
+compensation's sign flipped, the adaptation rates swapped, the first frame adapting from EV100 0, the frame time ignored, the exposure
+without the lens factor 1.2, the output using the manual exposure, the histogram cleared to ones (a first version, not cleared at all,
+did not build: `-Werror` saw the recorder unused); the Karis weights left out, the downsample's taps weighted alike, the upsample
+without the finer level, the bloom levels' corners taken from the image instead of the shown picture, the bloom not divided by its
+levels, the output's bloom taps weighted alike; grading before the LUT is whole, a LUT counted whole at once, grading reading the first
+slot, without the blue interpolation, the shaper off by a stop; the vignette's k² = v, the grain the same every frame, blue moved
+outward too, the chromatic shift not scaled to the color's texels; bloom levels past the maximum accepted, a removed LUT accepted at
+declare. Four tests were made stronger for them before the round: metering over twelve stops (the uniform wall filled one bin: the
+fractions were invisible), the histogram compared bin by bin both ways, the bloom and the output's mix at render scale 0.5, chromatic
+aberration at render scale 0.5, the paper white varied (80 to 300 cd/m²).
+
+**Measurements** (ThePostPassesAreMeasured, Release, no validation, 1920 × 1080, the test scene with GTAO and temporal
+anti-aliasing, every post effect: automatic exposure, bloom of 6 levels, a 32³ LUT, vignette, chromatic aberration, grain, AgX; 20
+frames after 12):
+
+| Pass | Intel UHD | RTX 5060 |
+|---|---|---|
+| clear the histogram + histogram + meter | 0.89 ms | 0.06 ms |
+| bloom (6 down, 5 up) | 0.77 ms | 0.12 ms |
+| output (every effect) | 3.04 ms | 0.21 ms |
+| **post chain** | **4.70 ms** | **0.39 ms** |
+
+The first downsample (0.39 ms Intel) and the finest upsample (0.21 ms) are most of the bloom; the output pass reads the LUT's eight
+texels as 24 storage-buffer floats and the color three times (chromatic aberration). A first version of the measurement read nothing
+back: the graph culled the output and bloom passes (nothing read them) and only the exposure passes were timed (they write a history).
+
+**Test counts.** 2714 (+ 31); Debug 2713/2714, Release 2713/2714 (in each, GpuXpbdWaterObstaclesTest.FencesLetThroughWhatTheirGapsAreWorth/
+Device0 timed out under the full run's load, as in R5–R8; alone it passes in 57.6 s Debug, 60.1 s Release).
 

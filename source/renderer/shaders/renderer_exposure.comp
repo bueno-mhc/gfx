@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Automatic exposure (render-design.md R11b). Mode 0: a histogram of the log2 luminance of the view's color (its valid corner),
+// RENDERER_EXPOSURE_BINS bins over [minimum_log2, maximum_log2] (below: bin 0, above: the last; black and non-finite pixels not
+// counted), each workgroup's counts summed in shared memory then added to the frame's histogram. Mode 1: the mean log2 luminance of
+// the pixels between the low and high fractions (each bin at its center; one invocation, the bins in order, as metered_log2_luminance()
+// on the CPU), the EV100 it aims at, last frame's EV100 adapted toward it (the first frame: the target), and the exposure the frame
+// uses: 1 / (1.2 × 2^EV100). The exposure buffer: [0] exposure, [1] EV100, [2] the target EV100, [3] 1 once written.
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push
+{
+    uint color;      // sampled: the view's color
+    uint histogram;  // storage: RENDERER_EXPOSURE_BINS words (cleared before mode 0)
+    uint previous;   // storage: last frame's exposure buffer (NO_TEXTURE: none)
+    uint exposure;   // storage: this frame's exposure buffer
+    uint width;      // the color's valid corner
+    uint height;
+    float minimum_log2;
+    float maximum_log2;
+    float low;
+    float high;
+    float compensation;
+    float minimum_ev100;
+    float maximum_ev100;
+    float to_light;
+    float to_dark;
+    float seconds;
+    uint mode;
+} push;
+
+shared uint bins[RENDERER_EXPOSURE_BINS];
+
+float luminance(vec3 color)
+{
+    return 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+}
+
+void count_pixels()
+{
+    const uint lane = gl_LocalInvocationIndex;
+    for (uint bin = lane; bin < RENDERER_EXPOSURE_BINS; bin += 256u)
+    {
+        bins[bin] = 0u;
+    }
+    barrier();
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x < push.width && pixel.y < push.height)
+    {
+        const float value = luminance(texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(pixel), 0).rgb);
+        if (value > 0.0 && !isinf(value) && !isnan(value))
+        {
+            const float place = (log2(value) - push.minimum_log2) / (push.maximum_log2 - push.minimum_log2) * float(RENDERER_EXPOSURE_BINS);
+            atomicAdd(bins[uint(clamp(place, 0.0, float(RENDERER_EXPOSURE_BINS - 1u)))], 1u);
+        }
+    }
+    barrier();
+    for (uint bin = lane; bin < RENDERER_EXPOSURE_BINS; bin += 256u)
+    {
+        if (bins[bin] != 0u)
+        {
+            atomicAdd(gfx_renderer_words[nonuniformEXT(push.histogram)].words[bin], bins[bin]);
+        }
+    }
+}
+
+void meter()
+{
+    if (gl_LocalInvocationIndex != 0u)
+    {
+        return;
+    }
+    float total = 0.0;
+    for (uint bin = 0u; bin < RENDERER_EXPOSURE_BINS; ++bin)
+    {
+        total += float(load_word(push.histogram, bin));
+    }
+    const bool has_previous = push.previous != NO_TEXTURE && load_float(push.previous, 3u) == 1.0;
+    const float previous_ev100 = has_previous ? load_float(push.previous, 1u) : 0.0;
+    float target = has_previous ? load_float(push.previous, 2u) : clamp(3.0, push.minimum_ev100, push.maximum_ev100);
+    if (total > 0.0)
+    {
+        const float first = push.low * total;
+        const float last = push.high * total;
+        const float width = (push.maximum_log2 - push.minimum_log2) / float(RENDERER_EXPOSURE_BINS);
+        float below = 0.0;
+        float weight = 0.0;
+        float sum = 0.0;
+        for (uint bin = 0u; bin < RENDERER_EXPOSURE_BINS; ++bin)
+        {
+            const float count = float(load_word(push.histogram, bin));
+            const float kept = max(min(below + count, last) - max(below, first), 0.0);
+            sum += kept * (push.minimum_log2 + (float(bin) + 0.5) * width);
+            weight += kept;
+            below += count;
+        }
+        if (weight > 0.0)
+        {
+            target = clamp(sum / weight + 3.0 - push.compensation, push.minimum_ev100, push.maximum_ev100);
+        }
+    }
+    float ev100 = target;
+    if (has_previous)
+    {
+        const float rate = target > previous_ev100 ? push.to_light : push.to_dark;
+        ev100 = previous_ev100 + (target - previous_ev100) * (1.0 - exp(-rate * push.seconds));
+    }
+    gfx_renderer_floats[nonuniformEXT(push.exposure)].values[0] = 1.0 / (1.2 * exp2(ev100));
+    gfx_renderer_floats[nonuniformEXT(push.exposure)].values[1] = ev100;
+    gfx_renderer_floats[nonuniformEXT(push.exposure)].values[2] = target;
+    gfx_renderer_floats[nonuniformEXT(push.exposure)].values[3] = 1.0;
+}
+
+void main()
+{
+    if (push.mode == 0u)
+    {
+        count_pixels();
+    }
+    else
+    {
+        meter();
+    }
+}

@@ -335,12 +335,21 @@ struct Scene::State
         std::uint32_t references{0};
     };
 
+    struct GradingSlot
+    {
+        std::uint32_t generation{0};
+        bool live{false};
+        std::vector<float> entries{}; // kept until uploaded whole
+        std::uint64_t uploaded_bytes{0};
+    };
+
     SceneDescription description{};
     std::vector<MeshSlot> meshes{};
     std::vector<MaterialSlot> materials{};
     std::vector<InstanceSlot> instances{};
     std::vector<LightSlot> lights{};
     std::vector<ProfileSlot> profiles{};
+    std::vector<GradingSlot> gradings{};
     std::vector<ProbeSlot> probes{};
     std::vector<VolumeSlot> volumes{};
     SkyDescription sky{};
@@ -349,6 +358,7 @@ struct Scene::State
     SlotPool instance_slots;
     SlotPool light_slots;
     SlotPool profile_slots;
+    SlotPool grading_slots;
     SlotPool probe_slots;
     SlotPool volume_slots;
     RangeAllocator probe_ranges;
@@ -368,6 +378,7 @@ struct Scene::State
     std::vector<std::uint32_t> dirty_lights{};
     std::vector<std::uint32_t> pending_meshes{}; // geometry not planned whole, in order of addition
     std::vector<std::uint32_t> pending_profiles{}; // tables not uploaded yet
+    std::vector<std::uint32_t> pending_gradings{}; // grading LUTs not uploaded whole yet, oldest first
     std::vector<std::uint32_t> probe_captures{};   // probe slots waiting for their capture, oldest first (reserved: no allocation)
     std::vector<std::uint32_t> carried{};        // scratch: dirty entries kept for the next frame
     std::vector<CasterChange> caster_changes{};  // the last upload's (reserved: RENDERER_VIRTUAL_INVALIDATIONS)
@@ -378,6 +389,7 @@ struct Scene::State
     std::uint32_t live_instances{0};
     std::uint32_t live_lights{0};
     std::uint32_t live_profiles{0};
+    std::uint32_t live_gradings{0};
     std::uint32_t live_probes{0};
     std::uint32_t used_vertices{0};
     std::uint32_t used_indices{0};
@@ -389,6 +401,7 @@ struct Scene::State
         , instance_slots{scene.maximum_instances}
         , light_slots{scene.maximum_lights}
         , profile_slots{scene.maximum_ies_profiles}
+        , grading_slots{scene.maximum_grading_luts}
         , probe_slots{scene.maximum_reflection_probes}
         , volume_slots{scene.maximum_probe_volumes}
         , probe_ranges{scene.maximum_probes}
@@ -401,6 +414,7 @@ struct Scene::State
         instances.resize(scene.maximum_instances);
         lights.resize(scene.maximum_lights);
         profiles.resize(scene.maximum_ies_profiles);
+        gradings.resize(scene.maximum_grading_luts);
         probes.resize(scene.maximum_reflection_probes);
         volumes.resize(scene.maximum_probe_volumes);
         dirty_meshes.reserve(scene.maximum_meshes);
@@ -409,6 +423,7 @@ struct Scene::State
         dirty_lights.reserve(scene.maximum_lights);
         pending_meshes.reserve(scene.maximum_meshes);
         pending_profiles.reserve(scene.maximum_ies_profiles);
+        pending_gradings.reserve(scene.maximum_grading_luts);
         probe_captures.reserve(scene.maximum_reflection_probes);
         carried.reserve(std::max({scene.maximum_meshes, scene.maximum_materials, scene.maximum_instances, scene.maximum_lights}));
         caster_changes.reserve(RENDERER_VIRTUAL_INVALIDATIONS);
@@ -632,6 +647,13 @@ Scene::Scene(const SceneDescription& description)
         throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene",
                             std::format("a capacity exceeds the {} slots a handle can name", MAXIMUM_HANDLE_INDEX + 1),
                             "lower maximum_instances, maximum_meshes, maximum_materials, maximum_lights, maximum_ies_profiles or maximum_reflection_probes");
+    }
+    if (description.grading_lut_size < 2 || description.grading_lut_size > MAXIMUM_GRADING_LUT_SIZE ||
+        description.maximum_grading_luts > MAXIMUM_HANDLE_INDEX + 1)
+    {
+        throw_invalid_usage(RendererSubsystem::SCENE, "Scene::Scene",
+                            std::format("grading LUTs of {}³ texels, {} of them", description.grading_lut_size, description.maximum_grading_luts),
+                            std::format("give grading_lut_size 2 to {} and maximum_grading_luts at most {}", MAXIMUM_GRADING_LUT_SIZE, MAXIMUM_HANDLE_INDEX + 1));
     }
     m_state = std::make_unique<State>(description);
 }
@@ -1280,6 +1302,66 @@ Scene::add_ies_profile(const IesProfile& profile) -> IesProfileHandle
     state.pending_profiles.push_back(*slot);
     ++state.live_profiles;
     return State::make<IesProfileTag>(*slot, record.generation);
+}
+
+auto
+Scene::add_grading_lut(std::span<const float> entries) -> GradingLutHandle
+{
+    State& state = *m_state;
+    const std::uint32_t size = state.description.grading_lut_size;
+    const std::size_t expected = std::size_t{size} * size * size * 3;
+    if (entries.size() != expected || !std::ranges::all_of(entries, [](float value) { return std::isfinite(value); }))
+    {
+        throw_invalid_usage(RendererSubsystem::VIEWS, "Scene::add_grading_lut",
+                            std::format("the LUT has {} values, {} expected ({}³ texels of three finite floats)", entries.size(), expected, size),
+                            "make it as identity_grading_lut() lays out its entries, of SceneDescription::grading_lut_size");
+    }
+    const std::optional<std::uint32_t> slot = state.grading_slots.acquire();
+    if (!slot)
+    {
+        throw_invalid_usage(RendererSubsystem::VIEWS, "Scene::add_grading_lut",
+                            std::format("the scene holds its {} grading LUTs already", state.description.maximum_grading_luts),
+                            "remove LUTs no longer used, or raise SceneDescription::maximum_grading_luts");
+    }
+    State::GradingSlot& record = state.gradings[*slot];
+    record.live = true;
+    record.generation = next_generation(record.generation);
+    record.entries.assign(entries.begin(), entries.end());
+    record.uploaded_bytes = 0;
+    state.pending_gradings.push_back(*slot);
+    ++state.live_gradings;
+    return State::make<GradingLutTag>(*slot, record.generation);
+}
+
+void
+Scene::remove_grading_lut(GradingLutHandle lut)
+{
+    State& state = *m_state;
+    const std::uint32_t slot = state.resolve(state.gradings, lut, "Scene::remove_grading_lut");
+    std::erase(state.pending_gradings, slot);
+    state.gradings[slot].live = false;
+    state.gradings[slot].entries = {};
+    state.grading_slots.release(slot);
+    --state.live_gradings;
+}
+
+auto
+Scene::grading_lut_ready(GradingLutHandle lut) const -> bool
+{
+    const std::uint32_t slot = m_state->resolve(m_state->gradings, lut, "Scene::grading_lut_ready");
+    return m_state->gradings[slot].entries.empty();
+}
+
+auto
+Scene::contains(GradingLutHandle lut) const noexcept -> bool
+{
+    return m_state->alive(m_state->gradings, lut);
+}
+
+auto
+Scene::slot(GradingLutHandle lut) const -> std::uint32_t
+{
+    return m_state->resolve(m_state->gradings, lut, "Scene::slot");
 }
 
 void
@@ -2200,7 +2282,8 @@ Scene::statistics() const noexcept -> SceneStatistics
             .indices = state.used_indices,
             .dirty_records = static_cast<std::uint32_t>(state.dirty_meshes.size() + state.dirty_materials.size() + state.dirty_instances.size() +
                                                         state.dirty_lights.size()),
-            .trace_words = state.used_trace_words};
+            .trace_words = state.used_trace_words,
+            .grading_luts = state.live_gradings};
 }
 
 auto
@@ -2273,6 +2356,33 @@ Scene::plan_geometry(std::span<std::byte> staging,
         ++profiles_done;
     }
     state.pending_profiles.erase(state.pending_profiles.begin(), state.pending_profiles.begin() + static_cast<std::ptrdiff_t>(profiles_done));
+    // Grading LUTs next, in pieces of what the staging has left (a LUT's entries are freed once uploaded whole: it is then ready).
+    const std::uint64_t lut_bytes = std::uint64_t{state.description.grading_lut_size} * state.description.grading_lut_size *
+                                    state.description.grading_lut_size * 3 * sizeof(float);
+    std::size_t gradings_done = 0;
+    for (const std::uint32_t slot : state.pending_gradings)
+    {
+        State::GradingSlot& lut = state.gradings[slot];
+        const std::uint64_t piece = std::min(lut_bytes - lut.uploaded_bytes, (staging.size() - used) / 4 * 4);
+        if (piece == 0)
+        {
+            break;
+        }
+        std::memcpy(staging.data() + used, reinterpret_cast<const std::byte*>(lut.entries.data()) + lut.uploaded_bytes, piece);
+        copies.push_back({.target = GeometryTarget::GRADING_LUTS,
+                          .staging_offset = used,
+                          .destination_offset = std::uint64_t{slot} * lut_bytes + lut.uploaded_bytes,
+                          .size = piece});
+        used += piece;
+        lut.uploaded_bytes += piece;
+        if (lut.uploaded_bytes < lut_bytes)
+        {
+            break;
+        }
+        lut.entries = {};
+        ++gradings_done;
+    }
+    state.pending_gradings.erase(state.pending_gradings.begin(), state.pending_gradings.begin() + static_cast<std::ptrdiff_t>(gradings_done));
     std::size_t finished = 0;
     for (const std::uint32_t slot : state.pending_meshes)
     {

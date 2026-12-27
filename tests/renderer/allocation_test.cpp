@@ -186,6 +186,61 @@ TEST_P(RendererAllocationTest, TemporalFramesWhoseRenderScaleChangesEveryFrameAl
     EXPECT_EQ(runner.graph().statistics().history_remakes, 0U);
 }
 
+TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
+{
+    // The post chain (render-design.md R11b): automatic exposure, bloom, a grading LUT, vignetting, chromatic aberration and grain on a
+    // temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a second view with PBR Neutral on
+    // SRGB. The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
+    constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
+    Renderer renderer{*m_device, renderer_description()};
+    TestScene scene{};
+    scene.build(renderer.scene());
+    const GradingLutHandle lut = renderer.scene().add_grading_lut(identity_grading_lut(renderer.scene().description().grading_lut_size));
+    constexpr std::array<float, 5> SCALES{1.0F, 0.75F, 0.5F, 0.9F, 0.6F};
+    const auto view_at = [lut](std::uint32_t frame, float scale, OutputEncoding encoding, Tonemapper tonemapper)
+    {
+        const auto f = static_cast<float>(frame);
+        ViewDescription view{.camera = test_camera({.x = 2.0F * std::sin(0.1F * f), .y = 2.0F, .z = 6.0F}, {.y = 1.2F, .z = -5.0F}, 160.0F / 90.0F),
+                             .extent = EXTENT,
+                             .culling = CullingMode::FRUSTUM_AND_OCCLUSION,
+                             .anti_aliasing = AntiAliasingMethod::TEMPORAL,
+                             .render_scale = scale};
+        view.exposure_mode = ExposureMode::AUTOMATIC;
+        view.tonemapper = tonemapper;
+        view.bloom = {.intensity = 0.05F};
+        view.lens = {.vignette = 0.2F, .chromatic_aberration = 1.5F, .grain = 0.05F};
+        view.grading = lut;
+        view.display = {.encoding = encoding};
+        return view;
+    };
+    const ViewHandle hdr = renderer.add_view(view_at(0, SCALES[0], OutputEncoding::HDR10, Tonemapper::AGX));
+    const ViewHandle sdr = renderer.add_view(view_at(0, 1.0F, OutputEncoding::SRGB, Tonemapper::PBR_NEUTRAL));
+    ViewReader sdr_reader{*m_device, EXTENT, 256};
+    const std::array reads{std::pair{sdr, &sdr_reader}};
+    FrameRunner runner{*m_device, EXTENT};
+    std::uint64_t counted = 0;
+    for (std::uint32_t index = 0; index < WARM_UP_FRAMES + COUNTED_FRAMES; ++index)
+    {
+        const bool counting = index >= WARM_UP_FRAMES;
+        g_allocations.store(0);
+        g_counting.store(counting);
+        renderer.update_view(hdr, view_at(index, SCALES[index % SCALES.size()], OutputEncoding::HDR10, Tonemapper::AGX));
+        renderer.update_view(sdr, view_at(index, 1.0F, OutputEncoding::SRGB, Tonemapper::PBR_NEUTRAL));
+        renderer.set_frame_time(1.0F / 60.0F + 0.001F * static_cast<float>(index % 3));
+        renderer.scene().set_transform(scene.mover, TestScene::mover_transform(index));
+        const std::uint64_t frame = runner.run(renderer, reads, false);
+        g_counting.store(false);
+        if (counting && g_allocations.load() != 0 && counted == 0)
+        {
+            ADD_FAILURE() << "frame " << frame << " (counted frame " << index - WARM_UP_FRAMES << ") allocated " << g_allocations.load() << " times";
+        }
+        counted += counting ? g_allocations.load() : 0;
+    }
+    runner.graph().wait_idle();
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(runner.graph().statistics().history_remakes, 0U);
+}
+
 TEST_P(RendererAllocationTest, SteadyFramesUnderASkyWithAReflectionProbeAllocateNothing)
 {
     // The sky's sun moves every frame (the atmosphere's tables and the environment are made again each frame) and the camera with

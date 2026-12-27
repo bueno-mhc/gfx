@@ -57,6 +57,7 @@ target_sources(gfx_renderer
             shadowing.cppm
             runtime_textures.cppm
             screen_space.cppm
+            post.cppm
             tracing.cppm
             probes.cppm
             scene.cppm
@@ -70,6 +71,7 @@ target_sources(gfx_renderer
         shadowing.cpp
         runtime_textures.cpp
         screen_space.cpp
+        post.cpp
         tracing.cpp
         probes.cpp
         views.cpp)
@@ -122,6 +124,8 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_shade.comp
         shaders/renderer_output.comp
         shaders/renderer_temporal.comp
+        shaders/renderer_exposure.comp
+        shaders/renderer_bloom.comp
         shaders/renderer_atmosphere.comp
         shaders/renderer_environment.comp
         shaders/renderer_irradiance.comp

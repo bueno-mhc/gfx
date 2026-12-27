@@ -73,7 +73,7 @@ records_glsl() -> std::string
     std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
                        "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
                        "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
-    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 136>{{
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 138>{{
              {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
              {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
              {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
@@ -138,6 +138,8 @@ records_glsl() -> std::string
              {"IES_TABLE_HORIZONTAL", IES_TABLE_HORIZONTAL},
              {"NO_TEXTURE", NO_TEXTURE},
              {"NO_IES_PROFILE", NO_IES_PROFILE},
+             {"RENDERER_EXPOSURE_BINS", RENDERER_EXPOSURE_BINS},
+             {"RENDERER_EXPOSURE_WORDS", RENDERER_EXPOSURE_WORDS},
              {"RENDERER_ATMOSPHERE_WORDS", RENDERER_ATMOSPHERE_WORDS},
              {"RENDERER_TRANSMITTANCE_WIDTH", RENDERER_TRANSMITTANCE_WIDTH},
              {"RENDERER_TRANSMITTANCE_HEIGHT", RENDERER_TRANSMITTANCE_HEIGHT},
@@ -242,6 +244,8 @@ records_glsl() -> std::string
     define(text, "RENDERER_TEMPORAL_CLIP_GAMMA", static_cast<double>(RENDERER_TEMPORAL_CLIP_GAMMA));
     define(text, "RENDERER_TEMPORAL_FILTER_DEVIATION", static_cast<double>(RENDERER_TEMPORAL_FILTER_DEVIATION));
     define(text, "RENDERER_TEMPORAL_RESAMPLED_BLEND", static_cast<double>(RENDERER_TEMPORAL_RESAMPLED_BLEND));
+    define(text, "PQ_MAXIMUM_LUMINANCE", static_cast<double>(PQ_MAXIMUM_LUMINANCE));
+    define(text, "SCRGB_REFERENCE_WHITE", static_cast<double>(SCRGB_REFERENCE_WHITE));
     define(text, "RENDERER_PROBE_MISS", static_cast<double>(RENDERER_PROBE_MISS));
     define(text, "RENDERER_PROBE_VOLUME_WORDS", RENDERER_PROBE_VOLUME_WORDS);
     define(text, "GPU_PROBE_VOLUME_LIVE", GPU_PROBE_VOLUME_LIVE);

@@ -45,6 +45,42 @@ import :runtime_textures;
 export namespace gfx::renderer
 {
 
+/// @brief Automatic exposure (render-design.md R11b): each frame a histogram of the log2 luminance of the view's color, the mean of
+///        the pixels between two fractions of it metered, the EV100 it calls for adapted toward from last frame's.
+struct AutomaticExposureDescription
+{
+    float compensation = 0.0F;        ///< Stops added to the metered picture's brightness (positive: brighter).
+    float minimum_ev100 = -6.0F;      ///< The darkest scene metered, EV100 (also the histogram's range).
+    float maximum_ev100 = 18.0F;      ///< The brightest, EV100.
+    float low_fraction = 0.4F;        ///< Pixels darker than this fraction of them are not metered.
+    float high_fraction = 0.9F;       ///< Pixels brighter than this fraction of them are not metered.
+    float adaptation_to_light = 3.0F; ///< Rate per second toward a brighter scene (1 − e^(−rate × seconds) of the way each frame).
+    float adaptation_to_dark = 1.0F;  ///< Rate per second toward a darker scene.
+};
+
+/// @brief Bloom (render-design.md R11b): the dual filter's levels of the view's color, mixed into it — energy kept, no threshold.
+struct BloomDescription
+{
+    float intensity = 0.0F;                    ///< The bloom's share of each pixel, in [0, 1] (0: no bloom, no pass).
+    std::uint32_t levels = DEFAULT_BLOOM_LEVELS; ///< Levels of its chains, 1 to RENDERER_MAXIMUM_BLOOM_LEVELS (more: wider).
+};
+
+/// @brief Lens effects (render-design.md R11b).
+struct LensDescription
+{
+    float vignette = 0.0F;             ///< The corners' darkening in [0, 1) (the cos⁴ law of the angle from the axis; 0: none).
+    float chromatic_aberration = 0.0F; ///< How far red and blue are moved apart at the corners, in output pixels (0: none).
+    float grain = 0.0F;                ///< Film grain's relative amplitude, in [0, 1] (a new pattern each frame; 0: none).
+};
+
+/// @brief What the view's output encodes for (render-design.md R11b).
+struct DisplayDescription
+{
+    OutputEncoding encoding = OutputEncoding::SRGB; ///< The output's format and transfer function.
+    float paper_white = DEFAULT_PAPER_WHITE;        ///< HDR outputs: the luminance of an exposed 1, cd/m².
+    float peak_luminance = DEFAULT_PEAK_LUMINANCE;  ///< HDR outputs: the display's brightest white, cd/m² (at least paper_white).
+};
+
 /// @brief Describes a view.
 struct ViewDescription
 {
@@ -74,6 +110,14 @@ struct ViewDescription
                                                                              ///< R10d; with a tracer): its color is the mean of a path a
                                                                              ///< pixel a frame since the camera, the scene or the sky last
                                                                              ///< changed (ViewOutputs::path_samples).
+    ExposureMode exposure_mode = ExposureMode::MANUAL;                       ///< Whether exposure is metered (SHADED views).
+    AutomaticExposureDescription automatic_exposure{};                       ///< How it is metered and adapted (ExposureMode::AUTOMATIC).
+    Tonemapper tonemapper = Tonemapper::ACES_FITTED;                         ///< SRGB outputs: how the exposed color maps to [0, 1].
+    BloomDescription bloom{};                                                ///< Bloom (SHADED views).
+    LensDescription lens{};                                                  ///< Vignetting, chromatic aberration, grain (SHADED views).
+    GradingLutHandle grading{};                                              ///< The scene's grading LUT the exposed color goes through
+                                                                             ///< (SHADED views, once uploaded; null: none).
+    DisplayDescription display{};                                            ///< What the output encodes for.
     std::string_view debug_name = "view";      ///< Prefix of the view's passes and images.
 };
 
@@ -155,7 +199,12 @@ public:
 ///        and leave the rest as it was (render-design.md A13: a render scale changes no image, no plan and no allocation).
 struct ViewOutputs
 {
-    render_graph::GraphTexture output{};             ///< Display-referred color, RENDERER_OUTPUT_FORMAT (sRGB-encoded values).
+    render_graph::GraphTexture output{};             ///< Display-referred color in output_format(DisplayDescription::encoding).
+    render_graph::GraphBuffer exposure{};            ///< Automatic exposure: RENDERER_EXPOSURE_WORDS floats (the exposure, its EV100, the
+                                                     ///< EV100 it adapts toward, 1); invalid with a manual exposure.
+    render_graph::GraphBuffer exposure_histogram{};  ///< Automatic exposure: the frame's RENDERER_EXPOSURE_BINS counts (invalid otherwise).
+    render_graph::GraphTexture bloom{};              ///< The bloom's finest up level as the output read it, RENDERER_BLOOM_FORMAT, half the
+                                                     ///< view's extent, valid in its corner (invalid without bloom).
     render_graph::GraphTexture color{};              ///< Linear shaded radiance (or the debug view), RENDERER_COLOR_FORMAT.
     render_graph::GraphTexture visibility{};         ///< Instance + 1 and triangle per pixel, RENDERER_VISIBILITY_FORMAT.
     render_graph::GraphTexture depth{};              ///< Reversed depth, RENDERER_DEPTH_FORMAT.
@@ -260,6 +309,13 @@ struct ViewCounters
     const auto scaled = [render_scale](std::uint32_t side)
     { return std::max<std::uint32_t>(static_cast<std::uint32_t>(static_cast<double>(side) * render_scale + 0.5), 1); };
     return {.width = scaled(extent.width), .height = scaled(extent.height), .depth = 1};
+}
+
+/// @brief The format of a view's output for @p encoding.
+[[nodiscard]] constexpr auto
+output_format(OutputEncoding encoding) noexcept -> Format
+{
+    return encoding == OutputEncoding::HDR10 ? RENDERER_HDR10_FORMAT : encoding == OutputEncoding::SCRGB ? RENDERER_SCRGB_FORMAT : RENDERER_OUTPUT_FORMAT;
 }
 
 /// @brief The exposure that maps a scene metered at @p ev100 (exposure value at ISO 100) to the output (Lagarde: 1 / (1.2 × 2^EV)).
@@ -438,6 +494,10 @@ public:
     /// @brief Declares the frame on @p graph (between its begin_frame and execute): the scene's uploads, then every view's passes.
     ///        The scene must not change between this call and the graph's execution.
     void declare(render_graph::RenderGraph& graph);
+
+    /// @brief The time since the last frame (automatic exposure adapts over it), from the next declared frame (DEFAULT_FRAME_SECONDS
+    ///        until set). @throws InvalidUsageError for a negative or non-finite time.
+    void set_frame_time(float seconds);
 
     /// @brief What @p view's passes produced in the last declared frame.
     [[nodiscard]] auto outputs(ViewHandle view) const -> const ViewOutputs&;

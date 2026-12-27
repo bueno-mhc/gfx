@@ -300,6 +300,58 @@ private:
     std::unique_ptr<Buffer> m_buffer{};
 };
 
+/// Runs frames of a renderer, letting the caller declare its read-backs after the renderer's passes, and waits for each.
+class GraphRunner
+{
+public:
+    GraphRunner(Device& device,
+                Extent reference)
+        : m_graph{device, {.frames_in_flight = 2, .reference_extent = reference, .debug_name = "renderer test graph"}}
+    {
+    }
+
+    ~GraphRunner()
+    {
+        m_graph.wait_idle();
+    }
+
+    GraphRunner(const GraphRunner&) = delete;
+    auto operator=(const GraphRunner&) -> GraphRunner& = delete;
+
+    /// Declares and runs the next frame; @p reads(graph) declares the read-backs. Returns the frame.
+    template<class Reads>
+    auto run(Renderer& renderer,
+             Reads&& reads) -> std::uint64_t
+    {
+        ++m_frame;
+        m_graph.begin_frame(m_frame);
+        renderer.declare(m_graph);
+        std::forward<Reads>(reads)(m_graph);
+        m_graph.execute();
+        m_graph.wait_idle();
+        return m_frame;
+    }
+
+    /// Runs @p frames frames without read-backs.
+    void run_frames(Renderer& renderer,
+                    std::uint32_t frames)
+    {
+        for (std::uint32_t frame = 0; frame < frames; ++frame)
+        {
+            (void)run(renderer, [](RenderGraph&) {});
+        }
+    }
+
+    [[nodiscard]] auto graph() noexcept -> RenderGraph&
+    {
+        return m_graph;
+    }
+
+private:
+    RenderGraph m_graph;
+    std::uint64_t m_frame{0};
+};
+
 /// Runs frames of one renderer and one view, reading the last one back.
 class LitRunner
 {

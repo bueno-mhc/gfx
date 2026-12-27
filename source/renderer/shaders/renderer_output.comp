@@ -1,31 +1,92 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// A view's output: the shaded color exposed and tonemapped (ACES, Narkowicz's fit) — debug views as they are — then encoded with
-// the sRGB transfer function into a UNORM image. A color smaller than the output (a render scale below 1 without temporal upscaling)
-// is upsampled: bilinearly (SHADED) or to the nearest texel (debug views: their values are not blended).
+// A view's output (render-design.md R11b): the view's color (upsampled when smaller: bilinearly for SHADED, the nearest texel for debug
+// views), with chromatic aberration its red and blue read nearer and farther from the center; bloom mixed in; the exposure (the view's,
+// or the frame's automatic one); vignetting (the cos⁴ law); film grain; the grading LUT (log2-indexed, filtered trilinearly); then
+// the display: SRGB → the tonemapper and the sRGB transfer function; HDR10 → nits (1 = paper white), ITU-R BT.2390's EETF on the
+// largest component toward the display's peak, BT.2020 primaries, PQ; SCRGB → nits through the EETF, ÷ 80. Debug views: their values
+// clamped to [0, 1], nothing else (paper white on HDR outputs). Every option off: the operations of R11a's output, in its order.
 #include "gfx/renderer/scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D gfx_storage_images_rgba8[];
+layout(set = 0, binding = 1, rgb10_a2) uniform writeonly image2D gfx_storage_images_rgb10_a2[];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+
+#define OUTPUT_BILINEAR 1u
+#define OUTPUT_DEBUG 2u
+#define OUTPUT_TONEMAPPER_SHIFT 4u
+#define OUTPUT_ENCODING_SHIFT 8u
 
 layout(push_constant) uniform Push
 {
-    uint color;        // sampled
-    uint output_image; // storage rgba8
+    uint color;           // sampled
+    uint output_image;    // storage: rgba8 (SRGB), rgb10_a2 (HDR10), rgba16f (SCRGB)
     uint width;
     uint height;
     float exposure;
-    uint tonemap;
-    uint color_width;    // the color's extent
+    uint exposure_buffer; // the frame's automatic exposure (NO_TEXTURE: exposure)
+    uint color_width;     // the color's valid corner
     uint color_height;
     uint linear_sampler;
-    uint bilinear;       // a smaller color: 0 nearest, 1 bilinear
+    uint flags;           // OUTPUT_*; the tonemapper and the encoding in their bits
+    float paper_white;    // cd/m² (HDR outputs)
+    float peak_luminance; // cd/m² (HDR outputs)
+    uint bloom;           // sampled: the bloom's finest up level (NO_TEXTURE: none)
+    uint bloom_width;     // its valid corner
+    uint bloom_height;
+    float bloom_scale;    // 1 / its levels
+    float bloom_intensity;
+    uint grading;         // storage: the scene's grading table (NO_TEXTURE: none)
+    uint grading_first;   // its LUT's first float
+    uint grading_size;    // texels along each side
+    float vignette;       // the corners' darkening, in [0, 1)
+    float chromatic;      // red's and blue's shift at the corners, in output pixels
+    float grain;          // relative amplitude of the grain
+    uint frame;
 } push;
 
 vec3 aces(vec3 x)
 {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 agx(vec3 color)
+{
+    // Wrensch's minimal AgX: inset (GLSL lists columns), log2 between −12.47 and 4.03 stops, the contrast polynomial, outset, 2.2.
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336,
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438, -0.0980208811401368, 1.15190312990417,
+                             -0.0980434501171241, -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minimum_ev = -12.47393;
+    const float maximum_ev = 4.026069;
+    vec3 x = inset * color;
+    x = mix(vec3(minimum_ev), clamp(log2(max(x, vec3(1.0e-38))), minimum_ev, maximum_ev), greaterThan(x, vec3(0.0)));
+    x = (x - minimum_ev) / (maximum_ev - minimum_ev);
+    const vec3 x2 = x * x;
+    const vec3 x4 = x2 * x2;
+    x = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+    return pow(clamp(outset * x, 0.0, 1.0), vec3(2.2));
+}
+
+vec3 pbr_neutral(vec3 color)
+{
+    const float start_compression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    const float smallest = min(color.r, min(color.g, color.b));
+    const float offset = smallest < 0.08 ? smallest - 6.25 * smallest * smallest : 0.04;
+    color -= offset;
+    const float peak = max(color.r, max(color.g, color.b));
+    if (peak < start_compression)
+    {
+        return color;
+    }
+    const float d = 1.0 - start_compression;
+    const float new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color *= new_peak / peak;
+    const float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return color + (vec3(new_peak) - color) * g;
 }
 
 vec3 encode_srgb(vec3 linear)
@@ -35,6 +96,99 @@ vec3 encode_srgb(vec3 linear)
     return mix(high, low, lessThanEqual(linear, vec3(0.0031308)));
 }
 
+float encode_pq(float nits)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 4096.0 * 32.0;
+    const float c3 = 2392.0 / 4096.0 * 32.0;
+    const float y = pow(clamp(nits / PQ_MAXIMUM_LUMINANCE, 0.0, 1.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+float decode_pq(float signal)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 4096.0 * 32.0;
+    const float c3 = 2392.0 / 4096.0 * 32.0;
+    const float e = pow(clamp(signal, 0.0, 1.0), 1.0 / m2);
+    return PQ_MAXIMUM_LUMINANCE * pow(max(e - c1, 0.0) / (c2 - c3 * e), 1.0 / m1);
+}
+
+float display_mapping(float signal, float peak)
+{
+    const float maximum = encode_pq(peak);
+    const float knee = 1.5 * maximum - 0.5;
+    if (signal < knee)
+    {
+        return signal;
+    }
+    const float t = (signal - knee) / (1.0 - knee);
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (-2.0 * t3 + 3.0 * t2) * maximum;
+}
+
+vec3 sample_color(vec2 place)
+{
+    // @p place in the color's texels (its valid corner): bilinear, half a texel in at the edges.
+    const vec2 color_size = vec2(push.color_width, push.color_height);
+    const vec2 uv = clamp(place, vec2(0.5), color_size - 0.5) / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.color)], 0));
+    return textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.color)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), uv, 0.0).rgb;
+}
+
+vec3 bloom_tap(vec2 texel)
+{
+    const vec2 valid = vec2(push.bloom_width, push.bloom_height);
+    const vec2 uv = clamp(texel, vec2(0.5), valid - 0.5) / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.bloom)], 0));
+    return textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.bloom)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), uv, 0.0).rgb;
+}
+
+vec3 grading_texel(uvec3 texel)
+{
+    const uint index = push.grading_first + ((texel.z * push.grading_size + texel.y) * push.grading_size + texel.x) * 3u;
+    return vec3(load_float(push.grading, index), load_float(push.grading, index + 1u), load_float(push.grading, index + 2u));
+}
+
+vec3 grade(vec3 color)
+{
+    // Log2 coordinates from 2^−15 to 2^8, trilinear filtering in full precision, the result decoded (the CPU's graded()).
+    const vec3 shaped = mix(vec3(0.0), (log2(max(color, vec3(1.0e-38))) + 15.0) / 23.0, greaterThan(color, vec3(0.0)));
+    const vec3 place = clamp(shaped, 0.0, 1.0) * float(push.grading_size - 1u);
+    const uvec3 low = min(uvec3(place), uvec3(push.grading_size - 2u));
+    const vec3 t = place - vec3(low);
+    const vec3 c000 = grading_texel(low);
+    const vec3 c100 = grading_texel(low + uvec3(1u, 0u, 0u));
+    const vec3 c010 = grading_texel(low + uvec3(0u, 1u, 0u));
+    const vec3 c110 = grading_texel(low + uvec3(1u, 1u, 0u));
+    const vec3 c001 = grading_texel(low + uvec3(0u, 0u, 1u));
+    const vec3 c101 = grading_texel(low + uvec3(1u, 0u, 1u));
+    const vec3 c011 = grading_texel(low + uvec3(0u, 1u, 1u));
+    const vec3 c111 = grading_texel(low + uvec3(1u, 1u, 1u));
+    const vec3 x00 = c000 + (c100 - c000) * t.x;
+    const vec3 x10 = c010 + (c110 - c010) * t.x;
+    const vec3 x01 = c001 + (c101 - c001) * t.x;
+    const vec3 x11 = c011 + (c111 - c011) * t.x;
+    const vec3 y0 = x00 + (x10 - x00) * t.y;
+    const vec3 y1 = x01 + (x11 - x01) * t.y;
+    return exp2((y0 + (y1 - y0) * t.z) * 23.0 - 15.0);
+}
+
+float grain_noise(uvec2 pixel)
+{
+    // A hash of the pixel and the frame, in [0, 1).
+    uint value = pixel.x * 1973u + pixel.y * 9277u + push.frame * 26699u;
+    value ^= value >> 16u;
+    value *= 0x7feb352du;
+    value ^= value >> 15u;
+    value *= 0x846ca68bu;
+    value ^= value >> 16u;
+    return float(value >> 8u) / 16777216.0;
+}
+
 void main()
 {
     const uvec2 pixel = gl_GlobalInvocationID.xy;
@@ -42,26 +196,104 @@ void main()
     {
         return;
     }
+    const bool debug = (push.flags & OUTPUT_DEBUG) != 0u;
+    const uint tonemapper = (push.flags >> OUTPUT_TONEMAPPER_SHIFT) & 0xFu;
+    const uint encoding = (push.flags >> OUTPUT_ENCODING_SHIFT) & 0xFu;
+    const vec2 output_size = vec2(push.width, push.height);
+    const vec2 color_size = vec2(push.color_width, push.color_height);
     vec3 color;
-    if (push.color_width == push.width && push.color_height == push.height)
+    if (push.color_width == push.width && push.color_height == push.height && push.chromatic == 0.0)
     {
         color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(pixel), 0).rgb;
     }
-    else if (push.bilinear == 0u)
+    else if ((push.flags & OUTPUT_BILINEAR) == 0u)
     {
-        const uvec2 source = min(uvec2((vec2(pixel) + 0.5) * vec2(push.color_width, push.color_height) / vec2(push.width, push.height)),
-                                 uvec2(push.color_width, push.color_height) - 1u);
+        const uvec2 source = min(uvec2((vec2(pixel) + 0.5) * color_size / output_size), uvec2(push.color_width, push.color_height) - 1u);
         color = texelFetch(gfx_sampled_images[nonuniformEXT(push.color)], ivec2(source), 0).rgb;
     }
     else
     {
-        // The color's valid part is its corner of color_width × color_height texels (the image is the view's extent): the place in it,
-        // half a texel in at its edges.
-        const vec2 color_size = vec2(push.color_width, push.color_height);
-        const vec2 texel = clamp((vec2(pixel) + 0.5) / vec2(push.width, push.height) * color_size, vec2(0.5), color_size - 0.5);
-        const vec2 uv = texel / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.color)], 0));
-        color = textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.color)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), uv, 0.0).rgb;
+        const vec2 place = (vec2(pixel) + 0.5) / output_size * color_size;
+        color = sample_color(place);
+        if (push.chromatic != 0.0)
+        {
+            // Lateral chromatic aberration grows with the distance from the center: red read farther out, blue nearer in.
+            const vec2 from_center = vec2(pixel) + 0.5 - output_size * 0.5;
+            const float corner = length(output_size * 0.5);
+            const vec2 shift = from_center / corner * push.chromatic * (color_size / output_size);
+            color.r = sample_color(place + shift).r;
+            color.b = sample_color(place - shift).b;
+        }
     }
-    color = push.tonemap != 0u ? aces(color * push.exposure) : clamp(color, 0.0, 1.0);
-    imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(encode_srgb(color), 1.0));
+    vec3 encoded;
+    if (debug)
+    {
+        color = clamp(color, 0.0, 1.0);
+        encoded = encoding == 0u ? encode_srgb(color) : color;
+    }
+    else
+    {
+        if (push.bloom != NO_TEXTURE)
+        {
+            // The finest up level's eight taps (as an upsample), ÷ the levels: the bloom keeps the color's energy.
+            const vec2 center = (vec2(pixel) + 0.5) / output_size * vec2(push.bloom_width, push.bloom_height);
+            const vec3 neighbors = bloom_tap(center + vec2(-1.0, 0.0)) + bloom_tap(center + vec2(1.0, 0.0)) + bloom_tap(center + vec2(0.0, -1.0)) +
+                                   bloom_tap(center + vec2(0.0, 1.0));
+            const vec3 diagonals = bloom_tap(center + vec2(-0.5, -0.5)) + bloom_tap(center + vec2(0.5, -0.5)) + bloom_tap(center + vec2(-0.5, 0.5)) +
+                                   bloom_tap(center + vec2(0.5, 0.5));
+            const vec3 bloom = (neighbors + 2.0 * diagonals) / 12.0 * push.bloom_scale;
+            color = color + (bloom - color) * push.bloom_intensity;
+        }
+        const float exposure = push.exposure_buffer != NO_TEXTURE ? load_float(push.exposure_buffer, 0u) : push.exposure;
+        color = color * exposure;
+        if (push.vignette != 0.0)
+        {
+            // cos⁴ of the angle whose tangent is k × r (r = 1 at the corners), k such that the corners keep 1 − vignette.
+            const float r = length(vec2(pixel) + 0.5 - output_size * 0.5) / length(output_size * 0.5);
+            const float k2 = inversesqrt(1.0 - push.vignette) - 1.0;
+            const float falloff = 1.0 + k2 * r * r;
+            color *= 1.0 / (falloff * falloff);
+        }
+        if (push.grain != 0.0)
+        {
+            color *= 1.0 + push.grain * (grain_noise(pixel) - 0.5);
+        }
+        if (push.grading != NO_TEXTURE)
+        {
+            color = grade(color);
+        }
+        if (encoding == 0u)
+        {
+            color = tonemapper == 1u ? aces(color) : tonemapper == 2u ? agx(color) : tonemapper == 3u ? pbr_neutral(color) : clamp(color, 0.0, 1.0);
+            encoded = encode_srgb(color);
+        }
+        else
+        {
+            vec3 nits = max(color, 0.0) * push.paper_white;
+            const float largest = max(nits.r, max(nits.g, nits.b));
+            if (largest > 0.0)
+            {
+                nits *= decode_pq(display_mapping(encode_pq(largest), push.peak_luminance)) / largest;
+            }
+            encoded = nits;
+        }
+    }
+    if (encoding == 0u)
+    {
+        imageStore(gfx_storage_images_rgba8[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(encoded, 1.0));
+        return;
+    }
+    if (debug)
+    {
+        encoded *= push.paper_white;
+    }
+    if (encoding == 2u)
+    {
+        imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(encoded / SCRGB_REFERENCE_WHITE, 1.0));
+        return;
+    }
+    const mat3 bt709_to_bt2020 = mat3(0.627403895934699, 0.069097289358232, 0.016391438875150, 0.329283038377884, 0.919540395075459, 0.088013307877226,
+                                      0.043313065687417, 0.011362315566309, 0.895595253247624);
+    const vec3 wide = max(bt709_to_bt2020 * encoded, 0.0);
+    imageStore(gfx_storage_images_rgb10_a2[nonuniformEXT(push.output_image)], ivec2(pixel), vec4(encode_pq(wide.r), encode_pq(wide.g), encode_pq(wide.b), 1.0));
 }

@@ -560,11 +560,71 @@ struct OutputPush
     std::uint32_t width{0};
     std::uint32_t height{0};
     float exposure{1.0F};
-    std::uint32_t tonemap{0};
+    std::uint32_t exposure_buffer{NO_TEXTURE}; // automatic exposure's buffer (NO_TEXTURE: exposure)
     std::uint32_t color_width{0};  // the color's extent (the render extent, or the extent after temporal upscaling)
     std::uint32_t color_height{0};
     std::uint32_t linear_sampler{0};
-    std::uint32_t bilinear{0};     // a smaller color: 0 nearest (debug views), 1 bilinear
+    std::uint32_t flags{0};        // OUTPUT_* below; the tonemapper and the encoding in their bits
+    float paper_white{DEFAULT_PAPER_WHITE};
+    float peak_luminance{DEFAULT_PEAK_LUMINANCE};
+    std::uint32_t bloom{NO_TEXTURE};
+    std::uint32_t bloom_width{0};
+    std::uint32_t bloom_height{0};
+    float bloom_scale{0.0F};
+    float bloom_intensity{0.0F};
+    std::uint32_t grading{NO_TEXTURE};
+    std::uint32_t grading_first{0};
+    std::uint32_t grading_size{0};
+    float vignette{0.0F};
+    float chromatic{0.0F};
+    float grain{0.0F};
+    std::uint32_t frame{0};
+};
+static_assert(sizeof(OutputPush) <= 128);
+
+// renderer_output.comp's flags.
+constexpr std::uint32_t OUTPUT_BILINEAR = 1;
+constexpr std::uint32_t OUTPUT_DEBUG = 2;
+constexpr std::uint32_t OUTPUT_TONEMAPPER_SHIFT = 4;
+constexpr std::uint32_t OUTPUT_ENCODING_SHIFT = 8;
+
+// renderer_exposure.comp's push constants.
+struct ExposurePush
+{
+    std::uint32_t color{0};
+    std::uint32_t histogram{0};
+    std::uint32_t previous{NO_TEXTURE};
+    std::uint32_t exposure{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    float minimum_log2{0.0F};
+    float maximum_log2{0.0F};
+    float low{0.0F};
+    float high{0.0F};
+    float compensation{0.0F};
+    float minimum_ev100{0.0F};
+    float maximum_ev100{0.0F};
+    float to_light{0.0F};
+    float to_dark{0.0F};
+    float seconds{0.0F};
+    std::uint32_t mode{0};
+};
+static_assert(sizeof(ExposurePush) <= 128);
+
+// renderer_bloom.comp's push constants.
+struct BloomPush
+{
+    std::uint32_t source{0};
+    std::uint32_t destination{0};
+    std::uint32_t finer{0};
+    std::uint32_t linear_sampler{0};
+    std::uint32_t source_width{0};
+    std::uint32_t source_height{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t exposure_buffer{NO_TEXTURE};
+    float exposure{1.0F};
+    std::uint32_t mode{0};
 };
 
 // renderer_temporal.comp's push constants.
@@ -663,6 +723,7 @@ struct FrameInputs
     GraphBuffer instances{};
     GraphBuffer lights{};
     GraphBuffer ies_tables{};
+    GraphBuffer grading_luts{}; // the scene's grading LUTs
     GraphBuffer trace_pool{}; // the meshes' hierarchies (software tracer; invalid: no rays)
     GraphTexture dfg{};
     GraphTexture shadow_map{}; // the shadowed light's cascades, a depth layer each, or the virtual shadow map's pool (invalid: no shadows)
@@ -733,6 +794,10 @@ enum class ViewName : std::uint8_t
     PATH_HISTORY,
     TEMPORAL,
     TEMPORAL_HISTORY,
+    EXPOSURE_CLEAR,
+    EXPOSURE_HISTOGRAM,
+    EXPOSURE,
+    EXPOSURE_HISTORY,
     COUNT,
 };
 
@@ -749,6 +814,8 @@ struct Renderer::State : private HandleIssuer
         std::array<std::string, std::to_underlying(ViewName::COUNT)> names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> pyramid_names{};
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> nearest_names{};
+        std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_down_names{};
+        std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_up_names{};
         bool has_previous{false};
         Extent render_extent{.width = 1, .height = 1, .depth = 1};          // this frame's (the extent × the render scale)
         Extent previous_render_extent{.width = 0, .height = 0, .depth = 1}; // last frame's (0: none)
@@ -784,6 +851,8 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<ComputePipeline> resolve{};
     std::unique_ptr<ComputePipeline> output{};
     std::unique_ptr<ComputePipeline> temporal{};
+    std::unique_ptr<ComputePipeline> exposure{};
+    std::unique_ptr<ComputePipeline> bloom{};
     std::unique_ptr<ComputePipeline> lights_cull{};
     std::unique_ptr<ComputePipeline> dfg{};
     std::array<std::unique_ptr<ComputePipeline>, RENDERER_SHADING_MODELS> shade{};
@@ -858,6 +927,8 @@ struct Renderer::State : private HandleIssuer
     std::unique_ptr<Buffer> instances{};
     std::unique_ptr<Buffer> lights{};
     std::unique_ptr<Buffer> ies_tables{};
+    std::unique_ptr<Buffer> grading_luts{};
+    float frame_seconds{DEFAULT_FRAME_SECONDS};
     std::unique_ptr<Image> dfg_table{};
     bool dfg_ready{false};
     // The sky's images: the atmosphere's tables (remade when its parameters change), the environment captured around the first
@@ -892,6 +963,7 @@ struct Renderer::State : private HandleIssuer
     std::vector<BufferCopyRegion> vertex_regions{};
     std::vector<BufferCopyRegion> index_regions{};
     std::vector<BufferCopyRegion> ies_regions{};
+    std::vector<BufferCopyRegion> grading_regions{};
     std::vector<BufferCopyRegion> trace_regions{};
     // The tracer (render-design.md R10b): the meshes' hierarchies in the trace pool, the instances' rebuilt when something traced
     // changed (an origin move marks every instance), written into the frame's trace scene when a pass reads it.
@@ -1279,7 +1351,8 @@ struct Renderer::State : private HandleIssuer
             "shadow pages", "clear cluster lists", "cluster culling arguments", "cull clusters", "cull clusters (second phase)", "depth pyramid history",
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
             "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur", "path tracing",
-            "path accumulation", "temporal anti-aliasing", "temporal history"};
+            "path accumulation", "temporal anti-aliasing", "temporal history", "clear exposure histogram", "exposure histogram", "exposure",
+            "exposure history"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1288,6 +1361,11 @@ struct Renderer::State : private HandleIssuer
         {
             slot.pyramid_names[level] = std::format("{}: depth pyramid {}", slot.name, level);
             slot.nearest_names[level] = std::format("{}: nearest depth {}", slot.name, level);
+        }
+        for (std::uint32_t level = 0; level < RENDERER_MAXIMUM_BLOOM_LEVELS; ++level)
+        {
+            slot.bloom_down_names[level] = std::format("{}: bloom down {}", slot.name, level);
+            slot.bloom_up_names[level] = std::format("{}: bloom up {}", slot.name, level);
         }
         // The history's key names the slot: two views never share one.
         slot.names[std::to_underlying(ViewName::HISTORY)] =
@@ -1298,6 +1376,8 @@ struct Renderer::State : private HandleIssuer
             std::format("gfx::renderer view {} ({}) color", static_cast<std::size_t>(&slot - views.data()), slot.name);
         slot.names[std::to_underlying(ViewName::TEMPORAL_HISTORY)] =
             std::format("gfx::renderer view {} ({}) temporal", static_cast<std::size_t>(&slot - views.data()), slot.name);
+        slot.names[std::to_underlying(ViewName::EXPOSURE_HISTORY)] =
+            std::format("gfx::renderer view {} ({}) exposure", static_cast<std::size_t>(&slot - views.data()), slot.name);
     }
 
     static auto check_view(const ViewDescription& description,
@@ -1327,6 +1407,64 @@ struct Renderer::State : private HandleIssuer
             throw_invalid_usage(RendererSubsystem::VIEWS, operation,
                                 std::format("view '{}' asks for ambient occlusion within {} m", description.debug_name, description.ambient_occlusion_radius),
                                 "give ambient_occlusion_radius a positive, finite number of meters");
+        }
+        // Post-processing and the display (render-design.md R11b): every problem at once.
+        std::string problems{};
+        const auto problem = [&problems](std::string_view text)
+        {
+            problems += problems.empty() ? "" : "; ";
+            problems += text;
+        };
+        const AutomaticExposureDescription& metering = description.automatic_exposure;
+        const auto finite = [](std::initializer_list<float> values) { return std::ranges::all_of(values, [](float value) { return std::isfinite(value); }); };
+        if (!finite({metering.compensation, metering.minimum_ev100, metering.maximum_ev100, metering.low_fraction, metering.high_fraction,
+                     metering.adaptation_to_light, metering.adaptation_to_dark}) ||
+            !(metering.minimum_ev100 < metering.maximum_ev100) || !(metering.low_fraction >= 0.0F && metering.low_fraction < metering.high_fraction &&
+                                                                    metering.high_fraction <= 1.0F) ||
+            !(metering.adaptation_to_light >= 0.0F && metering.adaptation_to_dark >= 0.0F))
+        {
+            problem("its automatic exposure needs finite values, minimum_ev100 < maximum_ev100, 0 ≤ low_fraction < high_fraction ≤ 1 and rates of 0 or more");
+        }
+        if (!(std::isfinite(description.bloom.intensity) && description.bloom.intensity >= 0.0F && description.bloom.intensity <= 1.0F) ||
+            description.bloom.levels == 0 || description.bloom.levels > RENDERER_MAXIMUM_BLOOM_LEVELS)
+        {
+            problem(std::format("its bloom needs an intensity in [0, 1] and 1 to {} levels", RENDERER_MAXIMUM_BLOOM_LEVELS));
+        }
+        const LensDescription& lens = description.lens;
+        if (!(std::isfinite(lens.vignette) && lens.vignette >= 0.0F && lens.vignette < 1.0F) ||
+            !(std::isfinite(lens.chromatic_aberration) && lens.chromatic_aberration >= 0.0F) || !(std::isfinite(lens.grain) && lens.grain >= 0.0F && lens.grain <= 1.0F))
+        {
+            problem("its lens needs a vignette in [0, 1), a chromatic aberration of 0 or more pixels and a grain in [0, 1]");
+        }
+        if (!(std::isfinite(description.display.paper_white) && description.display.paper_white > 0.0F) ||
+            !(std::isfinite(description.display.peak_luminance) && description.display.peak_luminance >= description.display.paper_white &&
+              description.display.peak_luminance <= PQ_MAXIMUM_LUMINANCE))
+        {
+            problem(std::format("its display needs a positive paper white and a peak luminance from it to {} cd/m²", PQ_MAXIMUM_LUMINANCE));
+        }
+        if (!problems.empty())
+        {
+            throw_invalid_usage(RendererSubsystem::VIEWS, operation, std::format("view '{}': {}", description.debug_name, problems),
+                                "give the view's post-processing and display values in their ranges (ViewDescription's documentation)");
+        }
+    }
+
+    /// The checks of @p view that need the device and the scene: its output's format is a storage image the device writes, its
+    /// grading LUT is the scene's.
+    void check_view_resources(const ViewDescription& view,
+                              std::string_view operation) const
+    {
+        const Format format = output_format(view.display.encoding);
+        if (!has_all(device.physical_device().format_support(format).optimal_tiling_usage, ImageUsage::STORAGE | ImageUsage::SAMPLED))
+        {
+            throw_unsupported(RendererSubsystem::VIEWS, operation, std::format("{} output images", view.display.encoding),
+                              std::format("the device cannot write {} storage images", format), "ask for another OutputEncoding");
+        }
+        if (view.grading.is_valid() && !scene.contains(view.grading))
+        {
+            throw_invalid_usage(RendererSubsystem::VIEWS, operation,
+                                std::format("view '{}' names a grading LUT the scene does not hold", view.debug_name),
+                                "name a LUT Scene::add_grading_lut() made and did not remove, or none");
         }
     }
 
@@ -1447,6 +1585,7 @@ struct Renderer::State : private HandleIssuer
         inputs.instances = import(*instances);
         inputs.lights = import(*lights);
         inputs.ies_tables = import(*ies_tables);
+        inputs.grading_luts = import(*grading_luts);
         inputs.trace_pool = trace_pool != nullptr ? import(*trace_pool) : GraphBuffer{};
 
         // The DFG table: computed by the first frame, sampled ever after.
@@ -1586,6 +1725,7 @@ struct Renderer::State : private HandleIssuer
                 GraphBuffer vertices{};
                 GraphBuffer indices{};
                 GraphBuffer ies_tables{};
+                GraphBuffer grading_luts{};
                 GraphBuffer trace_pool{};
             };
             const Copy& copied = graph.add_transfer_pass<Copy>(
@@ -1597,6 +1737,7 @@ struct Renderer::State : private HandleIssuer
                     data.vertices = vertex_regions.empty() ? inputs.vertices : pass.write(inputs.vertices, ResourceState::TRANSFER_DESTINATION);
                     data.indices = index_regions.empty() ? inputs.indices : pass.write(inputs.indices, ResourceState::TRANSFER_DESTINATION);
                     data.ies_tables = ies_regions.empty() ? inputs.ies_tables : pass.write(inputs.ies_tables, ResourceState::TRANSFER_DESTINATION);
+                    data.grading_luts = grading_regions.empty() ? inputs.grading_luts : pass.write(inputs.grading_luts, ResourceState::TRANSFER_DESTINATION);
                     data.trace_pool = trace_regions.empty() ? inputs.trace_pool : pass.write(inputs.trace_pool, ResourceState::TRANSFER_DESTINATION);
                 },
                 [this](const Copy& data, PassContext& context, TransferRecorder& recorder)
@@ -1613,6 +1754,10 @@ struct Renderer::State : private HandleIssuer
                     {
                         recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.ies_tables), ies_regions);
                     }
+                    if (!grading_regions.empty())
+                    {
+                        recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.grading_luts), grading_regions);
+                    }
                     if (!trace_regions.empty())
                     {
                         recorder.copy_buffer(context.buffer(data.staging), context.buffer(data.trace_pool), trace_regions);
@@ -1621,6 +1766,7 @@ struct Renderer::State : private HandleIssuer
             inputs.vertices = copied.vertices;
             inputs.indices = copied.indices;
             inputs.ies_tables = copied.ies_tables;
+            inputs.grading_luts = copied.grading_luts;
             inputs.trace_pool = copied.trace_pool;
         }
         trace = {.method = tracing,
@@ -4816,30 +4962,286 @@ struct Renderer::State : private HandleIssuer
             temporal_output = blended.output;
         }
 
-        // Output: exposure, tonemapping and sRGB encoding, at the view's extent (the temporal output, else the color upsampled).
+        // The post chain (render-design.md R11b) works on the color the output shows: the temporal output (the view's extent), else
+        // the color (its render extent's corner). SHADED views only: debug views show their values.
+        const GraphTexture shown = temporal_output.is_valid() ? temporal_output : color;
+        const Extent shown_extent = temporal_output.is_valid() ? output_extent : extent;
+        const bool post = view.debug_view == DebugView::SHADED;
+
+        // Automatic exposure: the shown color's histogram of log2 luminance, then the metered EV100, adapted from last frame's.
+        GraphBuffer exposure_buffer{};
+        GraphBuffer exposure_histogram{};
+        if (post && view.exposure_mode == ExposureMode::AUTOMATIC)
+        {
+            const History<GraphBuffer> history = graph.history_buffer(slot.names[std::to_underlying(ViewName::EXPOSURE_HISTORY)],
+                                                                      {.size = std::uint64_t{RENDERER_EXPOSURE_WORDS} * 4, .debug_name = "renderer: exposure"});
+            const AutomaticExposureDescription& metering = view.automatic_exposure;
+            // EV100 = log2 L + log2(100 / 12.5): the histogram covers the luminances of the metered range.
+            const ExposurePush base{.width = shown_extent.width,
+                                    .height = shown_extent.height,
+                                    .minimum_log2 = metering.minimum_ev100 - 3.0F,
+                                    .maximum_log2 = metering.maximum_ev100 - 3.0F,
+                                    .low = metering.low_fraction,
+                                    .high = metering.high_fraction,
+                                    .compensation = metering.compensation,
+                                    .minimum_ev100 = metering.minimum_ev100,
+                                    .maximum_ev100 = metering.maximum_ev100,
+                                    .to_light = metering.adaptation_to_light,
+                                    .to_dark = metering.adaptation_to_dark,
+                                    .seconds = frame_seconds};
+            struct Clear
+            {
+                GraphBuffer histogram{};
+            };
+            const Clear& cleared = graph.add_transfer_pass<Clear>(
+                slot.names[std::to_underlying(ViewName::EXPOSURE_CLEAR)],
+                [&](PassBuilder& pass, Clear& data)
+                {
+                    data.histogram = pass.write(pass.create_buffer({.size = std::uint64_t{RENDERER_EXPOSURE_BINS} * 4, .debug_name = "renderer: exposure histogram"}),
+                                                ResourceState::TRANSFER_DESTINATION);
+                },
+                [](const Clear& data, PassContext& context, TransferRecorder& recorder)
+                {
+                    recorder.fill_buffer(context.buffer(data.histogram), 0, WHOLE_SIZE, 0);
+                });
+            struct Histogram
+            {
+                GraphTexture color{};
+                GraphBuffer histogram{};
+                ExposurePush push{};
+            };
+            const Histogram& counted = graph.add_compute_pass<Histogram>(
+                slot.names[std::to_underlying(ViewName::EXPOSURE_HISTOGRAM)],
+                [&](PassBuilder& pass, Histogram& data)
+                {
+                    data.color = shown;
+                    data.push = base;
+                    pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.histogram = pass.read_write(cleared.histogram, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                },
+                [this](const Histogram& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    ExposurePush push = data.push;
+                    push.color = context.sampled_index(data.color).value();
+                    push.histogram = context.storage_index(data.histogram).value();
+                    push.mode = 0;
+                    recorder.bind_pipeline(exposure->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.width, 16), groups(push.height, 16));
+                });
+            struct Meter
+            {
+                GraphBuffer histogram{};
+                GraphBuffer previous{};
+                GraphBuffer exposure{};
+                ExposurePush push{};
+            };
+            const Meter& metered = graph.add_compute_pass<Meter>(
+                slot.names[std::to_underlying(ViewName::EXPOSURE)],
+                [&](PassBuilder& pass, Meter& data)
+                {
+                    data.histogram = counted.histogram;
+                    data.push = base;
+                    pass.read(counted.histogram, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    if (history.previous_valid)
+                    {
+                        data.previous = history.previous;
+                        pass.read(history.previous, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    }
+                    data.exposure = pass.write(history.current, ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                },
+                [this](const Meter& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    ExposurePush push = data.push;
+                    push.histogram = context.storage_index(data.histogram).value();
+                    push.previous = data.previous.is_valid() ? context.storage_index(data.previous).value() : NO_TEXTURE;
+                    push.exposure = context.storage_index(data.exposure).value();
+                    push.mode = 1;
+                    recorder.bind_pipeline(exposure->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(1, 1, 1);
+                });
+            exposure_buffer = metered.exposure;
+            exposure_histogram = counted.histogram;
+        }
+
+        // Bloom: Bjørge's dual filter. The down chain from half the view's extent (each level valid in its corner: the shown color's
+        // valid size halved each level), then the up chain back to its first level, each the down level plus the coarser up level.
+        GraphTexture bloomed{};
+        Extent bloom_extent{};
+        std::uint32_t bloom_levels = 0;
+        if (post && view.bloom.intensity > 0.0F)
+        {
+            const Extent half{.width = std::max(view.extent.width / 2, 1U), .height = std::max(view.extent.height / 2, 1U), .depth = 1};
+            bloom_levels = std::min(view.bloom.levels, hierarchical_depth_levels(half.width, half.height));
+            const auto valid = [&](std::uint32_t level)
+            {
+                return Extent{.width = std::max(shown_extent.width >> (level + 1), 1U), .height = std::max(shown_extent.height >> (level + 1), 1U), .depth = 1};
+            };
+            GraphTexture down = graph.create_texture({.format = RENDERER_BLOOM_FORMAT,
+                                                      .size = TextureSize::absolute(half.width, half.height),
+                                                      .mip_level_count = bloom_levels,
+                                                      .debug_name = "renderer: bloom down"});
+            struct Level
+            {
+                GraphTexture source{};
+                GraphTexture finer{};
+                GraphTexture destination{};
+                GraphBuffer exposure{};
+                std::uint32_t source_level{0};
+                std::uint32_t level{0};
+                BloomPush push{};
+            };
+            for (std::uint32_t level = 0; level < bloom_levels; ++level)
+            {
+                const Level& made = graph.add_compute_pass<Level>(
+                    slot.bloom_down_names[level],
+                    [&](PassBuilder& pass, Level& data)
+                    {
+                        const Extent source = level == 0 ? shown_extent : valid(level - 1);
+                        const Extent destination = valid(level);
+                        data.level = level;
+                        data.source_level = level == 0 ? 0 : level - 1;
+                        data.source = level == 0 ? shown : down;
+                        pass.read(data.source, ResourceState::COMPUTE_SHADER_SAMPLED_READ, level == 0 ? TextureRange::mip(0) : TextureRange::mip(level - 1));
+                        if (level == 0 && exposure_buffer.is_valid())
+                        {
+                            data.exposure = exposure_buffer;
+                            pass.read(exposure_buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        }
+                        data.destination = pass.write(down, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, TextureRange::mip(level));
+                        data.push = {.source_width = source.width,
+                                     .source_height = source.height,
+                                     .width = destination.width,
+                                     .height = destination.height,
+                                     .exposure = view.exposure,
+                                     .mode = level == 0 ? 0U : 1U};
+                    },
+                    [this](const Level& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        BloomPush push = data.push;
+                        push.source = context.sampled_index(data.source, TextureRange::mip(data.source_level)).value();
+                        push.destination = context.storage_index(data.destination, data.level).value();
+                        push.linear_sampler = linear_sampler->bindless_index().value();
+                        push.exposure_buffer = data.exposure.is_valid() ? context.storage_index(data.exposure).value() : NO_TEXTURE;
+                        recorder.bind_pipeline(bloom->handle());
+                        recorder.push_constants(push);
+                        recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                    });
+                down = made.destination;
+            }
+            GraphTexture up = down;
+            std::uint32_t up_level = bloom_levels - 1; // the coarsest up level is the coarsest down level
+            if (bloom_levels > 1)
+            {
+                GraphTexture chain = graph.create_texture({.format = RENDERER_BLOOM_FORMAT,
+                                                           .size = TextureSize::absolute(half.width, half.height),
+                                                           .mip_level_count = bloom_levels - 1,
+                                                           .debug_name = "renderer: bloom up"});
+                for (std::uint32_t step = 0; step + 1 < bloom_levels; ++step)
+                {
+                    const std::uint32_t level = bloom_levels - 2 - step;
+                    const GraphTexture coarser = up;
+                    const std::uint32_t coarser_level = up_level;
+                    const Level& made = graph.add_compute_pass<Level>(
+                        slot.bloom_up_names[level],
+                        [&](PassBuilder& pass, Level& data)
+                        {
+                            const Extent source = valid(level + 1);
+                            const Extent destination = valid(level);
+                            data.level = level;
+                            data.source_level = coarser_level;
+                            data.source = coarser;
+                            data.finer = down;
+                            pass.read(coarser, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(coarser_level));
+                            pass.read(down, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(level));
+                            data.destination = pass.write(chain, ResourceState::COMPUTE_SHADER_STORAGE_WRITE, TextureRange::mip(level));
+                            data.push = {.source_width = source.width,
+                                         .source_height = source.height,
+                                         .width = destination.width,
+                                         .height = destination.height,
+                                         .mode = 2};
+                        },
+                        [this](const Level& data, PassContext& context, ComputeRecorder& recorder)
+                        {
+                            BloomPush push = data.push;
+                            push.source = context.sampled_index(data.source, TextureRange::mip(data.source_level)).value();
+                            push.finer = context.sampled_index(data.finer, TextureRange::mip(data.level)).value();
+                            push.destination = context.storage_index(data.destination, data.level).value();
+                            push.linear_sampler = linear_sampler->bindless_index().value();
+                            recorder.bind_pipeline(bloom->handle());
+                            recorder.push_constants(push);
+                            recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                        });
+                    chain = made.destination;
+                    up = chain;
+                    up_level = level;
+                }
+            }
+            bloomed = up;
+            bloom_extent = valid(0);
+        }
+
+        // Output: the post chain's last steps and the display's encoding, at the view's extent.
         struct Output
         {
             GraphTexture color{};
+            GraphTexture bloom{};
+            GraphBuffer exposure{};
+            GraphBuffer grading{};
             GraphTexture output{};
             OutputPush push{};
         };
-        const GraphTexture shown = temporal_output.is_valid() ? temporal_output : color;
-        const Extent shown_extent = temporal_output.is_valid() ? output_extent : extent;
+        if (view.grading.is_valid() && !scene.contains(view.grading))
+        {
+            throw_invalid_usage(RendererSubsystem::VIEWS, "Renderer::declare",
+                                std::format("view '{}' names a grading LUT the scene no longer holds", slot.name),
+                                "name another grading LUT, or none, before removing it");
+        }
+        const bool grading = post && view.grading.is_valid() && scene.grading_lut_ready(view.grading);
         const Output& outputted = graph.add_compute_pass<Output>(
             slot.names[std::to_underlying(ViewName::OUTPUT)],
             [&](PassBuilder& pass, Output& data)
             {
                 data.color = shown;
                 pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                data.output = pass.write(pass.create_texture({.format = RENDERER_OUTPUT_FORMAT, .size = output_size, .debug_name = "renderer: output"}),
+                if (bloomed.is_valid())
+                {
+                    data.bloom = bloomed;
+                    pass.read(bloomed, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(0));
+                }
+                if (exposure_buffer.is_valid())
+                {
+                    data.exposure = exposure_buffer;
+                    pass.read(exposure_buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                if (grading)
+                {
+                    data.grading = inputs.grading_luts;
+                    pass.read(inputs.grading_luts, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                }
+                data.output = pass.write(pass.create_texture({.format = output_format(view.display.encoding), .size = output_size, .debug_name = "renderer: output"}),
                                          ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                const std::uint32_t lut_size = description.scene.grading_lut_size;
                 data.push = {.width = output_extent.width,
                              .height = output_extent.height,
                              .exposure = view.exposure,
-                             .tonemap = view.debug_view == DebugView::SHADED ? 1U : 0U,
                              .color_width = shown_extent.width,
                              .color_height = shown_extent.height,
-                             .bilinear = view.debug_view == DebugView::SHADED ? 1U : 0U};
+                             .flags = (post ? OUTPUT_BILINEAR : OUTPUT_DEBUG) | (static_cast<std::uint32_t>(view.tonemapper) << OUTPUT_TONEMAPPER_SHIFT) |
+                                      (static_cast<std::uint32_t>(view.display.encoding) << OUTPUT_ENCODING_SHIFT),
+                             .paper_white = view.display.paper_white,
+                             .peak_luminance = view.display.peak_luminance,
+                             .bloom_width = bloom_extent.width,
+                             .bloom_height = bloom_extent.height,
+                             .bloom_scale = bloom_levels == 0 ? 0.0F : 1.0F / static_cast<float>(bloom_levels),
+                             .bloom_intensity = view.bloom.intensity,
+                             .grading_first = grading ? scene.slot(view.grading) * lut_size * lut_size * lut_size * 3 : 0U,
+                             .grading_size = lut_size,
+                             .vignette = post ? view.lens.vignette : 0.0F,
+                             .chromatic = post ? view.lens.chromatic_aberration : 0.0F,
+                             .grain = post ? view.lens.grain : 0.0F,
+                             .frame = static_cast<std::uint32_t>(graph.frame())};
             },
             [this](const Output& data, PassContext& context, ComputeRecorder& recorder)
             {
@@ -4847,6 +5249,9 @@ struct Renderer::State : private HandleIssuer
                 push.color = context.sampled_index(data.color).value();
                 push.output_image = context.storage_index(data.output).value();
                 push.linear_sampler = linear_sampler->bindless_index().value();
+                push.bloom = data.bloom.is_valid() ? context.sampled_index(data.bloom, TextureRange::mip(0)).value() : NO_TEXTURE;
+                push.exposure_buffer = data.exposure.is_valid() ? context.storage_index(data.exposure).value() : NO_TEXTURE;
+                push.grading = data.grading.is_valid() ? context.storage_index(data.grading).value() : NO_TEXTURE;
                 recorder.bind_pipeline(output->handle());
                 recorder.push_constants(push);
                 recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
@@ -4880,6 +5285,9 @@ struct Renderer::State : private HandleIssuer
         slot.readback_frames[readback_index] = graph.frame();
 
         slot.outputs = ViewOutputs{.output = outputted.output,
+                                   .exposure = exposure_buffer,
+                                   .exposure_histogram = exposure_histogram,
+                                   .bloom = bloomed,
                                    .color = color,
                                    .visibility = geometry.visibility,
                                    .depth = geometry.depth,
@@ -4987,6 +5395,8 @@ Renderer::Renderer(Device& device,
     state.resolve = compute(shaders::renderer_resolve_comp, "renderer: resolve");
     state.output = compute(shaders::renderer_output_comp, "renderer: output");
     state.temporal = compute(shaders::renderer_temporal_comp, "renderer: temporal anti-aliasing");
+    state.exposure = compute(shaders::renderer_exposure_comp, "renderer: exposure");
+    state.bloom = compute(shaders::renderer_bloom_comp, "renderer: bloom");
     state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
     state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
     state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");
@@ -5231,6 +5641,9 @@ Renderer::Renderer(Device& device,
     state.instances = buffer(std::uint64_t{scene.maximum_instances} * sizeof(GpuInstance), RECORDS, "renderer: instance records");
     state.lights = buffer(std::uint64_t{scene.maximum_lights} * sizeof(GpuLight), RECORDS, "renderer: light records");
     state.ies_tables = buffer(std::uint64_t{scene.maximum_ies_profiles} * IES_TABLE_BYTES, RECORDS, "renderer: photometric tables");
+    state.grading_luts = buffer(std::max(std::uint64_t{scene.maximum_grading_luts} * scene.grading_lut_size * scene.grading_lut_size * scene.grading_lut_size * 3 * 4,
+                                         std::uint64_t{16}),
+                                RECORDS, "renderer: grading LUTs");
     state.dfg_table = device.create_image({.format = RENDERER_DFG_FORMAT,
                                            .extent = {.width = RENDERER_DFG_SIZE, .height = RENDERER_DFG_SIZE, .depth = 1},
                                            .usage = ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SOURCE | ImageUsage::TRANSFER_DESTINATION,
@@ -5307,6 +5720,7 @@ Renderer::Renderer(Device& device,
     state.vertex_regions.reserve(256);
     state.index_regions.reserve(256);
     state.ies_regions.reserve(scene.maximum_ies_profiles);
+    state.grading_regions.reserve(std::max(scene.maximum_grading_luts, 1U));
 }
 
 Renderer::~Renderer() = default;
@@ -5345,6 +5759,7 @@ Renderer::add_view(const ViewDescription& description) -> ViewHandle
 {
     State& state = *m_state;
     State::check_view(description, "Renderer::add_view");
+    state.check_view_resources(description, "Renderer::add_view");
     const std::span<State::ViewSlot> user_views = std::span{state.views}.first(state.description.maximum_views);
     const auto free = std::ranges::find_if(user_views, [](const State::ViewSlot& slot) { return !slot.live; });
     if (free == user_views.end())
@@ -5384,6 +5799,7 @@ Renderer::update_view(ViewHandle view,
     State& state = *m_state;
     State::ViewSlot& slot = state.resolve_view(view, "Renderer::update_view");
     State::check_view(description, "Renderer::update_view");
+    state.check_view_resources(description, "Renderer::update_view");
     const bool renamed = description.debug_name != slot.name;
     slot.description = description;
     if (renamed)
@@ -5530,6 +5946,7 @@ Renderer::declare(RenderGraph& graph)
     state.vertex_regions.clear();
     state.index_regions.clear();
     state.ies_regions.clear();
+    state.grading_regions.clear();
     state.trace_regions.clear();
     state.scene.plan_geometry(state.geometry_staging, state.copies);
     state.geometry_bytes = 0;
@@ -5538,6 +5955,7 @@ Renderer::declare(RenderGraph& graph)
         std::vector<BufferCopyRegion>& regions = copy.target == GeometryTarget::INDICES             ? state.index_regions
                                                  : copy.target == GeometryTarget::VERTICES           ? state.vertex_regions
                                                  : copy.target == GeometryTarget::TRACE_HIERARCHIES ? state.trace_regions
+                                                 : copy.target == GeometryTarget::GRADING_LUTS      ? state.grading_regions
                                                                                                      : state.ies_regions;
         regions.push_back({.source_offset = copy.staging_offset, .destination_offset = copy.destination_offset, .size = copy.size});
         state.geometry_bytes = std::max(state.geometry_bytes, copy.staging_offset + copy.size);
@@ -5695,6 +6113,17 @@ auto
 Renderer::trace_inputs() const noexcept -> const TraceInputs&
 {
     return m_state->trace;
+}
+
+void
+Renderer::set_frame_time(float seconds)
+{
+    if (!(std::isfinite(seconds) && seconds >= 0.0F))
+    {
+        throw_invalid_usage(RendererSubsystem::VIEWS, "Renderer::set_frame_time", std::format("{} s between frames", seconds),
+                            "give the time since the last frame: a finite number of seconds, 0 or more");
+    }
+    m_state->frame_seconds = seconds;
 }
 
 auto

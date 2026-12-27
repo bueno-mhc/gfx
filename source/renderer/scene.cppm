@@ -188,6 +188,9 @@ struct SceneDescription
     bool trace_hierarchies = false;                              ///< Each mesh gets a bounding volume hierarchy for the software tracer
                                                                  ///< (render-design.md R10b; the Renderer sets it when it traces rays).
     std::uint32_t maximum_trace_words = DEFAULT_MAXIMUM_TRACE_WORDS; ///< Words of every mesh's hierarchy together (with trace_hierarchies).
+    std::uint32_t maximum_grading_luts = DEFAULT_MAXIMUM_GRADING_LUTS; ///< Grading LUTs at once.
+    std::uint32_t grading_lut_size = DEFAULT_GRADING_LUT_SIZE;   ///< Texels along each side of every grading LUT (2 to
+                                                                 ///< MAXIMUM_GRADING_LUT_SIZE).
 };
 
 /// @brief The bounds of a mesh, in its space.
@@ -232,6 +235,7 @@ struct SceneStatistics
     std::uint32_t indices = 0;          ///< Indices of the live meshes.
     std::uint32_t dirty_records = 0;    ///< Records waiting to be uploaded.
     std::uint32_t trace_words = 0;      ///< Words of the live meshes' hierarchies (SceneDescription::trace_hierarchies).
+    std::uint32_t grading_luts = 0;     ///< Live grading LUTs.
 };
 
 /// @brief A copy of a frame's geometry upload: elements of the vertex or index pool, or profile tables, from the staging buffer.
@@ -399,6 +403,23 @@ public:
     /// @brief Removes a photometric profile. @throws InvalidUsageError while lights use it.
     void remove_ies_profile(IesProfileHandle profile);
 
+    /// @brief Adds a grading LUT (render-design.md R11b): SceneDescription::grading_lut_size³ texels (red fastest, then green, then
+    ///        blue; three floats each) holding, in grading_shaper()'s log2 encoding, the graded color of the color their coordinates
+    ///        stand for in that encoding (identity_grading_lut() is the identity). Views naming it (ViewDescription::grading) grade
+    ///        their exposed color with it once it is uploaded whole (in pieces over the next frames, within the geometry staging;
+    ///        grading_lut_ready()).
+    /// @throws InvalidUsageError when the table is full or the entries are not size³ × 3 finite values.
+    auto add_grading_lut(std::span<const float> entries) -> GradingLutHandle;
+
+    /// @brief Removes a grading LUT (views naming it must name another first).
+    void remove_grading_lut(GradingLutHandle lut);
+
+    /// @brief Whether @p lut is uploaded whole (views grade with it from this frame).
+    [[nodiscard]] auto grading_lut_ready(GradingLutHandle lut) const -> bool;
+
+    /// @brief Whether @p lut names a live grading LUT.
+    [[nodiscard]] auto contains(GradingLutHandle lut) const noexcept -> bool;
+
     /// @brief Adds a light. @throws InvalidUsageError for values out of their range (see LightDescription), a second light casting
 ///        shadows, or a full light table.
     auto add_light(const LightDescription& description) -> LightHandle;
@@ -457,6 +478,9 @@ public:
 
     /// @brief The slot of @p profile in the GPU's profile tables.
     [[nodiscard]] auto slot(IesProfileHandle profile) const -> std::uint32_t;
+
+    /// @brief The slot of @p lut in the GPU's grading table (its first float: slot × grading_lut_size³ × 3).
+    [[nodiscard]] auto slot(GradingLutHandle lut) const -> std::uint32_t;
 
     /// @brief Whether @p instance names a live instance.
     [[nodiscard]] auto contains(InstanceHandle instance) const noexcept -> bool;

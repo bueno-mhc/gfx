@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Bloom (render-design.md R11b): Bjørge's dual filter (2015). Every level's valid texels are the corner of its image (the view's images
+// keep the view's extent): reads clamp half a texel inside the source's valid corner. Mode 0: the first downsample, from the view's
+// color, each of the five taps weighted 1 / (1 + its exposed luma) as well (Karis' average: a lone bright pixel does not flicker the
+// bloom); mode 1: a downsample (taps at the destination texel's center in the source and at its four diagonal source texels, weights 4
+// and 1, ÷ 8); mode 2: an upsample, the finer down level plus the coarser up level's eight taps (the four neighbors one coarse texel
+// away, weight 1; the four diagonals half a coarse texel away, weight 2; ÷ 12).
+#include "gfx/renderer/scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D gfx_storage_images_rgba16f[];
+
+layout(push_constant) uniform Push
+{
+    uint source;          // sampled (one level)
+    uint destination;     // storage (one level)
+    uint finer;           // mode 2: the down level of the destination's size (sampled)
+    uint linear_sampler;
+    uint source_width;    // the source's valid corner
+    uint source_height;
+    uint width;           // the destination's valid corner
+    uint height;
+    uint exposure_buffer; // mode 0: the frame's exposure buffer (NO_TEXTURE: the exposure below)
+    float exposure;
+    uint mode;
+} push;
+
+vec3 tap(vec2 texel)
+{
+    // A bilinear tap at @p texel (source texels) within the source's valid corner.
+    const vec2 valid = vec2(push.source_width, push.source_height);
+    const vec2 place = clamp(texel, vec2(0.5), valid - 0.5) / vec2(textureSize(gfx_sampled_images[nonuniformEXT(push.source)], 0));
+    return textureLod(sampler2D(gfx_sampled_images[nonuniformEXT(push.source)], gfx_samplers[nonuniformEXT(push.linear_sampler)]), place, 0.0).rgb;
+}
+
+void main()
+{
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= push.width || pixel.y >= push.height)
+    {
+        return;
+    }
+    const vec2 scale = vec2(push.source_width, push.source_height) / vec2(push.width, push.height);
+    const vec2 center = (vec2(pixel) + 0.5) * scale;
+    vec3 result;
+    if (push.mode == 2u)
+    {
+        const vec3 neighbors = tap(center + vec2(-1.0, 0.0)) + tap(center + vec2(1.0, 0.0)) + tap(center + vec2(0.0, -1.0)) + tap(center + vec2(0.0, 1.0));
+        const vec3 diagonals = tap(center + vec2(-0.5, -0.5)) + tap(center + vec2(0.5, -0.5)) + tap(center + vec2(-0.5, 0.5)) + tap(center + vec2(0.5, 0.5));
+        result = texelFetch(gfx_sampled_images[nonuniformEXT(push.finer)], ivec2(pixel), 0).rgb + (neighbors + 2.0 * diagonals) / 12.0;
+    }
+    else
+    {
+        const vec3 taps[5] = vec3[5](tap(center), tap(center + vec2(-1.0, -1.0)), tap(center + vec2(1.0, -1.0)), tap(center + vec2(-1.0, 1.0)),
+                                     tap(center + vec2(1.0, 1.0)));
+        const float exposure = push.exposure_buffer != NO_TEXTURE ? load_float(push.exposure_buffer, 0u) : push.exposure;
+        vec3 sum = vec3(0.0);
+        float total = 0.0;
+        for (uint index = 0u; index < 5u; ++index)
+        {
+            float weight = index == 0u ? 4.0 : 1.0;
+            if (push.mode == 0u)
+            {
+                const vec3 exposed = taps[index] * exposure;
+                weight /= 1.0 + dot(exposed, vec3(0.2126, 0.7152, 0.0722));
+            }
+            sum += taps[index] * weight;
+            total += weight;
+        }
+        result = sum / total;
+    }
+    imageStore(gfx_storage_images_rgba16f[nonuniformEXT(push.destination)], ivec2(pixel), vec4(result, 1.0));
+}
