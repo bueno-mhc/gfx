@@ -551,7 +551,43 @@ struct ResolvePush
     std::uint32_t feedback{NO_TEXTURE};
     std::uint32_t runtime_feedback{NO_TEXTURE};
     std::uint32_t motion{0};
+    std::uint32_t coverage{NO_TEXTURE};
 };
+
+// renderer_transparency_peel.frag's push constants (renderer_visibility.vert reads the first five).
+struct PeelPush
+{
+    std::uint32_t constants{0};
+    std::uint32_t view_word{0};
+    std::uint32_t instances{0};
+    std::uint32_t vertices{0};
+    std::uint32_t materials{0};
+    std::uint32_t opaque_depth{0};
+    std::uint32_t previous_depth{NO_TEXTURE};
+};
+
+// renderer_transparency.comp's push constants.
+struct TransparencyPush
+{
+    std::uint32_t color{0};
+    std::uint32_t coverage{0};
+    std::uint32_t accumulation{0};
+    std::uint32_t layers{0};
+    std::uint32_t output_image{0};
+    std::uint32_t reactive{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t mode{0};
+    std::uint32_t first{0};
+    std::uint32_t debug_layers{0};
+    std::uint32_t opaque_motion{0};
+    std::uint32_t layer_motion{0};
+    std::uint32_t motion{0};
+    std::uint32_t opaque_depth{0};
+    std::uint32_t layer_depth{0};
+    std::uint32_t depth{0};
+};
+static_assert(sizeof(TransparencyPush) <= 128, "push constants are at most 128 bytes");
 
 struct OutputPush
 {
@@ -691,6 +727,7 @@ struct TemporalPush
     float jitter_x{0.0F};
     float jitter_y{0.0F};
     std::uint32_t history_valid{0};
+    std::uint32_t reactive{NO_TEXTURE};
 };
 static_assert(sizeof(TemporalPush) <= 128, "push constants are at most 128 bytes");
 
@@ -699,6 +736,15 @@ constexpr std::uint32_t CULL_FIRST_PHASE = 1;
 constexpr std::uint32_t CULL_SECOND_PHASE = 2;
 constexpr std::uint64_t DRAW_BYTES = std::uint64_t{RENDERER_DRAW_WORDS} * 4;
 constexpr std::uint64_t COUNTER_BYTES = std::uint64_t{RENDERER_COUNTER_WORDS} * 4;
+
+/// The bytes of a classification's tiles buffer for a view of @p extent: the header, then each shading model's list of the view
+/// extent's tiles (each list holds the render extent's: a render scale changes no declaration).
+[[nodiscard]] constexpr auto tile_buffer_bytes(Extent extent) noexcept -> std::uint64_t
+{
+    const std::uint64_t tiles = std::uint64_t{(extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP} *
+                                ((extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP);
+    return (std::uint64_t{RENDERER_TILE_HEADER_WORDS} + std::uint64_t{RENDERER_SHADING_MODELS} * tiles) * 4;
+}
 constexpr std::uint32_t CLUSTER_COUNT = RENDERER_CLUSTER_COLUMNS * RENDERER_CLUSTER_ROWS * RENDERER_CLUSTER_SLICES;
 constexpr std::uint64_t CLUSTER_BYTES = std::uint64_t{CLUSTER_COUNT + 1} * RENDERER_CLUSTER_WORDS * 4;
 constexpr std::uint64_t IES_TABLE_BYTES = std::uint64_t{IES_TABLE_VALUES} * 4;
@@ -800,9 +846,21 @@ struct ViewGeometry
     GraphBuffer counters{};
     GraphBuffer clusters{};
     GraphBuffer current_bits{};
+    GraphBuffer transparent_draws{}; // the culling pass holding the transparent lists (render-design.md R12a)
     std::uint32_t view_word{0};
     std::uint32_t tile_count{0};
 };
+
+/// A transparency layer's passes (render-design.md R12a), in their order.
+enum class TransparencyPass : std::uint8_t
+{
+    PREPARE,
+    PEEL,
+    RESOLVE,
+    SHADE,
+    ACCUMULATE,
+};
+constexpr std::uint32_t TRANSPARENCY_LAYER_PASSES = 5;
 
 /// The names of a view's passes and images (kept: the graph copies names, but the strings are made once per view).
 enum class ViewName : std::uint8_t
@@ -851,6 +909,7 @@ enum class ViewName : std::uint8_t
     DEPTH_OF_FIELD,
     MOTION_BLUR_TILES,
     MOTION_BLUR,
+    TRANSPARENCY_COMPOSITE,
     COUNT,
 };
 
@@ -869,6 +928,7 @@ struct Renderer::State : private HandleIssuer
         std::array<std::string, MAXIMUM_HIERARCHICAL_DEPTH_LEVELS> nearest_names{};
         std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_down_names{};
         std::array<std::string, RENDERER_MAXIMUM_BLOOM_LEVELS> bloom_up_names{};
+        std::array<std::string, std::size_t{RENDERER_MAXIMUM_TRANSPARENCY_LAYERS} * TRANSPARENCY_LAYER_PASSES> transparency_names{};
         bool has_previous{false};
         Extent render_extent{.width = 1, .height = 1, .depth = 1};          // this frame's (the extent × the render scale)
         Extent previous_render_extent{.width = 0, .height = 0, .depth = 1}; // last frame's (0: none)
@@ -930,6 +990,8 @@ struct Renderer::State : private HandleIssuer
     bool scene_changed{true};
     GpuAtmosphere path_atmosphere{};
     std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_DRAW_LISTS> visibility{};
+    std::array<std::unique_ptr<GraphicsPipeline>, RENDERER_TRANSPARENT_LISTS> transparency_peel{}; // single-sided, double-sided
+    std::unique_ptr<ComputePipeline> transparency{};
     // Virtualized geometry: the source selecting the clusters, their culling and visibility pipelines.
     VirtualGeometrySource* geometry_source{nullptr};
     VirtualTextureSource* texture_source{nullptr};
@@ -1407,7 +1469,8 @@ struct Renderer::State : private HandleIssuer
             "software rasterizer tiles", "software rasterizer depths", "software rasterizer payloads", "software rasterizer merge",
             "ambient occlusion", "ambient occlusion blur", "reflections", "color history", "traced shadows", "traced shadows blur", "path tracing",
             "path accumulation", "temporal anti-aliasing", "temporal history", "clear exposure histogram", "exposure histogram", "exposure",
-            "exposure history", "circles of confusion", "depth of field tiles", "depth of field", "motion blur tiles", "motion blur"};
+            "exposure history", "circles of confusion", "depth of field tiles", "depth of field", "motion blur tiles", "motion blur",
+            "transparency composite"};
         for (std::size_t index = 0; index < SUFFIXES.size(); ++index)
         {
             slot.names[index] = std::format("{}: {}", slot.name, SUFFIXES[index]);
@@ -1421,6 +1484,15 @@ struct Renderer::State : private HandleIssuer
         {
             slot.bloom_down_names[level] = std::format("{}: bloom down {}", slot.name, level);
             slot.bloom_up_names[level] = std::format("{}: bloom up {}", slot.name, level);
+        }
+        static constexpr std::array<std::string_view, TRANSPARENCY_LAYER_PASSES> LAYER_SUFFIXES{"prepare", "peel", "resolve", "shade", "accumulate"};
+        for (std::uint32_t layer = 0; layer < RENDERER_MAXIMUM_TRANSPARENCY_LAYERS; ++layer)
+        {
+            for (std::uint32_t kind = 0; kind < TRANSPARENCY_LAYER_PASSES; ++kind)
+            {
+                slot.transparency_names[layer * TRANSPARENCY_LAYER_PASSES + kind] =
+                    std::format("{}: transparency layer {} {}", slot.name, layer, LAYER_SUFFIXES[kind]);
+            }
         }
         // The history's key names the slot: two views never share one.
         slot.names[std::to_underlying(ViewName::HISTORY)] =
@@ -1518,6 +1590,10 @@ struct Renderer::State : private HandleIssuer
                                     "radius of 1 to {} pixels",
                                     RENDERER_MAXIMUM_DEPTH_OF_FIELD_RADIUS));
             }
+        }
+        if (description.transparency.layers > RENDERER_MAXIMUM_TRANSPARENCY_LAYERS)
+        {
+            problem(std::format("its transparency peels {} layers (at most {})", description.transparency.layers, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS));
         }
         const MotionBlurDescription& streaks = description.motion_blur;
         if (!(std::isfinite(streaks.shutter) && streaks.shutter >= 0.0F && streaks.shutter <= 1.0F) ||
@@ -1622,7 +1698,8 @@ struct Renderer::State : private HandleIssuer
         constants.jitter_x = jitter[0];
         constants.jitter_y = jitter[1];
         constants.hierarchical_depth_levels = hierarchical_depth_levels(extent.width, extent.height);
-        constants.debug_view = std::to_underlying(view.debug_view);
+        // The transparency layers' debug view is the shaded picture to every shader but the composite (render-design.md R12a).
+        constants.debug_view = std::to_underlying(view.debug_view == DebugView::TRANSPARENCY_LAYERS ? DebugView::SHADED : view.debug_view);
         constants.ambient = {view.ambient.x, view.ambient.y, view.ambient.z};
         constants.background = {view.background.x, view.background.y, view.background.z};
         constants.exposure = view.exposure;
@@ -2311,7 +2388,8 @@ struct Renderer::State : private HandleIssuer
                     pass.read(pyramid, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
                 }
                 data.counters = pass.read_write(counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
-                data.draws = pass.write(pass.create_buffer({.size = std::uint64_t{RENDERER_DRAW_LISTS} * description.scene.maximum_instances * DRAW_BYTES,
+                data.draws = pass.write(pass.create_buffer({.size = std::uint64_t{RENDERER_DRAW_LISTS + RENDERER_TRANSPARENT_LISTS} *
+                                                                       description.scene.maximum_instances * DRAW_BYTES,
                                                             .debug_name = "renderer: draws"}),
                                         ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
             },
@@ -3824,9 +3902,7 @@ struct Renderer::State : private HandleIssuer
         const std::uint32_t bit_word_count = occlusion ? bit_words() : 0U;
         // Each list holds the render extent's tiles; the buffer the view extent's (a render scale changes no declaration).
         const std::uint32_t tile_count = slot.constants.tile_columns * slot.constants.tile_rows;
-        const std::uint64_t full_tiles = std::uint64_t{(view.extent.width + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP} *
-                                         ((view.extent.height + RENDERER_IMAGE_WORKGROUP - 1) / RENDERER_IMAGE_WORKGROUP);
-        const std::uint64_t tile_bytes = (std::uint64_t{RENDERER_TILE_HEADER_WORDS} + std::uint64_t{RENDERER_SHADING_MODELS} * full_tiles) * 4;
+        const std::uint64_t tile_bytes = tile_buffer_bytes(view.extent);
         const Prepare& prepared = graph.add_compute_pass<Prepare>(
             slot.names[std::to_underlying(ViewName::PREPARE)],
             [&](PassBuilder& pass, Prepare& data)
@@ -3996,6 +4072,7 @@ struct Renderer::State : private HandleIssuer
         VisibilityTargets targets = visibility_pass(graph, slot, inputs, first.draws, first.counters, RENDERER_LIST_COUNTERS, std::nullopt, geometry_draws(0));
         GraphBuffer counters = first.counters;
         GraphBuffer current_bits{};
+        GraphBuffer transparent_draws = first.draws; // the single pass's (the second phase's with occlusion)
         GraphTexture pyramid{};
         if (occlusion)
         {
@@ -4012,6 +4089,7 @@ struct Renderer::State : private HandleIssuer
             }
             targets = visibility_pass(graph, slot, inputs, second.draws, counters, RENDERER_LIST_COUNTERS + RENDERER_DRAW_LISTS, targets, geometry_draws(1));
             current_bits = second.bits;
+            transparent_draws = second.draws;
         }
         if (geometry_active && software_rasterized(slot))
         {
@@ -4171,6 +4249,7 @@ struct Renderer::State : private HandleIssuer
                                      .counters = resolved.counters,
                                      .clusters = lit.clusters,
                                      .current_bits = current_bits,
+                                     .transparent_draws = transparent_draws,
                                      .view_word = view_word,
                                      .tile_count = tile_count};
         slot.geometry_declared = true;
@@ -4856,8 +4935,465 @@ struct Renderer::State : private HandleIssuer
                 }
             });
 
-        // The reference path tracer (render-design.md R10d): a path a pixel a frame, their running mean replacing the shaded color.
         GraphTexture color = shaded.color;
+
+        // Transparency (render-design.md R12a): the transparent instances the culling listed, peeled into layers — layer k the nearest
+        // transparent surface at each pixel nearer than the opaque one and farther than layer k − 1's —, each resolved and shaded by the
+        // opaque passes' pipelines (its own G-buffer and tiles; no screen-space occlusion, reflections or traced shadows: those are the
+        // opaque surfaces'), then accumulated front to back and composited over the opaque color.
+        // Not in capture views (reflection probes), nor in path-traced ones (the paths replace the color).
+        const bool shows_transparency = view.debug_view == DebugView::SHADED || view.debug_view == DebugView::TRANSPARENCY_LAYERS;
+        const std::uint32_t transparency_layers =
+            shows_transparency && !slot.capture && !(view.path_tracing && traces_rays(slot)) && geometry.transparent_draws.is_valid() ? view.transparency.layers : 0U;
+        GraphTexture opaque_color{};
+        GraphTexture reactive{};
+        GraphTexture layer_count{};
+        GraphTexture scene_motion = geometry.motion; // what the temporal anti-aliasing and motion blur follow
+        GraphTexture scene_depth = geometry.depth;   // the depth that goes with it
+        GraphTexture first_layer_motion{};
+        std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_visibility{};
+        std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_depth{};
+        std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_color{};
+        std::array<GraphTexture, RENDERER_MAXIMUM_TRANSPARENCY_LAYERS> layer_coverage{};
+        if (transparency_layers > 0)
+        {
+            opaque_color = color;
+            GraphTexture accumulation{};
+            const auto layer_name = [&](std::uint32_t layer, TransparencyPass kind) -> std::string_view
+            { return slot.transparency_names[layer * TRANSPARENCY_LAYER_PASSES + std::to_underlying(kind)]; };
+            for (std::uint32_t layer = 0; layer < transparency_layers; ++layer)
+            {
+                // The layer's tiles and counters cleared (the opaque view's are left as they are).
+                struct LayerPrepare
+                {
+                    GraphBuffer counters{};
+                    GraphBuffer tiles{};
+                };
+                const LayerPrepare& cleared = graph.add_compute_pass<LayerPrepare>(
+                    layer_name(layer, TransparencyPass::PREPARE),
+                    [&](PassBuilder& pass, LayerPrepare& data)
+                    {
+                        data.counters = pass.write(pass.create_buffer({.size = COUNTER_BYTES, .debug_name = "renderer: transparency counters"}),
+                                                   ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                        data.tiles = pass.write(pass.create_buffer({.size = tile_buffer_bytes(view.extent), .debug_name = "renderer: transparency tiles"}),
+                                                ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    },
+                    [this](const LayerPrepare& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        recorder.bind_pipeline(prepare->handle());
+                        recorder.push_constants(PreparePush{.counters = context.storage_index(data.counters).value(),
+                                                            .bits = 0,
+                                                            .bit_words = 0,
+                                                            .tiles = context.storage_index(data.tiles).value()});
+                        recorder.dispatch(groups(std::max(RENDERER_COUNTER_WORDS, RENDERER_TILE_HEADER_WORDS), RENDERER_CULLING_WORKGROUP));
+                    });
+
+                // Peel: the nearest transparent fragments between the opaque surface and the layer before.
+                struct Peel
+                {
+                    FrameInputs inputs{};
+                    GraphBuffer draws{};
+                    GraphBuffer counters{};
+                    GraphTexture opaque_depth{};
+                    GraphTexture previous_depth{};
+                    GraphTexture visibility{};
+                    GraphTexture depth{};
+                    std::uint32_t view_word{0};
+                    Extent area{};
+                };
+                const GraphTexture previous_depth = layer == 0 ? GraphTexture{} : layer_depth[layer - 1];
+                const Peel& peeled = graph.add_raster_pass<Peel>(
+                    layer_name(layer, TransparencyPass::PEEL),
+                    [&](PassBuilder& pass, Peel& data)
+                    {
+                        data.inputs = inputs;
+                        data.view_word = view_word;
+                        data.area = extent;
+                        data.draws = geometry.transparent_draws;
+                        data.counters = geometry.counters;
+                        pass.read(geometry.transparent_draws, ResourceState::INDIRECT_ARGUMENT);
+                        pass.read(geometry.counters, ResourceState::INDIRECT_ARGUMENT);
+                        pass.read(inputs.constants, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.instances, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.vertices, ResourceState::VERTEX_SHADER_STORAGE_READ);
+                        pass.read(inputs.materials, ResourceState::SHADER_STORAGE_READ);
+                        pass.read(inputs.indices, ResourceState::INDEX_BUFFER);
+                        data.opaque_depth = geometry.depth;
+                        pass.read(geometry.depth, ResourceState::FRAGMENT_SHADER_SAMPLED_READ);
+                        if (previous_depth.is_valid())
+                        {
+                            data.previous_depth = previous_depth;
+                            pass.read(previous_depth, ResourceState::FRAGMENT_SHADER_SAMPLED_READ);
+                        }
+                        data.visibility = pass.color_attachment(
+                            pass.create_texture({.format = RENDERER_VISIBILITY_FORMAT, .size = size, .debug_name = "renderer: transparency visibility"}), 0,
+                            Load::clear({0.0F, 0.0F, 0.0F, 0.0F}));
+                        data.depth = pass.depth_attachment(
+                            pass.create_texture({.format = RENDERER_DEPTH_FORMAT, .size = size, .debug_name = "renderer: transparency depth"}),
+                            Load::clear_depth(0.0F));
+                    },
+                    [this](const Peel& data, PassContext& context, RenderingCommands& commands)
+                    {
+                        set_render_area(commands, data.area);
+                        if (instance_slots == 0)
+                        {
+                            return;
+                        }
+                        commands.bind_index_buffer(context.buffer(data.inputs.indices), 0, IndexType::UNSIGNED_INTEGER_32);
+                        const PeelPush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                            .view_word = data.view_word,
+                                            .instances = context.storage_index(data.inputs.instances).value(),
+                                            .vertices = context.storage_index(data.inputs.vertices).value(),
+                                            .materials = context.storage_index(data.inputs.materials).value(),
+                                            .opaque_depth = context.sampled_index(data.opaque_depth).value(),
+                                            .previous_depth = data.previous_depth.is_valid() ? context.sampled_index(data.previous_depth).value() : NO_TEXTURE};
+                        const std::uint64_t list_bytes = std::uint64_t{description.scene.maximum_instances} * DRAW_BYTES;
+                        for (std::uint32_t list = 0; list < RENDERER_TRANSPARENT_LISTS; ++list)
+                        {
+                            commands.bind_pipeline(transparency_peel[list]->handle());
+                            commands.push_constants(push);
+                            commands.draw_indexed_indirect_count({.buffer = context.buffer(data.draws),
+                                                                  .offset = (RENDERER_DRAW_LISTS + list) * list_bytes,
+                                                                  .draw_count = instance_slots,
+                                                                  .stride = static_cast<std::uint32_t>(DRAW_BYTES)},
+                                                                 {.buffer = context.buffer(data.counters),
+                                                                  .offset = std::uint64_t{RENDERER_TRANSPARENT_LIST_COUNTERS + list} * 4,
+                                                                  .maximum_draw_count = instance_slots});
+                        }
+                    });
+                layer_visibility[layer] = peeled.visibility;
+                layer_depth[layer] = peeled.depth;
+
+                // Resolve: the layer's G-buffer, coverage and tiles (its motion is thrown away: the opaque surface's is the view's).
+                struct LayerResolve
+                {
+                    FrameInputs inputs{};
+                    GraphTexture visibility{};
+                    GraphBuffer tiles{};
+                    GraphBuffer counters{};
+                    GraphTexture color{};
+                    GraphTexture normal{};
+                    GraphTexture base_color{};
+                    GraphTexture emissive{};
+                    GraphTexture specular{};
+                    GraphTexture motion{};
+                    GraphTexture coverage{};
+                    std::uint32_t view_word{0};
+                    std::uint32_t width{0};
+                    std::uint32_t height{0};
+                    std::uint32_t tile_count{0};
+                };
+                const LayerResolve& resolved = graph.add_compute_pass<LayerResolve>(
+                    layer_name(layer, TransparencyPass::RESOLVE),
+                    [&](PassBuilder& pass, LayerResolve& data)
+                    {
+                        data.inputs = inputs;
+                        data.view_word = view_word;
+                        data.width = extent.width;
+                        data.height = extent.height;
+                        data.tile_count = tile_count;
+                        data.visibility = peeled.visibility;
+                        pass.read(peeled.visibility, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.meshes, inputs.materials, inputs.vertices, inputs.indices})
+                        {
+                            pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        }
+                        data.tiles = pass.read_write(cleared.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                        data.counters = pass.read_write(cleared.counters, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                        const auto target = [&](Format format, std::string_view name)
+                        { return pass.write(pass.create_texture({.format = format, .size = size, .debug_name = name}), ResourceState::COMPUTE_SHADER_STORAGE_WRITE); };
+                        data.color = target(RENDERER_COLOR_FORMAT, "renderer: transparency color");
+                        data.normal = target(RENDERER_NORMAL_FORMAT, "renderer: transparency normal");
+                        data.base_color = target(RENDERER_BASE_COLOR_FORMAT, "renderer: transparency base color");
+                        data.emissive = target(RENDERER_EMISSIVE_FORMAT, "renderer: transparency emissive");
+                        data.specular = target(RENDERER_SPECULAR_FORMAT, "renderer: transparency specular");
+                        data.motion = target(RENDERER_MOTION_FORMAT, "renderer: transparency motion");
+                        data.coverage = target(RENDERER_COVERAGE_FORMAT, "renderer: transparency coverage");
+                    },
+                    [this](const LayerResolve& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        recorder.bind_pipeline(resolve->handle());
+                        recorder.push_constants(ResolvePush{.constants = context.storage_index(data.inputs.constants).value(),
+                                                            .view_word = data.view_word,
+                                                            .instances = context.storage_index(data.inputs.instances).value(),
+                                                            .meshes = context.storage_index(data.inputs.meshes).value(),
+                                                            .materials = context.storage_index(data.inputs.materials).value(),
+                                                            .vertices = context.storage_index(data.inputs.vertices).value(),
+                                                            .indices = context.storage_index(data.inputs.indices).value(),
+                                                            .visibility = context.sampled_index(data.visibility).value(),
+                                                            .color = context.storage_index(data.color).value(),
+                                                            .normal = context.storage_index(data.normal).value(),
+                                                            .base_color = context.storage_index(data.base_color).value(),
+                                                            .previous_bits = 0U,
+                                                            .depth_pyramid = 0U,
+                                                            .has_depth_pyramid = 0U,
+                                                            .emissive = context.storage_index(data.emissive).value(),
+                                                            .specular = context.storage_index(data.specular).value(),
+                                                            .tiles = context.storage_index(data.tiles).value(),
+                                                            .counters = context.storage_index(data.counters).value(),
+                                                            .tile_count = data.tile_count,
+                                                            .candidates = 0U,
+                                                            .feedback = NO_TEXTURE,
+                                                            .runtime_feedback = NO_TEXTURE,
+                                                            .motion = context.storage_index(data.motion).value(),
+                                                            .coverage = context.storage_index(data.coverage).value()});
+                        recorder.dispatch(groups(data.width, RENDERER_IMAGE_WORKGROUP), groups(data.height, RENDERER_IMAGE_WORKGROUP));
+                    });
+
+                // Shade: the lit shading models over the layer's tiles (no background: where the layer has no surface its color is not
+                // read).
+                struct LayerShade
+                {
+                    FrameInputs inputs{};
+                    GraphBuffer clusters{};
+                    GraphBuffer tiles{};
+                    GraphTexture visibility{};
+                    GraphTexture depth{};
+                    GraphTexture normal{};
+                    GraphTexture base_color{};
+                    GraphTexture emissive{};
+                    GraphTexture specular{};
+                    GraphTexture color{};
+                    GraphTexture sky_view{};
+                    GraphTexture aerial_perspective{};
+                    GraphTexture probe_irradiance{};
+                    GraphTexture probe_distance{};
+                    std::uint32_t view_word{0};
+                    std::uint32_t tile_count{0};
+                };
+                const LayerShade& layer_shaded = graph.add_compute_pass<LayerShade>(
+                    layer_name(layer, TransparencyPass::SHADE),
+                    [&](PassBuilder& pass, LayerShade& data)
+                    {
+                        data.inputs = inputs;
+                        data.view_word = view_word;
+                        data.tile_count = tile_count;
+                        for (const GraphBuffer buffer : {inputs.constants, inputs.instances, inputs.materials, inputs.lights, inputs.ies_tables})
+                        {
+                            pass.read(buffer, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        }
+                        data.clusters = geometry.clusters;
+                        pass.read(geometry.clusters, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        data.tiles = resolved.tiles;
+                        pass.read(resolved.tiles, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        pass.read(resolved.tiles, ResourceState::INDIRECT_ARGUMENT);
+                        data.visibility = peeled.visibility;
+                        data.depth = peeled.depth;
+                        data.normal = resolved.normal;
+                        data.base_color = resolved.base_color;
+                        data.emissive = resolved.emissive;
+                        data.specular = resolved.specular;
+                        for (const GraphTexture texture : {peeled.visibility, peeled.depth, resolved.normal, resolved.base_color, resolved.emissive, resolved.specular})
+                        {
+                            pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        }
+                        pass.read(inputs.dfg, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        if (inputs.sky.enabled)
+                        {
+                            if (inputs.sky.physical)
+                            {
+                                pass.read(inputs.sky.transmittance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                                data.sky_view = sky_view;
+                                pass.read(sky_view, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                            }
+                            if (aerial_perspective.is_valid())
+                            {
+                                data.aerial_perspective = aerial_perspective;
+                                pass.read(aerial_perspective, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                            }
+                            pass.read(inputs.sky.irradiance, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                            pass.read(inputs.sky.specular, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                            pass.read(inputs.sky.probes, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                        }
+                        if (inputs.shadow_map.is_valid())
+                        {
+                            pass.read(inputs.shadow_map, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::all());
+                        }
+                        if (inputs.virtual_pages.is_valid())
+                        {
+                            pass.read(inputs.virtual_pages, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                        }
+                        if (probe_irradiance.is_valid())
+                        {
+                            data.probe_irradiance = probe_irradiance;
+                            data.probe_distance = probe_distance;
+                            pass.read(probe_irradiance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                            pass.read(probe_distance, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        }
+                        data.color = pass.read_write(resolved.color, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                    },
+                    [this](const LayerShade& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        const SkyInputs& sky = data.inputs.sky;
+                        const ShadePush push{.constants = context.storage_index(data.inputs.constants).value(),
+                                             .view_word = data.view_word,
+                                             .instances = context.storage_index(data.inputs.instances).value(),
+                                             .materials = context.storage_index(data.inputs.materials).value(),
+                                             .lights = context.storage_index(data.inputs.lights).value(),
+                                             .ies_tables = context.storage_index(data.inputs.ies_tables).value(),
+                                             .clusters = context.storage_index(data.clusters).value(),
+                                             .tiles = context.storage_index(data.tiles).value(),
+                                             .visibility = context.sampled_index(data.visibility).value(),
+                                             .depth = context.sampled_index(data.depth).value(),
+                                             .normal = context.sampled_index(data.normal).value(),
+                                             .base_color = context.sampled_index(data.base_color).value(),
+                                             .emissive = context.sampled_index(data.emissive).value(),
+                                             .specular = context.sampled_index(data.specular).value(),
+                                             .dfg = context.sampled_index(data.inputs.dfg).value(),
+                                             .color = context.storage_index(data.color).value(),
+                                             .tile_count = data.tile_count,
+                                             .transmittance = sky.physical ? context.sampled_index(sky.transmittance).value() : 0U,
+                                             .sky_view = data.sky_view.is_valid() ? context.sampled_index(data.sky_view).value() : 0U,
+                                             .aerial_perspective = data.aerial_perspective.is_valid() ? context.sampled_index(data.aerial_perspective).value() : 0U,
+                                             .irradiance = sky.enabled ? context.storage_index(sky.irradiance).value() : 0U,
+                                             .environment = sky.enabled ? context.sampled_index(sky.specular, TextureRange::all()).value() : 0U,
+                                             .probes = sky.enabled ? context.sampled_index(sky.probes, TextureRange::all()).value() : 0U,
+                                             .shadow_map = data.inputs.shadow_map.is_valid() ? context.sampled_index(data.inputs.shadow_map, TextureRange::all()).value() : 0U,
+                                             .shadow_sampler = shadow_sampler->bindless_index().value(),
+                                             .virtual_pages = data.inputs.virtual_pages.is_valid() ? context.storage_index(data.inputs.virtual_pages).value() : 0U,
+                                             .candidates = 0U,
+                                             .ambient_occlusion = NO_TEXTURE,
+                                             .reflections = NO_TEXTURE,
+                                             .shadow_rays = NO_TEXTURE,
+                                             .probe_irradiance = data.probe_irradiance.is_valid() ? context.sampled_index(data.probe_irradiance).value() : NO_TEXTURE,
+                                             .probe_distance = data.probe_distance.is_valid() ? context.sampled_index(data.probe_distance).value() : NO_TEXTURE};
+                        for (std::uint32_t model = std::to_underlying(ShadingModel::UNLIT); model < RENDERER_SHADING_MODELS; ++model)
+                        {
+                            recorder.bind_pipeline(shade[model]->handle());
+                            recorder.push_constants(push);
+                            recorder.dispatch_indirect(context.buffer(data.tiles), std::uint64_t{model} * 3 * 4);
+                        }
+                    });
+                layer_color[layer] = layer_shaded.color;
+                layer_coverage[layer] = resolved.coverage;
+                if (layer == 0)
+                {
+                    first_layer_motion = resolved.motion;
+                }
+
+                // Accumulate the layer front to back.
+                struct Accumulate
+                {
+                    GraphTexture color{};
+                    GraphTexture coverage{};
+                    GraphTexture accumulation{};
+                    GraphTexture count{};
+                    TransparencyPush push{};
+                };
+                const Accumulate& accumulated = graph.add_compute_pass<Accumulate>(
+                    layer_name(layer, TransparencyPass::ACCUMULATE),
+                    [&](PassBuilder& pass, Accumulate& data)
+                    {
+                        data.color = layer_shaded.color;
+                        data.coverage = resolved.coverage;
+                        pass.read(layer_shaded.color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        pass.read(resolved.coverage, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                        if (layer == 0)
+                        {
+                            data.accumulation = pass.write(pass.create_texture({.format = Format::R32G32B32A32_SFLOAT, .size = size, .debug_name = "renderer: transparency accumulation"}),
+                                                           ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                            data.count = pass.write(pass.create_texture({.format = RENDERER_LAYER_COUNT_FORMAT, .size = size, .debug_name = "renderer: transparency layers"}),
+                                                    ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                        }
+                        else
+                        {
+                            data.accumulation = pass.read_write(accumulation, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                            data.count = pass.read_write(layer_count, ResourceState::COMPUTE_SHADER_STORAGE_READ_WRITE);
+                        }
+                        data.push = {.width = extent.width, .height = extent.height, .mode = 0, .first = layer == 0 ? 1U : 0U};
+                    },
+                    [this](const Accumulate& data, PassContext& context, ComputeRecorder& recorder)
+                    {
+                        TransparencyPush push = data.push;
+                        push.color = context.sampled_index(data.color).value();
+                        push.coverage = context.sampled_index(data.coverage).value();
+                        push.accumulation = context.storage_index(data.accumulation).value();
+                        push.layers = context.storage_index(data.count).value();
+                        recorder.bind_pipeline(transparency->handle());
+                        recorder.push_constants(push);
+                        recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                    });
+                accumulation = accumulated.accumulation;
+                layer_count = accumulated.count;
+            }
+
+            // Composite: the accumulation over the opaque color; the reactive mask.
+            struct Composite
+            {
+                GraphTexture opaque{};
+                GraphTexture accumulation{};
+                GraphTexture count{};
+                GraphTexture output{};
+                GraphTexture reactive{};
+                GraphTexture coverage{};
+                GraphTexture opaque_motion{};
+                GraphTexture layer_motion{};
+                GraphTexture motion{};
+                GraphTexture opaque_depth{};
+                GraphTexture layer_depth{};
+                GraphTexture depth{};
+                TransparencyPush push{};
+            };
+            const Composite& composited = graph.add_compute_pass<Composite>(
+                slot.names[std::to_underlying(ViewName::TRANSPARENCY_COMPOSITE)],
+                [&](PassBuilder& pass, Composite& data)
+                {
+                    data.opaque = color;
+                    pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.accumulation = accumulation;
+                    data.count = layer_count;
+                    pass.read(accumulation, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    pass.read(layer_count, ResourceState::COMPUTE_SHADER_STORAGE_READ);
+                    data.output = pass.write(pass.create_texture({.format = RENDERER_COLOR_FORMAT, .size = size, .debug_name = "renderer: transparency composite"}),
+                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.reactive = pass.write(pass.create_texture({.format = RENDERER_COVERAGE_FORMAT, .size = size, .debug_name = "renderer: reactive"}),
+                                               ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.coverage = layer_coverage[0];
+                    data.opaque_motion = geometry.motion;
+                    data.layer_motion = first_layer_motion;
+                    for (const GraphTexture texture : {layer_coverage[0], geometry.motion, first_layer_motion})
+                    {
+                        pass.read(texture, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
+                    data.motion = pass.write(pass.create_texture({.format = RENDERER_MOTION_FORMAT, .size = size, .debug_name = "renderer: scene motion"}),
+                                             ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.opaque_depth = geometry.depth;
+                    data.layer_depth = layer_depth[0];
+                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(layer_depth[0], ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.depth = pass.write(pass.create_texture({.format = Format::R32_SFLOAT, .size = size, .debug_name = "renderer: scene depth"}),
+                                            ResourceState::COMPUTE_SHADER_STORAGE_WRITE);
+                    data.push = {.width = extent.width,
+                                 .height = extent.height,
+                                 .mode = 1,
+                                 .debug_layers = view.debug_view == DebugView::TRANSPARENCY_LAYERS ? 1U : 0U};
+                },
+                [this](const Composite& data, PassContext& context, ComputeRecorder& recorder)
+                {
+                    TransparencyPush push = data.push;
+                    push.color = context.sampled_index(data.opaque).value();
+                    push.accumulation = context.storage_index(data.accumulation).value();
+                    push.layers = context.storage_index(data.count).value();
+                    push.output_image = context.storage_index(data.output).value();
+                    push.reactive = context.storage_index(data.reactive).value();
+                    push.coverage = context.sampled_index(data.coverage).value();
+                    push.opaque_motion = context.sampled_index(data.opaque_motion).value();
+                    push.layer_motion = context.sampled_index(data.layer_motion).value();
+                    push.motion = context.storage_index(data.motion).value();
+                    push.opaque_depth = context.sampled_index(data.opaque_depth).value();
+                    push.layer_depth = context.sampled_index(data.layer_depth).value();
+                    push.depth = context.storage_index(data.depth).value();
+                    recorder.bind_pipeline(transparency->handle());
+                    recorder.push_constants(push);
+                    recorder.dispatch(groups(push.width, RENDERER_IMAGE_WORKGROUP), groups(push.height, RENDERER_IMAGE_WORKGROUP));
+                });
+            color = composited.output;
+            reactive = composited.reactive;
+            scene_motion = composited.motion;
+            scene_depth = composited.depth;
+        }
+
+        // The reference path tracer (render-design.md R10d): a path a pixel a frame, their running mean replacing the shaded color.
         GraphTexture path_accumulation{};
         std::uint32_t path_samples = 0;
         if (view.path_tracing && traces_rays(slot))
@@ -5003,6 +5539,7 @@ struct Renderer::State : private HandleIssuer
                 GraphTexture motion{};
                 GraphTexture history{};
                 GraphTexture output{};
+                GraphTexture reactive{};
                 TemporalPush push{};
             };
             const Temporal& blended = graph.add_compute_pass<Temporal>(
@@ -5010,11 +5547,16 @@ struct Renderer::State : private HandleIssuer
                 [&](PassBuilder& pass, Temporal& data)
                 {
                     data.color = color;
-                    data.depth = geometry.depth;
-                    data.motion = geometry.motion;
+                    data.depth = scene_depth;
+                    data.motion = scene_motion;
                     pass.read(color, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(scene_depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    pass.read(scene_motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    if (reactive.is_valid())
+                    {
+                        data.reactive = reactive;
+                        pass.read(reactive, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    }
                     if (history.previous_valid)
                     {
                         data.history = history.previous;
@@ -5038,6 +5580,7 @@ struct Renderer::State : private HandleIssuer
                     push.history = data.history.is_valid() ? context.sampled_index(data.history).value() : push.color;
                     push.output_image = context.storage_index(data.output).value();
                     push.linear_sampler = linear_sampler->bindless_index().value();
+                    push.reactive = data.reactive.is_valid() ? context.sampled_index(data.reactive).value() : NO_TEXTURE;
                     recorder.bind_pipeline(temporal->handle());
                     recorder.push_constants(push);
                     recorder.dispatch(groups(push.output_width, RENDERER_IMAGE_WORKGROUP), groups(push.output_height, RENDERER_IMAGE_WORKGROUP));
@@ -5209,8 +5752,8 @@ struct Renderer::State : private HandleIssuer
                 slot.names[std::to_underlying(ViewName::MOTION_BLUR_TILES)],
                 [&](PassBuilder& pass, Tiles& data)
                 {
-                    data.motion = geometry.motion;
-                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.motion = scene_motion;
+                    pass.read(scene_motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                     data.tiles = pass.write(pass.create_texture({.format = Format::R32G32_SFLOAT,
                                                                  .size = TextureSize::absolute(tiles_wide, tiles_high),
                                                                  .debug_name = "renderer: motion blur tiles"}),
@@ -5243,10 +5786,10 @@ struct Renderer::State : private HandleIssuer
                 {
                     data.color = shown;
                     pass.read(shown, ResourceState::COMPUTE_SHADER_SAMPLED_READ, TextureRange::mip(0));
-                    data.motion = geometry.motion;
-                    pass.read(geometry.motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
-                    data.depth = geometry.depth;
-                    pass.read(geometry.depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.motion = scene_motion;
+                    pass.read(scene_motion, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
+                    data.depth = scene_depth;
+                    pass.read(scene_depth, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                     data.tiles = reduced.tiles;
                     pass.read(reduced.tiles, ResourceState::COMPUTE_SHADER_SAMPLED_READ);
                     data.output = pass.write(pass.create_texture({.format = RENDERER_TEMPORAL_FORMAT, .size = output_size, .debug_name = "renderer: motion blur"}),
@@ -5617,12 +6160,19 @@ struct Renderer::State : private HandleIssuer
                                    .probe_distance = probe_distance,
                                    .path_accumulation = path_accumulation,
                                    .path_samples = path_samples,
-                                   .motion = geometry.motion,
+                                   .motion = scene_motion,
                                    .temporal = temporal_output,
                                    .render_extent = extent,
                                    .circles_of_confusion = circles,
                                    .depth_of_field = focused,
-                                   .motion_blur = blurred};
+                                   .motion_blur = blurred,
+                                   .opaque_color = opaque_color,
+                                   .reactive = reactive,
+                                   .transparency_layers = layer_count,
+                                   .layer_visibility = layer_visibility,
+                                   .layer_depth = layer_depth,
+                                   .layer_color = layer_color,
+                                   .layer_coverage = layer_coverage};
         slot.declared = true;
 
         // This frame's camera and render extent are the next frame's previous.
@@ -5704,6 +6254,7 @@ Renderer::Renderer(Device& device,
     state.bloom = compute(shaders::renderer_bloom_comp, "renderer: bloom");
     state.depth_of_field = compute(shaders::renderer_depth_of_field_comp, "renderer: depth of field");
     state.motion_blur = compute(shaders::renderer_motion_blur_comp, "renderer: motion blur");
+    state.transparency = compute(shaders::renderer_transparency_comp, "renderer: transparency");
     state.lights_cull = compute(shaders::renderer_lights_comp, "renderer: light clusters");
     state.dfg = compute(shaders::renderer_dfg_comp, "renderer: DFG table");
     state.atmosphere = compute(shaders::renderer_atmosphere_comp, "renderer: atmosphere");
@@ -5759,6 +6310,18 @@ Renderer::Renderer(Device& device,
                                                                            .color_formats = VISIBILITY_FORMATS,
                                                                            .depth_format = RENDERER_DEPTH_FORMAT,
                                                                            .state = visibility_state});
+    }
+    const ShaderModuleHandle transparency_peel = module(shaders::renderer_transparency_peel_frag);
+    for (std::uint32_t list = 0; list < RENDERER_TRANSPARENT_LISTS; ++list)
+    {
+        state.transparency_peel[list] = device.create_graphics_pipeline(
+            {.vertex_shader = visibility_vertex,
+             .fragment_shader = transparency_peel,
+             .color_formats = VISIBILITY_FORMATS,
+             .depth_format = RENDERER_DEPTH_FORMAT,
+             .state = {.rasterization = {.cull_mode = list == 1 ? CullMode::NONE : CullMode::BACK},
+                       .depth_stencil = {.depth_test = true, .depth_write = true, .depth_compare = CompareOperation::GREATER},
+                       .debug_name = list == 1 ? "renderer: transparency peel (double-sided)" : "renderer: transparency peel"}});
     }
     state.geometry_cull = compute(shaders::renderer_geometry_cull_comp, "renderer: cull clusters");
     if (description.geometry_mesh_shading && device.enabled(DeviceFeature::MESH_SHADER))
@@ -6479,6 +7042,7 @@ Renderer::counters(ViewHandle view,
     counters.geometry_second_phase = words[std::to_underlying(RendererCounter::GEOMETRY_SECOND_PHASE)];
     counters.geometry_triangles = words[std::to_underlying(RendererCounter::GEOMETRY_TRIANGLES)];
     counters.geometry_software = words[std::to_underlying(RendererCounter::GEOMETRY_SOFTWARE)];
+    counters.transparent_draws = words[std::to_underlying(RendererCounter::TRANSPARENT_DRAWS)];
     for (std::uint32_t list = 0; list < RENDERER_DRAW_LISTS; ++list)
     {
         counters.first_phase_lists[list] = words[RENDERER_LIST_COUNTERS + list];

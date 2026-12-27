@@ -73,7 +73,7 @@ records_glsl() -> std::string
     std::string text = "// Written by gfx_renderer_shader_records from gfx.renderer.records and gfx.renderer.enums: do not edit.\n"
                        "// Define GFX_RENDERER_WORD(source, word) before including it (gfx/renderer/scene.glsl does).\n"
                        "#ifndef GFX_RENDERER_RECORDS_GLSL\n#define GFX_RENDERER_RECORDS_GLSL\n\n";
-    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 138>{{
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::uint32_t>, 141>{{
              {"RENDERER_VERTEX_WORDS", RENDERER_VERTEX_WORDS},
              {"RENDERER_MESH_WORDS", RENDERER_MESH_WORDS},
              {"RENDERER_MATERIAL_WORDS", RENDERER_MATERIAL_WORDS},
@@ -86,6 +86,9 @@ records_glsl() -> std::string
              {"RENDERER_DRAW_LISTS", RENDERER_DRAW_LISTS},
              {"RENDERER_COUNTER_WORDS", RENDERER_COUNTER_WORDS},
              {"RENDERER_LIST_COUNTERS", RENDERER_LIST_COUNTERS},
+             {"RENDERER_TRANSPARENT_LISTS", RENDERER_TRANSPARENT_LISTS},
+             {"RENDERER_TRANSPARENT_LIST_COUNTERS", RENDERER_TRANSPARENT_LIST_COUNTERS},
+             {"RENDERER_MAXIMUM_TRANSPARENCY_LAYERS", RENDERER_MAXIMUM_TRANSPARENCY_LAYERS},
              {"RENDERER_GEOMETRY_CLUSTER_WORDS", RENDERER_GEOMETRY_CLUSTER_WORDS},
              {"RENDERER_CANDIDATE_HEADER_WORDS", RENDERER_CANDIDATE_HEADER_WORDS},
              {"RENDERER_GEOMETRY_LIST_HEADER_WORDS", RENDERER_GEOMETRY_LIST_HEADER_WORDS},
@@ -244,6 +247,8 @@ records_glsl() -> std::string
     define(text, "RENDERER_TEMPORAL_CLIP_GAMMA", static_cast<double>(RENDERER_TEMPORAL_CLIP_GAMMA));
     define(text, "RENDERER_TEMPORAL_FILTER_DEVIATION", static_cast<double>(RENDERER_TEMPORAL_FILTER_DEVIATION));
     define(text, "RENDERER_TEMPORAL_RESAMPLED_BLEND", static_cast<double>(RENDERER_TEMPORAL_RESAMPLED_BLEND));
+    define(text, "RENDERER_TEMPORAL_REACTIVE_SHARE", static_cast<double>(RENDERER_TEMPORAL_REACTIVE_SHARE));
+    define(text, "RENDERER_TRANSPARENCY_MOTION_COVERAGE", static_cast<double>(RENDERER_TRANSPARENCY_MOTION_COVERAGE));
     define(text, "PQ_MAXIMUM_LUMINANCE", static_cast<double>(PQ_MAXIMUM_LUMINANCE));
     define(text, "SCRGB_REFERENCE_WHITE", static_cast<double>(SCRGB_REFERENCE_WHITE));
     define(text, "RENDERER_DEPTH_OF_FIELD_TILE", RENDERER_DEPTH_OF_FIELD_TILE);

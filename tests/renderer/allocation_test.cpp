@@ -190,11 +190,18 @@ TEST_P(RendererAllocationTest, PostProcessedFramesAllocateNothing)
 {
     // The post chain (render-design.md R11b, R11c): depth of field, motion blur, automatic exposure, bloom, a grading LUT, vignetting,
     // chromatic aberration and grain on a temporally anti-aliased view whose render scale changes every frame, AgX, its output HDR10; a
-    // second view with PBR Neutral on SRGB. The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
+    // second view with PBR Neutral on SRGB; transparent surfaces in front (R12a: four layers peeled and composited, the reactive mask
+    // read by the temporal pass). The exposure's history and the bloom's chains are kept; nothing compiles or allocates.
     constexpr Extent EXTENT{.width = 160, .height = 90, .depth = 1};
     Renderer renderer{*m_device, renderer_description()};
     TestScene scene{};
     scene.build(renderer.scene());
+    const MaterialHandle glass =
+        renderer.scene().add_material({.base_color = {.x = 0.4F, .y = 0.6F, .z = 0.9F, .w = 0.4F}, .alpha_mode = AlphaMode::BLEND});
+    (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::SPHERE], .material = glass, .transform = {.translation = {.x = -0.5, .y = 1.0, .z = -2.0}}});
+    (void)renderer.scene().add_instance({.mesh = scene.meshes[TestScene::CUBE],
+                                         .material = glass,
+                                         .transform = {.translation = {.x = 0.5, .y = 1.2, .z = -3.0}, .scale = {.x = 2.0F, .y = 1.5F, .z = 0.02F}}});
     const GradingLutHandle lut = renderer.scene().add_grading_lut(identity_grading_lut(renderer.scene().description().grading_lut_size));
     constexpr std::array<float, 5> SCALES{1.0F, 0.75F, 0.5F, 0.9F, 0.6F};
     const auto view_at = [lut](std::uint32_t frame, float scale, OutputEncoding encoding, Tonemapper tonemapper)

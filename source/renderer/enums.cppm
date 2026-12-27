@@ -77,6 +77,8 @@ enum class DebugView : std::uint8_t
     SCREEN_SPACE_REFLECTIONS, ///< The screen-space reflections' confidence (white: a hit used whole; black: none; ReflectionMethod::SCREEN_SPACE).
     PROBE_VOLUMES,      ///< The probe volumes' irradiance at each pixel's normal (E / π), times the view's exposure (black where no volume
                         ///< covers it, or without a tracer).
+    TRANSPARENCY_LAYERS, ///< The transparency layers covering each pixel (gray: none; blue, green, yellow, orange, red: one to five and more)
+                         ///< over the shaded picture's gray (render-design.md R12a).
 };
 
 /// @brief How the shadowed light's shadows are drawn (render-design.md A28).
@@ -199,6 +201,7 @@ enum class RendererCounter : std::uint8_t
     GEOMETRY_SECOND_PHASE,     ///< Clusters drawn by the second phase (retried against this frame's).
     GEOMETRY_TRIANGLES,        ///< Triangles of the clusters drawn.
     GEOMETRY_SOFTWARE,         ///< Of the clusters drawn, those the software rasterizer drew (small on the view).
+    TRANSPARENT_DRAWS,         ///< Transparent (BLEND) instances drawn by the transparency's layers (in the frustum, not hidden).
 };
 
 /// @brief How a material reflects light; the classification sorts tiles by it and shades each model with its own dispatch.
@@ -214,7 +217,7 @@ enum class AlphaMode : std::uint8_t
 {
     SOLID, ///< Opacity ignored (glTF's OPAQUE: a windows.h macro).
     MASK,  ///< Opacity tested against the material's cutoff: below it, no surface (the visibility pass discards it).
-    BLEND, ///< Blended (transparency: R12; refused until then).
+    BLEND, ///< Blended over what is behind by its opacity (transparency: render-design.md R12a; traditional meshes only).
 };
 
 /// @brief The coordinates a material's texture is read at (both transformed by the slot's TextureTransform).
@@ -347,6 +350,18 @@ inline constexpr std::uint32_t RENDERER_COUNTER_WORDS = 32;
 
 /// @brief First counter word of the draw lists' counts: the first phase's RENDERER_DRAW_LISTS, then the second phase's.
 inline constexpr std::uint32_t RENDERER_LIST_COUNTERS = 24;
+
+/// @brief Transparent draw lists (render-design.md R12a): single-sided, double-sided; they follow a culling pass's RENDERER_DRAW_LISTS.
+inline constexpr std::uint32_t RENDERER_TRANSPARENT_LISTS = 2;
+
+/// @brief First counter word of the transparent lists' counts (between RendererCounter and RENDERER_LIST_COUNTERS).
+inline constexpr std::uint32_t RENDERER_TRANSPARENT_LIST_COUNTERS = 20;
+
+/// @brief The most transparency layers a view peels (render-design.md R12a).
+inline constexpr std::uint32_t RENDERER_MAXIMUM_TRANSPARENCY_LAYERS = 8;
+
+/// @brief Transparency layers a view peels by default: the nearest four transparent surfaces at each pixel.
+inline constexpr std::uint32_t DEFAULT_TRANSPARENCY_LAYERS = 4;
 
 /// @brief Words of a cluster of virtualized geometry as a selection writes it for the renderer (GpuGeometryCluster).
 inline constexpr std::uint32_t RENDERER_GEOMETRY_CLUSTER_WORDS = 12;
@@ -652,6 +667,12 @@ inline constexpr Format RENDERER_OUTPUT_FORMAT = Format::R8G8B8A8_UNORM;
 /// @brief Format of a view's motion vectors: x and y in render pixels (this frame's unjittered place minus last frame's), z and w 0.
 inline constexpr Format RENDERER_MOTION_FORMAT = Format::R16G16B16A16_SFLOAT;
 
+/// @brief A transparency layer's coverage (opacity) and the reactive mask (render-design.md R12a).
+inline constexpr Format RENDERER_COVERAGE_FORMAT = Format::R32_SFLOAT;
+
+/// @brief The transparency layers covering each pixel.
+inline constexpr Format RENDERER_LAYER_COUNT_FORMAT = Format::R32_UINT;
+
 /// @brief Format of a view's temporal output (its extent; the next frame's history).
 inline constexpr Format RENDERER_TEMPORAL_FORMAT = Format::R16G16B16A16_SFLOAT;
 
@@ -664,6 +685,16 @@ inline constexpr float RENDERER_TEMPORAL_BLEND = 0.1F;
 ///        read between texels is kept for fewer frames (Jimenez's filmic SMAA T2x); read at a texel's center (still, or moving whole
 ///        pixels) it is exact and the share is RENDERER_TEMPORAL_BLEND, in between it is interpolated.
 inline constexpr float RENDERER_TEMPORAL_RESAMPLED_BLEND = 0.4F;
+
+/// @brief The current frame's share of temporal anti-aliasing's blend is at least the reactive mask times this (render-design.md R12a):
+///        the mask is the share of the pixel transparent surfaces make that the motion vectors do not describe, and as in FSR 2 a mask
+///        of 1 discards last frame's picture (measured: faint moving bars' trail 25 % fainter than with no mask, 12 % with 0.6).
+inline constexpr float RENDERER_TEMPORAL_REACTIVE_SHARE = 1.0F;
+
+/// @brief The coverage from which the nearest transparency layer's motion vectors replace the opaque surface's (render-design.md R12a):
+///        temporal anti-aliasing and motion blur then follow the transparent surface, and the reactive mask keeps only the share of the
+///        pixel that motion does not describe (the layers behind it).
+inline constexpr float RENDERER_TRANSPARENCY_MOTION_COVERAGE = 0.5F;
 
 /// @brief Standard deviation, in output pixels, of the Gaussian temporal anti-aliasing weighs this frame's samples by (their distance
 ///        to the output pixel's center): near a pixel's box, so a converged picture approaches the supersampled one (wider blurs it).
@@ -1230,6 +1261,7 @@ struct EnumerationTraits<renderer::DebugView>
         EnumeratorName{renderer::DebugView::AMBIENT_OCCLUSION, "AMBIENT_OCCLUSION"},
         EnumeratorName{renderer::DebugView::SCREEN_SPACE_REFLECTIONS, "SCREEN_SPACE_REFLECTIONS"},
         EnumeratorName{renderer::DebugView::PROBE_VOLUMES, "PROBE_VOLUMES"},
+        EnumeratorName{renderer::DebugView::TRANSPARENCY_LAYERS, "TRANSPARENCY_LAYERS"},
     };
 };
 
@@ -1392,6 +1424,7 @@ struct EnumerationTraits<renderer::RendererCounter>
         EnumeratorName{renderer::RendererCounter::GEOMETRY_SECOND_PHASE, "GEOMETRY_SECOND_PHASE"},
         EnumeratorName{renderer::RendererCounter::GEOMETRY_TRIANGLES, "GEOMETRY_TRIANGLES"},
         EnumeratorName{renderer::RendererCounter::GEOMETRY_SOFTWARE, "GEOMETRY_SOFTWARE"},
+        EnumeratorName{renderer::RendererCounter::TRANSPARENT_DRAWS, "TRANSPARENT_DRAWS"},
     };
 };
 

@@ -426,10 +426,18 @@ textures** whose tiles the application's own passes render on demand into the re
 baked once): only the tiles asked for are rendered, an invalidated region renders again exactly the tiles reading it, the least
 recently used tiles make room. Lookups are trilinear and anisotropic over tiles with borders, falling back to the finest resident
 level; any slot can also be read at the **world's x and z** (offsets kept in double: a texel stays a texel a million meters away).
+For indirect light a view takes ground-truth ambient occlusion and screen-space reflections, or — with a **tracer** (software
+hierarchies on every GPU, ray queries where the GPU offers them) — ray-traced shadows, ambient occlusion and reflections; **probe
+volumes** (DDGI) light diffuse surfaces with what rays meet, and a progressive **path tracer** renders reference pictures.
+**Temporal anti-aliasing** (jitter, motion vectors, a history clipped in YCoCg) also upscales views drawn at a render scale that may
+change every frame; then automatic exposure, bloom, grading lookup tables, tonemappers (ACES, AgX, PBR Neutral), lens effects, HDR10
+or scRGB outputs, thin-lens depth of field and motion blur. **Transparent** materials are drawn by depth peeling: each pixel's
+nearest transparent surfaces (four by default) are resolved and shaded as the same surfaces opaque, composited front to back over
+the opaque picture, and the first layer's motion and depth handed to temporal anti-aliasing, with a reactive mask for the rest.
 Debug views show base color, normals, roughness, metallic, emission, occlusion, shading models,
 lights per cluster, depth, instances, triangles, barycentrics, the culling phase, the depth pyramid, the air's light, the
 irradiance, the reflections, the probes' weights, the shadow factor, the cascades or levels read, the virtual pages and the
-clusters and levels of virtualized geometry. Culling
+clusters and levels of virtualized geometry, and the transparency layers. Culling
 changes no pixel (tested against frames that draw everything); the shading, the atmosphere's tables and the environment's levels are
 tested against the same equations on the CPU (a white furnace reflects what it receives); every pixel's shadow is judged against
 analytic occluders; virtual textures and runtime tiles are compared with the same filtering on the CPU; steady frames allocate

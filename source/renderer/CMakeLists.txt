@@ -128,6 +128,8 @@ gfx_add_shaders(gfx_renderer
         shaders/renderer_bloom.comp
         shaders/renderer_depth_of_field.comp
         shaders/renderer_motion_blur.comp
+        shaders/renderer_transparency.comp
+        shaders/renderer_transparency_peel.frag
         shaders/renderer_atmosphere.comp
         shaders/renderer_environment.comp
         shaders/renderer_irradiance.comp

@@ -2,7 +2,10 @@
 #extension GL_GOOGLE_include_directive : require
 // A view's culling (gfx.renderer:culling is the same operations on the CPU). One invocation per instance slot. A draw goes to one of
 // RENDERER_DRAW_LISTS lists by its material (masked × 2 + double-sided), each drawn with its pipeline; the lists' counts follow the
-// counters from RENDERER_LIST_COUNTERS (the first phase's lists, then the second phase's).
+// counters from RENDERER_LIST_COUNTERS (the first phase's lists, then the second phase's). Transparent (BLEND) instances go to the
+// RENDERER_TRANSPARENT_LISTS lists after those (by double-sidedness; counts from RENDERER_TRANSPARENT_LIST_COUNTERS) of the pass that
+// tests every instance (mode 0 or 2): drawn by the transparency's layers, never by the first phase, not counted VISIBLE, setting no
+// bit (they hide nothing); they cast no shadow (render-design.md R12a).
 //   mode 0, single pass: live instances in the frustum (or all, CULLING_NONE) get a draw of the first phase (shadow cascades: those
 //           casting shadows).
 //   mode 1, first phase: instances visible last frame and in the frustum get a draw of the first phase.
@@ -145,6 +148,19 @@ void add_draw(uint counter, uint list, uint instance, GfxRendererMesh mesh)
     gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 4u] = instance;
 }
 
+// A transparent draw of `mesh` for `instance` (double-sided or not).
+void add_transparent_draw(uint double_sided, uint instance, GfxRendererMesh mesh)
+{
+    atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[COUNTER_TRANSPARENT_DRAWS], 1u);
+    const uint index = atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[RENDERER_TRANSPARENT_LIST_COUNTERS + double_sided], 1u);
+    const uint word = ((RENDERER_DRAW_LISTS + double_sided) * push.list_capacity + index) * RENDERER_DRAW_WORDS;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word] = mesh.index_count;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 1u] = 1u;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 2u] = mesh.first_index;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 3u] = mesh.first_vertex;
+    gfx_renderer_words[nonuniformEXT(push.draws)].words[word + 4u] = instance;
+}
+
 void count(uint counter)
 {
     atomicAdd(gfx_renderer_words[nonuniformEXT(push.counters)].words[counter], 1u);
@@ -176,6 +192,11 @@ void main()
     const Model model = instance_model(record);
     const GfxRendererMaterial material = load_material(push.materials, record.material);
     const uint list = (material.alpha_mode == ALPHA_MODE_MASK ? 2u : 0u) + (material.double_sided != 0u ? 1u : 0u);
+    const bool transparent = material.alpha_mode == ALPHA_MODE_BLEND;
+    if (transparent && (view_uint(VIEW_FLAGS) & GPU_VIEW_SHADOW) != 0u)
+    {
+        return; // transparent surfaces cast no shadow
+    }
     if (mesh.index_count == 0u)
     {
         return; // geometry not uploaded whole yet
@@ -191,13 +212,18 @@ void main()
             count(COUNTER_FRUSTUM_CULLED);
             return;
         }
+        if (transparent)
+        {
+            add_transparent_draw(material.double_sided != 0u ? 1u : 0u, instance, mesh);
+            return;
+        }
         count(COUNTER_VISIBLE);
         add_draw(COUNTER_FIRST_PHASE_DRAWS, list, instance, mesh);
         return;
     }
     if (push.mode == 1u)
     {
-        if (in_frustum && was_visible(instance))
+        if (!transparent && in_frustum && was_visible(instance))
         {
             add_draw(COUNTER_FIRST_PHASE_DRAWS, list, instance, mesh);
         }
@@ -214,6 +240,11 @@ void main()
     if (testable && occluded(model, mesh))
     {
         count(COUNTER_OCCLUSION_CULLED);
+        return;
+    }
+    if (transparent)
+    {
+        add_transparent_draw(material.double_sided != 0u ? 1u : 0u, instance, mesh);
         return;
     }
     count(COUNTER_VISIBLE);
