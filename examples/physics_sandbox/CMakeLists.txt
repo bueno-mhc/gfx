@@ -16,8 +16,11 @@
 #   gfx_water_playground [--scene playground|stress] [--backend sdl3|glfw] [--views <list>|all] [--no-panel] [--sub-steps <count>]
 #                        [--device <index>] [--threads <count>] [--frames <count>] [--fast <steps>] [--real-time] [--script]
 #                        [--profile] [--trace <file.json>] [--budget <milliseconds>] [--validation] [--capture <file.ppm>]
-#                        [--capture-frame <index>]
-#     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled)
+#                        [--capture-frame <index>] [--near off|shading|visual|simulated] [--refined <halvings>] [--ripples on|off]
+#                        [--shot wade|swim|splash|shore|river|mesh] [--mesh hidden|drawn|alone|simulated]
+#                        [--size <width>x<height>]
+#     (a character seen from behind in the water, throwing things of every density; the water's stress test, profiled; the
+#     ways to show the water around the player: near_water.cppm, compared by compare_near_water.py)
 
 # The modules both programs use (the renderer and its shaders, the scenes, the sandbox's presets, the camera rig and the
 # interaction), then each program's own: the sandbox's simulation controls, the comparison's large scenes. Each program
@@ -41,9 +44,14 @@ set(_gfx_sources_gfx_water_example water_example.cpp water_renderer.cpp water_sc
 set(_gfx_modules_gfx_water_example water_renderer.cppm water_scene.cppm water_interface.cppm)
 set(_gfx_shaders_gfx_water_example shaders/water.vert shaders/water.frag shaders/water_curtain.vert shaders/water_curtain.frag shaders/water_line.vert
     INCLUDE_DIRECTORIES ${GFX_PHYSICS_SHADER_INCLUDE_DIRECTORY})
-set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp)
-set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm)
-set(_gfx_shaders_gfx_water_playground ${_gfx_shaders_gfx_water_example})
+set(_gfx_sources_gfx_water_playground water_playground_example.cpp water_renderer.cpp water_interface.cpp water_playground.cpp water_character.cpp near_water.cpp)
+set(_gfx_modules_gfx_water_playground water_renderer.cppm water_interface.cppm water_playground.cppm water_character.cppm near_water.cppm)
+set(_gfx_shaders_gfx_water_playground
+    shaders/near_base.vert shaders/near_base.frag shaders/near_extend.comp shaders/near_waves.comp shaders/near_ripple_sources.comp shaders/near_ripples.comp
+    shaders/near_surface.comp shaders/near_caustics.vert shaders/near_caustics.frag shaders/near_patch.vert shaders/near_patch.tesc shaders/near_patch.tese
+    shaders/near_patch.frag shaders/near_far.vert shaders/near_far.frag shaders/near_sky.vert shaders/near_sky.frag shaders/near_spray.vert shaders/near_spray.frag
+    shaders/near_mesh_window.frag shaders/near_mesh_far.frag
+    ${_gfx_shaders_gfx_water_example})
 if(GFX_PHYSICS_BACKEND_GPU_XPBD)
     list(APPEND _gfx_sandbox_programs gfx_water_example gfx_water_playground)
 endif()
@@ -88,7 +96,7 @@ foreach(_gfx_program IN LISTS _gfx_sandbox_programs)
     gfx_add_shaders(${_gfx_program}
         MODULE physics_sandbox.shaders
         NAMESPACE physics_sandbox::shaders
-        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag ${_gfx_shaders_${_gfx_program}})
+        SHADERS shaders/mesh.vert shaders/mesh.frag shaders/line.vert shaders/line.frag shaders/scene_depth.comp ${_gfx_shaders_${_gfx_program}})
 
     # The UI's font: an atlas built here from a fetched OFL font (Noto Sans), embedded into the module physics_sandbox.font.
     gfx_add_ui_atlas(${_gfx_program}
@@ -241,6 +249,19 @@ if(GFX_BUILD_TESTS)
                     TIMEOUT 900)
                 gfx_use_gpu_in_tests(WaterPlayground.${_gfx_backend})
             endif()
+        endforeach()
+        # The ways to show the water around the player that the scripts above do not take, each on the short scene that asks the
+        # most of it: things falling into cells refined around the player, waves running up the beach in the look alone.
+        add_test(NAME WaterPlayground.SimulatedNear
+                 COMMAND gfx_water_playground --near simulated --shot splash --frames 40 --fast 4 --size 960x540 ${_gfx_sandbox_validation})
+        add_test(NAME WaterPlayground.ShadedNear
+                 COMMAND gfx_water_playground --near shading --shot shore --frames 30 --fast 4 --size 960x540 ${_gfx_sandbox_validation})
+        foreach(_gfx_near IN ITEMS SimulatedNear ShadedNear)
+            set_tests_properties(WaterPlayground.${_gfx_near} PROPERTIES
+                ENVIRONMENT "${_gfx_sandbox_environment}"
+                LABELS example
+                TIMEOUT 900)
+            gfx_use_gpu_in_tests(WaterPlayground.${_gfx_near})
         endforeach()
         add_test(NAME WaterPlayground.Stress COMMAND gfx_water_playground --scene stress --frames 120 --fast 2 ${_gfx_sandbox_validation})
         set_tests_properties(WaterPlayground.Stress PROPERTIES

@@ -1003,6 +1003,10 @@ inline constexpr float WATER_STILL_SPEED = 0.001F;
 /// @brief and the seconds after which still tiles among still tiles are no longer simulated.
 inline constexpr float WATER_STILL_SECONDS = 0.5F;
 
+/// @brief The speed, in m/s, at which a body that falls into a water or leaps out of it has the finest cells around it however
+///        far from the water's viewers it is (gpu_xpbd::Water::set_viewers()): what falls 12 cm. What floats or drifts is slower.
+inline constexpr float WATER_PLUNGE_SPEED = 1.5F;
+
 /// @brief The change of the acceleration water gives a sleeping body, in m/s², that wakes it (half a centimeter of water for a
 ///        body a quarter of a meter deep in it),
 inline constexpr float WATER_WAKE_ACCELERATION = 0.2F;

@@ -1,0 +1,27 @@
+#version 460
+// The wind's small waves on a tile that repeats: a sum of waves of deep water, each running at the speed of its length. Height,
+// slopes, and the slopes' square, whose mips tell how rough what they no longer show is.
+#extension GL_GOOGLE_include_directive : require
+#include "near_frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D results[];
+
+const float TURN = 6.28318530718;
+
+void main()
+{
+    const vec2 at = vec2(gl_GlobalInvocationID.xy) / float(push.b);
+    const float wave_number = TURN / FRAME.waves.y;
+    float height = 0.0;
+    vec2 slope = vec2(0.0);
+    for (uint index = 0u; index < NEAR_WAVES; ++index)
+    {
+        const vec4 wave = FRAME.wind[index];
+        const float phase = TURN * fract(dot(wave.xy, at)) + wave.w;
+        height += wave.z * cos(phase);
+        slope -= wave.z * sin(phase) * wave_number * wave.xy;
+    }
+    imageStore(results[push.a], ivec2(gl_GlobalInvocationID.xy), vec4(height, slope, dot(slope, slope)));
+}

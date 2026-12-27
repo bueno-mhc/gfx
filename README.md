@@ -1529,6 +1529,11 @@ int main()
 - **Regions and boundaries**: lakes (gravity, friction, wind), rivers (their slope's flow or a flow map), inflows, outlets, springs, drains,
   open shores with sponges, weirs; changed while the water runs, a flood for instance (`flood_level` keeps the ground it may
   reach ready).
+- **Finest where it is seen from**: `set_viewers()` names where a player or a camera is (`WaterViewer`: the finest cells within `radius` m).
+  The cells then grow with the distance to the nearest one, twice as large each time it doubles; the tree changes a level a step
+  where they come, and joins its tiles again after they left. Far away shorelines and bodies ask for less too
+  (`WaterDescription::far_shoreline_level`, `far_body_level`), but for what plunges in: its splash starts in the finest cells anywhere, and
+  its wave reaches the viewer when it should, lower by the short waves large cells cannot hold. Without viewers the water is as fine as its own rules ask, everywhere.
 - **Coupling** (`WaterCoupling`): lift from the exact volume under the surface, drag facet by facet, added mass, the waves'
   push, with scales to tune; `WaterCoupling::layers` chooses the bodies.
 - **Drawn without a copy**: `render_data()` names buffers of tiles, vertices (height, slope, velocity, foam, shore) and curtains of
@@ -2231,6 +2236,25 @@ own work, the waits for the display, the step and the GPU, and its drawing's GPU
 build/profile/examples/physics_sandbox/gfx_water_playground.exe --scene stress --profile --budget 2
 ```
 
+Around its player the playground draws the water **much finer than it is simulated** (`near_water.cppm`): a window of 16 m that moves
+with them, cut by the GPU's tessellator into triangles of about ten pixels, the denser the nearer the player whatever the camera shows, over a surface with a texel every 3 cm — the simulation's
+surface smoothed through its cells' corners, ripples of the window's own (a second small simulation, of waves whose speed depends
+on their length, stirred by what moves in the water; only to be seen) and the wind's waves —, with what lies under it refracted and
+lit by the light those waves gather, what stands beside it mirrored, foam and spray. Around the window the simulation's own cells go on, a quadtree that
+follows the player: 25 cm within 12 m (`--finest-radius`), 50 cm to twice as far, and so on. `--near` chooses how: `visual` (that, the default),
+`simulated` (the simulation's cells are finer around the player instead, down to 6 cm: `Water::set_viewers()`, `--refined <halvings>`,
+`--focus <m>`, `--ripples on` to add the window's own), `shading` (that look on the simulation's own mesh) or `off` (as it was); the panel's
+section "The water around you" switches each effect. **Key M shows the triangles** (`--mesh drawn|alone|simulated`): the window's and the simulation's cells, colored by their
+size — gray 2 m, violet 1 m, blue 50 cm, cyan 25 cm, green 12 cm, yellow 6 cm, red 3 cm —;
+key T holds the cut, to turn the camera and look at it from elsewhere. `--shot wade|swim|splash|shore|river|mesh|overview` plays a short scene
+from close by, the same in every way (`mesh`: the cut from close by, then held and seen from above; `overview`: the whole quadtree from high up), and `compare_near_water.py` plays them all in every way and writes what each costs on your machine, with a picture of each and of its triangles
+(launch configurations "gfx: Water around the player (Release, no debugger)" and "gfx: Water around the player, compared (pictures and
+costs)"; what was found: [PERFORMANCE.md §13.2](docs/PERFORMANCE.md)). CTest: `WaterPlayground.SimulatedNear`, `WaterPlayground.ShadedNear`.
+
+```bash
+python examples/physics_sandbox/compare_near_water.py --build
+```
+
 `examples/assets` holds the asset manager's examples, each a window with a HUD over content it generates and cooks on its
 first run (sources and `.meta` sidecars written into `build/<config>/examples/assets/<example>_content/source`, cooked through
 a derived-data cache into a pack beside them, the pack mounted and streamed through an `AssetManager`). The **basics example**
@@ -2392,7 +2416,8 @@ gfx/
 │                              drawn with Vulkan, nine scenes, interaction, live controls, debug views, a panel; and the
 │                              physics comparison: one large scene in two backends' worlds, side by side, timed; the
 │                              animation example; the water example (a river, a lake and what floats in them) and
-│                              the water playground (a third-person character in it; the water's stress test)
+│                              the water playground (a third-person character in it; the water's stress test; the water around
+│                              it drawn finer than it is simulated)
 ├── examples/assets/      the asset manager's examples: content generated and cooked into packs on their first run;
 │                         common/ (window, device, frame loop, HUD, content helpers, mesh renderer), basics/,
 │                         virtual_texture/, virtual_geometry/, world_streaming/, virtual_world/, open_world/ (common/

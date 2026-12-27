@@ -82,6 +82,15 @@ struct DensityBlock
     float size = 0.0F;    ///< Its edge, in meters.
 };
 
+/// How finely the playground's water is simulated around its player (WaterPlayground::seen_from()).
+struct PlaygroundWater
+{
+    std::uint32_t refined = 0; ///< Cells halved so many times there (0: 25 cm; 1: 12.5 cm, 2: 6.25 cm),
+    float focus_radius = 4.0F; ///< within so many meters.
+    float radius = 12.0F;      ///< Cells of 25 cm (or finer) within so many meters of the player, twice as large each time the distance
+                               ///< doubles from there. 0: 25 cm wherever something moves or the water ends, however far.
+};
+
 /// The playground: its ground, its water, its stations and what floats. Made in a scene whose world is the GPU backend's;
 /// destroyed before it.
 class WaterPlayground
@@ -89,7 +98,8 @@ class WaterPlayground
 public:
     /// @throws gfx::BackendCapabilityError if the scene's world is not the GPU backend's, or its device lacks what water needs.
     WaterPlayground(Scene& scene,
-                    PlaygroundLayout layout);
+                    PlaygroundLayout layout,
+                    const PlaygroundWater& finer = {});
 
     WaterPlayground(const WaterPlayground&) = delete;
     auto operator=(const WaterPlayground&) -> WaterPlayground& = delete;
@@ -111,6 +121,9 @@ public:
     {
         return *m_water;
     }
+
+    /// @brief The water's cells grow with the distance to @p at from the next step on (PlaygroundWater).
+    void seen_from(gfx::Vector3 at);
 
     [[nodiscard]] auto layout() const noexcept -> PlaygroundLayout
     {
@@ -198,6 +211,7 @@ private:
 
     Scene* m_scene;
     PlaygroundLayout m_layout = PlaygroundLayout::PLAYGROUND;
+    PlaygroundWater m_finer{};
     std::vector<float> m_heights{};
     std::unique_ptr<gfx::physics::gpu_xpbd::Water> m_water{};
     gfx::physics::WaterBoundaryHandle m_inflow{};

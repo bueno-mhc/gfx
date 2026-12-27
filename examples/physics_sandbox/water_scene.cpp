@@ -366,6 +366,23 @@ WaterScene::steer_boat()
 }
 
 void
+WaterScene::seen_from(Vector3 eye,
+                      Vector3 forward)
+{
+    // Where the middle of the view meets the lake's level, or below the eye when it does not (it looks up, or far away).
+    constexpr float FARTHEST = 120.0F; ///< In m.
+    const float down = std::max(-forward.y, 1e-3F);
+    const float away = (eye.y - LAKE_LEVEL) / down;
+    const bool meets = away > 0.0F && away <= FARTHEST;
+    const float distance = meets ? away : std::abs(eye.y - LAKE_LEVEL);
+    const Vector3 place = meets ? eye + forward * away : eye;
+
+    // The farther the eye, the more of the water is worth its finest cells, and the larger their pixels may be.
+    const gpu::WaterViewer viewer{.position = {.x = place.x, .z = place.z}, .radius = std::max(12.0F, 0.4F * distance)};
+    m_water->set_viewers({&viewer, 1});
+}
+
+void
 WaterScene::update(const WaterSettings& settings)
 {
     if (settings.discharge != m_settings.discharge)
